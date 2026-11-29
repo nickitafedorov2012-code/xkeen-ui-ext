@@ -446,7 +446,23 @@ fn is_block_use_key(trimmed: &str) -> bool {
     trimmed == "use:" || trimmed.starts_with("use: #") || trimmed.starts_with("use:#")
 }
 
-/// Гарантирует присутствие провайдера `id` в секции `use:` основных прокси-групп (`PROXY`, `Proxy`, `Fastest`, `Fallback`).
+fn parse_group_name_line(trimmed: &str) -> &str {
+    let raw = trimmed.trim_start_matches("- name:").trim();
+    if let Some(after_open) = raw.strip_prefix('\'') {
+        if let Some(end) = after_open.find('\'') {
+            return &after_open[..end];
+        }
+    } else if let Some(after_open) = raw.strip_prefix('"') {
+        if let Some(end) = after_open.find('"') {
+            return &after_open[..end];
+        }
+    } else if let Some((before_comment, _)) = raw.split_once('#') {
+        return before_comment.trim();
+    }
+    raw.trim_matches('\'').trim_matches('"').trim()
+}
+
+/// Гарантирует присутствие провайдера `id` в секции `use:` основных прокси-групп (`PROXY`, `Proxy`, `Fastest`, `Fallback`, `🛡️ Whitelist`, `🛡️ Canary Probe`, `🎮 Gaming`, а также основной группы маршрутизации).
 pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
     let id = id.trim();
     if id.is_empty() {
@@ -454,15 +470,39 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
     }
     let is_crlf = yaml.contains("\r\n");
     let eol = if is_crlf { "\r\n" } else { "\n" };
-    let target_groups = [
-        "PROXY",
-        "Proxy",
-        "Fastest",
-        "Fallback",
-        crate::routing::WHITELIST_GROUP_NAME,
-        "🛡️ Canary Probe",
-        "🎮 Gaming",
+    let main_target = crate::routing::find_proxy_target_group(yaml);
+    let match_target = yaml
+        .lines()
+        .find_map(|line| {
+            let t = line.trim();
+            t.strip_prefix("- MATCH,").map(|rest| {
+                rest.split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string()
+            })
+        })
+        .unwrap_or_default();
+    let mut target_groups: Vec<String> = vec![
+        "PROXY".to_string(),
+        "Proxy".to_string(),
+        "Fastest".to_string(),
+        "Fallback".to_string(),
+        crate::routing::WHITELIST_GROUP_NAME.to_string(),
+        "🛡️ Canary Probe".to_string(),
+        "🎮 Gaming".to_string(),
     ];
+    for extra in [main_target, match_target] {
+        if !extra.is_empty()
+            && !matches!(extra.as_str(), "DIRECT" | "REJECT" | "GLOBAL")
+            && !target_groups.iter().any(|g| g == &extra)
+        {
+            target_groups.push(extra);
+        }
+    }
 
     let lines: Vec<&str> = yaml.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
@@ -470,6 +510,10 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
     let mut cur_group_is_target = false;
     let mut cur_group_has_use = false;
     let mut cur_group_has_id = false;
+    let mut cur_group_has_include_all = false;
+    let mut cur_group_has_exclude_filter = false;
+    let mut cur_group_undisabled = false;
+    let mut cur_group_start_idx: Option<usize> = None;
     let mut in_use_block = false;
     let mut use_block_insert_idx: Option<usize> = None;
     let mut cur_group_last_content_idx: Option<usize> = None;
@@ -478,18 +522,39 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
                              is_target: bool,
                              has_use: bool,
                              has_id: bool,
+                             has_include_all: bool,
+                             has_exclude_filter: bool,
+                             undisabled: bool,
+                             group_start_idx: Option<usize>,
                              use_insert_idx: Option<usize>,
                              last_content_idx: Option<usize>| {
+        if undisabled {
+            if let Some(start) = group_start_idx {
+                let mut idx = start;
+                while idx < out.len() {
+                    if out[idx].trim().ends_with("# xk-empty-use-fallback") {
+                        out.remove(idx);
+                        continue;
+                    }
+                    idx += 1;
+                }
+            }
+        }
         if !is_target || has_id {
+            return;
+        }
+        // Групповой exclude-filter в Mihomo работает только при include-all: true без явного use:.
+        if !has_use && has_include_all && has_exclude_filter {
             return;
         }
         if has_use {
             if let Some(idx) = use_insert_idx {
-                out.insert(idx, format!("      - {id}"));
+                out.insert(idx.min(out.len()), format!("      - {id}"));
             }
         } else if let Some(idx) = last_content_idx {
-            out.insert(idx, "    use:".to_string());
-            out.insert(idx + 1, format!("      - {id}"));
+            let safe_idx = idx.min(out.len());
+            out.insert(safe_idx, "    use:".to_string());
+            out.insert(safe_idx + 1, format!("      - {id}"));
         } else {
             out.push("    use:".to_string());
             out.push(format!("      - {id}"));
@@ -505,6 +570,10 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
             cur_group_is_target = false;
             cur_group_has_use = false;
             cur_group_has_id = false;
+            cur_group_has_include_all = false;
+            cur_group_has_exclude_filter = false;
+            cur_group_undisabled = false;
+            cur_group_start_idx = None;
             in_use_block = false;
             use_block_insert_idx = None;
             cur_group_last_content_idx = None;
@@ -518,45 +587,120 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
                 cur_group_is_target,
                 cur_group_has_use,
                 cur_group_has_id,
+                cur_group_has_include_all,
+                cur_group_has_exclude_filter,
+                cur_group_undisabled,
+                cur_group_start_idx,
                 use_block_insert_idx,
                 cur_group_last_content_idx,
             );
             in_proxy_groups = false;
             cur_group_is_target = false;
+            cur_group_undisabled = false;
+            cur_group_start_idx = None;
             in_use_block = false;
             cur_group_last_content_idx = None;
         }
 
         if in_proxy_groups {
-            if trimmed.starts_with('#') || trimmed.is_empty() {
-                out.push((*line).to_string());
-                continue;
-            }
             if line.starts_with("  - name:") {
                 flush_missing_use(
                     &mut out,
                     cur_group_is_target,
                     cur_group_has_use,
                     cur_group_has_id,
+                    cur_group_has_include_all,
+                    cur_group_has_exclude_filter,
+                    cur_group_undisabled,
+                    cur_group_start_idx,
                     use_block_insert_idx,
                     cur_group_last_content_idx,
                 );
-                let gname = trimmed
-                    .trim_start_matches("- name:")
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"');
-                cur_group_is_target = target_groups.iter().any(|g| *g == gname);
+                let gname = parse_group_name_line(trimmed);
+                cur_group_is_target = target_groups.iter().any(|g| g == gname);
                 cur_group_has_use = false;
                 cur_group_has_id = false;
+                cur_group_has_include_all = false;
+                cur_group_has_exclude_filter = false;
+                cur_group_undisabled = false;
                 in_use_block = false;
                 use_block_insert_idx = None;
+                cur_group_start_idx = Some(out.len());
                 out.push((*line).to_string());
                 cur_group_last_content_idx = Some(out.len());
                 continue;
             }
 
             if cur_group_is_target {
+                if trimmed == "# use-disabled:" {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    cur_group_has_use = true;
+                    cur_group_undisabled = true;
+                    in_use_block = true;
+                    out.push(format!("{indent}use:"));
+                    use_block_insert_idx = Some(out.len());
+                    cur_group_last_content_idx = Some(out.len());
+                    continue;
+                }
+                if trimmed.starts_with("# use-disabled:") && trimmed.contains('[') && trimmed.ends_with(']') {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    if let (Some(open_idx), Some(close_idx)) = (trimmed.find('['), trimmed.rfind(']')) {
+                        let inner = trimmed[open_idx + 1..close_idx].trim();
+                        let disabled_items: Vec<&str> = inner
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let remaining: Vec<&str> = disabled_items
+                            .iter()
+                            .copied()
+                            .filter(|it| !it.trim_matches(|c| c == '"' || c == '\'').eq_ignore_ascii_case(id))
+                            .collect();
+                        cur_group_has_use = true;
+                        cur_group_has_id = true;
+                        cur_group_undisabled = true;
+                        in_use_block = false;
+                        if remaining.is_empty() {
+                            out.push(format!("{indent}use: [{id}]"));
+                        } else {
+                            out.push(format!("{indent}use: [{id}] # xk-disabled-inline: [{}]", remaining.join(", ")));
+                        }
+                        cur_group_last_content_idx = Some(out.len());
+                        continue;
+                    }
+                }
+                if trimmed.starts_with('#') || trimmed.is_empty() {
+                    if in_use_block && trimmed.starts_with('#') {
+                        let comment_body = trimmed.trim_start_matches('#').trim();
+                        if let Some(after_dash) = comment_body.strip_prefix("- ") {
+                            let item = after_dash
+                                .split('#')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .trim_matches(|c| c == '"' || c == '\'');
+                            if item.eq_ignore_ascii_case(id) {
+                                let indent = &line[..line.len() - line.trim_start().len()];
+                                cur_group_has_id = true;
+                                out.push(format!("{indent}- {id}"));
+                                use_block_insert_idx = Some(out.len());
+                                cur_group_last_content_idx = Some(out.len());
+                                continue;
+                            }
+                            out.push((*line).to_string());
+                            use_block_insert_idx = Some(out.len());
+                            cur_group_last_content_idx = Some(out.len());
+                            continue;
+                        }
+                    }
+                    out.push((*line).to_string());
+                    continue;
+                }
+                if trimmed == "include-all: true" || trimmed == "include-all-providers: true" {
+                    cur_group_has_include_all = true;
+                } else if trimmed.starts_with("exclude-filter:") {
+                    cur_group_has_exclude_filter = true;
+                }
                 if is_block_use_key(trimmed) {
                     cur_group_has_use = true;
                     in_use_block = true;
@@ -615,6 +759,9 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
                         in_use_block = false;
                     }
                 }
+            } else if trimmed.starts_with('#') || trimmed.is_empty() {
+                out.push((*line).to_string());
+                continue;
             }
         }
 
@@ -630,12 +777,33 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
             cur_group_is_target,
             cur_group_has_use,
             cur_group_has_id,
+            cur_group_has_include_all,
+            cur_group_has_exclude_filter,
+            cur_group_undisabled,
+            cur_group_start_idx,
             use_block_insert_idx,
             cur_group_last_content_idx,
         );
     }
 
-    out.join(eol)
+    let mut res = out.join(eol);
+    if yaml.ends_with('\n') && !res.ends_with('\n') && !res.is_empty() {
+        res.push_str(eol);
+    }
+    res
+}
+
+/// Гарантирует присутствие всех активных пользовательских подписок из `proxy-providers:`
+/// в переключаемых группах `proxy-groups` (кроме отключённых в `disabled_providers`).
+pub fn ensure_active_providers_in_proxy_groups(yaml: &str, disabled_providers: &[String]) -> String {
+    let mut current = yaml.to_string();
+    for prov in parse_user_provider_names(yaml) {
+        if disabled_providers.iter().any(|dp| dp.eq_ignore_ascii_case(prov.trim())) {
+            continue;
+        }
+        current = add_provider_to_proxy_groups(&current, &prov);
+    }
+    current
 }
 
 /// Добавить служебный file-провайдер (без фонового health-check) в блок proxy-providers в config.yaml.

@@ -133,7 +133,7 @@ describe('Whitelist Component — Whitelist Tab (Overhaul & Anti-Regression)', (
     expect(activeDevicesKpi?.textContent).toContain('искл: 1')
 
     const strategyKpi = container?.querySelector('[data-testid="kpi-strategy"]')
-    expect(strategyKpi?.textContent).toContain('🛡️ XKeen Route')
+    expect(strategyKpi?.textContent).toContain('Строгий туннель')
 
     const catalogKpi = container?.querySelector('[data-testid="kpi-catalog-count"]')
     expect(catalogKpi?.textContent).toBe('376')
@@ -251,9 +251,9 @@ describe('Whitelist Component — Whitelist Tab (Overhaul & Anti-Regression)', (
       root!.render(<Whitelist notify={notifyMock} refresh={refreshMock} />)
     })
 
-    const autoToggle = container?.querySelector('[data-testid="auto-failover-toggle"]') as HTMLInputElement
+    const autoToggle = container?.querySelector('[data-testid="auto-failover-toggle"]') as HTMLElement
     expect(autoToggle).toBeTruthy()
-    expect(autoToggle.checked).toBe(true)
+    expect(autoToggle.getAttribute('aria-checked')).toBe('true')
 
     await act(async () => {
       autoToggle.click()
@@ -595,8 +595,9 @@ describe('Whitelist Component — Whitelist Tab (Overhaul & Anti-Regression)', (
       root!.render(<Whitelist notify={notifyMock} refresh={refreshMock} />)
     })
 
-    const autoToggle = container?.querySelector('[data-testid="auto-failover-toggle"]') as HTMLInputElement
+    const autoToggle = container?.querySelector('[data-testid="auto-failover-toggle"]') as HTMLElement
     expect(autoToggle).toBeTruthy()
+    expect(autoToggle.getAttribute('aria-checked')).toBe('true')
 
     await act(async () => {
       autoToggle.click()
@@ -605,13 +606,39 @@ describe('Whitelist Component — Whitelist Tab (Overhaul & Anti-Regression)', (
     expect(postSpy).toHaveBeenCalledWith('whitelist', { auto_by_failover: false })
 
     postSpy.mockClear()
-    const followToggle = container?.querySelector('[data-testid="follow-failover-toggle"]') as HTMLInputElement
+    const followToggle = container?.querySelector('[data-testid="follow-failover-toggle"]') as HTMLElement
     expect(followToggle).toBeTruthy()
+    expect(followToggle.getAttribute('aria-checked')).toBe('true')
 
     await act(async () => {
       followToggle.click()
     })
 
     expect(postSpy).toHaveBeenCalledWith('whitelist', { follow_failover: false })
+  })
+
+  it('anti-regression: no hardcoded countries and no double spaces in Whitelist UI', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation(async (endpoint: string) => {
+      if (endpoint === 'whitelist') {
+        return {
+          enabled: false,
+          strategy: 'strict_xkeen',
+          excluded_devices: [],
+          custom_domains: [],
+        }
+      }
+      return {}
+    })
+
+    await act(async () => {
+      root!.render(<Whitelist notify={notifyMock} refresh={refreshMock} />)
+    })
+
+    const text = container?.textContent || ''
+    expect(text).not.toContain('Германия')
+    expect(text).not.toContain('Нидерланды')
+    expect(text).not.toContain('Не  активен')
+    expect(text).toContain('Не активен')
+    expect(text).toContain('Строгий туннель')
   })
 })

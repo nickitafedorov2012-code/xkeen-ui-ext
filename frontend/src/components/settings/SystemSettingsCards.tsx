@@ -2,6 +2,7 @@ import { useState, type ChangeEvent, type RefObject } from 'react'
 import { apiPost } from '../../api'
 import type { AppSettings, DnsEnhancedMode, StatusInfo } from '../../types'
 import NumberInput from '../NumberInput'
+import { HelpTip } from '../ui/HelpTip'
 import { isLiteEdition } from '../../utils/edition'
 
 export interface GeoInfo {
@@ -175,7 +176,10 @@ export function SystemSettingsCards({
                     onChange={() => handleSetDnsMode('fake-ip')}
                     disabled={dnsModeBusy}
                   />
-                  <span className="option-tile-title">⚡ Fake-IP</span>
+                  <span className="option-tile-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    ⚡ Fake-IP
+                    <HelpTip text="Fake-IP: роутер мгновенно выдаёт виртуальный IP без ожидания DNS-ответа. Redir-Host: классический DNS-режим, совместимый со всеми устройствами." />
+                  </span>
                   <span className="badge badge-accent" style={{ fontSize: 10, padding: '1px 5px', marginLeft: 'auto' }}>
                     Рекомендуется
                   </span>
@@ -219,7 +223,11 @@ export function SystemSettingsCards({
                 <div className="stat-value" style={{ fontSize: 16 }}>
                   {geoInfo?.geoip?.size ? `${(geoInfo.geoip.size / (1024 * 1024)).toFixed(1)} МБ` : '—'}
                 </div>
-                <div className="muted small">{geoInfo?.geoip?.updated_at || 'Mihomo Core'}</div>
+                <div className="muted small">
+                  {geoInfo?.geoip?.updated_at && !/^\d{4}-01-01/.test(geoInfo.geoip.updated_at) && geoInfo.geoip.updated_at !== 'Неизвестно'
+                    ? geoInfo.geoip.updated_at
+                    : 'Не обновлялось'}
+                </div>
               </div>
               <div className="stat-card">
                 <div className="stat-label">База GeoSite</div>
@@ -425,7 +433,7 @@ export function SystemSettingsCards({
             <button className="btn primary" onClick={save} disabled={saving}>
               {saving ? 'Сохранение…' : '💾 Сохранить настройки'}
             </button>
-            <p className="muted small">Конфиг хранится в /opt/etc/xkeen-route/config.json (путь — на дашборде).</p>
+            <p className="muted small">Конфиг хранится в <code>/opt/etc/xkeen-route/config.json</code>.</p>
 
             <div style={{ marginTop: 14, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>

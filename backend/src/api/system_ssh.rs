@@ -1257,6 +1257,101 @@ pub async fn check_xbox_dns(State(_state): State<AppState>) -> Response {
     .into_response()
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct XboxDnsApplyKeeneticReq {
+    pub server_id: Option<String>,
+    pub dns_ip: Option<String>,
+    pub domains: Option<Vec<String>>,
+}
+
+/// Валидация и разрешение целевого IP и доменов для `POST /api/xbox-dns/apply-keenetic`.
+pub fn resolve_xbox_dns_apply_targets(
+    req: &XboxDnsApplyKeeneticReq,
+) -> Result<(std::net::Ipv4Addr, Vec<String>), String> {
+    let target_ip: std::net::Ipv4Addr = if let Some(raw_ip) = req.dns_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let ip = raw_ip
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| format!("Некорректный IPv4-адрес dns_ip: {raw_ip}"))?;
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_broadcast() || ip.is_multicast() {
+            return Err(format!("Недопустимый IP-адрес реверс-прокси: {ip}"));
+        }
+        ip
+    } else if let Some(raw_sid) = req.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match raw_sid.to_ascii_lowercase().as_str() {
+            "xbox-dns-primary" | "primary" => crate::antigravity::DEFAULT_XBOX_REVERSE_PROXY_IP
+                .parse()
+                .expect("valid default IP"),
+            "xbox-dns-alt" | "alt" => crate::antigravity::ALT_XBOX_REVERSE_PROXY_IP
+                .parse()
+                .expect("valid alt IP"),
+            _ => {
+                return Err(format!(
+                    "Неизвестный server_id '{raw_sid}': используйте xbox-dns-primary, xbox-dns-alt или укажите dns_ip явно"
+                ));
+            }
+        }
+    } else {
+        crate::antigravity::DEFAULT_XBOX_REVERSE_PROXY_IP
+            .parse()
+            .expect("valid default IP")
+    };
+
+    let domains: Vec<String> = match &req.domains {
+        Some(list) => {
+            let mut resolved = Vec::new();
+            for raw in list {
+                let clean = raw.trim().to_ascii_lowercase();
+                if !config::is_valid_domain(&clean) {
+                    return Err(format!("Недопустимый домен: {raw}"));
+                }
+                if !resolved.contains(&clean) {
+                    resolved.push(clean);
+                }
+            }
+            if resolved.is_empty() {
+                return Err("Список доменов не должен быть пустым".into());
+            }
+            resolved
+        }
+        None => crate::antigravity::DEFAULT_XBOX_DNS_DOMAINS
+            .iter()
+            .map(|d| (*d).to_string())
+            .collect(),
+    };
+
+    Ok((target_ip, domains))
+}
+
+/// POST /api/xbox-dns/apply-keenetic — Zero-Touch применение правил `ip host <domain> <ip>`
+/// и сохранение конфигурации на роутере Keenetic через RCI.
+pub async fn apply_xbox_dns_keenetic(
+    State(state): State<AppState>,
+    body: Option<Json<XboxDnsApplyKeeneticReq>>,
+) -> Response {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let (target_ip, domains) = match resolve_xbox_dns_apply_targets(&req) {
+        Ok(v) => v,
+        Err(e) => return super::api_err_bad_request(e),
+    };
+
+    let entries: Vec<(String, std::net::Ipv4Addr)> =
+        domains.iter().map(|d| (d.clone(), target_ip)).collect();
+    let cfg = state.cfg_snapshot().await;
+
+    match crate::antigravity::apply_keenetic_ip_host_via_rci(&state.http, &cfg, &entries).await {
+        Ok(applied) => api_ok(json!({
+            "ok": true,
+            "applied": applied,
+            "dns_ip": target_ip.to_string(),
+            "domains": domains,
+            "message": format!(
+                "Правила DNS для Xbox Live ({applied} шт. -> {target_ip}) применены и сохранены на роутере Keenetic"
+            ),
+        })),
+        Err(e) => api_err(e),
+    }
+}
+
 /// GET /api/xbox-dns/fix.cmd — One-click setup/reset batch script for Windows clients (Strict English ASCII)
 pub async fn get_xbox_dns_fix_cmd() -> impl IntoResponse {
     let script_content = "@echo off\r\n\
@@ -1282,8 +1377,8 @@ pub async fn get_xbox_dns_fix_cmd() -> impl IntoResponse {
         \r\n\
         :SET_DNS\r\n\
         echo.\r\n\
-        echo [INFO] Applying Xbox-DNS servers to active network interfaces...\r\n\
-        powershell -NoProfile -Command \"Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ServerAddresses ('111.88.96.54','111.88.96.55'); Write-Host ('[OK] Applied Xbox-DNS to ' + $_.Name) -ForegroundColor Green }\"\r\n\
+        echo [INFO] Detecting active network interface and applying Xbox-DNS...\r\n\
+        powershell -NoProfile -Command \"$idx = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty InterfaceIndex; if (-not $idx) { $idx = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1).ifIndex }; if ($idx) { Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses ('111.88.96.54','111.88.96.55'); $n = (Get-NetAdapter -InterfaceIndex $idx).Name; Write-Host ('[OK] Applied Xbox-DNS to ' + $n) -ForegroundColor Green } else { Write-Host '[ERR] No active network interface found' -ForegroundColor Red }\"\r\n\
         ipconfig /flushdns >nul\r\n\
         echo [OK] DNS cache flushed successfully.\r\n\
         echo [OK] Done! Xbox Live, Game Pass, and AI Studio bypass are now active.\r\n\
@@ -1291,8 +1386,8 @@ pub async fn get_xbox_dns_fix_cmd() -> impl IntoResponse {
         \r\n\
         :RESET_DNS\r\n\
         echo.\r\n\
-        echo [INFO] Resetting DNS servers to automatic (DHCP)...\r\n\
-        powershell -NoProfile -Command \"Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses; Write-Host ('[OK] Reset DNS on ' + $_.Name) -ForegroundColor Green }\"\r\n\
+        echo [INFO] Detecting active network interface and resetting DNS to DHCP...\r\n\
+        powershell -NoProfile -Command \"$idx = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty InterfaceIndex; if (-not $idx) { $idx = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1).ifIndex }; if ($idx) { Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses; $n = (Get-NetAdapter -InterfaceIndex $idx).Name; Write-Host ('[OK] Reset DNS on ' + $n) -ForegroundColor Green } else { Write-Host '[ERR] No active network interface found' -ForegroundColor Red }\"\r\n\
         ipconfig /flushdns >nul\r\n\
         echo [OK] DNS reset to default router DHCP.\r\n\
         goto END_SCRIPT\r\n\

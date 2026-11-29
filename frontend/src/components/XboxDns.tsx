@@ -39,6 +39,7 @@ export default function XboxDns({ notify }: XboxDnsProps) {
   const [checking, setChecking] = useState(false)
   const [activeGuide, setActiveGuide] = useState<GuideDevice>('xbox')
   const [copiedItem, setCopiedItem] = useState<string | null>(null)
+  const [applyingKeenetic, setApplyingKeenetic] = useState(false)
 
   const loadStatus = useCallback(async () => {
     setLoading(true)
@@ -66,6 +67,21 @@ export default function XboxDns({ notify }: XboxDnsProps) {
       notify('Ошибка проверки серверов DNS: ' + (e?.message || e), true)
     } finally {
       setChecking(false)
+    }
+  }
+
+  const applyKeeneticZeroTouch = async () => {
+    setApplyingKeenetic(true)
+    try {
+      const res = await apiPost<{ ok: boolean; applied: number; dns_ip: string; domains: string[]; message: string }>(
+        'xbox-dns/apply-keenetic',
+        {}
+      )
+      notify(res?.message || `✓ Применено ${res?.applied || 3} доменов на IP ${res?.dns_ip || '188.68.214.130'}`)
+    } catch (e: any) {
+      notify(e instanceof Error ? e.message : 'Ошибка применения правил на Keenetic', true)
+    } finally {
+      setApplyingKeenetic(false)
     }
   }
 
@@ -341,7 +357,7 @@ export default function XboxDns({ notify }: XboxDnsProps) {
             </p>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
               <span className="badge" style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', borderColor: '#10b981' }}>
-                ✓ Добавлен в кандидаты antigravity.rs
+                ✓ Поддерживается модулем Antigravity
               </span>
               <span className="badge" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', borderColor: '#38bdf8' }}>
                 ✓ Резервный источник подменных IP
@@ -434,16 +450,16 @@ export default function XboxDns({ notify }: XboxDnsProps) {
             </div>
 
             <div>
-              <b>Способ 2 (PowerShell):</b> Откройте PowerShell от Администратора и выполните:
+              <b>Способ 2 (PowerShell):</b> Откройте PowerShell от Администратора и выполните (адаптер определится автоматически):
               <pre style={{ background: 'rgba(0,0,0,0.3)', padding: 10, borderRadius: 6, margin: '6px 0', overflowX: 'auto', fontSize: 12.5 }}>
-                <code>{`Set-DnsClientServerAddress -InterfaceAlias "Ethernet" -ServerAddresses ('111.88.96.54','111.88.96.55')\nClear-DnsClientCache`}</code>
+                <code>{`$adapter = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1).InterfaceAlias\nSet-DnsClientServerAddress -InterfaceAlias $adapter -ServerAddresses ('111.88.96.54','111.88.96.55')\nClear-DnsClientCache`}</code>
               </pre>
             </div>
 
             <div>
               <b>Для возврата на авто-DNS роутера:</b>
               <pre style={{ background: 'rgba(0,0,0,0.3)', padding: 10, borderRadius: 6, margin: '6px 0', overflowX: 'auto', fontSize: 12.5 }}>
-                <code>{`Set-DnsClientServerAddress -InterfaceAlias "Ethernet" -ResetServerAddresses\nClear-DnsClientCache`}</code>
+                <code>{`$adapter = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1).InterfaceAlias\nSet-DnsClientServerAddress -InterfaceAlias $adapter -ResetServerAddresses\nClear-DnsClientCache`}</code>
               </pre>
             </div>
           </div>
@@ -451,9 +467,40 @@ export default function XboxDns({ notify }: XboxDnsProps) {
 
         {/* Руководство: Keenetic */}
         {activeGuide === 'keenetic' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 13.5, lineHeight: 1.6 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: 13.5, lineHeight: 1.6 }}>
+            <div style={{
+              background: 'rgba(56, 189, 248, 0.08)',
+              border: '1px solid rgba(56, 189, 248, 0.25)',
+              borderRadius: 8,
+              padding: '14px 16px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 12,
+            }}>
+              <div>
+                <div style={{ fontWeight: 600, color: '#38bdf8', fontSize: 14 }}>
+                  ⚡ Автоматическая настройка на Keenetic (Zero-Touch)
+                </div>
+                <div className="muted small" style={{ marginTop: 2 }}>
+                  В один клик пропишет домены авторизации (<code>auth.xboxlive.com</code>, <code>xsts...</code>) на реверс-прокси <code>188.68.214.130</code> через Keenetic RCI без ввода команд в терминал.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={applyKeeneticZeroTouch}
+                disabled={applyingKeenetic}
+                data-testid="xbox-dns-apply-keenetic-btn"
+                style={{ whiteSpace: 'nowrap', padding: '8px 16px', fontWeight: 600 }}
+              >
+                {applyingKeenetic ? '⏳ Применение…' : '🚀 Применить на роутере в 1 клик'}
+              </button>
+            </div>
+
             <div>
-              <b>Централизованный обход на роутере:</b> Чтобы не настраивать консоли вручную, в KeeneticOS можно перенаправить домены авторизации напрямую на реверс-прокси:
+              <b>Ручная команда CLI (если требуется настроить альтернативный роутер вручную):</b>
             </div>
             <pre style={{ background: 'rgba(0,0,0,0.3)', padding: 10, borderRadius: 6, margin: '6px 0', overflowX: 'auto', fontSize: 12.5 }}>
               <code>{`ip host auth.xboxlive.com 188.68.214.130\nip host xsts.auth.xboxlive.com 188.68.214.130\nip host title.mgt.xboxlive.com 188.68.214.130\nsystem configuration save`}</code>

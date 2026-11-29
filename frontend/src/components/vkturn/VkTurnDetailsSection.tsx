@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { apiGet } from '../../api'
 import type { MultiWanChannelStatus, MultiWanStatus, VkTurnPhase, VkTurnStatus } from '../../types'
+import { HelpTip } from '../ui/HelpTip'
 
 export function formatWanStreamLabel(markKey: string, channels: MultiWanChannelStatus[]): string {
   const norm = markKey.trim().toLowerCase()
@@ -224,7 +225,10 @@ export function VkTurnDetailsSection({
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 13, fontWeight: 600 }}>Транспорт TURN (обход потерь UDP)</span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>Транспорт TURN (обход потерь UDP)</span>
+              <HelpTip text="Ретрансляторы звонков ВКонтакте; Auto сам переходит на TCP при блокировке UDP" />
+            </div>
             <span className="muted" style={{ fontSize: 12 }} data-testid="active-transport-badge">
               {`Активен: ${(status?.active_transport ?? (status?.turn_transport === 'tcp' ? 'tcp' : 'udp')).toUpperCase()}`}
               {(status?.dtls_ok_streams ?? 0) + (status?.dtls_fallback_streams ?? 0) > 0

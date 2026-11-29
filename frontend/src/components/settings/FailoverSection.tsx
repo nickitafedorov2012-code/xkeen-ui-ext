@@ -8,6 +8,8 @@ import {
   type StatusInfo,
 } from '../../types'
 import NumberInput from '../NumberInput'
+import { HelpTip } from '../ui/HelpTip'
+import { ToggleSwitch } from '../ui/ToggleSwitch'
 import { cleanServerDisplayName } from './SwapManager'
 import { WhitelistDetectorSection } from './WhitelistDetectorSection'
 
@@ -89,27 +91,28 @@ export function FailoverSection({
       </div>
 
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-        <b>Включить автоматический failover</b>
+        <div>
+          <b>Включить автоматический failover</b>
+          <div className="muted small" style={{ fontSize: 11 }}>Синхронизировано с переключателем на Дашборде</div>
+        </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-          <label className="switch" title={settings.failover.enabled ? 'Выключить failover' : 'Включить failover'}>
-            <input
-              type="checkbox"
-              checked={settings.failover.enabled}
-              onChange={(e) => toggleFailoverEnabled(e.target.checked)}
-            />
-            <span className="slider" />
-          </label>
+          <ToggleSwitch
+            checked={settings.failover.enabled}
+            onChange={(checked) => toggleFailoverEnabled(checked)}
+            title={settings.failover.enabled ? 'Выключить failover' : 'Включить failover'}
+          />
           <span style={{ fontSize: 13, minWidth: 64, color: settings.failover.enabled ? 'var(--green)' : 'var(--muted)' }}>
-            {settings.failover.enabled ? 'Включён' : 'Выключен'}
+            {settings.failover.enabled ? 'Вкл.' : 'Выкл.'}
           </span>
         </div>
       </div>
 
       {/* Слоты пресетов Failover */}
       <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 10, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>
-            📁 Слоты пресетов цепочек:
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            📁 Слоты пресетов цепочек
+            <HelpTip text="Слоты пресетов позволяют мгновенно переключаться между сохранёнными цепочками серверов (например, Игры, Стриминг, Основная)." />
           </span>
           <span className="muted small">Быстрое переключение без ручной сборки</span>
         </div>
@@ -215,8 +218,8 @@ export function FailoverSection({
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
-        <label className="row" style={{ margin: 0, flexDirection: 'column', alignItems: 'stretch', gap: 4 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10 }}>
+        <label style={{ margin: 0, display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4, minWidth: 0 }}>
           <span style={{ fontSize: 12 }}>Порог пинга для смены узла, мс</span>
           <NumberInput
             min={50}
@@ -229,7 +232,7 @@ export function FailoverSection({
           />
         </label>
 
-        <label className="row" style={{ margin: 0, flexDirection: 'column', alignItems: 'stretch', gap: 4 }}>
+        <label style={{ margin: 0, display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4, minWidth: 0 }}>
           <span style={{ fontSize: 12 }}>Интервал проверки пинга, сек</span>
           <NumberInput
             min={15}
@@ -242,9 +245,10 @@ export function FailoverSection({
           />
         </label>
 
-        <label className="row" style={{ margin: 0, flexDirection: 'column', alignItems: 'stretch', gap: 4 }}>
-          <span style={{ fontSize: 12 }} title="Длительность проверочного теста стабильности перед возвратом трафика на основной узел">
+        <label style={{ margin: 0, display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4, minWidth: 0 }}>
+          <span style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
             Тест возврата, сек
+            <HelpTip text="Canary / Soak Test: время проверки стабильности основного узла перед тем, как вернуть на него трафик после сбоя." />
           </span>
           <NumberInput
             min={15}

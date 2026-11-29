@@ -1,6 +1,19 @@
 import { useEffect, useState, useRef, useCallback, useMemo } from 'react'
 import { apiGet, apiPost, apiDelete } from '../api'
-import Diagnostics from './Diagnostics'
+import { ToggleSwitch } from './ui/ToggleSwitch'
+import { HelpTip } from './ui/HelpTip'
+import {
+  IconActivity,
+  IconCheck,
+  IconDevices,
+  IconPlus,
+  IconRefresh,
+  IconRoute,
+  IconShield,
+  IconStop,
+  IconTrash,
+  IconZap,
+} from './ui/Icons'
 
 export interface ConnectionMetadata {
   network: string
@@ -305,7 +318,6 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState<'traffic' | 'download' | 'upload' | 'time'>('traffic')
-  const [mainView, setMainView] = useState<'connections' | 'diagnostics'>('connections')
   const [filterTab, setFilterTab] = useState<'all' | 'active' | 'proxy' | 'direct' | 'closed'>('all')
   const [groupByApp, setGroupByApp] = useState(false)
 
@@ -680,58 +692,36 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
     <div className="connections-view">
       <div className="section-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
         <div>
-          <h2>🌐 {mainView === 'connections' ? 'Соединения и диагностика' : 'Диагностика сети'}</h2>
+          <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <IconActivity size={20} />
+            Соединения
+          </h2>
           <p className="muted" style={{ margin: 0 }}>
-            {mainView === 'connections'
-              ? 'Мониторинг сетевых сессий ядра Mihomo в реальном времени и диагностика доступности узлов.'
-              : 'Проверка здоровья компонентов маршрутизации, DNS и сетевых интерфейсов роутера.'}
+            Мониторинг сетевых сессий ядра Mihomo в реальном времени и точечное управление маршрутами.
           </p>
         </div>
-        <div style={{ display: 'inline-flex', padding: 3, background: 'rgba(255, 255, 255, 0.05)', borderRadius: 8, border: '1px solid var(--border)' }}>
-          <button
-            type="button"
-            className={`btn sm ${mainView === 'connections' ? 'primary' : 'ghost'}`}
-            style={{ fontWeight: 600, border: 'none', borderRadius: 6 }}
-            onClick={() => setMainView('connections')}
-          >
-            🌐 Активные соединения
-          </button>
-          <button
-            type="button"
-            className={`btn sm ${mainView === 'diagnostics' ? 'primary' : 'ghost'}`}
-            style={{ fontWeight: 600, border: 'none', borderRadius: 6 }}
-            onClick={() => setMainView('diagnostics')}
-          >
-            🩺 Диагностика сети
-          </button>
-        </div>
       </div>
-
-      {mainView === 'diagnostics' ? (
-        <Diagnostics notify={notify} />
-      ) : (
-        <>
 
       {/* Метрики (плитки в 1/4 ширины) */}
       <div className="stats-grid four-col">
         <div className="stat-card">
           <div className="stat-label">Активных сессий</div>
-          <div className="stat-value">{connections.length}</div>
+          <div className="stat-value tabular-nums">{connections.length}</div>
           <div className="muted small">Открытых сетевых сокетов</div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Всего скачано (Down)</div>
-          <div className="stat-value down-color">{formatBytes(downloadTotal)}</div>
+          <div className="stat-value down-color tabular-nums">{formatBytes(downloadTotal)}</div>
           <div className="muted small">Входящий трафик сессий</div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Всего отдано (Up)</div>
-          <div className="stat-value up-color">{formatBytes(uploadTotal)}</div>
+          <div className="stat-value up-color tabular-nums">{formatBytes(uploadTotal)}</div>
           <div className="muted small">Исходящий трафик сессий</div>
         </div>
         <div className="stat-card">
           <div className="stat-label">В таблице</div>
-          <div className="stat-value" style={{ color: 'var(--accent)' }}>
+          <div className="stat-value tabular-nums" style={{ color: 'var(--accent)' }}>
             {sorted.length}
           </div>
           <div className="muted small">{search ? 'С учётом поиска' : 'Все соединения'}</div>
@@ -747,35 +737,42 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
             className={`conn-tab-btn ${filterTab === 'all' ? 'active' : ''}`}
             onClick={() => setFilterTab('all')}
           >
-            🌐 Все соединения <span className="tab-count">{counts.total}</span>
+            <IconActivity size={13} />
+            Все соединения <span className="tab-count tabular-nums">{counts.total}</span>
           </button>
           <button
             type="button"
             className={`conn-tab-btn ${filterTab === 'active' ? 'active' : ''}`}
             onClick={() => setFilterTab('active')}
           >
-            <span className="conn-dot conn-dot-active" /> Активные <span className="tab-count">{counts.activeCount}</span>
+            <span className="conn-dot conn-dot-active" /> Активные <span className="tab-count tabular-nums">{counts.activeCount}</span>
           </button>
           <button
             type="button"
             className={`conn-tab-btn ${filterTab === 'proxy' ? 'active' : ''}`}
             onClick={() => setFilterTab('proxy')}
           >
-            ⚡ Через прокси <span className="tab-count">{counts.proxyCount}</span>
+            <IconZap size={13} />
+            Через прокси <span className="tab-count tabular-nums">{counts.proxyCount}</span>
           </button>
           <button
             type="button"
             className={`conn-tab-btn ${filterTab === 'direct' ? 'active' : ''}`}
             onClick={() => setFilterTab('direct')}
           >
-            ➡️ Прямые (DIRECT) <span className="tab-count">{counts.directCount}</span>
+            <IconRoute size={13} />
+            Прямые (DIRECT) <span className="tab-count tabular-nums">{counts.directCount}</span>
           </button>
+          <HelpTip
+            text="Принудительно перенаправляет выбранный домен через прокси или напрямую мимо VPN"
+            label="О фильтрах прямых и прокси-соединений"
+          />
           <button
             type="button"
             className={`conn-tab-btn ${filterTab === 'closed' ? 'active' : ''}`}
             onClick={() => setFilterTab('closed')}
           >
-            <span className="conn-dot conn-dot-closed" /> Завершённые <span className="tab-count">{counts.closedCount}</span>
+            <span className="conn-dot conn-dot-closed" /> Завершённые <span className="tab-count tabular-nums">{counts.closedCount}</span>
           </button>
         </div>
 
@@ -784,20 +781,24 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
             <input
               type="text"
               className="input-text connections-search"
-              placeholder="🔍 Поиск по хосту, клиенту (192.168...), назначению или правилу…"
+              placeholder="Поиск по хосту, клиенту (192.168...), назначению или правилу..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
 
             <div className="controls-group">
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
+              <div className="checkbox-label" style={{ cursor: 'default' }}>
+                <ToggleSwitch
                   checked={autoRefresh}
-                  onChange={(e) => setAutoRefresh(e.target.checked)}
+                  onChange={setAutoRefresh}
+                  size="sm"
+                  label="Автообновление (2.5с)"
+                  testId="connections-autorefresh-toggle"
                 />
-                <span>Автообновление (2.5с)</span>
-              </label>
+                <span onClick={() => setAutoRefresh((prev) => !prev)} style={{ cursor: 'pointer' }}>
+                  Автообновление (2.5с)
+                </span>
+              </div>
 
               <select
                 className="select editor-select"
@@ -815,9 +816,10 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
           <div className="connections-actions-group">
             <button
               type="button"
-              className={`btn btn-sm ${groupByApp ? 'btn-active-app' : 'btn-secondary'}`}
+              className={`btn btn-sm btn-group-apps ${groupByApp ? 'btn-active-app' : 'btn-secondary'}`}
               onClick={() => setGroupByApp((prev) => !prev)}
               title="Инспектор потоков: группировать по приложениям"
+              data-testid="connections-group-apps-btn"
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
                 <rect x="3" y="3" width="7" height="7" />
@@ -827,50 +829,48 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
               </svg>
               {groupByApp ? 'Группировка: Вкл' : 'По приложениям'}
             </button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-subtle-proxy"
+                onClick={() => openForceProxyModal()}
+                title="Добавить любой домен принудительно в прокси вручную"
+              >
+                <IconPlus size={13} />
+                В прокси по домену
+              </button>
+              <HelpTip
+                text="Принудительно перенаправляет выбранный домен через прокси или напрямую мимо VPN"
+                label="О правиле по домену"
+              />
+            </div>
             <button
-              className="btn btn-sm btn-subtle-proxy"
-              onClick={() => openForceProxyModal()}
-              title="Добавить любой домен принудительно в прокси вручную"
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                <line x1="12" y1="5" x2="12" y2="19" />
-                <line x1="5" y1="12" x2="19" y2="12" />
-              </svg>
-              В прокси по домену
-            </button>
-            <button
+              type="button"
               className="btn btn-sm btn-secondary"
               onClick={() => loadData(true)}
               title="Обновить список соединений вручную"
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className={loading ? 'spin' : ''} style={{ flexShrink: 0 }}>
-                <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67" />
-              </svg>
+              <IconRefresh size={13} className={loading ? 'spin' : undefined} />
               Обновить
             </button>
             <button
+              type="button"
               className="btn btn-sm btn-danger-soft"
               onClick={handleCloseAll}
               disabled={connections.length === 0}
               title="Закрыть все открытые соединения"
             >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                <circle cx="12" cy="12" r="10" />
-                <line x1="15" y1="9" x2="9" y2="15" />
-                <line x1="9" y1="9" x2="15" y2="15" />
-              </svg>
+              <IconStop size={13} />
               Закрыть все ({connections.length})
             </button>
             {closedConnections.length > 0 && (
               <button
+                type="button"
                 className="btn btn-sm btn-secondary"
                 onClick={handleClearClosed}
                 title="Очистить историю завершённых сессий"
               >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                  <polyline points="3 6 5 6 21 6" />
-                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                </svg>
+                <IconTrash size={13} />
                 Очистить завершённые
               </button>
             )}
@@ -880,10 +880,10 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
 
       {/* Список соединений */}
       {loading && allConnections.length === 0 ? (
-        <div className="card loading-placeholder">⏳ Загрузка списка соединений…</div>
+        <div className="card loading-placeholder">Загрузка списка соединений…</div>
       ) : sorted.length === 0 ? (
         <div className="card empty-placeholder">
-          {search ? '🔍 Соединений по данному запросу не найдено' : 'Подключения в данном разделе отсутствуют'}
+          {search ? 'Соединений по данному запросу не найдено' : 'Подключения в данном разделе отсутствуют'}
         </div>
       ) : groupByApp ? (
         /* РЕЖИМ ГРУППИРОВКИ ПО ПРИЛОЖЕНИЯМ (Live Flow Inspector) */
@@ -1218,7 +1218,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
           <div className="modal force-proxy-modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontSize: 22 }}>⚡</span>
+                <IconZap size={20} />
                 <h2 style={{ margin: 0, fontSize: 18 }}>Жестко отправить в прокси</h2>
               </div>
               <button
@@ -1259,14 +1259,14 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                       className={`btn btn-xs ${modal.targetDomain === modal.rootDomain ? 'btn-primary' : 'btn-secondary'}`}
                       onClick={() => setModal((prev) => ({ ...prev, targetDomain: modal.rootDomain }))}
                     >
-                      🌟 Корневой: <b>{modal.rootDomain}</b> (рекомендуется)
+                      Корневой: <b>{modal.rootDomain}</b> (рекомендуется)
                     </button>
                     <button
                       type="button"
                       className={`btn btn-xs ${modal.targetDomain === modal.fullHost ? 'btn-primary' : 'btn-secondary'}`}
                       onClick={() => setModal((prev) => ({ ...prev, targetDomain: modal.fullHost }))}
                     >
-                      🎯 Точный: <b>{modal.fullHost}</b>
+                      Точный: <b>{modal.fullHost}</b>
                     </button>
                   </div>
                 )}
@@ -1296,74 +1296,81 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                       checked={modal.scope === 'global'}
                       onChange={() => setModal((prev) => ({ ...prev, scope: 'global' }))}
                     />
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 13 }}>🌐 Для всех устройств сети (Глобально)</div>
-                      <div className="muted small">
-                        Добавляет в «Принудительно через прокси», автоматически находит сопутствующие CDN и синхронизирует с ipset <code style={{ color: 'var(--accent)' }}>geo_override</code> ядра роутера.
-                      </div>
-                    </div>
-                  </label>
-
-                  {modal.clientIp && (
-                    <label className="radio-label" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                      <input
-                        type="radio"
-                        name="proxy_scope"
-                        value="device"
-                        checked={modal.scope === 'device'}
-                        onChange={() => setModal((prev) => ({ ...prev, scope: 'device' }))}
-                      />
                       <div>
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>
-                          📱 Только для устройства {modal.clientName ? `${modal.clientName} (${modal.clientIp})` : modal.clientIp}
+                        <div style={{ fontWeight: 600, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <IconShield size={14} />
+                          Для всех устройств сети (Глобально)
                         </div>
                         <div className="muted small">
-                          Создает персональное правило перенаправления для этого клиента без влияния на другие домашние гаджеты.
+                          Добавляет в «Принудительно через прокси», автоматически находит сопутствующие CDN и синхронизирует с ipset <code style={{ color: 'var(--accent)' }}>geo_override</code> ядра роутера.
                         </div>
                       </div>
                     </label>
-                  )}
+
+                    {modal.clientIp && (
+                      <label className="radio-label" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                        <input
+                          type="radio"
+                          name="proxy_scope"
+                          value="device"
+                          checked={modal.scope === 'device'}
+                          onChange={() => setModal((prev) => ({ ...prev, scope: 'device' }))}
+                        />
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <IconDevices size={14} />
+                            Только для устройства {modal.clientName ? `${modal.clientName} (${modal.clientIp})` : modal.clientIp}
+                          </div>
+                          <div className="muted small">
+                            Создает персональное правило перенаправления для этого клиента без влияния на другие домашние гаджеты.
+                          </div>
+                        </div>
+                      </label>
+                    )}
+                  </div>
                 </div>
-              </div>
 
-              {/* Чекбокс немедленного разрыва текущей сессии */}
-              {modal.connectionId && (
-                <label className="checkbox-label" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={modal.closeCurrent}
-                    onChange={(e) => setModal((prev) => ({ ...prev, closeCurrent: e.target.checked }))}
-                  />
-                  <span style={{ fontSize: 13 }}>
-                    ⚡ Немедленно разорвать текущее соединение (чтобы трафик сразу пошёл через прокси)
-                  </span>
-                </label>
-              )}
+                {/* Чекбокс немедленного разрыва текущей сессии */}
+                {modal.connectionId && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <ToggleSwitch
+                      checked={modal.closeCurrent}
+                      onChange={(checked) => setModal((prev) => ({ ...prev, closeCurrent: checked }))}
+                      size="sm"
+                      label="Немедленно разорвать текущее соединение"
+                    />
+                    <span
+                      style={{ fontSize: 13, cursor: 'pointer' }}
+                      onClick={() => setModal((prev) => ({ ...prev, closeCurrent: !prev.closeCurrent }))}
+                    >
+                      Немедленно разорвать текущее соединение (чтобы трафик сразу пошёл через прокси)
+                    </span>
+                  </div>
+                )}
 
-              <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-                <button
-                  type="button"
-                  className="btn sm secondary"
-                  disabled={modal.submitting}
-                  onClick={() => setModal((prev) => ({ ...prev, isOpen: false }))}
-                >
-                  Отмена
-                </button>
-                <button
-                  type="submit"
-                  className="btn sm primary"
-                  disabled={modal.submitting || !modal.targetDomain.trim()}
-                  style={{ minWidth: 160 }}
-                >
-                  {modal.submitting ? '⏳ Применение...' : '🚀 Отправить жестко в прокси'}
-                </button>
-              </div>
-            </form>
+                <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn sm secondary"
+                    disabled={modal.submitting}
+                    onClick={() => setModal((prev) => ({ ...prev, isOpen: false }))}
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn sm primary"
+                    disabled={modal.submitting || !modal.targetDomain.trim()}
+                    style={{ minWidth: 160, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                  >
+                    <IconCheck size={14} />
+                    {modal.submitting ? 'Применение...' : 'Отправить жестко в прокси'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
-      </>
-      )}
+        )}
     </div>
   )
 }

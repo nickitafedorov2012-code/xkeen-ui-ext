@@ -176,7 +176,7 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
     await act(async () => {
       activeBtn.click()
     })
-    expect(activeBtn.className).toContain('primary')
+    expect(activeBtn.className).toContain('active')
   })
 
   it('PresetCatalogModal closes on Escape key', async () => {

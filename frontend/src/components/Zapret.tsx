@@ -888,8 +888,8 @@ export default function Zapret({ notify }: ZapretProps) {
     title: string,
     badgeText: string,
     desc: string,
-    activeInfo: string,
-    inactiveInfo: string,
+    _activeInfo: string,
+    _inactiveInfo: string,
     tags?: string[],
     supportedEngines?: ('v1' | 'v2')[]
   ) => {
@@ -1024,36 +1024,40 @@ export default function Zapret({ notify }: ZapretProps) {
           </button>
         </div>
 
+        {/* Статусная полоска снизу карточки */}
         <div
           style={{
             fontSize: 11,
             padding: '6px 10px',
             borderRadius: 6,
             background: 'rgba(0, 0, 0, 0.25)',
+            border: '1px solid rgba(255, 255, 255, 0.05)',
             display: 'flex',
-            justifyContent: 'space-between',
             alignItems: 'center',
-            color: 'var(--muted)',
-            border: '1px solid rgba(255, 255, 255, 0.04)',
-            overflow: 'hidden',
+            justifyContent: 'space-between',
           }}
         >
-          <span style={{ color: isChecked && isRunning && isEngineSupported ? '#38bdf8' : 'var(--muted)', fontWeight: 500 }}>
+          <span
+            style={{
+              color: isChecked && isRunning && isEngineSupported ? '#38bdf8' : 'var(--muted)',
+              fontWeight: 500,
+            }}
+          >
             {!isEngineSupported
-              ? `🔒 Не поддерживается в Zapret ${activeEngine.toUpperCase()}`
+              ? `🔒 Требуется Zapret ${supportedEngines?.join(', ').toUpperCase()}`
               : !isRunning && isChecked
-              ? `⚪ ${activeInfo} (Zapret остановлен)`
+              ? `⚪ ${badgeText} (Zapret остановлен)`
               : isChecked
-              ? `🟢 ${activeInfo}`
-              : `⚪ ${inactiveInfo}`}
+              ? `🟢 ${badgeText}`
+              : `⚪ ВЫКЛЮЧЕН (Zapret остановлен)`}
           </span>
-          <span style={{ fontSize: 10, opacity: 0.8 }}>
+          <span style={{ fontSize: 10, opacity: 0.8, color: 'var(--muted)' }}>
             {!isEngineSupported
-              ? 'Только ' + supportedEngines?.join(', ').toUpperCase()
+              ? 'Не поддерживается движком'
               : !isRunning && isChecked
               ? 'Остановлена со службой'
               : isChecked
-              ? 'Активна в ' + (activeEngine === 'v2' ? 'nfqws2' : 'nfqws')
+              ? 'Активна в nfqws'
               : 'Отключена'}
           </span>
         </div>
@@ -1105,12 +1109,6 @@ export default function Zapret({ notify }: ZapretProps) {
           animation: zapretGlowPulsePurple 1.2s ease-in-out infinite !important;
         }
       `}</style>
-      <div className="beta-banner">
-        <span style={{ fontSize: 16 }}>🧪</span>
-        <div>
-          <strong>Бета-функция:</strong> Сетевые службы (Zapret, Игровой режим, AdGuard Home) работают с изоляцией netfilter/iptables.
-        </div>
-      </div>
       {/* 1. ГЛАВНАЯ КАРТОЧКА С ВЫКЛЮЧАТЕЛЕМ */}
       <ZapretMainCard
         status={status}

@@ -80,7 +80,8 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
 
     const settingsBtn = container?.querySelector('[data-testid="header-settings-btn"]') as HTMLButtonElement | null
     expect(settingsBtn).not.toBeNull()
-    expect(settingsBtn?.textContent).toContain('⚙️')
+    expect(settingsBtn?.querySelector('svg')).not.toBeNull()
+    expect(settingsBtn?.getAttribute('aria-label')).toBe('Настройки')
     expect(settingsBtn?.classList.contains('active')).toBe(false)
 
     // Click settings button
@@ -456,11 +457,12 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     const headerBar = container?.querySelector('header.header-bar')
     expect(headerBar).not.toBeNull()
 
-    // 1. Group: Brand logo (150px on the far left)
+    // 1. Group: Brand logo (XKeen Route unified branding)
     const brandGroup = headerBar?.querySelector('.header-brand-group')
     expect(brandGroup).not.toBeNull()
     expect(brandGroup?.querySelector('.header-brand-link')).not.toBeNull()
-    expect(brandGroup?.textContent).toContain('XRoute')
+    expect(brandGroup?.textContent).toContain('XKeen Route')
+    expect(headerBar?.textContent).not.toContain('XRoute')
 
     // 2. Group: Status card (270px, 2 rows)
     const statusGroup = headerBar?.querySelector('.header-status-group')
@@ -577,7 +579,7 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     expect(statusLabel?.textContent).toContain('перезапущены')
   })
 
-  it('triggers stop action with live feedback and notification', async () => {
+  it('requires confirmation before stopping running service and triggers stop action after confirm', async () => {
     vi.spyOn(api, 'apiGet').mockResolvedValue({})
     const postSpy = vi.spyOn(api, 'apiPost').mockResolvedValue({
       message: 'Все службы остановлены. Трафик переведён на прямой выход (DIRECT).',
@@ -600,8 +602,29 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     const toggleBtn = container?.querySelector('[data-testid="header-toggle-btn"]') as HTMLButtonElement | null
     expect(toggleBtn).not.toBeNull()
 
+    // First click opens confirmation popover without stopping immediately
     await act(async () => {
       toggleBtn?.click()
+    })
+    expect(postSpy).not.toHaveBeenCalled()
+    expect(container?.querySelector('[data-testid="header-stop-confirm"]')).not.toBeNull()
+
+    // Cancel closes confirmation without stopping
+    const cancelBtn = container?.querySelector('[data-testid="header-stop-cancel-btn"]') as HTMLButtonElement | null
+    await act(async () => {
+      cancelBtn?.click()
+    })
+    expect(container?.querySelector('[data-testid="header-stop-confirm"]')).toBeNull()
+    expect(postSpy).not.toHaveBeenCalled()
+
+    // Re-open and confirm stop
+    await act(async () => {
+      toggleBtn?.click()
+    })
+    const confirmBtn = container?.querySelector('[data-testid="header-stop-confirm-btn"]') as HTMLButtonElement | null
+    expect(confirmBtn).not.toBeNull()
+    await act(async () => {
+      confirmBtn?.click()
     })
 
     expect(postSpy).toHaveBeenCalledWith('xkeen/service', { action: 'stop' })
@@ -611,7 +634,7 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     expect(statusLabel?.textContent).toContain('остановлены')
   })
 
-  it('renders exactly 3 core pills (Mihomo, XRoute, Zapret) in versions group and does not render AdGuard pill', async () => {
+  it('renders exactly 3 core pills (Mihomo, Панель, Zapret) in versions group and does not render AdGuard pill', async () => {
     vi.spyOn(api, 'apiGet').mockResolvedValue({})
 
     await act(async () => {
@@ -697,5 +720,51 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     expect(toggleBtn).not.toBeNull()
     expect(toggleBtn?.hasAttribute('disabled')).toBe(true)
     expect(toggleBtn?.className).toContain('header-action-btn-start')
+  })
+
+  it('uses neutral SVG help button, renders HelpTips for stats and versions, and avoids duplicate BETA badge on beta builds', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path.startsWith('update/check')) {
+        return Promise.resolve({
+          current: 'v1.17.2-beta.4.0',
+          latest: 'v1.17.2-beta.4.0',
+          channel: 'beta',
+          update_available: false,
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    const betaStatus: StatusInfo = {
+      ...mockStatus,
+      version: 'v1.17.2-beta.4.0',
+    }
+
+    await act(async () => {
+      root!.render(
+        <Header
+          status={betaStatus}
+          notify={notifyMock}
+          refresh={refreshMock}
+          onSwitchTab={onSwitchTabMock}
+          activeTab="dashboard"
+        />
+      )
+    })
+
+    const helpBtn = container?.querySelector('[data-testid="header-help-btn"]') as HTMLButtonElement | null
+    expect(helpBtn).not.toBeNull()
+    expect(helpBtn?.querySelector('svg')).not.toBeNull()
+    expect(helpBtn?.textContent).not.toContain('❓')
+    expect(helpBtn?.classList.contains('header-action-btn-stop')).toBe(false)
+
+    const appPill = container?.querySelector('[data-testid="header-app-pill"]')
+    expect(appPill?.textContent).toContain('Панель')
+    expect(appPill?.textContent).toContain('v1.17.2-beta.4.0')
+    expect(appPill?.textContent).not.toContain('XRoute')
+    expect(appPill?.textContent).not.toContain('BETA')
+
+    const helpTips = container?.querySelectorAll('.hig-helptip-btn')
+    expect(helpTips?.length).toBeGreaterThanOrEqual(2)
   })
 })

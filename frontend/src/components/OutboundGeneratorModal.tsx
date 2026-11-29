@@ -3,6 +3,7 @@ import { parseMultipleLinks, type ParsedNode } from '../utils/nodeParser'
 import { apiPost, decryptCsqttProfile, saveVkTurnConfig } from '../api'
 import { copyToClipboard } from '../utils/clipboard'
 import { parseCsqttLink } from '../utils/csqttLink'
+import { HelpTip } from './ui/HelpTip'
 
 interface OutboundGeneratorModalProps {
   isOpen?: boolean
@@ -131,8 +132,7 @@ export default function OutboundGeneratorModal({
       <div className="modal-card generator-card">
         <div className="modal-header">
           <div className="modal-title-group">
-            <span className="modal-icon">📥</span>
-            <h2>Импорт серверов из ссылок (Outbound Generator)</h2>
+            <h2>Импорт серверов из ссылок</h2>
           </div>
           <button className="btn btn-sm" onClick={onClose}>
             ✕
@@ -140,7 +140,8 @@ export default function OutboundGeneratorModal({
         </div>
 
         <p className="muted" style={{ margin: '4px 0 16px' }}>
-          Поддерживаются форматы: <code>vless://</code>, <code>vmess://</code>, <code>ss://</code>, <code>trojan://</code>, <code>hysteria2://</code>, <code>tuic://</code> и профили VK-туннеля <code>csqtt://</code>.
+          Поддерживаются форматы: <code>vless://</code>, <code>vmess://</code>, <code>ss://</code>, <code>trojan://</code>, <code>hysteria2://</code>, <code>tuic://</code> и профили VK-туннеля <code>csqtt://</code>{' '}
+          <HelpTip text="csqtt:// — ссылка-профиль для VK-туннеля (звонки/TURN), позволяет импортировать готовые параметры туннеля." label="О формате csqtt://" />.
         </p>
 
         <div className="generator-body">
@@ -255,7 +256,7 @@ export default function OutboundGeneratorModal({
 
         <div className="modal-footer">
           <button className="btn btn-secondary" onClick={handleCopyYaml} disabled={parsedNodes.length === 0}>
-            📋 Скопировать YAML
+            Скопировать YAML
           </button>
           <div style={{ display: 'flex', gap: '8px' }}>
             <button className="btn btn-secondary" onClick={onClose}>
@@ -266,7 +267,7 @@ export default function OutboundGeneratorModal({
               disabled={totalFound === 0 || importing}
               onClick={handleImport}
             >
-              {importing ? '⏳ Импорт…' : `⚡ Импортировать (${totalFound})`}
+              {importing ? 'Импорт…' : `Импортировать (${totalFound})`}
             </button>
           </div>
         </div>

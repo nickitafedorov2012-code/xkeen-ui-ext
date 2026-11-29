@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../api'
 import type { SystemDiagnostics } from '../types'
+import {
+  IconAlert,
+  IconRefresh,
+  IconServer,
+  IconSettings,
+  IconShield,
+  IconStethoscope,
+  IconZap,
+} from './ui/Icons'
 
 interface Props {
   notify: (msg: string, isError?: boolean) => void
@@ -99,9 +108,9 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <span style={{ fontSize: 20 }}>🩺</span>
+          <IconStethoscope size={20} style={{ color: statusColor, flexShrink: 0 }} />
           <div>
-            <h2 style={{ margin: 0, fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <h2 style={{ margin: 0, fontSize: 16, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               Самодиагностика в один клик
               <span
                 className="badge"
@@ -110,9 +119,13 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
                   background: isHealthy ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
                   color: statusColor,
                   border: `1px solid ${statusColor}`,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
                 }}
               >
-                {isHealthy ? '🟢' : isDegraded ? '🟡' : '🔴'} {statusLabel}
+                <span className={`diagnostic-status-dot ${isHealthy ? 'ok' : isDegraded ? 'warn' : 'fail'}`} />
+                {statusLabel}
               </span>
             </h2>
             <div className="muted small" style={{ fontSize: 11, marginTop: 2 }}>
@@ -131,7 +144,8 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
             style={{ display: 'flex', alignItems: 'center', gap: 6 }}
             data-testid="run-self-diagnostics-btn"
           >
-            {loading ? '⏳ Проверка…' : '⚡ Проверить сейчас'}
+            <IconRefresh size={13} className={loading ? 'spin' : undefined} />
+            {loading ? 'Проверка…' : 'Проверить сейчас'}
           </button>
           {onSwitchTab && (
             <button
@@ -139,8 +153,9 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
               className="btn ghost sm"
               onClick={() => onSwitchTab('settings')}
               title="Открыть системные настройки"
+              aria-label="Открыть системные настройки"
             >
-              ⚙️
+              <IconSettings size={14} />
             </button>
           )}
         </div>
@@ -164,7 +179,10 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
               }}
             >
               <div style={{ fontSize: 12 }}>
-                <b style={{ color: '#ef4444' }}>⚠️ Внимание: Обнаружена циклическая петля DNS!</b>
+                <b style={{ color: '#ef4444', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconAlert size={14} />
+                  Внимание: Обнаружена циклическая петля DNS!
+                </b>
                 <p style={{ margin: '2px 0 0' }} className="muted">
                   AdGuard Home перенаправляет запросы сам на себя. Рекомендуется автоматическое исправление upstream-серверов.
                 </p>
@@ -173,8 +191,10 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
                 className="btn btn-danger sm"
                 onClick={handleFixDns}
                 disabled={healing}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
               >
-                {healing ? '⏳ Лечение…' : '⚡ Устранить петлю'}
+                <IconZap size={13} />
+                {healing ? 'Лечение…' : 'Устранить петлю'}
               </button>
             </div>
           )}
@@ -194,7 +214,10 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
               }}
             >
               <div style={{ fontSize: 12 }}>
-                <b style={{ color: '#eab308' }}>⚠️ Служба Mihomo остановлена</b>
+                <b style={{ color: '#eab308', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconAlert size={14} />
+                  Служба Mihomo остановлена
+                </b>
                 <p style={{ margin: '2px 0 0' }} className="muted">
                   Маршрутизация трафика приостановлена. Запустите службу для восстановления работы прокси.
                 </p>
@@ -204,7 +227,7 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
                 onClick={handleStartMihomo}
                 disabled={healing}
               >
-                {healing ? '⏳ Запуск…' : '▶ Запустить ядро'}
+                {healing ? 'Запуск…' : 'Запустить ядро'}
               </button>
             </div>
           )}
@@ -219,8 +242,9 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
                 marginBottom: 12,
               }}
             >
-              <b style={{ color: '#ef4444', fontSize: 12 }}>
-                🔴 Диск /opt смонтирован в режиме только для чтения (Read-Only)
+              <b style={{ color: '#ef4444', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <IconAlert size={14} />
+                Диск /opt смонтирован в режиме только для чтения (Read-Only)
               </b>
               <p style={{ margin: '2px 0 0', fontSize: 11 }} className="muted">
                 Файловая система флеш-накопителя заблокирована от записи. Проверьте диск на ошибки через KeeneticOS.
@@ -249,7 +273,10 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>📦 Ядро Mihomo</span>
+              <span style={{ fontSize: 12, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <IconServer size={13} />
+                Ядро Mihomo
+              </span>
               <span
                 style={{
                   fontSize: 10,
@@ -257,7 +284,7 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
                   fontWeight: 700,
                 }}
               >
-                {diag.components.mihomo.running ? 'В СЕТИ 🟢' : 'ОСТАНОВЛЕНО 🔴'}
+                {diag.components.mihomo.running ? 'В СЕТИ' : 'ОСТАНОВЛЕНО'}
               </span>
             </div>
             <div style={{ fontSize: 11, marginTop: 4 }} className="muted">
@@ -278,7 +305,10 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>🛡️ AdGuard Home</span>
+              <span style={{ fontSize: 12, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <IconShield size={13} />
+                AdGuard Home
+              </span>
               <span
                 style={{
                   fontSize: 10,
@@ -286,7 +316,7 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
                   fontWeight: 700,
                 }}
               >
-                {diag.components.adguard.running ? 'АКТИВЕН 🟢' : 'ВЫКЛЮЧЕН ⚪'}
+                {diag.components.adguard.running ? 'АКТИВЕН' : 'ВЫКЛЮЧЕН'}
               </span>
             </div>
             <div style={{ fontSize: 11, marginTop: 4 }} className="muted">
@@ -307,7 +337,10 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>⚡ Zapret (DPI)</span>
+              <span style={{ fontSize: 12, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <IconZap size={13} />
+                Zapret (DPI)
+              </span>
               <span
                 style={{
                   fontSize: 10,
@@ -315,7 +348,7 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
                   fontWeight: 700,
                 }}
               >
-                {diag.components.zapret.running ? 'В СЕТИ 🟢' : 'ГОТОВ ⚪'}
+                {diag.components.zapret.running ? 'В СЕТИ' : 'ГОТОВ'}
               </span>
             </div>
             <div style={{ fontSize: 11, marginTop: 4 }} className="muted">
@@ -336,7 +369,7 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>💾 Накопитель /opt</span>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>Накопитель /opt</span>
               <span
                 style={{
                   fontSize: 10,
@@ -344,7 +377,7 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
                   fontWeight: 700,
                 }}
               >
-                {diag.storage.opt_rw ? 'RW 🟢' : 'RO 🔴'}
+                {diag.storage.opt_rw ? 'RW' : 'RO'}
               </span>
             </div>
             <div style={{ fontSize: 11, marginTop: 4 }} className="muted">

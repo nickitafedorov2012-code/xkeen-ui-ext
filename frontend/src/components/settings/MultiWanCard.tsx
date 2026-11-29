@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../../api'
 import { MultiWanChannelConfig, MultiWanStatus, MultiWanWeightMode } from '../../types'
+import { HelpTip } from '../ui/HelpTip'
+import { ToggleSwitch } from '../ui/ToggleSwitch'
 
 interface Props {
   notify: (msg: string, error?: boolean) => void
@@ -152,7 +154,10 @@ export function MultiWanCard({ notify }: Props) {
 
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', marginBottom: 14 }}>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <span className="muted" style={{ fontSize: 12 }}>Веса каналов:</span>
+          <span className="muted" style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            Веса каналов:
+            <HelpTip text="Автоматически: балансировка по скорости и пингу каналов. Вручную: задайте процентное распределение трафика между WAN-интерфейсами." />
+          </span>
           <button
             type="button"
             className={mode === 'auto' ? 'btn btn-primary' : 'btn'}
@@ -173,16 +178,18 @@ export function MultiWanCard({ notify }: Props) {
           </button>
         </div>
 
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
-          <input
-            type="checkbox"
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <ToggleSwitch
             checked={singleIp}
             disabled={busy}
-            onChange={(e) => void saveConfig({ single_ip_subscriptions: e.target.checked })}
-            data-testid="multiwan-single-ip-toggle"
+            onChange={(checked) => void saveConfig({ single_ip_subscriptions: checked })}
+            label="Защита платных подписок от бана за 2 IP"
+            testId="multiwan-single-ip-toggle"
+            size="sm"
           />
-          <span>🛡️ Защита платных подписок от бана за 2 IP</span>
-        </label>
+          <span style={{ fontSize: 13 }}>🛡️ Защита платных подписок от бана за 2 IP</span>
+          <HelpTip text="При включении трафик к серверам подписок идёт строго через один основной WAN, чтобы провайдеры не блокировали аккаунт за одновременный вход с двух IP." />
+        </div>
       </div>
 
       {mw?.gateway_collision_warning && (
@@ -232,12 +239,12 @@ export function MultiWanCard({ notify }: Props) {
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <input
-                      type="checkbox"
+                    <ToggleSwitch
                       checked={ch.enabled}
                       disabled={busy}
-                      onChange={(e) => updateChannel(ch.rci_id, { enabled: e.target.checked })}
+                      onChange={(checked) => updateChannel(ch.rci_id, { enabled: checked })}
                       title="Участвует в Multi-WAN"
+                      size="sm"
                     />
                     <span style={{ fontWeight: 600 }}>
                       {KIND_ICON[ch.kind] ?? '🌐'} {ch.name}

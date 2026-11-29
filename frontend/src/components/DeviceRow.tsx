@@ -291,34 +291,39 @@ function SpeedCell({
     applySpeed([mac], 0)
   }
 
+  const hasValue = val.trim().length > 0 && val.trim() !== '0'
+
   return (
-    <div className="device-speed-input-wrap">
-      <input
-        type="text"
-        inputMode="decimal"
-        className="device-speed-input"
-        placeholder="—"
-        value={val}
-        disabled={busy}
-        onFocus={() => setEditing(true)}
-        onChange={(e) => setVal(e.target.value)}
-        onBlur={commit}
-        onKeyDown={handleKeyDown}
-        title="Ограничение скорости в Мбит/с. Введите число (например, 10, 50, 100) и нажмите Enter или кликните вне поля. 0 или пусто = без лимита."
-      />
-      {(val.trim().length > 0 || editing) && (
-        <span className="device-speed-unit">Мб/с</span>
-      )}
-      {kbps && kbps > 0 && !busy ? (
-        <button
-          type="button"
-          className="device-speed-clear-btn"
-          title="Снять ограничение скорости (без лимита)"
-          onClick={clearLimit}
-        >
-          ✕
-        </button>
-      ) : null}
+    <div style={{ display: 'inline-flex', alignItems: 'center' }}>
+      <span className="device-speed-mobile-label">Лимит:</span>
+      <div className={`device-speed-input-wrap ${hasValue ? 'has-value' : ''}`}>
+        <input
+          type="text"
+          inputMode="decimal"
+          className="device-speed-input"
+          placeholder="—"
+          value={val}
+          disabled={busy}
+          onFocus={() => setEditing(true)}
+          onChange={(e) => setVal(e.target.value)}
+          onBlur={commit}
+          onKeyDown={handleKeyDown}
+          title="Ограничение скорости в Мбит/с. Введите число (например, 10, 50, 100) и нажмите Enter или кликните вне поля. 0 или пусто = без лимита."
+        />
+        {(val.trim().length > 0 || editing) && (
+          <span className="device-speed-unit">Мб/с</span>
+        )}
+        {kbps && kbps > 0 && !busy ? (
+          <button
+            type="button"
+            className="device-speed-clear-btn"
+            title="Снять ограничение скорости (без лимита)"
+            onClick={clearLimit}
+          >
+            ✕
+          </button>
+        ) : null}
+      </div>
     </div>
   )
 }
@@ -517,7 +522,7 @@ const DeviceRow = memo(function DeviceRow({
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
             </svg>
           </span>
-          <span className="device-zapret-label">{zapretActive ? 'Zapret ON' : 'Zapret OFF'}</span>
+          <span className="device-zapret-label">{zapretActive ? 'Zapret ВКЛ' : 'Zapret ВЫКЛ'}</span>
         </button>
       </td>
       <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
@@ -534,7 +539,7 @@ const DeviceRow = memo(function DeviceRow({
           }
         >
           <span className="device-gaming-icon">🎮</span>
-          <span className="device-gaming-label">{gamingActive ? 'Gaming ON' : 'Gaming OFF'}</span>
+          <span className="device-gaming-label">{gamingActive ? 'Игры ВКЛ' : 'Игры ВЫКЛ'}</span>
         </button>
       </td>
       <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
@@ -551,7 +556,7 @@ const DeviceRow = memo(function DeviceRow({
           }
         >
           <span className="btn-icon device-whitelist-icon">🛡️</span>
-          <span className="btn-label device-whitelist-label">{whitelistActive ? 'БС ON' : 'БС OFF'}</span>
+          <span className="btn-label device-whitelist-label">{whitelistActive ? 'БС ВКЛ' : 'БС ВЫКЛ'}</span>
         </button>
       </td>
       <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>

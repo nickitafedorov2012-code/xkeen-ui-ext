@@ -3570,3 +3570,92 @@ rules:
         assert!(out2.contains("profile:\n"));
         assert!(out2.contains("store-fake-ip: false"));
     }
+
+    #[test]
+    fn regression_apply_routing_wires_existing_unlinked_provider_into_proxy_groups() {
+        let stale_yaml = "\
+mixed-port: 7892
+proxy-providers:
+  osnovnaya:
+    type: http
+    url: \"https://example.invalid/sub\"
+  disabled_sub:
+    type: http
+    url: \"https://example.invalid/disabled\"
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - Fastest
+      - DIRECT
+  - name: Fastest
+    type: url-test
+    use:
+      - free_vpn
+  - name: '🛡️ Whitelist'
+    type: select
+    proxies:
+      - DIRECT
+    use:
+      - free_wl
+rules:
+  - MATCH,PROXY
+";
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.disabled_providers = vec!["disabled_sub".to_string()];
+
+        let (applied, _) = apply_routing(stale_yaml, &cfg).expect("apply_routing must succeed");
+        assert!(
+            applied.contains("  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\n      - DIRECT\n    use:\n      - osnovnaya\n"),
+            "PROXY must automatically receive existing provider osnovnaya:\n{applied}"
+        );
+        assert!(
+            applied.contains("  - name: '🛡️ Whitelist'\n    type: select\n    proxies:\n      - DIRECT\n    use:\n      - free_wl\n      - osnovnaya\n"),
+            "🛡️ Whitelist must automatically receive existing provider osnovnaya:\n{applied}"
+        );
+        assert!(
+            !applied.contains("- disabled_sub"),
+            "disabled provider must NOT be added to proxy-groups:\n{applied}"
+        );
+
+        let (second_pass, _) = apply_routing(&applied, &cfg).expect("second apply_routing must succeed");
+        assert_eq!(applied, second_pass, "apply_routing must stay idempotent after wiring providers");
+    }
+
+    #[test]
+    fn regression_add_provider_to_proxy_groups_handles_disabled_use_and_custom_main_group() {
+        let yaml_disabled_block = "\
+proxy-groups:
+  - name: \"🌐 Proxy\" # main selector
+    type: select
+    # use-disabled:
+      # - old_sub
+    proxies: # xk-empty-use-fallback
+      - DIRECT # xk-empty-use-fallback
+  - name: PROXY
+    type: select
+    include-all: true
+    exclude-filter: \"(?i)ads\"
+rules:
+  - MATCH,\"🌐 Proxy\"
+";
+        let out = add_provider_to_proxy_groups(yaml_disabled_block, "osnovnaya");
+        assert!(out.contains("    use:\n      - old_sub\n".replace("old_sub", "# - old_sub").as_str()) || (out.contains("    use:\n") && out.contains("      # - old_sub\n") && out.contains("      - osnovnaya\n")), "Custom main group must un-disable block use and append osnovnaya:\n{out}");
+        assert!(!out.contains("# use-disabled:"), "Must replace # use-disabled: with use:\n{out}");
+        assert!(!out.contains("xk-empty-use-fallback"), "Must drop empty use fallback once active provider added:\n{out}");
+        assert_eq!(out.matches("use:").count(), 1, "Must not add duplicate use: or override include-all+exclude-filter group:\n{out}");
+
+        let yaml_inline_disabled = "\
+proxy-groups:
+  - name: PROXY
+    type: select
+    # use-disabled: [old_sub]
+    proxies: # xk-empty-use-fallback
+      - DIRECT # xk-empty-use-fallback
+rules:
+  - MATCH,PROXY
+";
+        let out_inline = add_provider_to_proxy_groups(yaml_inline_disabled, "osnovnaya");
+        assert!(out_inline.contains("    use: [osnovnaya] # xk-disabled-inline: [old_sub]\n"), "Inline disabled must convert cleanly:\n{out_inline}");
+        assert!(!out_inline.contains("xk-empty-use-fallback"), "Must drop fallback for inline un-disable:\n{out_inline}");
+    }

@@ -775,11 +775,11 @@ describe('Settings Component — Failover Zombie Servers and Canary Last Result'
       const targetSelect = container?.querySelector('[data-testid=\"settings-detector-target-provider\"]')
       expect(targetSelect).toBeTruthy()
 
-      // Checkboxes
-      const ruCheck = container?.querySelector('[data-testid=\"settings-detector-exclude-ru\"]') as HTMLInputElement
-      expect(ruCheck.checked).toBe(true)
-      const autoRestoreCheck = container?.querySelector('[data-testid=\"settings-detector-auto-restore\"]') as HTMLInputElement
-      expect(autoRestoreCheck.checked).toBe(true)
+      // ToggleSwitch buttons
+      const ruCheck = container?.querySelector('[data-testid=\"settings-detector-exclude-ru\"]') as HTMLElement
+      expect(ruCheck.getAttribute('aria-checked')).toBe('true')
+      const autoRestoreCheck = container?.querySelector('[data-testid=\"settings-detector-auto-restore\"]') as HTMLElement
+      expect(autoRestoreCheck.getAttribute('aria-checked')).toBe('true')
 
       // Pool size selector and hints
       const poolSelect = container?.querySelector('[data-testid="settings-detector-sample-size-select"]') as HTMLSelectElement

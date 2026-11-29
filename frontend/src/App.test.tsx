@@ -784,5 +784,149 @@ describe('App Component — Top Header Navigation & Settings Tab Relocation', ()
       clearTabCache()
     }
   })
+
+  it('renders 11 monochrome SVG navigation tabs inside .tabs-scroll-wrap, scrolls active tab into view, and compacts whitelist segmented nav', async () => {
+    const scrollIntoViewMock = vi.fn()
+    const origScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollIntoViewMock
+
+    try {
+      await act(async () => {
+        root!.render(<App />)
+      })
+
+      const scrollWrap = container!.querySelector('.tabs-scroll-wrap')
+      expect(scrollWrap).not.toBeNull()
+
+      const tabButtons = Array.from(container!.querySelectorAll<HTMLButtonElement>('nav.tabs .tab'))
+      expect(tabButtons.length).toBe(11)
+      tabButtons.forEach((btn) => {
+        expect(btn.querySelector('svg.hig-icon')).not.toBeNull()
+        expect(btn.textContent).not.toMatch(/[📊🛰📱🛡️⚡🎮🤖🌐📋🩺]/u)
+      })
+
+      const zapretTab = tabButtons.find((b) => b.dataset.tab === 'zapret')!
+      await act(async () => {
+        zapretTab.click()
+      })
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({
+        behavior: 'smooth',
+        inline: 'center',
+        block: 'nearest',
+      })
+
+      const wlTab = tabButtons.find((b) => b.dataset.tab === 'whitelist')!
+      await act(async () => {
+        wlTab.click()
+      })
+      expect(container!.querySelector('.whitelist-workspace-header')).toBeNull()
+      const segmentedNav = container!.querySelector('nav.hig-segmented[aria-label="Настройки белых списков"]')
+      expect(segmentedNav).not.toBeNull()
+      expect(segmentedNav?.querySelector('button[aria-current="page"]')?.textContent).toContain('Режим и устройства')
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView
+    }
+  })
+
+  it('LoginModal supports accessible label/id, autocomplete, eye password toggle, clean lock icon, and HelpTip', async () => {
+    const { default: LoginModal } = await import('./components/LoginModal')
+    await act(async () => {
+      root!.render(<LoginModal isOpen={true} onSuccess={() => {}} />)
+    })
+
+    const label = container!.querySelector('label[for="login-password"]')
+    const input = container!.querySelector('#login-password') as HTMLInputElement | null
+    expect(label).not.toBeNull()
+    expect(input).not.toBeNull()
+    expect(input?.getAttribute('autocomplete')).toBe('current-password')
+    expect(input?.type).toBe('password')
+
+    const eyeBtn = container!.querySelector('.login-eye-btn') as HTMLButtonElement | null
+    expect(eyeBtn).not.toBeNull()
+    await act(async () => {
+      eyeBtn?.click()
+    })
+    expect(input?.type).toBe('text')
+
+    expect(container!.textContent).toContain('Войти')
+    expect(container!.textContent).not.toMatch(/[🔒🔑⚠️]/u)
+    expect(container!.querySelector('.login-icon svg')).not.toBeNull()
+    expect(container!.querySelector('.hig-helptip-btn')).not.toBeNull()
+  })
+
+  it('UpdateModal never shows contradictory stable up-to-date banner when running beta on stable channel and deduplicates check button', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path.startsWith('update/check')) {
+        return Promise.resolve({
+          current: 'v1.17.2-beta.4.0',
+          latest: 'v1.17.1',
+          channel: 'stable',
+          update_available: false,
+          asset_ready: true,
+          notes: [],
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    const { default: UpdateModal } = await import('./components/UpdateModal')
+    await act(async () => {
+      root!.render(
+        <UpdateModal
+          isOpen={true}
+          onClose={() => {}}
+          currentVersion="v1.17.2-beta.4.0"
+          latestVersion="v1.17.1"
+          notify={() => {}}
+        />
+      )
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(container!.querySelector('[data-testid="update-uptodate-banner"]')).toBeNull()
+    expect(container!.textContent).not.toContain('У вас установлена последняя стабильная версия панели')
+    expect(container!.querySelector('[data-testid="update-beta-on-stable-banner"]')).not.toBeNull()
+    expect(container!.textContent).toContain('Бета-ветка')
+    expect(container!.textContent).toContain('Вернуться на стабильную v1.17.1')
+
+    const checkButtons = Array.from(container!.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('Проверить обновления')
+    )
+    expect(checkButtons.length).toBe(1)
+  })
+
+  it('ConfigEditor renders ToggleSwitch + HelpTip for Mihomo Reload without inline zIndex blocking tooltips', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path === 'config-files/list') {
+        return Promise.resolve([{ id: 'mihomo', name: 'Mihomo', path: '/opt/etc/mihomo/config.yaml', syntax: 'yaml' }])
+      }
+      if (path.startsWith('config-files/read')) {
+        return Promise.resolve({ file: 'mihomo', path: '/opt/etc/mihomo/config.yaml', content: 'port: 7890\n' })
+      }
+      return Promise.resolve({})
+    })
+
+    const { default: ConfigEditor } = await import('./components/ConfigEditor')
+    await act(async () => {
+      root!.render(<ConfigEditor isOpen={true} onClose={() => {}} notify={() => {}} />)
+    })
+
+    const backdrop = container!.querySelector('.editor-backdrop') as HTMLElement | null
+    expect(backdrop).not.toBeNull()
+    expect(backdrop?.style.zIndex).toBe('')
+
+    const reloadSwitch = container!.querySelector('[data-testid="config-editor-reload-switch"]') as HTMLButtonElement | null
+    expect(reloadSwitch).not.toBeNull()
+    expect(reloadSwitch?.getAttribute('role')).toBe('switch')
+    expect(reloadSwitch?.getAttribute('aria-checked')).toBe('true')
+
+    await act(async () => {
+      reloadSwitch?.click()
+    })
+    expect(reloadSwitch?.getAttribute('aria-checked')).toBe('false')
+    expect(container!.querySelector('.editor-footer .hig-helptip-btn')).not.toBeNull()
+  })
 })
 

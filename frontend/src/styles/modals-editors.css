@@ -5,12 +5,12 @@
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(5px);
-  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: var(--glass-backdrop, blur(5px));
+  -webkit-backdrop-filter: var(--glass-backdrop, blur(5px));
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  z-index: var(--z-modal, 500);
   padding: 16px;
   animation: modal-fade-in 0.18s ease-out;
 }
@@ -70,6 +70,153 @@
   padding: 12px 18px;
   border-top: 1px solid var(--border);
   background: var(--panel-2);
+}
+
+/* ==========================================================================
+   ЭКРАН ВХОДА (LOGIN MODAL)
+   ========================================================================== */
+.login-card {
+  max-width: 420px;
+  padding: 26px 26px 22px;
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-lg, 0 20px 45px rgba(0, 0, 0, 0.45));
+}
+
+.login-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+
+.login-header h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-primary, #f8fafc);
+}
+
+.login-header p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.login-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-blue-soft, rgba(10, 132, 255, 0.16));
+  border: 1px solid color-mix(in srgb, var(--accent-blue, #0A84FF) 35%, transparent);
+  color: var(--accent-blue, #0A84FF);
+  margin-bottom: 2px;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.login-form .form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.login-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary, #f8fafc);
+}
+
+.login-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.login-input {
+  width: 100%;
+  padding-right: 40px;
+  border-radius: var(--radius-sm, 8px);
+}
+
+.login-eye-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary, #94a3b8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.login-eye-btn:hover:not(:disabled) {
+  color: var(--text-primary, #f8fafc);
+  background: var(--bg-grouped, rgba(255, 255, 255, 0.06));
+}
+
+.login-eye-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.login-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--accent-red-soft, rgba(255, 69, 58, 0.14));
+  border: 1px solid color-mix(in srgb, var(--accent-red, #FF453A) 40%, transparent);
+  color: var(--accent-red, #FF453A);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.login-actions {
+  display: flex;
+  flex-direction: column;
+}
+
+.login-btn {
+  width: 100%;
+  min-height: 38px;
+  justify-content: center;
+  font-weight: 600;
+  border-radius: var(--radius-sm, 8px);
+}
+
+.login-footer {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--separator, rgba(255, 255, 255, 0.08));
+  text-align: center;
+  line-height: 1.45;
+}
+
+.login-footer code {
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, monospace);
+  font-size: 11.5px;
 }
 
 /* ==========================================================================
@@ -266,7 +413,7 @@
 .domain-pill {
   background: rgba(255, 255, 255, 0.06);
   color: var(--text-secondary, #cbd5e1);
-  font-family: Consolas, monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
   font-size: 11px;
   padding: 2px 7px;
   border-radius: 4px;
@@ -357,7 +504,8 @@
 .editor-search-count {
   font-size: 11px;
   color: var(--muted);
-  font-family: monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
+  font-variant-numeric: tabular-nums;
 }
 
 .editor-meta-bar {
@@ -380,7 +528,7 @@
 
 .editor-path code {
   color: var(--accent);
-  font-family: Consolas, monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
 }
 
 .editor-badge-dirty {
@@ -405,7 +553,8 @@
 
 .editor-stats {
   color: var(--muted);
-  font-family: monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
+  font-variant-numeric: tabular-nums;
   font-size: 11.5px;
 }
 
@@ -438,7 +587,8 @@
   background: var(--bg);
   border-right: 1px solid var(--border);
   color: var(--muted);
-  font-family: Consolas, monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
+  font-variant-numeric: tabular-nums;
   font-size: 12.5px;
   line-height: 1.5;
   text-align: right;
@@ -458,7 +608,7 @@
   resize: none;
   outline: none;
   padding: 10px 14px;
-  font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
   font-size: 12.5px;
   line-height: 1.5;
   tab-size: 2;
@@ -480,9 +630,8 @@
 .editor-reload-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   font-size: 12.5px;
-  cursor: pointer;
   color: var(--text);
 }
 
@@ -518,6 +667,12 @@
 .update-version-badge.is-current {
   background: rgba(56, 189, 248, 0.12);
   border-color: rgba(56, 189, 248, 0.3);
+}
+
+.update-version-badge.is-beta {
+  background: var(--accent-amber-soft, rgba(255, 159, 10, 0.16));
+  color: var(--accent-amber, #FF9F0A);
+  border-color: color-mix(in srgb, var(--accent-amber, #FF9F0A) 40%, transparent);
 }
 
 .update-notes-card {
@@ -624,7 +779,7 @@
 
 .share-link-textarea {
   width: 100%;
-  font-family: Consolas, monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
   font-size: 12px;
   line-height: 1.4;
   word-break: break-all;
@@ -658,7 +813,8 @@
   border-color: rgba(245, 158, 11, 0.4);
   color: #f59e0b;
   font-weight: 700;
-  font-family: Consolas, monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
+  font-variant-numeric: tabular-nums;
 }
 
 .btn.btn-speedtest,
@@ -716,7 +872,7 @@
 .logs-terminal {
   background: #0f172a;
   color: #cbd5e1;
-  font-family: 'Cascadia Code', Consolas, monospace;
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
   font-size: 12px;
   line-height: 1.45;
   padding: 12px;
@@ -915,63 +1071,7 @@
     white-space: normal;
     text-align: center;
   }
-  .update-version-card {
-  background: linear-gradient(135deg, rgba(30, 41, 59, 0.5) 0%, rgba(15, 23, 42, 0.6) 100%);
-  border: 1px solid rgba(56, 189, 248, 0.2);
-  border-radius: 10px;
-  padding: 14px 16px;
-  margin-bottom: 16px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
-}
-
-.update-version-badge {
-  font-size: 11px;
-  background: rgba(56, 189, 248, 0.18);
-  color: #38bdf8;
-  border-color: rgba(56, 189, 248, 0.4);
-}
-
-.update-version-badge.is-current {
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.3);
-}
-
-.update-notes-card {
-  background: rgba(0, 0, 0, 0.25);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 14px 16px;
-}
-
-.update-notes-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 700;
-  font-size: 13.5px;
-  margin-bottom: 12px;
-  color: #38bdf8;
-}
-
-.update-note-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 8px;
-  padding: 8px 12px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--text);
-}
-
-.share-node-card {
+  .share-node-card {
     padding: 0 !important;
     max-height: 92vh;
   }

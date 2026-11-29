@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { apiGet } from '../api'
+import { IconShield, IconRefresh } from './ui/Icons'
 
 interface DeviceNode {
   ip: string
@@ -84,8 +85,9 @@ export default function PoliciesMap({ notify }: PoliciesMapProps) {
             Наглядная топология трафика: Домашнее устройство ➔ Политика KeeneticOS ➔ Назначенный сервер XKeen / DIRECT.
           </p>
         </div>
-        <button className="btn btn-sm btn-secondary" onClick={loadData}>
-          🔄 Обновить карту
+        <button className="btn btn-sm btn-secondary" onClick={loadData} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <IconRefresh size={14} />
+          <span>Обновить карту</span>
         </button>
       </div>
 
@@ -130,14 +132,15 @@ export default function PoliciesMap({ notify }: PoliciesMapProps) {
           <div className="map-nodes-list">
             {safePolicies.map((p) => {
               const isLinked = selectedDevice?.policy_id === p.id
+              const cleanPolicyName = (p.name || '').replace(/^[\p{Emoji}\uFE0F\u200D\s]+/u, '').trim() || p.name
               return (
                 <div
                   key={p.id}
                   className={`map-node policy-node ${isLinked ? 'linked' : ''}`}
                 >
                   <div className="node-title">
-                    <span className="node-icon">🛡️</span>
-                    <strong>{p.name}</strong>
+                    <IconShield size={14} className="node-icon" />
+                    <strong>{cleanPolicyName}</strong>
                     {(p.is_main || p.is_default) && <span className="badge-main">Main</span>}
                   </div>
                   <div className="node-sub muted">{p.description || `ID: ${p.id}`}</div>

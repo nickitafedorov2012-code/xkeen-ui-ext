@@ -1,0 +1,169 @@
+/* ==========================================================================
+   XKeen Route — Design System Tokens (Apple HIG)
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* --- Semantic Surface & Background Tokens (Dark) --- */
+  --bg-canvas: #0B0F17;
+  --bg-surface: #141A24;
+  --bg-elevated: #1C2433;
+  --bg-grouped: rgba(255, 255, 255, 0.04);
+
+  /* --- Separators & Borders (Dark) --- */
+  --separator: rgba(255, 255, 255, 0.08);
+  --separator-strong: rgba(255, 255, 255, 0.14);
+
+  /* --- Text Hierarchy (Dark) --- */
+  --text-primary: #F5F7FA;
+  --text-secondary: #9CA3AF;
+  --text-tertiary: #6B7280;
+
+  /* --- System Accents (Dark) --- */
+  --accent-blue: #0A84FF;
+  --accent-blue-hover: #3B9EFF;
+  --accent-blue-soft: rgba(10, 132, 255, 0.16);
+
+  --accent-green: #30D158;
+  --accent-green-soft: rgba(48, 209, 88, 0.16);
+
+  /* Strictly reserved for БС (Whitelist Tunnel) */
+  --accent-purple: #BF5AF2;
+  --accent-purple-soft: rgba(191, 90, 242, 0.16);
+
+  --accent-amber: #FF9F0A;
+  --accent-amber-soft: rgba(255, 159, 10, 0.16);
+
+  --accent-red: #FF453A;
+  --accent-red-soft: rgba(255, 69, 58, 0.16);
+
+  /* --- Materials & Shadows (Dark) --- */
+  --glass-bg: rgba(20, 26, 36, 0.82);
+  --glass-elevated-bg: rgba(28, 36, 51, 0.94);
+  --glass-backdrop: saturate(180%) blur(20px);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.38);
+  --shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.55);
+
+  /* --- Tooltip Surface (Dark) --- */
+  --tooltip-bg: #1E2738;
+  --tooltip-text: #F5F7FA;
+  --tooltip-border: rgba(255, 255, 255, 0.16);
+
+  /* --- Typography --- */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Inter', system-ui, sans-serif;
+  --font-mono: 'SF Mono', ui-monospace, 'Cascadia Code', monospace;
+
+  /* --- Radii --- */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 9999px;
+
+  /* --- Z-index Scale --- */
+  --z-base: 1;
+  --z-header: 100;
+  --z-popover: 200;
+  --z-modal: 500;
+  --z-tooltip: 700;
+  --z-toast: 800;
+
+  /* --- Legacy Variable Aliases (Dark & Light via semantic tokens) --- */
+  --bg: var(--bg-canvas);
+  --panel: var(--bg-surface);
+  --panel-2: var(--bg-elevated);
+  --card-bg: var(--bg-surface);
+  --bg-tertiary: var(--bg-elevated);
+  --border: var(--separator-strong);
+  --border-focus: var(--accent-blue);
+  --text: var(--text-primary);
+  --text-bright: var(--text-primary);
+  --text-dim: var(--text-secondary);
+  --muted: var(--text-secondary);
+  --muted-dim: var(--text-tertiary);
+  --text-muted: var(--text-secondary);
+  --accent: var(--accent-blue);
+  --accent-2: var(--accent-blue-hover);
+  --green: var(--accent-green);
+  --yellow: var(--accent-amber);
+  --red: var(--accent-red);
+  --btn-secondary-bg: var(--bg-elevated);
+}
+
+:root[data-theme="light"],
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* --- Semantic Surface & Background Tokens (Light) --- */
+  --bg-canvas: #F2F2F7;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #F9FAFB;
+  --bg-grouped: rgba(0, 0, 0, 0.035);
+
+  /* --- Separators & Borders (Light) --- */
+  --separator: rgba(60, 60, 67, 0.14);
+  --separator-strong: rgba(60, 60, 67, 0.22);
+
+  /* --- Text Hierarchy (Light) --- */
+  --text-primary: #111827;
+  --text-secondary: #4B5563;
+  --text-tertiary: #8E8E93;
+
+  /* --- System Accents (Light) --- */
+  --accent-blue: #007AFF;
+  --accent-blue-hover: #0062CC;
+  --accent-blue-soft: rgba(0, 122, 255, 0.12);
+
+  --accent-green: #34C759;
+  --accent-green-soft: rgba(52, 199, 89, 0.14);
+
+  /* Strictly reserved for БС (Whitelist Tunnel) */
+  --accent-purple: #AF52DE;
+  --accent-purple-soft: rgba(175, 82, 222, 0.14);
+
+  --accent-amber: #FF9F0A;
+  --accent-amber-soft: rgba(255, 159, 10, 0.14);
+
+  --accent-red: #FF453A;
+  --accent-red-soft: rgba(255, 69, 58, 0.12);
+
+  /* --- Materials & Shadows (Light) --- */
+  --glass-bg: rgba(255, 255, 255, 0.86);
+  --glass-elevated-bg: rgba(255, 255, 255, 0.96);
+  --glass-backdrop: saturate(180%) blur(20px);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+  --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.14);
+
+  /* --- Tooltip Surface (Light) --- */
+  --tooltip-bg: #111827;
+  --tooltip-text: #F9FAFB;
+  --tooltip-border: rgba(17, 24, 39, 0.18);
+
+  /* --- Legacy Variable Aliases (Light) --- */
+  --bg: var(--bg-canvas);
+  --panel: var(--bg-surface);
+  --panel-2: var(--bg-elevated);
+  --card-bg: var(--bg-surface);
+  --bg-tertiary: var(--bg-elevated);
+  --border: var(--separator-strong);
+  --border-focus: var(--accent-blue);
+  --text: var(--text-primary);
+  --text-bright: var(--text-primary);
+  --text-dim: var(--text-secondary);
+  --muted: var(--text-secondary);
+  --muted-dim: var(--text-tertiary);
+  --text-muted: var(--text-secondary);
+  --accent: var(--accent-blue);
+  --accent-2: var(--accent-blue-hover);
+  --green: var(--accent-green);
+  --yellow: var(--accent-amber);
+  --red: var(--accent-red);
+  --btn-secondary-bg: #E5E7EB;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { apiGet, apiPost } from '../api'
+import { ToggleSwitch } from './ui/ToggleSwitch'
+import { IconRefresh } from './ui/Icons'
 
 interface MihomoReleaseItem {
   tag_name: string
@@ -25,6 +27,7 @@ interface Props {
   onClose: () => void
   notify: (msg: string, isError?: boolean) => void
   onUpdated?: () => void
+  currentVersion?: string | null
 }
 
 function parseMihomoSemver(raw: string): { nums: [number, number, number]; isAlpha: boolean } | null {
@@ -51,9 +54,11 @@ export function isNewerMihomoVersion(latest: string, current: string): boolean {
   return c.isAlpha && !l.isAlpha
 }
 
-export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated }: Props) {
+export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated, currentVersion }: Props) {
 
   const [data, setData] = useState<MihomoReleasesResponse | null>(null)
+  const [fallbackVersion, setFallbackVersion] = useState<string>('')
+  const [fetchError, setFetchError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [installingTag, setInstallingTag] = useState<string | null>(null)
   const [stage, setStage] = useState('')
@@ -63,20 +68,51 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated }: 
 
   const loadReleases = useCallback(async () => {
     setLoading(true)
+    setFetchError(null)
     try {
       const res = await apiGet<MihomoReleasesResponse>('mihomo/releases')
       setData(res)
+      if (!res?.current_version && !currentVersion) {
+        try {
+          const st = await apiGet<{ mihomo_version?: string | null }>('status')
+          if (st?.mihomo_version) setFallbackVersion(st.mihomo_version)
+        } catch {
+          /* ignore secondary status error */
+        }
+      }
     } catch (e) {
-      notify(e instanceof Error ? e.message : 'Ошибка загрузки релизов Mihomo', true)
+      const msg = e instanceof Error ? e.message : 'Ошибка загрузки релизов Mihomo'
+      setFetchError(msg)
+      notify(msg, true)
+      if (!currentVersion) {
+        try {
+          const st = await apiGet<{ mihomo_version?: string | null }>('status')
+          if (st?.mihomo_version) setFallbackVersion(st.mihomo_version)
+        } catch {
+          /* ignore secondary status error */
+        }
+      }
     } finally {
       setLoading(false)
     }
-  }, [notify])
+  }, [notify, currentVersion])
 
   useEffect(() => {
     if (!isOpen) return
     loadReleases()
   }, [isOpen, loadReleases])
+
+  useEffect(() => {
+    if (!isOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !installingTag) {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isOpen, installingTag, onClose])
 
   const handleInstall = async (tag: string, customUrl?: string) => {
     if (!tag) return
@@ -105,7 +141,7 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated }: 
     }
   }
 
-  const currentVer = data?.current_version || ''
+  const currentVer = data?.current_version || currentVersion || fallbackVersion || ''
   const latestVer = data?.latest_version || ''
   const hasUpdate = isNewerMihomoVersion(latestVer, currentVer)
 
@@ -188,8 +224,8 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated }: 
             <div className="muted small" style={{ marginBottom: 4 }}>Текущая версия на роутере</div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="upd-dot" style={{ background: '#38bdf8', boxShadow: '0 0 8px #38bdf8' }} />
-              <span style={{ fontWeight: 700, fontSize: 16, color: '#f8fafc' }}>
-                {currentVer || 'Определяется…'}
+              <span className="tabular-nums" data-testid="mihomo-current-version" style={{ fontWeight: 700, fontSize: 16, color: 'var(--text-bright, #f8fafc)' }}>
+                {currentVer || (loading ? 'Определяется…' : 'Не определена')}
               </span>
               {data?.arch && (
                 <span className="badge" style={{ fontSize: 11, background: 'rgba(56, 189, 248, 0.12)', color: '#38bdf8', borderColor: 'rgba(56, 189, 248, 0.3)' }}>
@@ -206,15 +242,19 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated }: 
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <button
+              type="button"
               className="btn sm"
               onClick={loadReleases}
               disabled={loading || Boolean(installingTag)}
               title="Обновить список релизов из GitHub"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
             >
-              {loading ? '⏳ Загрузка…' : '🔄 Обновить список'}
+              <IconRefresh size={14} className={loading ? 'spin-icon' : ''} />
+              <span>{loading ? 'Загрузка…' : 'Обновить список'}</span>
             </button>
             {hasUpdate && !installingTag && (
               <button
+                type="button"
                 className="btn primary sm"
                 onClick={() => handleInstall(latestVer)}
                 title={`Обновить ядро до последней стабильной версии ${latestVer}`}
@@ -225,7 +265,7 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated }: 
                   fontWeight: 600,
                 }}
               >
-                🚀 Обновить до {latestVer}
+                Обновить до {latestVer}
               </button>
             )}
           </div>
@@ -258,14 +298,18 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated }: 
           <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--text)' }}>
             Доступные официальные релизы ({filteredReleases.length}):
           </div>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }} className="muted">
-            <input
-              type="checkbox"
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12 }} className="muted">
+            <ToggleSwitch
+              id="mihomo-show-alpha-switch"
+              size="sm"
               checked={showAlpha}
-              onChange={(e) => setShowAlpha(e.target.checked)}
+              onChange={setShowAlpha}
+              label="Показывать Alpha / Dev сборки"
             />
-            Показывать Alpha / Dev сборки
-          </label>
+            <label htmlFor="mihomo-show-alpha-switch" style={{ cursor: 'pointer', userSelect: 'none' }}>
+              Показывать Alpha / Dev сборки
+            </label>
+          </div>
         </div>
 
         {/* Список релизов */}
@@ -288,8 +332,10 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated }: 
           )}
 
           {!loading && filteredReleases.length === 0 && (
-            <div style={{ padding: '36px 0', textAlign: 'center' }} className="muted">
-              Релизы не найдены. Проверьте интернет-соединение роутера.
+            <div style={{ padding: '36px 16px', textAlign: 'center' }} className="muted">
+              {fetchError
+                ? `Не удалось загрузить список релизов с GitHub: ${fetchError}`
+                : 'Релизы не найдены. Проверьте интернет-соединение роутера.'}
             </div>
           )}
 

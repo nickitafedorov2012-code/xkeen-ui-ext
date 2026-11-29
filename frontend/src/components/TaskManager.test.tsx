@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import TaskManager from './TaskManager'
+import TaskManager, { isKernelThread } from './TaskManager'
 import * as api from '../api'
 import type { TaskManagerSnapshot } from '../types'
 
@@ -215,5 +215,112 @@ describe('TaskManager (htop-shell) Component', () => {
     // Modal should be open
     expect(container.innerHTML).toContain('Подтвердить завершение')
     expect(container.innerHTML).toContain('SIGKILL')
+  })
+
+  it('hides Linux kernel threads by default and disables Term/Kill when shown', async () => {
+    const snapshotWithKernel: TaskManagerSnapshot = {
+      ...mockSnapshot,
+      processes: [
+        ...mockSnapshot.processes,
+        {
+          pid: 12,
+          ppid: 2,
+          name: 'kworker/0:1',
+          cmdline: '[kworker/0:1]',
+          user: 'root',
+          state: 'S',
+          cpu_percent: 0.1,
+          mem_percent: 0,
+          mem_rss_kb: 0,
+          threads: 1,
+          category: 'system',
+          protected: false,
+        },
+        {
+          pid: 15,
+          ppid: 2,
+          name: 'bioset',
+          cmdline: '[bioset]',
+          user: 'root',
+          state: 'S',
+          cpu_percent: 0,
+          mem_percent: 0,
+          mem_rss_kb: 0,
+          threads: 1,
+          category: 'system',
+          protected: false,
+        },
+        {
+          pid: 18,
+          ppid: 1,
+          name: 'kswapd0',
+          cmdline: 'kswapd0',
+          user: 'root',
+          state: 'S',
+          cpu_percent: 0,
+          mem_percent: 0,
+          mem_rss_kb: 0,
+          threads: 1,
+          category: 'system',
+          protected: false,
+        },
+      ],
+    }
+
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path === 'system/processes') return Promise.resolve(snapshotWithKernel)
+      return Promise.reject(new Error(`Unknown path: ${path}`))
+    })
+
+    await act(async () => {
+      root.render(<TaskManager notify={notify} />)
+    })
+
+    const toggle = container.querySelector('[data-testid="task-manager-show-kernel-threads"]') as HTMLInputElement
+    expect(toggle).not.toBeNull()
+    expect(toggle.checked).toBe(false)
+    expect(container.textContent).toContain('Показать системные потоки ядра')
+
+    const tbody = container.querySelector('tbody')
+    expect(tbody?.textContent).not.toContain('kworker/0:1')
+    expect(tbody?.textContent).not.toContain('bioset')
+    expect(tbody?.textContent).not.toContain('kswapd0')
+    expect(tbody?.textContent).toContain('mihomo')
+
+    // Enable "Показать системные потоки ядра"
+    await act(async () => {
+      toggle.click()
+    })
+
+    expect(toggle.checked).toBe(true)
+    expect(tbody?.textContent).toContain('kworker/0:1')
+    expect(tbody?.textContent).toContain('bioset')
+    expect(tbody?.textContent).toContain('kswapd0')
+
+    // Term/Kill buttons on kernel threads MUST be disabled even when shown
+    for (const pid of [12, 15, 18]) {
+      const termBtn = container.querySelector(`[data-testid="task-term-btn-${pid}"]`) as HTMLButtonElement
+      const killBtn = container.querySelector(`[data-testid="task-kill-btn-${pid}"]`) as HTMLButtonElement
+      expect(termBtn).not.toBeNull()
+      expect(killBtn).not.toBeNull()
+      expect(termBtn.disabled).toBe(true)
+      expect(killBtn.disabled).toBe(true)
+    }
+
+    // Normal non-protected process still has enabled Term/Kill
+    const mihomoKillBtn = container.querySelector('[data-testid="task-kill-btn-300"]') as HTMLButtonElement
+    expect(mihomoKillBtn.disabled).toBe(false)
+  })
+
+  it('isKernelThread accurately identifies kernel threads and ignores userland daemons', () => {
+    const base = { user: 'root', state: 'S', cpu_percent: 0, mem_percent: 0, mem_rss_kb: 0, threads: 1, category: 'system' as const, protected: false }
+    expect(isKernelThread({ ...base, pid: 10, ppid: 2, name: 'migration/0', cmdline: '[migration/0]' })).toBe(true)
+    expect(isKernelThread({ ...base, pid: 11, ppid: 1, name: 'ksoftirqd/1', cmdline: 'ksoftirqd/1' })).toBe(true)
+    expect(isKernelThread({ ...base, pid: 12, ppid: 1, name: 'rcu_sched', cmdline: '[rcu_sched]' })).toBe(true)
+    expect(isKernelThread({ ...base, pid: 13, ppid: 1, name: 'khungtaskd', cmdline: 'khungtaskd' })).toBe(true)
+    expect(isKernelThread({ ...base, pid: 14, ppid: 1, name: 'oom_reaper', cmdline: 'oom_reaper' })).toBe(true)
+    expect(isKernelThread({ ...base, pid: 300, ppid: 1, name: 'mihomo', cmdline: '/opt/sbin/mihomo' })).toBe(false)
+    expect(isKernelThread({ ...base, pid: 400, ppid: 1, name: 'nfqws2', cmdline: '/opt/sbin/nfqws2' })).toBe(false)
+    expect(isKernelThread({ ...base, pid: 1, ppid: 0, name: 'ndm', cmdline: '/usr/sbin/ndm' })).toBe(false)
   })
 })

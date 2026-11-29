@@ -184,6 +184,8 @@ export default function DeviceScheduleModal({
     }
   }
 
+  const cleanDeviceName = (deviceName || deviceIp).replace(/\s*-\s*Home network.*$/i, '').trim() || deviceName || deviceIp
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
@@ -193,9 +195,9 @@ export default function DeviceScheduleModal({
       >
         <div className="modal-header">
           <div>
-            <h3>⏰ Расписание для: {deviceName || deviceIp}</h3>
+            <h3>Расписание для: {cleanDeviceName}</h3>
             <p className="muted">
-              Автоматическая блокировка или переключение режима устройства по часам и дням недели (например, блокировка PlayStation после 23:00).
+              {deviceName && deviceName !== cleanDeviceName ? `${deviceName} · ` : ''}Автоматическая блокировка или переключение режима устройства по часам и дням недели (например, блокировка PlayStation после 23:00).
             </p>
           </div>
           <button type="button" className="btn-close" onClick={onClose} title="Закрыть">✕</button>
@@ -214,10 +216,10 @@ export default function DeviceScheduleModal({
                 <div key={s.id} className={`schedule-item-card ${s.enabled ? 'active' : 'disabled'}`}>
                   <div className="schedule-item-header">
                     <span className="schedule-time">
-                      🕒 {s.time_start} — {s.time_end}
+                      {s.time_start} — {s.time_end}
                     </span>
                     <span className={`schedule-action-badge ${s.action}`}>
-                      {s.action === 'block' ? '🚫 Блокировка' : s.action === 'direct' ? '⚡ DIRECT' : `🛰 ${getServerName(s.target_server) || 'Прокси'}`}
+                      {s.action === 'block' ? 'Блокировка' : s.action === 'direct' ? 'DIRECT' : (getServerName(s.target_server) || 'Прокси')}
                     </span>
                     <button
                       className="btn btn-xs btn-secondary"
@@ -244,7 +246,7 @@ export default function DeviceScheduleModal({
 
         {/* Форма добавления нового расписания */}
         <form onSubmit={handleAddSchedule} className="schedule-add-form card">
-          <h4>➕ Добавить интервал</h4>
+          <h4>Добавить интервал</h4>
 
           <div className="form-row">
             <div className="form-col">
@@ -293,9 +295,9 @@ export default function DeviceScheduleModal({
                 value={action}
                 onChange={(e: any) => setAction(e.target.value)}
               >
-                <option value="block">🚫 Блокировать интернет (REJECT)</option>
-                <option value="direct">⚡ Прямое соединение (DIRECT)</option>
-                <option value="proxy">🛰 Направить на сервер (Proxy)</option>
+                <option value="block">Блокировать интернет (REJECT)</option>
+                <option value="direct">Прямое соединение (DIRECT)</option>
+                <option value="proxy">Направить на сервер (Proxy)</option>
               </select>
             </div>
 

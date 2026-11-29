@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { apiGet, detectWhitelistServers, applyDetectedWhitelistServers, runWhitelistDetectorCheck } from '../../api'
 import type { AppSettings, ServerInfo, ProviderInfo, WhitelistDetectorStatus } from '../../types'
 import NumberInput from '../NumberInput'
+import { ToggleSwitch } from '../ui/ToggleSwitch'
+import { HelpTip } from '../ui/HelpTip'
 
 interface WhitelistDetectorSectionProps {
   settings: AppSettings
@@ -396,10 +398,14 @@ export function WhitelistDetectorSection({
                     </label>
 
                     {/* Пул проверки зарубежных узлов (sample_size) */}
-                    <label className="row" style={{ margin: 0, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
-                      <span style={{ fontSize: 12 }}>Пул проверки зарубежных узлов</span>
+                    <label style={{ margin: 0, display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4, minWidth: 0 }}>
+                      <span style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        Пул проверки зарубежных узлов
+                        <HelpTip text="Сколько зарубежных узлов проверять за один цикл: 24 узла (быстрый срез за 2–3 с), 50 или 100% подписки." />
+                      </span>
                       <select
                         className="input"
+                        style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box' }}
                         value={
                           det.sample_size === undefined || det.sample_size === 0
                             ? '0'
@@ -489,8 +495,11 @@ export function WhitelistDetectorSection({
 
                   {/* Чекбоксы: Мобильная сеть, РФ-маяки, Отсев RU нод и Автовозврат на VPS */}
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
-                    <label className="row" style={{ margin: 0, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
-                      <span style={{ fontSize: 12 }}>Подтверждений подряд (Anti-Flap)</span>
+                    <label style={{ margin: 0, display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4, minWidth: 0 }}>
+                      <span style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        Подтверждений подряд (Anti-Flap)
+                        <HelpTip text="Сколько подряд неудачных проверок нужно, чтобы переключиться на БС. Защищает от ложных срабатываний при кратком сбое сети." />
+                      </span>
                       <NumberInput
                         min={1}
                         max={5}
@@ -525,66 +534,58 @@ export function WhitelistDetectorSection({
                     </label>
                   </div>
 
-                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12.5 }}>
-                      <input
-                        type="checkbox"
-                        checked={det.check_domestic_beacons ?? true}
-                        onChange={(e) =>
-                          patch((s) => {
-                            const d = ensureDetector(s)
-                            d.check_domestic_beacons = e.target.checked
-                          })
-                        }
-                        data-testid="settings-detector-domestic-beacons"
-                      />
-                      <span>Проверять РФ-маяки (DIRECT), чтобы отличать БС от падения интернета</span>
-                    </label>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <ToggleSwitch
+                      checked={det.check_domestic_beacons ?? true}
+                      onChange={(checked) =>
+                        patch((s) => {
+                          const d = ensureDetector(s)
+                          d.check_domestic_beacons = checked
+                        })
+                      }
+                      label="Проверять РФ-маяки (DIRECT), чтобы отличать БС от падения интернета"
+                      testId="settings-detector-domestic-beacons"
+                      size="sm"
+                    />
 
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12.5 }}>
-                      <input
-                        type="checkbox"
-                        checked={det.mobile_mode ?? true}
-                        onChange={(e) =>
-                          patch((s) => {
-                            const d = ensureDetector(s)
-                            d.mobile_mode = e.target.checked
-                          })
-                        }
-                        data-testid="settings-detector-mobile-mode"
-                      />
-                      <span>Профиль мобильной сети (LTE-таймаут до 3000 мс)</span>
-                    </label>
+                    <ToggleSwitch
+                      checked={det.mobile_mode ?? true}
+                      onChange={(checked) =>
+                        patch((s) => {
+                          const d = ensureDetector(s)
+                          d.mobile_mode = checked
+                        })
+                      }
+                      label="Профиль мобильной сети (LTE-таймаут до 3000 мс)"
+                      testId="settings-detector-mobile-mode"
+                      size="sm"
+                    />
 
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12.5 }}>
-                      <input
-                        type="checkbox"
-                        checked={det.exclude_ru_nodes ?? true}
-                        onChange={(e) =>
-                          patch((s) => {
-                            const d = ensureDetector(s)
-                            d.exclude_ru_nodes = e.target.checked
-                          })
-                        }
-                        data-testid="settings-detector-exclude-ru"
-                      />
-                      <span>Исключать ноды РФ из контрольной группы зарубежных узлов</span>
-                    </label>
+                    <ToggleSwitch
+                      checked={det.exclude_ru_nodes ?? true}
+                      onChange={(checked) =>
+                        patch((s) => {
+                          const d = ensureDetector(s)
+                          d.exclude_ru_nodes = checked
+                        })
+                      }
+                      label="Исключать ноды РФ из контрольной группы зарубежных узлов"
+                      testId="settings-detector-exclude-ru"
+                      size="sm"
+                    />
 
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12.5 }}>
-                      <input
-                        type="checkbox"
-                        checked={det.auto_restore_vps ?? true}
-                        onChange={(e) =>
-                          patch((s) => {
-                            const d = ensureDetector(s)
-                            d.auto_restore_vps = e.target.checked
-                          })
-                        }
-                        data-testid="settings-detector-auto-restore"
-                      />
-                      <span>Авто-возврат на обычный VPS при снятии блокировки ТСПУ</span>
-                    </label>
+                    <ToggleSwitch
+                      checked={det.auto_restore_vps ?? true}
+                      onChange={(checked) =>
+                        patch((s) => {
+                          const d = ensureDetector(s)
+                          d.auto_restore_vps = checked
+                        })
+                      }
+                      label="Авто-возврат на обычный VPS при снятии блокировки ТСПУ"
+                      testId="settings-detector-auto-restore"
+                      size="sm"
+                    />
                   </div>
 
                   {/* Кнопка автоопределения БС узлов */}

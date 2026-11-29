@@ -1,6 +1,7 @@
 import type { Dispatch, FormEvent, SetStateAction } from 'react'
 import type { ProviderInfo } from '../../types'
 import { formatQuotaBytes } from './serversHelpers'
+import { HelpTip } from '../ui/HelpTip'
 
 interface SubscriptionsModalProps {
   providersOpen: boolean
@@ -631,17 +632,23 @@ export function SubscriptionsModal({
               {/* Форма добавления новой подписки */}
               <div style={{ marginTop: 12, padding: '12px 14px', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border)', borderRadius: 8 }}>
                 {!newSubOpen ? (
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    onClick={() => {
-                      setNewSubOpen(true)
-                      if (!newSubHwid) generateHwid()
-                    }}
-                    style={{ width: '100%', color: 'var(--accent)' }}
-                  >
-                    ➕ Добавить новую подписку (с HWID / https sub)
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn sm ghost"
+                      onClick={() => {
+                        setNewSubOpen(true)
+                        if (!newSubHwid) generateHwid()
+                      }}
+                      style={{ flex: 1, color: 'var(--accent)' }}
+                    >
+                      ➕ Добавить новую подписку (с HWID / https sub)
+                    </button>
+                    <HelpTip
+                      text="HWID — идентификатор устройства для подписок с привязкой к железу. https sub — стандартная ссылка подписки со списком серверов."
+                      label="О подписках HWID и https sub"
+                    />
+                  </div>
                 ) : (
                   <form onSubmit={handleAddSubscription} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

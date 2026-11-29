@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { apiGet, apiPost } from '../../api'
 import type { AppSettings } from '../../types'
+import { ToggleSwitch } from '../ui/ToggleSwitch'
 
 interface SecurityCardProps {
   settings: AppSettings
@@ -81,24 +82,20 @@ export function SecurityCard({
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <span className={`badge ${authEnabled ? 'badge-online' : ''}`} style={{ fontSize: 11, padding: '2px 8px' }}>
-              {authEnabled ? '🟢 защита включена' : '⚪ без пароля'}
+              {authEnabled ? '🟢 Вкл.' : '⚪ Выкл.'}
             </span>
-            <label className="switch" style={{ margin: 0 }}>
-              <input
-                type="checkbox"
-                checked={authEnabled}
-                onChange={(e) => {
-                  const checked = e.target.checked
-                  if (!checked && settings?.auth?.enabled) {
-                    setConfirmDisable(true)
-                    return
-                  }
-                  setConfirmDisable(false)
-                  setAuthEnabled(checked)
-                }}
-              />
-              <span className="slider" />
-            </label>
+            <ToggleSwitch
+              checked={authEnabled}
+              onChange={(checked) => {
+                if (!checked && settings?.auth?.enabled) {
+                  setConfirmDisable(true)
+                  return
+                }
+                setConfirmDisable(false)
+                setAuthEnabled(checked)
+              }}
+              size="sm"
+            />
           </div>
         </div>
 

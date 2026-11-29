@@ -64,7 +64,7 @@ describe('SecurityCard (AUD-18)', () => {
       renderCard('')
     })
 
-    const toggle = container?.querySelector('input[type="checkbox"]') as HTMLInputElement
+    const toggle = container?.querySelector('[role="switch"]') as HTMLButtonElement
     await act(async () => {
       toggle.click()
     })

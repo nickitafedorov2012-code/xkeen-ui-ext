@@ -104,15 +104,15 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
     ) as HTMLButtonElement[]
     expect(zapretButtons.length).toBe(2)
 
-    // First button (Smart TV - enabled): active class, "Zapret ON"
+    // First button (Smart TV - enabled): active class, "Zapret ВКЛ"
     const tvBtn = zapretButtons[0]
     expect(tvBtn.className).toContain('active')
-    expect(tvBtn.textContent).toContain('Zapret ON')
+    expect(tvBtn.textContent).toContain('Zapret ВКЛ')
 
-    // Second button (Work Laptop - excluded): inactive class, "Zapret OFF"
+    // Second button (Work Laptop - excluded): inactive class, "Zapret ВЫКЛ"
     const laptopBtn = zapretButtons[1]
     expect(laptopBtn.className).toContain('inactive')
-    expect(laptopBtn.textContent).toContain('Zapret OFF')
+    expect(laptopBtn.textContent).toContain('Zapret ВЫКЛ')
 
     // Click on Smart TV button to disable Zapret for it
     await act(async () => {
@@ -127,7 +127,7 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
 
     // Now TV button should have switched to inactive
     expect(tvBtn.className).toContain('inactive')
-    expect(tvBtn.textContent).toContain('Zapret OFF')
+    expect(tvBtn.textContent).toContain('Zapret ВЫКЛ')
 
     // Click on Laptop button to enable Zapret for it
     await act(async () => {
@@ -142,7 +142,7 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
 
     // Now Laptop button should have switched to active
     expect(laptopBtn.className).toContain('active')
-    expect(laptopBtn.textContent).toContain('Zapret ON')
+    expect(laptopBtn.textContent).toContain('Zapret ВКЛ')
 
     // 2. Verify new Per-Device Gaming Mode styled buttons (like Zapret)
     const gamingButtons = Array.from(
@@ -222,7 +222,7 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
     const zapretBtn = container?.querySelector('button.device-zapret-btn') as HTMLButtonElement
     expect(zapretBtn).toBeDefined()
     expect(zapretBtn.className).toContain('active')
-    expect(zapretBtn.textContent).toContain('Zapret ON')
+    expect(zapretBtn.textContent).toContain('Zapret ВКЛ')
 
     // Click to disable Zapret for this device without IP (only MAC)
     await act(async () => {
@@ -237,7 +237,7 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
 
     // Button MUST optimistically switch to inactive even without IP
     expect(zapretBtn.className).toContain('inactive')
-    expect(zapretBtn.textContent).toContain('Zapret OFF')
+    expect(zapretBtn.textContent).toContain('Zapret ВЫКЛ')
   })
 
   it('renders 100% Gaming badge for compatibility mode gaming devices and synchronizes server', async () => {
@@ -342,7 +342,7 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
     const wlBtn = wlTd?.querySelector('button.device-whitelist-btn')
     expect(wlBtn).toBeTruthy()
     expect(wlBtn?.className).toContain('active')
-    expect(wlBtn?.textContent).toContain('БС ON')
+    expect(wlBtn?.textContent).toContain('БС ВКЛ')
 
     // Check actions cell (last td, index 10) contains both gear button and schedule button
     const actionsTd = firstRowTds?.[10]
@@ -375,7 +375,7 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
     // First button is inactive
     const firstWlBtn = wlButtons![0] as HTMLButtonElement
     expect(firstWlBtn.className).toContain('inactive')
-    expect(firstWlBtn.textContent).toContain('БС OFF')
+    expect(firstWlBtn.textContent).toContain('БС ВЫКЛ')
 
     await act(async () => {
       firstWlBtn.click()
@@ -418,10 +418,10 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
     const wlButtons = container?.querySelectorAll('button.device-whitelist-btn')
     expect(wlButtons?.length).toBe(2)
 
-    // First button starts active (БС ON) because is_whitelist: true & whitelist/status has it enabled
+    // First button starts active (БС ВКЛ) because is_whitelist: true & whitelist/status has it enabled
     const tvWlBtn = wlButtons![0] as HTMLButtonElement
     expect(tvWlBtn.className).toContain('active')
-    expect(tvWlBtn.textContent).toContain('БС ON')
+    expect(tvWlBtn.textContent).toContain('БС ВКЛ')
 
     // Click to toggle OFF
     await act(async () => {
@@ -434,9 +434,9 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
       enabled: false,
     })
 
-    // Button MUST immediately switch to inactive (БС OFF), NOT staying locked in active state
+    // Button MUST immediately switch to inactive (БС ВЫКЛ), NOT staying locked in active state
     expect(tvWlBtn.className).toContain('inactive')
-    expect(tvWlBtn.textContent).toContain('БС OFF')
+    expect(tvWlBtn.textContent).toContain('БС ВЫКЛ')
   })
   it('bug 135: enabling gaming from Devices tab sends device IP and name, not only MAC', async () => {
     vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
@@ -540,6 +540,50 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
 
     expect(getTvBtn().disabled).toBe(false)
     expect(getTvBtn().className).toContain('inactive')
-    expect(getTvBtn().textContent).toContain('Zapret OFF')
+    expect(getTvBtn().textContent).toContain('Zapret ВЫКЛ')
+  })
+
+  it('anti-regression: hides search/filter toolbar in PoliciesMap view and renders Russian labels', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((endpoint: string) => {
+      if (endpoint === 'devices') return Promise.resolve({ devices: mockDevices })
+      if (endpoint === 'policies') return Promise.resolve({ policies: [{ id: 'default', name: 'Основная', is_default: true }] })
+      if (endpoint === 'servers') return Promise.resolve({ servers: [] })
+      if (endpoint === 'routing') return Promise.resolve({ assignments: [] })
+      if (endpoint === 'device-routing') return Promise.resolve({ routing: {}, device_failover_enabled: false })
+      if (endpoint === 'devices/zapret') return Promise.resolve({ excluded_devices: [] })
+      if (endpoint === 'devices/traffic') return Promise.resolve({ download_total: 0, upload_total: 0, devices: {} })
+      if (endpoint === 'whitelist/status') return Promise.resolve({ enabled: false, devices: [] })
+      if (endpoint === 'policies/map') return Promise.resolve({ devices: [], policies: [], servers: [] })
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.render(<Devices notify={notifyMock} />)
+    })
+
+    // Verify Russian search placeholder and buttons
+    const searchInput = container?.querySelector('input.devices-search-input') as HTMLInputElement
+    expect(searchInput).toBeTruthy()
+    expect(searchInput.placeholder).toBe('Поиск устройств...')
+
+    const toolbar = container?.querySelector('[data-testid="devices-table-toolbar"]')
+    expect(toolbar).toBeTruthy()
+    expect(toolbar?.textContent).toContain('В сети')
+    expect(toolbar?.textContent).toContain('Не в сети')
+    expect(toolbar?.textContent).toContain('Все')
+    expect(toolbar?.textContent).toContain('Обновить')
+
+    // Switch to Policies Map
+    const buttons = Array.from(container?.querySelectorAll('.devices-view-switcher button') || []) as HTMLButtonElement[]
+    const mapBtn = buttons.find((b) => b.textContent?.includes('Карта политик'))
+    expect(mapBtn).toBeDefined()
+
+    await act(async () => {
+      mapBtn!.click()
+    })
+
+    // Toolbar MUST be hidden when Map view is active
+    const hiddenToolbar = container?.querySelector('[data-testid="devices-table-toolbar"]')
+    expect(hiddenToolbar).toBeNull()
   })
 })

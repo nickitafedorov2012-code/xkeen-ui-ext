@@ -1,5 +1,7 @@
-import type { Dispatch, SetStateAction } from 'react'
+import { useMemo, type Dispatch, type SetStateAction } from 'react'
 import { pingClass, type ProviderInfo, type ServerInfo } from '../../types'
+import { isPoolServer } from './serversHelpers'
+import { HelpTip } from '../ui/HelpTip'
 
 interface IgnoreListModalProps {
   ignoreOpen: boolean
@@ -42,12 +44,20 @@ export function IgnoreListModal({
   unselectAllFilteredIgnore,
   saveIgnore,
 }: IgnoreListModalProps) {
+  const safeIgnoreCandidates = useMemo(
+    () => ignoreCandidates.filter((s) => !isPoolServer(s)),
+    [ignoreCandidates],
+  )
+  const safeFilteredCandidates = useMemo(
+    () => filteredIgnoreCandidates.filter((s) => !isPoolServer(s)),
+    [filteredIgnoreCandidates],
+  )
   if (!ignoreOpen) return null
   return (
         <div className="modal-overlay" onClick={() => setIgnoreOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <h2>🚫 Игнор-лист серверов</h2>
+              <h2>Игнор-лист серверов</h2>
               <button
                 type="button"
                 className="btn sm ghost"
@@ -58,7 +68,8 @@ export function IgnoreListModal({
               </button>
             </div>
             <p className="muted small" style={{ margin: '0 0 6px' }}>
-              Отмеченные серверы исключаются из авто-групп <b>Fastest</b> и <b>Fallback</b>. Ручное подключение остаётся доступным.
+              Отмеченные серверы исключаются из авто-групп <b>Fastest</b> (быстрый выбор по задержке) и <b>Fallback</b> (резервный список). Ручное подключение остаётся доступным.{' '}
+              <HelpTip text="Fastest автоматически выбирает узел с минимальным пингом. Fallback перебирает узлы по порядку, если основной перестал отвечать." label="Что такое Fastest и Fallback" />
             </p>
 
             {/* Поиск и фильтр по подписке внутри модалки */}
@@ -77,7 +88,7 @@ export function IgnoreListModal({
                   onChange={(e) => setIgnoreProviderFilter(e.target.value)}
                   style={{ maxWidth: 180 }}
                 >
-                  <option value="">Все подписки ({ignoreCandidates.length})</option>
+                  <option value="">Все подписки ({safeIgnoreCandidates.length})</option>
                   {providers.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} ({p.count})
@@ -108,10 +119,10 @@ export function IgnoreListModal({
 
             {/* Список серверов */}
             <div className="modal-list">
-              {filteredIgnoreCandidates.length === 0 ? (
+              {safeFilteredCandidates.length === 0 ? (
                 <p className="muted">Серверов не найдено.</p>
               ) : (
-                filteredIgnoreCandidates.map((s) => {
+                safeFilteredCandidates.map((s) => {
                   const isChecked = ignoreDraft.has(s.id)
                   const wasInitiallyChecked = initialIgnored.has(s.id)
                   return (

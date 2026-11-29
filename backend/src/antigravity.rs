@@ -879,6 +879,102 @@ pub fn diff_ip_host_rules(
     (to_add, to_remove)
 }
 
+/// Дефолтные домены Xbox Live для централизованной подмены на роутере Keenetic.
+pub const DEFAULT_XBOX_DNS_DOMAINS: &[&str] = &[
+    "auth.xboxlive.com",
+    "xsts.auth.xboxlive.com",
+    "title.mgt.xboxlive.com",
+];
+
+/// Дефолтный IP реверс-прокси для Xbox Live (`xbox-dns.ru` Primary).
+pub const DEFAULT_XBOX_REVERSE_PROXY_IP: &str = "188.68.214.130";
+
+/// Резервный IP реверс-прокси для Xbox Live (`xbox-dns.ru` Alt).
+pub const ALT_XBOX_REVERSE_PROXY_IP: &str = "188.68.214.143";
+
+/// Применение статических DNS-записей `ip host <domain> <ip>` на роутере Keenetic через RCI
+/// и сохранение конфигурации (`system configuration save`).
+pub async fn apply_keenetic_ip_host_via_rci(
+    http: &reqwest::Client,
+    cfg: &crate::config::AppConfig,
+    entries: &[(String, Ipv4Addr)],
+) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Err("Список доменов не должен быть пустым".into());
+    }
+    for (domain, ip) in entries {
+        let clean = domain.trim();
+        if !crate::config::is_valid_domain(clean) {
+            return Err(format!("Недопустимый домен: {domain}"));
+        }
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_broadcast() || ip.is_multicast() {
+            return Err(format!("Недопустимый IP-адрес реверс-прокси: {ip}"));
+        }
+    }
+
+    let token = crate::rci::ensure_auth(http, cfg)
+        .await
+        .map_err(|e| format!("Роутер Keenetic RCI недоступен или ошибка авторизации: {e}"))?;
+
+    let base = cfg.base_url();
+    let mut applied = 0usize;
+    for (domain, ip) in entries {
+        let clean = domain.trim();
+        let ip_str = ip.to_string();
+        let mut req = http
+            .post(format!("{base}/rci/ip/host"))
+            .timeout(std::time::Duration::from_secs(5))
+            .json(&serde_json::json!({
+                "domain": clean,
+                "address": ip_str,
+            }));
+        if !token.is_empty() {
+            req = req.header("X-Ndma-Tkn", &token);
+        }
+        let resp = req.send().await.map_err(|e| {
+            if e.is_connect() || e.is_timeout() {
+                format!("Роутер Keenetic RCI недоступен ({base}): {e}")
+            } else {
+                format!("Ошибка запроса к Keenetic RCI (/rci/ip/host): {e}")
+            }
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let head: String = body.chars().take(200).collect();
+            return Err(format!("Keenetic RCI отклонил ip host {clean} -> {ip_str} ({status}): {head}"));
+        }
+        applied += 1;
+    }
+
+    crate::rci::save_config(http, cfg).await.map_err(|e| {
+        format!("Записи ip host применены ({applied}), но ошибка сохранения конфигурации Keenetic: {e}")
+    })?;
+
+    #[cfg(target_os = "linux")]
+    {
+        // Исключаем применённые IP реверс-прокси из перехвата Mihomo, чтобы трафик шёл напрямую
+        let mut seen = std::collections::HashSet::new();
+        for (_, ip) in entries {
+            if seen.insert(*ip) {
+                let ip_str = ip.to_string();
+                let ip_rule = format!("{ip_str}/32");
+                let _ = run_cmd("ipset", &["create", "user_exclude", "hash:ip", "-exist"]).await;
+                let _ = run_cmd("ipset", &["add", "user_exclude", &ip_str, "-exist"]).await;
+                let _ = run_bounded_cleanup(MAX_IP_RULE_DEL_ATTEMPTS, || async {
+                    run_cmd("ip", &["rule", "del", "to", &ip_rule, "table", "main", "priority", "90"])
+                        .await
+                        .is_ok()
+                })
+                .await;
+                let _ = run_cmd("ip", &["rule", "add", "to", &ip_rule, "table", "main", "priority", "90"]).await;
+            }
+        }
+    }
+
+    Ok(applied)
+}
+
 /// Выбранный маршрут прокси Antigravity для конкретного соединения (Баг 19)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {

@@ -155,4 +155,36 @@ describe('Diagnostics & FlowRepair Truthfulness Components (Milestone 5)', () =>
     expect(container!.textContent).toContain('🇺🇸 US Chicago')
     expect(container!.textContent).toContain('Проверен в рантайме ядра')
   })
+
+  it('shortens long /tmp/mnt/<uuid> mount path, mounts SelfDiagnosticsCard, shows RCI card and DNS fail hint', async () => {
+    const fullPath = '/tmp/mnt/d51814af-7d64-4343-86be-8cd11f9310bf'
+    vi.spyOn(api, 'apiGet').mockImplementation(async (path: string) => {
+      if (path === 'diagnostics/health') {
+        return {
+          checks: [
+            { id: 'gateway', name: 'Шлюз роутера Keenetic', status: 'ok', message: 'KeeneticOS 4.2' },
+            { id: 'mihomo', name: 'Ядро Mihomo (XKeen)', status: 'ok', message: 'Mihomo v1.19.34 работает штатно' },
+            { id: 'dns', name: 'DNS Резолвер', status: 'fail', message: 'DNS резолв не удался', latency_ms: 1000 },
+            { id: 'wan', name: 'Прямой выход в интернет', status: 'ok', message: 'WAN активно' },
+            { id: 'storage', name: 'Дисковое пространство /opt', status: 'ok', message: `${fullPath} 29G 1.2G 26G 4% /opt` },
+          ],
+        } as any
+      }
+      if (path === 'status') {
+        return { rci: { host: '127.0.0.1', port: 79 } } as any
+      }
+      return {} as any
+    })
+
+    await act(async () => {
+      root!.render(<Diagnostics notify={vi.fn()} />)
+    })
+
+    expect(container!.textContent).toContain('/tmp/mnt/d518…10bf')
+    expect(container!.textContent).not.toContain(fullPath)
+    expect(container!.querySelector(`[title*="${fullPath}"]`)).toBeTruthy()
+    expect(container!.querySelector('[data-testid="diagnostic-card-rci"]')?.textContent).toContain('127.0.0.1:79')
+    expect(container!.querySelector('[data-testid="self-diagnostics-card"]')).toBeTruthy()
+    expect(container!.querySelector('[data-testid="diagnostics-dns-fail-hint"]')).toBeTruthy()
+  })
 })

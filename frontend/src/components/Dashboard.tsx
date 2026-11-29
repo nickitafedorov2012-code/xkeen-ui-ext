@@ -1,16 +1,33 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost, apiPut, runWhitelistDetectorCheck, detectWhitelistServers, applyDetectedWhitelistServers } from '../api'
 import { pingClass, type AuthStatus, type FailoverEventInfo, type StatusInfo, type AghStatus, type AghDiagnostics, type SwapStatus, type DomainCheckResult, type ProviderInfo, type ServerInfo } from '../types'
+import type { TabId } from '../utils/tabHash'
 import { formatQuotaBytes } from './Servers'
 import TrafficGraph from './TrafficGraph'
 import { MultiWanWidget } from './MultiWanWidget'
 import { isLiteEdition } from '../utils/edition'
+import { HelpTip } from './ui/HelpTip'
+import { ToggleSwitch } from './ui/ToggleSwitch'
+import {
+  IconActivity,
+  IconAlert,
+  IconCheck,
+  IconInfo,
+  IconLock,
+  IconRoute,
+  IconSearch,
+  IconServer,
+  IconSettings,
+  IconShield,
+  IconSparkles,
+  IconZap,
+} from './ui/Icons'
 
 interface Props {
   status: StatusInfo | null
-  notify: (msg: string, isError?: boolean) => void
+  notify: (msg: string, error?: boolean) => void
   refresh?: () => void
-  onSwitchTab?: (tab: 'dashboard' | 'servers' | 'devices' | 'settings' | 'google-ai') => void
+  onSwitchTab?: (tab: TabId) => void
 }
 
 export function SwapRecommendationBanner({
@@ -42,7 +59,10 @@ export function SwapRecommendationBanner({
       data-testid="swap-recommendation-banner"
     >
       <div>
-        <b style={{ color: '#eab308' }}>⚠️ Мало оперативной памяти ({status.ram_free_mb} МБ свободно)</b>
+        <b style={{ color: '#eab308', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <IconAlert size={15} />
+          Мало оперативной памяти ({status.ram_free_mb} МБ свободно)
+        </b>
         <p style={{ margin: '4px 0 0', fontSize: 12 }} className="muted">
           Для защиты служб Mihomo, Zapret и AdGuard Home от вылетов рекомендуется включить файл подкачки на USB.
         </p>
@@ -51,8 +71,10 @@ export function SwapRecommendationBanner({
         className="btn btn-warning"
         onClick={() => onSwitchTab?.('settings')}
         data-testid="swap-recommendation-btn"
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
       >
-        ⚡ Включить Swap в 1 клик
+        <IconZap size={14} />
+        Включить Swap в 1 клик
       </button>
     </div>
   )
@@ -449,40 +471,43 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
 
   return (
     <div>
-      {/* 1.1 Компактная статусная полоска роутера и ядра вместо двух статичных карточек */}
+      {/* 1.1 Компактная статусная полоска роутера */}
       <div className="dash-info-strip">
         <div className="dash-info-group">
-          <span className="dash-info-badge" title="Информация об интернет-центре Keenetic">
-            <span>🌐 Роутер:</span>
+          <span className="dash-info-badge" title="Информация об интернет-центре Keenetic (RCI вынесен в раздел «Диагностика»)">
+            <IconServer size={13} />
+            <span>Роутер:</span>
             <b>{status?.router?.model || 'Keenetic'}</b>
             <span className="dash-info-sep">·</span>
             <span>{status?.router?.version ? (status.router.version.startsWith('KeeneticOS') ? status.router.version : `KeeneticOS ${status.router.version}`) : 'KeeneticOS'}</span>
-            <span className="dash-info-sep">·</span>
-            <span className="muted">RCI {status?.rci ? `${status.rci.host}:${status.rci.port}` : '127.0.0.1:79'}</span>
           </span>
         </div>
 
         {!liteMode && (
           <div className="dash-info-group">
-            <button
-              type="button"
+            <div
               className="dash-info-badge"
-              onClick={handleToggleAdblock}
-              disabled={adguardToggling}
-              data-testid="dashboard-adguard-btn"
               title="Быстрое включение/отключение защиты AdGuard Home (синхронизировано с вкладкой AdGuard)"
               style={{
-                cursor: 'pointer',
-                background: isAghActive ? 'rgba(16, 185, 129, 0.15)' : 'rgba(255, 255, 255, 0.05)',
-                border: isAghActive ? '1px solid #10b981' : '1px solid var(--border)',
+                background: isAghActive ? 'rgba(16, 185, 129, 0.12)' : 'rgba(255, 255, 255, 0.04)',
+                border: isAghActive ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid var(--border)',
+                gap: 8,
               }}
             >
-              <span>🛡️ AdGuard:</span>
-              <b style={{ color: isAghActive ? '#10b981' : 'var(--text-secondary)' }}>
-                {isAghActive ? 'ВКЛ 🟢' : 'ВЫКЛ ⚪'}
+              <IconShield size={13} />
+              <span>AdGuard</span>
+              <ToggleSwitch
+                checked={isAghActive}
+                onChange={() => handleToggleAdblock()}
+                disabled={adguardToggling}
+                size="sm"
+                label="Защита AdGuard Home"
+                testId="dashboard-adguard-btn"
+              />
+              <b style={{ color: isAghActive ? '#10b981' : 'var(--text-secondary)', fontSize: 12 }}>
+                {isAghActive ? 'ВКЛ' : 'ВЫКЛ'}
               </b>
-              {adguardToggling && <span style={{ fontSize: 11 }}>⏳</span>}
-            </button>
+            </div>
           </div>
         )}
       </div>
@@ -506,7 +531,10 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
           }}
         >
           <div>
-            <b style={{ color: '#38bdf8' }}>🔐 Рекомендуется задать пароль для веб-панели</b>
+            <b style={{ color: '#38bdf8', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <IconLock size={14} />
+              Рекомендуется задать пароль для веб-панели
+            </b>
             <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
               Защитите доступ к настройкам роутера в разделе «Настройки → Безопасность».
             </div>
@@ -535,18 +563,24 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
         {/* КАРТОЧКА 1: Активный сервер */}
         <section className="card active-server-card" style={{ height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-            <h2 style={{ margin: 0 }}>🛰 Активный сервер</h2>
+            <h2 className="dash-card-heading">
+              <IconServer size={17} />
+              Активный сервер
+            </h2>
             {status?.service_running && status?.active_server ? (
-              <span className="badge" style={{ color: '#38bdf8', borderColor: 'rgba(56, 189, 248, 0.3)', background: 'rgba(56, 189, 248, 0.1)' }}>
-                🔵 В сети
+              <span className="badge" style={{ color: '#38bdf8', borderColor: 'rgba(56, 189, 248, 0.3)', background: 'rgba(56, 189, 248, 0.1)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span className="dash-dot blue" />
+                В сети
               </span>
             ) : status?.service_running ? (
-              <span className="badge" style={{ color: 'var(--muted)', borderColor: 'var(--border)', background: 'transparent' }}>
-                ⚪ Не выбран
+              <span className="badge" style={{ color: 'var(--muted)', borderColor: 'var(--border)', background: 'transparent', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span className="dash-dot muted" />
+                Не выбран
               </span>
             ) : (
-              <span className="badge" style={{ color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.3)', background: 'rgba(248, 113, 113, 0.1)' }}>
-                🔴 Остановлен
+              <span className="badge" style={{ color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.3)', background: 'rgba(248, 113, 113, 0.1)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span className="dash-dot red" />
+                Остановлен
               </span>
             )}
           </div>
@@ -567,12 +601,13 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                         )}
                         {status.active_server.provider && (
                           <span className="tag-provider" style={{ cursor: 'default', fontSize: 11, padding: '1px 7px' }}>
-                            📁 {status.active_server.provider_name || status.active_server.provider}
+                            {status.active_server.provider_name || status.active_server.provider}
                           </span>
                         )}
                         {status?.whitelist_mode_active && (
-                          <span className="badge" style={{ background: 'rgba(168, 85, 247, 0.25)', color: '#c084fc', border: '1px solid rgba(168, 85, 247, 0.5)', fontSize: 10, fontWeight: 700 }}>
-                            🟣 ОБХОД БЕЛЫХ СПИСКОВ
+                          <span className="badge" style={{ background: 'rgba(168, 85, 247, 0.25)', color: '#c084fc', border: '1px solid rgba(168, 85, 247, 0.5)', fontSize: 10, fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            <span className="dash-dot purple" />
+                            ОБХОД БЕЛЫХ СПИСКОВ
                           </span>
                         )}
                       </div>
@@ -580,7 +615,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                   </div>
 
                   <div style={{ textAlign: 'right' }}>
-                    <div className={'ping ' + pingClass(status.active_server.ping_ms)} style={{ fontSize: 15, fontWeight: 700 }}>
+                    <div className={'ping tabular-nums ' + pingClass(status.active_server.ping_ms)} style={{ fontSize: 15, fontWeight: 700 }}>
                       {status.active_server.ping_ms > 0 ? `${status.active_server.ping_ms} мс` : '—'}
                     </div>
                     <div className="muted small" style={{ fontSize: 11 }}>
@@ -599,7 +634,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                 <ul className="kv" style={{ margin: '4px 0 8px' }}>
                   <li>
                     <span>Хост и порт</span>
-                    <b className="mono" style={{ fontSize: 12 }}>
+                    <b className="mono tabular-nums" style={{ fontSize: 12 }}>
                       {status.active_server.host ? `${status.active_server.host}${status.active_server.port ? `:${status.active_server.port}` : ''}` : '—'}
                     </b>
                   </li>
@@ -607,13 +642,13 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     <span>Роль в Failover</span>
                     <b>
                       {f?.priority_server && f.priority_server === status.active_server.name ? (
-                        <span style={{ color: '#38bdf8' }}>★ Основной (приоритетный)</span>
+                        <span style={{ color: '#38bdf8' }}>Основной (приоритетный)</span>
                       ) : f?.priority_chain && f.priority_chain.indexOf(status.active_server.id) === 0 ? (
-                        <span style={{ color: '#38bdf8' }}>★ Основной (в цепочке)</span>
+                        <span style={{ color: '#38bdf8' }}>Основной (в цепочке)</span>
                       ) : f?.priority_chain && f.priority_chain.indexOf(status.active_server.id) > 0 ? (
-                        <span style={{ color: '#eab308' }}>⚡ Резервный (РЕЗ{f.priority_chain.indexOf(status.active_server.id)})</span>
+                        <span style={{ color: '#eab308' }}>Резервный (РЕЗ{f.priority_chain.indexOf(status.active_server.id)})</span>
                       ) : status.active_server.is_whitelist ? (
-                        <span style={{ color: '#c084fc' }}>🛡️ Сервер белых списков (БС)</span>
+                        <span style={{ color: '#c084fc' }}>Сервер белых списков (БС)</span>
                       ) : (
                         <span style={{ color: 'var(--muted)' }}>Обычный сервер</span>
                       )}
@@ -625,7 +660,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                   </li>
                   <li>
                     <span>Mixed Port</span>
-                    <b className="mono" style={{ fontSize: 12 }}>{status?.mixed_port ?? 7890} (HTTP/SOCKS5)</b>
+                    <b className="mono tabular-nums" style={{ fontSize: 12 }}>{status?.mixed_port ?? 7890} (HTTP/SOCKS5)</b>
                   </li>
                   <li>
                     <span>Перехват / NAT</span>
@@ -636,7 +671,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                   </li>
                   <li>
                     <span>Подключено устройств</span>
-                    <b>{devicesCount !== null ? (devicesTotal !== null ? `${devicesCount} онлайн из ${devicesTotal}` : `${devicesCount} онлайн`) : '—'}</b>
+                    <b className="tabular-nums">{devicesCount !== null ? (devicesTotal !== null ? `${devicesCount} онлайн из ${devicesTotal}` : `${devicesCount} онлайн`) : '—'}</b>
                   </li>
                 </ul>
 
@@ -647,7 +682,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                       <span className="muted small" style={{ fontSize: 11, fontWeight: 600 }}>
                         Пинг
                       </span>
-                      <span className={'mono ' + pingClass(status.active_server.ping_ms)} style={{ fontSize: 11, fontWeight: 700 }}>
+                      <span className={'mono tabular-nums ' + pingClass(status.active_server.ping_ms)} style={{ fontSize: 11, fontWeight: 700 }}>
                         {status.active_server.ping_ms > 0 ? `${status.active_server.ping_ms} мс` : '—'}
                       </span>
                     </div>
@@ -663,10 +698,11 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     type="button"
                     className="btn ghost sm"
                     onClick={() => onSwitchTab('servers')}
-                    style={{ justifyContent: 'center', width: '100%', padding: '7px 12px' }}
+                    style={{ justifyContent: 'center', width: '100%', padding: '7px 12px', display: 'inline-flex', alignItems: 'center', gap: 6 }}
                     title="Выбрать другой сервер из списка"
                   >
-                    🔌 Сменить сервер →
+                    <IconServer size={13} />
+                    Сменить сервер →
                   </button>
                 )}
                 <button
@@ -674,15 +710,42 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                   className="btn ghost sm"
                   onClick={runCheck}
                   disabled={checking}
-                  style={{ justifyContent: 'center', width: '100%', padding: '7px 12px' }}
+                  style={{ justifyContent: 'center', width: '100%', padding: '7px 12px', display: 'inline-flex', alignItems: 'center', gap: 6 }}
                   title="Измерить текущую задержку"
                 >
-                  {checking ? '⏳ Проверка…' : '⚡ Проверить пинг'}
+                  <IconActivity size={13} />
+                  {checking ? 'Проверка…' : 'Проверить пинг'}
                 </button>
               </div>
             </div>
           ) : (
-            <p className="muted">Сервер не выбран или Mihomo не запущен.</p>
+            <div className="dash-empty-server" data-testid="dashboard-empty-server">
+              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                {status?.service_running
+                  ? 'Активный сервер не выбран. Выберите узел или добавьте подписку.'
+                  : 'Ядро Mihomo остановлено. Запустите службу или выберите сервер.'}
+              </div>
+              {onSwitchTab && (
+                <div className="dash-empty-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary sm"
+                    onClick={() => onSwitchTab('servers')}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  >
+                    <IconServer size={13} />
+                    Выбрать сервер
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => onSwitchTab('settings')}
+                  >
+                    Настройки
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </section>
 
@@ -690,7 +753,14 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
         <section className="card" style={{ height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
           <div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-              <h2 style={{ margin: 0 }}>⚡ Failover контроль</h2>
+              <h2 className="dash-card-heading">
+                <IconZap size={17} />
+                Failover контроль
+                <HelpTip
+                  text="Автопереключение на резервный сервер при падении основного; Tier 1 — базовый режим VPS"
+                  label="О Failover контроле"
+                />
+              </h2>
               {f?.active_tier === 2 ? (
                 <span
                   className="badge badge-warning"
@@ -700,10 +770,14 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     color: '#eab308',
                     border: '1px solid rgba(234, 179, 8, 0.3)',
                     fontWeight: 600,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
                   }}
                   title="Активен резервный узел белых списков (Tier 2)"
                 >
-                  🛡️ Tier 2 (БС)
+                  <IconShield size={12} />
+                  Tier 2 (БС)
                 </span>
               ) : (
                 <span
@@ -714,52 +788,82 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     color: '#38bdf8',
                     border: '1px solid rgba(56, 189, 248, 0.3)',
                     fontWeight: 600,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
                   }}
                   title="Активен основной VPS-сервер (Tier 1)"
                 >
-                  ⚡ Tier 1 (VPS)
+                  <IconZap size={12} />
+                  Tier 1 (VPS)
                 </span>
               )}
             </div>
           <ul className="kv">
             <li>
-              <span>Автоматический мониторинг</span>
+              <span className="dash-kv-label">
+                Автоматический мониторинг
+                <HelpTip
+                  text="Регулярно проверяет задержку активного сервера по заданному интервалу"
+                  label="Об автоматическом мониторинге"
+                />
+              </span>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-                <label className="switch" title={f?.enabled ? 'Выключить failover' : 'Включить failover'}>
-                  <input
-                    type="checkbox"
-                    checked={f?.enabled ?? false}
-                    disabled={togglingFailover}
-                    onChange={(e) => toggleFailover(e.target.checked)}
-                  />
-                  <span className="slider" />
-                </label>
+                <ToggleSwitch
+                  checked={f?.enabled ?? false}
+                  disabled={togglingFailover}
+                  onChange={toggleFailover}
+                  size="sm"
+                  label="Автоматический мониторинг"
+                  title={f?.enabled ? 'Выключить failover' : 'Включить failover'}
+                  testId="dashboard-failover-toggle"
+                />
                 <b style={{ color: f?.enabled ? '#22c55e' : 'var(--muted)', fontSize: 13 }}>
                   {togglingFailover ? 'Сохранение…' : f?.enabled ? 'Включён' : 'Выключен'}
                 </b>
               </div>
             </li>
             <li>
-              <span>🧠 Умный фейловер</span>
+              <span className="dash-kv-label">
+                Умный фейловер
+                <HelpTip
+                  text="Учитывает стабильность и потери пакетов, чтобы не переключаться из-за разового скачка пинга"
+                  label="Об умном фейловере"
+                />
+              </span>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-                <label className="switch" title="Приоритет VPS-серверов над белыми списками">
-                  <input
-                    type="checkbox"
-                    data-testid="dashboard-smart-failover-toggle"
-                    checked={f?.smart_failover_enabled ?? false}
-                    disabled={togglingSmartFailover}
-                    onChange={(e) => toggleSmartFailover(e.target.checked)}
-                  />
-                  <span className="slider" />
-                </label>
+                <ToggleSwitch
+                  checked={f?.smart_failover_enabled ?? false}
+                  disabled={togglingSmartFailover}
+                  onChange={toggleSmartFailover}
+                  size="sm"
+                  label="Умный фейловер"
+                  title="Приоритет VPS-серверов над белыми списками"
+                  testId="dashboard-smart-failover-toggle"
+                />
                 <b style={{ color: f?.smart_failover_enabled ? '#38bdf8' : 'var(--muted)', fontSize: 13 }}>
                   {togglingSmartFailover ? 'Сохранение…' : f?.smart_failover_enabled ? 'Включён' : 'Выключен'}
                 </b>
               </div>
             </li>
-            <li><span>Порог пинга</span><b>{f ? `${f.ping_threshold_ms} мс` : '—'}</b></li>
             <li>
-              <span>Приоритетный</span>
+              <span className="dash-kv-label">
+                Порог пинга
+                <HelpTip
+                  text="Максимальная задержка в мс, после которой сервер считается медленным"
+                  label="О пороге пинга"
+                />
+              </span>
+              <b className="tabular-nums">{f ? `${f.ping_threshold_ms} мс` : '—'}</b>
+            </li>
+            <li>
+              <span className="dash-kv-label">
+                Приоритетный
+                <HelpTip
+                  text="Предпочитаемый сервер, на который система вернётся, когда он снова станет стабильным"
+                  label="О приоритетном сервере"
+                />
+              </span>
               <b>
                 {f?.priority_server || 'не задан'}
                 {f?.priority_chain &&
@@ -788,11 +892,20 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                   </b>
                 </li>
               )}
-            <li><span>Интервал проверки</span><b>{f ? `${f.interval_secs} с` : '—'}</b></li>
+            <li>
+              <span className="dash-kv-label">
+                Интервал проверки
+                <HelpTip
+                  text="Как часто панель проверяет доступность и пинг серверов"
+                  label="Об интервале проверки"
+                />
+              </span>
+              <b className="tabular-nums">{f ? `${f.interval_secs} с` : '—'}</b>
+            </li>
             {f?.canary?.active && (
               <li>
-                <span>🧪 Тест узла</span>
-                <b style={{ color: '#c084fc' }}>
+                <span>Тест узла</span>
+                <b style={{ color: '#c084fc' }} className="tabular-nums">
                   {f.canary.target_name} ({f.canary.remaining_secs}с)
                 </b>
               </li>
@@ -822,15 +935,15 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             {f?.zombie_servers && f.zombie_servers.length > 0 && (
               <li>
                 <span>Зомби-серверы</span>
-                <b style={{ color: '#f87171' }} data-testid="dashboard-zombie-count">
-                  🧟 {f.zombie_servers.length} в карантине
+                <b style={{ color: '#f87171' }} data-testid="dashboard-zombie-count" className="tabular-nums">
+                  {f.zombie_servers.length} в карантине
                 </b>
               </li>
             )}
             {(f?.active_tier === 2 || (f?.whitelist_episode_bytes ?? 0) > 0) && (
               <li>
-                <span>🛡️ Трафик БС (эпизод)</span>
-                <b style={{ color: f?.active_tier === 2 ? '#eab308' : '#94a3b8' }} data-testid="dashboard-whitelist-traffic">
+                <span>Трафик БС (эпизод)</span>
+                <b style={{ color: f?.active_tier === 2 ? '#eab308' : '#94a3b8' }} data-testid="dashboard-whitelist-traffic" className="tabular-nums">
                   {formatBytesRu(f?.whitelist_episode_bytes ?? 0)} за сессию
                 </b>
               </li>
@@ -838,8 +951,8 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             {f?.best_ping_enabled && (
               <li>
                 <span>Режим Best-Ping</span>
-                <b style={{ color: '#00D3F2' }} data-testid="dashboard-best-ping-status">
-                  🚀 Активен (пул {f.best_ping_pool_size ?? 15} узлов, ±{f.best_ping_hysteresis_ms ?? 40} мс)
+                <b style={{ color: '#00D3F2' }} data-testid="dashboard-best-ping-status" className="tabular-nums">
+                  Активен (пул {f.best_ping_pool_size ?? 15} узлов, ±{f.best_ping_hysteresis_ms ?? 40} мс)
                 </b>
               </li>
             )}
@@ -847,7 +960,13 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             {providers.length > 0 && (
               <li style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
-                  <span>Приоритет провайдеров</span>
+                  <span className="dash-kv-label">
+                    Приоритет провайдеров
+                    <HelpTip
+                      text="Порядок выбора подписок при автопереключении: сначала Tier 1 (VPS), затем резерв Tier 2 (БС)"
+                      label="О приоритете провайдеров"
+                    />
+                  </span>
                   {onSwitchTab && (
                     <button
                       type="button"
@@ -890,7 +1009,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                         >
                           <span style={{ opacity: 0.7 }}>#{idx + 1}</span>
                           <span>{p.name || p.id}</span>
-                          <span style={{ fontSize: 9 }}>{isTier2 ? '🛡️' : '⚡'}</span>
+                          {isTier2 ? <IconShield size={10} /> : <IconZap size={10} />}
                         </span>
                       )
                     })
@@ -906,17 +1025,26 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
           </ul>
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-            <button className="btn primary" onClick={runCheck} disabled={checking} style={{ flex: 1 }}>
-              {checking ? 'Проверка…' : '🔍 Проверить сейчас'}
+            <button
+              className="btn primary"
+              onClick={runCheck}
+              disabled={checking}
+              style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+            >
+              <IconSearch size={14} />
+              {checking ? 'Проверка…' : 'Проверить сейчас'}
             </button>
             {onSwitchTab && (
               <button
                 type="button"
                 className="btn ghost"
                 onClick={() => onSwitchTab('settings')}
-                title="Настроить порог пинга и интервал"
+                title="Открыть настройки Failover (порог пинга и интервал)"
+                aria-label="Настройки Failover"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
               >
-                ⚙️
+                <IconSettings size={14} />
+                <span>Настройки</span>
               </button>
             )}
           </div>
@@ -1021,8 +1149,13 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
           <section className="card" style={{ marginTop: 14 }} data-testid="dashboard-whitelist-detector-widget">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <h2 style={{ margin: 0, fontSize: 16, display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <span>🛡️</span> Детектор белых списков
+                <h2 className="dash-card-heading">
+                  <IconShield size={17} />
+                  Детектор белых списков
+                  <HelpTip
+                    text="Автоопределение жёстких блокировок (БС) и переключение на запасной режим работы"
+                    label="О детекторе белых списков"
+                  />
                 </h2>
                 <span
                   className="badge"
@@ -1032,32 +1165,40 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     color: isBsActive ? '#c084fc' : '#4ade80',
                     border: `1px solid ${isBsActive ? 'rgba(168, 85, 247, 0.4)' : 'rgba(34, 197, 94, 0.3)'}`,
                     fontWeight: 600,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
                   }}
                 >
-                  {isBsActive ? '🟣 Обнаружены БС (Туннель активен)' : '🟢 Штатный режим (VPS)'}
+                  <span className={`dash-dot ${isBsActive ? 'purple' : 'green'}`} />
+                  {isBsActive ? 'Обнаружены БС (Туннель активен)' : 'Штатный режим (VPS)'}
                 </span>
                 {detStatus?.warning && (
-                  <span className="badge" style={{ background: 'rgba(239, 68, 68, 0.15)', color: '#f87171', border: '1px solid rgba(239, 68, 68, 0.3)' }}>
-                    ⚠️ {detStatus.warning}
+                  <span className="badge" style={{ background: 'rgba(239, 68, 68, 0.15)', color: '#f87171', border: '1px solid rgba(239, 68, 68, 0.3)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <IconAlert size={12} />
+                    {detStatus.warning}
                   </span>
                 )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 {/* 1-клик тумблер авто-детектора в шапке */}
-                <button
-                  type="button"
-                  className={`btn sm ${isDetectorEnabled ? 'primary' : 'ghost'}`}
-                  onClick={handleToggleDetector}
-                  disabled={togglingDetector}
-                  data-testid="detector-toggle-btn"
-                  title="Включение/выключение автодетектора белых списков"
-                  style={{ minWidth: 100 }}
-                >
-                  {togglingDetector ? 'Сохранение…' : isDetectorEnabled ? 'Авто: ВКЛ 🟢' : 'Авто: ВЫКЛ ⚪'}
-                </button>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <ToggleSwitch
+                    checked={isDetectorEnabled}
+                    onChange={() => handleToggleDetector()}
+                    disabled={togglingDetector}
+                    size="sm"
+                    label="Автодетектор белых списков"
+                    title="Включение/выключение автодетектора белых списков"
+                    testId="detector-toggle-btn"
+                  />
+                  <span className="muted small" style={{ fontSize: 12, fontWeight: 600 }}>
+                    {togglingDetector ? 'Сохранение…' : isDetectorEnabled ? 'Авто: ВКЛ' : 'Авто: ВЫКЛ'}
+                  </span>
+                </div>
 
-                {/* Проверить сейчас */}
+                {/* Проверить сейчас (синхронизировано с Whitelist.tsx) */}
                 <button
                   type="button"
                   className="btn sm"
@@ -1065,19 +1206,23 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                   disabled={checkingDetector}
                   data-testid="detector-check-now-btn"
                   title="Принудительно опросить контролируемые зарубежные узлы прямо сейчас"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                 >
-                  {checkingDetector ? '⏳ Проверка…' : '🔍 Проверить сейчас'}
+                  <IconSearch size={13} />
+                  {checkingDetector ? 'Проверка…' : 'Проверить сейчас'}
                 </button>
 
-                {/* Определить БС */}
+                {/* Определить БС (синхронизировано с Whitelist.tsx) */}
                 <button
                   type="button"
                   className="btn sm"
                   onClick={handleOpenClassifierModal}
                   data-testid="detector-classify-modal-btn"
                   title="Автоматически классифицировать серверы и подписки по тегам БС и применить в 1 клик"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                 >
-                  ✨ Определить БС
+                  <IconSparkles size={13} />
+                  Определить БС
                 </button>
               </div>
             </div>
@@ -1099,7 +1244,10 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                 }}
                 data-testid="detector-check-result-banner"
               >
-                <span>📊 {detectorCheckResult}</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconInfo size={14} />
+                  {detectorCheckResult}
+                </span>
                 <button
                   type="button"
                   className="btn ghost sm"
@@ -1115,9 +1263,16 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12, marginTop: 4 }}>
               {/* Карточка 1: Статус ТСПУ / Туннеля */}
               <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-tspu-tunnel-status">
-                <div className="muted small" style={{ fontSize: 11, marginBottom: 4 }}>Статус ТСПУ / Туннеля</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: isBsActive ? '#c084fc' : '#4ade80' }}>
-                  {isBsActive ? '🟣 БС активны (ТСПУ блокирует)' : '🟢 Штатный режим (Normal VPS)'}
+                <div className="muted small" style={{ fontSize: 11, marginBottom: 4, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  Статус ТСПУ / Туннеля
+                  <HelpTip
+                    text="Показывает, блокирует ли провайдер зарубежные узлы (ТСПУ) и активен ли резервный туннель БС"
+                    label="О статусе ТСПУ / Туннеля"
+                  />
+                </div>
+                <div style={{ fontSize: 13, fontWeight: 600, color: isBsActive ? '#c084fc' : '#4ade80', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span className={`dash-dot ${isBsActive ? 'purple' : 'green'}`} />
+                  {isBsActive ? 'БС активны (ТСПУ блокирует)' : 'Штатный режим (Normal VPS)'}
                 </div>
                 <div className="muted small" style={{ fontSize: 10, marginTop: 2 }}>
                   Контроль: <b style={{ color: 'var(--text-bright)' }}>{monProv}</b>
@@ -1126,8 +1281,14 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
 
               {/* Карточка 2: Здоровье зарубежных серверов */}
               <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-foreign-servers-health">
-                <div className="muted small" style={{ fontSize: 11, marginBottom: 4, whiteSpace: 'nowrap' }}>Здоровье зарубежных узлов</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: totalNodes > 0 ? (offlinePct >= triggerPct ? '#ef4444' : '#4ade80') : 'var(--muted)', whiteSpace: 'nowrap' }}>
+                <div className="muted small" style={{ fontSize: 11, marginBottom: 4, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  Здоровье зарубежных узлов
+                  <HelpTip
+                    text="Доля недоступных зарубежных серверов, при которой срабатывает режим белых списков (порог >=80%)"
+                    label="О здоровье зарубежных узлов"
+                  />
+                </div>
+                <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 600, color: totalNodes > 0 ? (offlinePct >= triggerPct ? '#ef4444' : '#4ade80') : 'var(--muted)', whiteSpace: 'nowrap' }}>
                   {totalNodes > 0
                     ? (detStatus?.monitored_total_nodes && detStatus.monitored_total_nodes > totalNodes
                         ? `${onlineNodes} из ${totalNodes} онлайн (срез из ${detStatus.monitored_total_nodes} узлов, ${offlinePct}% оффлайн)`
@@ -1135,7 +1296,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                       )
                     : 'Ожидание первой проверки'}
                 </div>
-                <div className="muted small" style={{ fontSize: 10, marginTop: 2, whiteSpace: 'nowrap' }}>
+                <div className="muted small tabular-nums" style={{ fontSize: 10, marginTop: 2, whiteSpace: 'nowrap' }}>
                   Порог срабатывания: <b style={{ color: '#f87171' }}>≥{triggerPct}%</b> {detStatus?.last_checked ? `• ${detStatus.last_checked}` : ''}
                 </div>
               </div>
@@ -1143,7 +1304,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
               {/* Карточка 3: Интервал проверки в минутах */}
               <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-detector-interval">
                 <div className="muted small" style={{ fontSize: 11, marginBottom: 4 }}>Интервал сканирования</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-bright)' }}>
+                <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-bright)' }}>
                   каждые {checkIntervalMins} мин
                 </div>
                 <div className="muted small" style={{ fontSize: 10, marginTop: 2 }}>
@@ -1154,7 +1315,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
               {/* Карточка 4: Остаток трафика подписки БС */}
               <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-bs-quota-remaining">
                 <div className="muted small" style={{ fontSize: 11, marginBottom: 4 }}>Остаток трафика подписки БС</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: total > 0 ? (remaining === 0 ? '#ef4444' : '#38bdf8') : 'var(--muted)' }}>
+                <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 600, color: total > 0 ? (remaining === 0 ? '#ef4444' : '#38bdf8') : 'var(--muted)' }}>
                   {total > 0 ? `${formatQuotaBytes(remaining)} (из ${formatQuotaBytes(total)})` : 'Не лимитирован / без квоты'}
                 </div>
                 <div className="muted small" style={{ fontSize: 10, marginTop: 2 }}>
@@ -1198,7 +1359,8 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
                     <h3 style={{ margin: 0, fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span>✨</span> Автоопределение серверов и подписок БС
+                      <IconSparkles size={16} />
+                      Автоопределение серверов и подписок БС
                     </h3>
                     <button
                       type="button"
@@ -1225,7 +1387,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                         fontSize: 13,
                       }}
                     >
-                      ℹ️ Теги белых списков не обнаружены среди доступных узлов и подписок.
+                      Теги белых списков не обнаружены среди доступных узлов и подписок.
                     </div>
                   ) : (
                     <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 16 }}>
@@ -1287,11 +1449,31 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
 
       {/* КАРТОЧКА: Быстрая проверка домена («Почему не открывается?») */}
       <section className="card" style={{ marginTop: 14 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <h2 style={{ margin: 0, fontSize: 16 }}>🔍 Быстрая проверка домена («Почему не открывается?»)</h2>
+            <h2 className="dash-card-heading">
+              <IconSearch size={17} />
+              Быстрая проверка домена («Почему не открывается?»)
+              <HelpTip
+                text="Проверяет DNS (AdGuard) и правило маршрутизации для конкретного сайта"
+                label="О быстрой проверке домена"
+              />
+            </h2>
           </div>
-          <span className="muted small">{liteMode ? 'Маршруты Mihomo' : 'AdGuard Home & Маршруты'}</span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+            <span className="muted small">{liteMode ? 'Маршруты Mihomo' : 'AdGuard Home & Маршруты'}</span>
+            {onSwitchTab && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => onSwitchTab('rules')}
+                style={{ fontSize: 12, padding: '2px 8px' }}
+                title="Открыть полный симулятор маршрутизации во вкладке «Правила»"
+              >
+                Симулятор в «Правилах» →
+              </button>
+            )}
+          </div>
         </div>
 
         <form onSubmit={handleCheckDomain} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -1305,10 +1487,11 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
           />
           <button
             type="submit"
-            className="btn primary"
+            className="btn btn-primary"
             disabled={domainChecking || !domainQuery.trim()}
-            style={{ whiteSpace: 'nowrap' }}
+            style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
+            <IconSearch size={14} />
             {domainChecking ? 'Опрос…' : 'Проверить в 1 клик'}
           </button>
         </form>
@@ -1326,7 +1509,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-                  <span style={{ fontSize: 18 }}>{domainResult.is_blocked ? '🛡️' : '🟢'}</span>
+                  {domainResult.is_blocked ? <IconShield size={16} style={{ color: '#f87171' }} /> : <IconCheck size={16} style={{ color: '#4ade80' }} />}
                   <b style={{ fontSize: 14, color: domainResult.is_blocked ? '#f87171' : '#4ade80' }}>
                     {domainResult.is_blocked
                       ? (liteMode ? 'Заблокирован правилом фильтрации' : 'Заблокирован AdGuard Home')
@@ -1342,8 +1525,9 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     {domainResult.filter_name && <span style={{ marginLeft: 8 }}>в фильтре: <b>{domainResult.filter_name}</b></span>}
                   </div>
                 )}
-                <div style={{ fontSize: 12, marginTop: 6, color: 'var(--text)' }}>
-                  <span>🚀 Маршрутизация: <b>{domainResult.routing_target}</b></span>
+                <div style={{ fontSize: 12, marginTop: 6, color: 'var(--text)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconRoute size={13} />
+                  <span>Маршрутизация: <b>{domainResult.routing_target}</b></span>
                 </div>
               </div>
 
@@ -1363,7 +1547,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     cursor: 'pointer',
                   }}
                 >
-                  {unblocking ? 'Разблокировка…' : '🔓 Разблокировать в 1 клик'}
+                  {unblocking ? 'Разблокировка…' : 'Разблокировать в 1 клик'}
                 </button>
               )}
             </div>
@@ -1372,47 +1556,68 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
       </section>
 
       {/* КАРТОЧКА 3: Блок событий с группировкой и цветовой разметкой */}
-      <section className="card" style={{ marginTop: 14 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+      <section className="card" style={{ marginTop: 14 }} data-testid="dashboard-failover-events-card">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <h2 style={{ margin: 0 }}>📋 Журнал событий Failover</h2>
+            <h2 className="dash-card-heading">
+              <IconActivity size={17} />
+              Журнал событий Failover
+            </h2>
             {groupedEvents.length > 0 && (
-              <span className="badge" style={{ fontSize: 11, background: 'rgba(255,255,255,0.06)' }}>
+              <span className="badge tabular-nums" style={{ fontSize: 11, background: 'rgba(255,255,255,0.06)' }}>
                 {groupedEvents.length} {groupedEvents.length === 1 ? 'запись' : 'записей'}
               </span>
             )}
           </div>
           {onSwitchTab && (
-            <button
-              type="button"
-              className="btn sm ghost"
-              onClick={() => onSwitchTab('settings')}
-              title="Открыть системный лог и настройки"
-            >
-              Системный журнал →
-            </button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => onSwitchTab('diagnostics')}
+                title="Открыть диагностику сети и DNS"
+              >
+                Диагностика →
+              </button>
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => onSwitchTab('settings')}
+                title="Открыть системный журнал логов (Настройки → Логи)"
+              >
+                Логи (Настройки) →
+              </button>
+            </div>
           )}
         </div>
 
         {groupedEvents.length === 0 ? (
-          <div style={{ padding: '16px 20px', background: 'rgba(34, 197, 94, 0.04)', border: '1px solid rgba(34, 197, 94, 0.15)', borderRadius: 8, display: 'flex', alignItems: 'center', gap: 12 }}>
-            <span style={{ fontSize: 22 }}>🟢</span>
-            <div>
-              <div style={{ fontWeight: 600, color: 'var(--text)', fontSize: 13 }}>Сбоев и переключений не зафиксировано</div>
-              <div className="muted small">Автоматический мониторинг активен. Все серверы работают в штатном режиме.</div>
+          f?.enabled ? (
+            <div className="failover-status-banner ok" data-testid="failover-events-empty-banner">
+              <span className="dash-dot green" aria-hidden="true" />
+              <div>
+                <div style={{ fontWeight: 600, color: 'var(--text)', fontSize: 13 }}>Сбоев и переключений не зафиксировано</div>
+                <div className="muted small">Автоматический мониторинг активен. Все серверы работают в штатном режиме.</div>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="failover-status-banner paused" data-testid="failover-events-empty-banner">
+              <IconInfo size={18} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+              <div>
+                <div style={{ fontWeight: 600, color: 'var(--text)', fontSize: 13 }}>Автоматический мониторинг выключен</div>
+                <div className="muted small">Событий переключения нет. Включите мониторинг в блоке «Failover контроль», чтобы панель отслеживала доступность серверов.</div>
+              </div>
+            </div>
+          )
         ) : (
           <div className="events-container">
             {groupedEvents.map((e, i) => (
               <div key={i} className={`event-entry ev-${e.type}`}>
-                <span className="ev-type-icon">
-                  {e.type === 'switch' ? '🔵' : e.type === 'err' ? '🔴' : e.type === 'warn' ? '🟡' : '🟢'}
-                </span>
-                <span className="ev-time-pill">{e.time}</span>
+                <span className={`dash-dot ${e.type === 'switch' ? 'blue' : e.type === 'err' ? 'red' : e.type === 'warn' ? 'amber' : 'green'}`} />
+                <span className="ev-time-pill tabular-nums">{e.time}</span>
                 <span className="ev-msg-text" title={e.message}>{e.message}</span>
                 {e.count > 1 && (
-                  <span className="ev-repeat-badge" title={`Повторено ${e.count} раз(а) подряд`}>
+                  <span className="ev-repeat-badge tabular-nums" title={`Повторено ${e.count} раз(а) подряд`}>
                     ×{e.count}
                   </span>
                 )}

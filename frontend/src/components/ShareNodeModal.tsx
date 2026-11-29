@@ -3,6 +3,7 @@ import type { ServerInfo } from '../types'
 import { exportServerToLink } from '../utils/nodeParser'
 import { generateQrSvg } from '../utils/qrCode'
 import { copyToClipboard } from '../utils/clipboard'
+import { isPoolServer } from './servers/serversHelpers'
 
 interface ShareNodeModalProps {
   server: ServerInfo | null
@@ -28,9 +29,11 @@ export default function ShareNodeModal({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [isOpen, server, onClose])
 
-  // Базовая генерация ссылки подключения
+  const isPool = useMemo(() => (server ? isPoolServer(server) : false), [server])
+
+  // Базовая генерация ссылки подключения (никогда не генерируем для логических пулов)
   const defaultLink = useMemo(() => {
-    if (!server) return ''
+    if (!server || isPool) return ''
     return exportServerToLink({
       name: server.name,
       protocol: server.protocol,
@@ -39,15 +42,20 @@ export default function ShareNodeModal({
       resolved_ip: server.resolved_ip,
       raw: server.raw,
     })
-  }, [server])
+  }, [server, isPool])
 
   const [customLink, setCustomLink] = useState<string>('')
 
+  useEffect(() => {
+    setCustomLink('')
+  }, [server?.id])
+
   // Актуальная ссылка (пользовательская или базовая)
-  const link = customLink.trim() ? customLink : defaultLink
+  const link = isPool ? '' : customLink.trim() ? customLink : defaultLink
 
   // Проверка на наличие placeholder UUID / паролей из ядра
   const isPlaceholder = useMemo(() => {
+    if (!link) return false
     return (
       link.includes('00000000-0000-0000-0000-000000000000') ||
       link.includes(':password@') ||
@@ -56,6 +64,7 @@ export default function ShareNodeModal({
   }, [link])
 
   const qrImageUrl = useMemo(() => {
+    if (!link) return ''
     return generateQrSvg(link, 220)
   }, [link])
 
@@ -106,7 +115,16 @@ export default function ShareNodeModal({
             )}
           </div>
 
-          {server.protocol.toUpperCase() === 'VK-CALL' ? (
+          {isPool ? (
+            <div className="vk-subcard" data-testid="share-pool-blocked" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                Экспорт ссылки недоступен для логического пула
+              </div>
+              <div className="muted small" style={{ lineHeight: 1.45 }}>
+                Группа маршрутизации (<code>{server.name}</code>) объединяет несколько серверов внутри Mihomo и не имеет собственного адреса подключения. Чтобы получить ссылку или QR-код для телефона, выберите конкретный прокси-сервер из списка.
+              </div>
+            </div>
+          ) : server.protocol.toUpperCase() === 'VK-CALL' ? (
             <div className="vk-subcard" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                 📞 Туннель через звонки ВКонтакте (csqtt)

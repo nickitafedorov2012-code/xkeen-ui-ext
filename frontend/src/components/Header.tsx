@@ -1,9 +1,20 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
 import type { StatusInfo, SystemStats } from '../types'
 import { useUpdateCheck } from '../hooks/useUpdateCheck'
 import { isUpdateAvailable } from '../utils/version'
 import { isLiteEdition } from '../utils/edition'
+import { HelpTip } from './ui/HelpTip'
+import {
+  IconEdit,
+  IconHelp,
+  IconMoon,
+  IconRefresh,
+  IconSettings,
+  IconStop,
+  IconSun,
+  IconZap,
+} from './ui/Icons'
 
 export function is5AmCheckDue(lastCheckMs: number, nowMs?: number): boolean {
   const now = nowMs !== undefined ? new Date(nowMs) : new Date()
@@ -37,7 +48,7 @@ interface HeaderProps {
 
 function IconCpu() {
   return (
-    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <svg className="hig-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <rect x="4" y="4" width="16" height="16" rx="2" />
       <rect x="9" y="9" width="6" height="6" />
       <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
@@ -47,7 +58,7 @@ function IconCpu() {
 
 function IconBox() {
   return (
-    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <svg className="hig-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
       <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
       <line x1="12" y1="22.08" x2="12" y2="12" />
@@ -55,35 +66,20 @@ function IconBox() {
   )
 }
 
-function IconZap() {
-  return (
-    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-    </svg>
-  )
-}
-
-
-function IconRefresh({ className = '' }: { className?: string }) {
-  return (
-    <svg className={className} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l6.73-1.19" />
-    </svg>
-  )
-}
-
-function IconStop() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="#ef4444" stroke="#ef4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="4" y="4" width="16" height="16" rx="3" />
-    </svg>
-  )
-}
-
 function IconPlay() {
   return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="#22c55e" stroke="#22c55e" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <polygon points="5 3 19 12 5 21 5 3" />
+    <svg className="hig-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polygon points="6 3 20 12 6 21 6 3" />
+    </svg>
+  )
+}
+
+function IconLogOut() {
+  return (
+    <svg className="hig-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+      <polyline points="16 17 21 12 16 7" />
+      <line x1="21" y1="12" x2="9" y2="12" />
     </svg>
   )
 }
@@ -341,16 +337,47 @@ export default function Header({
     : '—'
 
   const [serviceFeedback, setServiceFeedback] = useState<{ text: string; type: 'info' | 'success' | 'error' } | null>(null)
+  const [showStopConfirm, setShowStopConfirm] = useState(false)
+  const stopWrapRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!isRunning || pending) {
+      setShowStopConfirm(false)
+    }
+  }, [isRunning, pending])
+
+  useEffect(() => {
+    if (!showStopConfirm) return
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowStopConfirm(false)
+      }
+    }
+    const handleOutside = (e: Event) => {
+      const target = e.target as Node | null
+      if (target && stopWrapRef.current && !stopWrapRef.current.contains(target)) {
+        setShowStopConfirm(false)
+      }
+    }
+    document.addEventListener('keydown', handleKey)
+    document.addEventListener('mousedown', handleOutside, true)
+    document.addEventListener('touchstart', handleOutside, true)
+    return () => {
+      document.removeEventListener('keydown', handleKey)
+      document.removeEventListener('mousedown', handleOutside, true)
+      document.removeEventListener('touchstart', handleOutside, true)
+    }
+  }, [showStopConfirm])
 
   const handleRestart = async () => {
     if (pending) return
     setPending(true)
-    setServiceFeedback({ text: '⏳ Перезапуск всех служб…', type: 'info' })
+    setServiceFeedback({ text: 'Перезапуск служб…', type: 'info' })
     try {
       const res = await apiPost<{ message?: string }>('xkeen/service', { action: 'restart_all' })
       const msg = res?.message || 'Все компоненты (XKeen, Mihomo, Zapret, Панель) успешно перезапущены!'
       notify(msg)
-      setServiceFeedback({ text: '✓ Все службы перезапущены', type: 'success' })
+      setServiceFeedback({ text: 'Все службы перезапущены', type: 'success' })
       setTimeout(() => setServiceFeedback(null), 4000)
       await new Promise((r) => setTimeout(r, 1200))
       window.dispatchEvent(new CustomEvent('xr:data-changed'))
@@ -359,7 +386,7 @@ export default function Header({
     } catch (e) {
       const err = e instanceof Error ? e.message : 'Ошибка перезапуска сервисов'
       notify(err, true)
-      setServiceFeedback({ text: `❌ ${err}`, type: 'error' })
+      setServiceFeedback({ text: err, type: 'error' })
       setTimeout(() => setServiceFeedback(null), 5000)
     } finally {
       setPending(false)
@@ -371,7 +398,7 @@ export default function Header({
     setPending(true)
     const nextAction = isRunning ? 'stop' : 'start'
     setServiceFeedback({
-      text: nextAction === 'stop' ? '⏳ Остановка служб…' : '⏳ Запуск служб…',
+      text: nextAction === 'stop' ? 'Остановка служб…' : 'Запуск служб…',
       type: 'info',
     })
     try {
@@ -384,7 +411,7 @@ export default function Header({
         : 'Все службы успешно запущены!')
       notify(msg)
       setServiceFeedback({
-        text: nextAction === 'stop' ? '✓ Службы остановлены (DIRECT)' : '✓ Все службы запущены',
+        text: nextAction === 'stop' ? 'Службы остановлены (DIRECT)' : 'Все службы запущены',
         type: 'success',
       })
       setTimeout(() => setServiceFeedback(null), 4000)
@@ -394,7 +421,7 @@ export default function Header({
     } catch (e) {
       const err = e instanceof Error ? e.message : 'Ошибка переключения сервиса'
       notify(err, true)
-      setServiceFeedback({ text: `❌ ${err}`, type: 'error' })
+      setServiceFeedback({ text: err, type: 'error' })
       setTimeout(() => setServiceFeedback(null), 5000)
     } finally {
       setPending(false)
@@ -402,10 +429,12 @@ export default function Header({
   }
 
   const cpuTemp = currentMetrics?.cpu_temp_c != null ? Math.round(currentMetrics.cpu_temp_c) : undefined
+  const appVersionDisplay = appVersion !== '—' && !appVersion.startsWith('v') ? `v${appVersion}` : appVersion
+  const showBetaBadge = (appVersion.includes('-') || appUpdateInfo?.channel === 'beta') && !appVersion.toLowerCase().includes('beta')
 
   return (
     <header className="header-bar header-toolbar">
-      {/* 1. ЛОГОТИП (компактный без бейджа, чтобы освободить место) */}
+      {/* 1. ЛОГОТИП */}
       <div className="header-brand-group">
         <a
           href="#dashboard"
@@ -416,7 +445,7 @@ export default function Header({
           }}
         >
           <BrandLogoIcon />
-          <span className="header-brand-text">XRoute</span>
+          <span className="header-brand-text">XKeen Route</span>
         </a>
       </div>
 
@@ -424,10 +453,19 @@ export default function Header({
       <div className="header-status-group" data-testid="header-status-group">
         <div
           className={`status-badge-custom ${!status ? 'status-badge-loading' : isRunning ? 'status-badge-running' : 'status-badge-stopped'}`}
-          onClick={() => onSwitchTab('dashboard')}
+          onClick={(e) => {
+            if ((e.target as HTMLElement).closest('button')) return
+            onSwitchTab('dashboard')
+          }}
+          onKeyDown={(e) => {
+            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault()
+              onSwitchTab('dashboard')
+            }
+          }}
           role="button"
           tabIndex={0}
-          title="Нажмите для перехода в Dashboard / Диспетчер задач"
+          title="Нажмите для перехода в Дашборд / Диспетчер задач"
         >
           <div className="status-badge-content">
             <div className="status-badge-row1">
@@ -442,8 +480,13 @@ export default function Header({
               >
                 {serviceFeedback ? serviceFeedback.text : !status ? 'Проверка...' : (isRunning ? 'Сервис запущен' : 'Сервис остановлен')}
               </span>
+              <HelpTip
+                className="header-inline-helptip"
+                label="Расшифровка метрик роутера"
+                text="Занято ОЗУ роутера, нагрузка CPU, температура чипа и память ядра прокси (XR)"
+              />
             </div>
-            <div className="status-badge-row2">
+            <div className="status-badge-row2 tabular-nums">
               <span
                 className="status-stat"
                 title={memTotal > 0
@@ -502,7 +545,7 @@ export default function Header({
               <div className="status-popover-sec-title">KeeneticOS & Оборудование</div>
               <div className="status-popover-row">
                 <span>Память ОЗУ</span>
-                <span style={{ fontWeight: 600, color: '#38bdf8' }}>
+                <span style={{ fontWeight: 600, color: '#38bdf8' }} className="tabular-nums">
                   {status?.stack_memory
                     ? `${status.stack_memory.keenetic_free_mb.toFixed(0)} МБ своб. из ${status.stack_memory.keenetic_total_mb.toFixed(0)} МБ`
                     : memTotal > 0 ? `${memTotal - memUsed} МБ своб. из ${memTotal} МБ` : '—'}
@@ -510,7 +553,7 @@ export default function Header({
               </div>
               <div className="status-popover-row">
                 <span>Загрузка ЦП</span>
-                <span style={{ fontWeight: 600, color: cpuPercent > 80 ? '#ef4444' : '#22c55e' }}>
+                <span style={{ fontWeight: 600, color: cpuPercent > 80 ? '#ef4444' : '#22c55e' }} className="tabular-nums">
                   {cpuPercent}% {cpuTemp ? `(${cpuTemp}°C)` : ''}
                 </span>
               </div>
@@ -535,13 +578,13 @@ export default function Header({
             )}
 
             <div className="status-popover-hint">
-              Кликните для перехода в Диспетчер задач ➔
+              Кликните для перехода в Диспетчер задач
             </div>
           </div>
         </div>
       </div>
 
-      {/* 3. БЛОК ВЕРСИЙ: 3 компактных бейджа (Mihomo, XRoute, Zapret) без перекрытия кнопок справа */}
+      {/* 3. БЛОК ВЕРСИЙ: 3 компактных бейджа (Mihomo, Панель, Zapret) */}
       <div className="header-versions-group">
         <button
           type="button"
@@ -562,10 +605,10 @@ export default function Header({
         >
           <IconCpu />
           <span className="header-pill-title">Mihomo</span>
-          <span className="header-pill-subtitle">{mihomoVersion}</span>
+          <span className="header-pill-subtitle tabular-nums">{mihomoVersion}</span>
           {mihomoUpdateAvailable && (
             <span
-              className="update-pill-badge update-pill-badge-green"
+              className="update-pill-badge update-pill-badge-green tabular-nums"
               data-testid="mihomo-update-badge"
               title={`Доступна новая версия ${mihomoLatestVersion}`}
             >
@@ -585,12 +628,12 @@ export default function Header({
           }}
           title={
             updateAvailable
-              ? `Доступно обновление XRoute до ${latestVersion}! Нажмите для установки`
-              : `Версия XRoute: ${appVersion}. Нажмите для управления версией`
+              ? `Доступно обновление XKeen Route до ${latestVersion}! Нажмите для установки`
+              : `Версия XKeen Route: ${appVersionDisplay}. Нажмите для управления версией`
           }
         >
           <IconBox />
-          <span className="header-pill-title">XRoute</span>
+          <span className="header-pill-title">Панель</span>
           {liteMode && (
             <span
               data-testid="header-lite-badge"
@@ -609,7 +652,7 @@ export default function Header({
               LITE
             </span>
           )}
-          {(appVersion.includes('-') || appUpdateInfo?.channel === 'beta') && (
+          {showBetaBadge && (
             <span
               style={{
                 fontSize: 9,
@@ -626,10 +669,10 @@ export default function Header({
               BETA
             </span>
           )}
-          <span className="header-pill-subtitle">{appVersion}</span>
+          <span className="header-pill-subtitle tabular-nums">{appVersionDisplay}</span>
           {updateAvailable && (
             <span
-              className="update-pill-badge update-pill-badge-blue"
+              className="update-pill-badge update-pill-badge-blue tabular-nums"
               data-testid="app-update-badge"
               title={`Доступна новая версия ${latestVersion}`}
             >
@@ -657,12 +700,12 @@ export default function Header({
                 : `${zapretEngineLabel} ${zapretVersionDisplay}. Нажмите для управления Zapret`
             }
           >
-            <IconZap />
+            <IconZap size={16} />
             <span className="header-pill-title">{zapretEngineLabel}</span>
-            <span className="header-pill-subtitle">{zapretVersionDisplay}</span>
+            <span className="header-pill-subtitle tabular-nums">{zapretVersionDisplay}</span>
             {effectiveZapretUpdate && (
               <span
-                className="update-pill-badge update-pill-badge-green"
+                className="update-pill-badge update-pill-badge-green tabular-nums"
                 data-testid="zapret-update-badge"
                 title={`Доступна новая версия ${effectiveZapretLatest}`}
               >
@@ -671,9 +714,15 @@ export default function Header({
             )}
           </button>
         )}
+
+        <HelpTip
+          className="header-inline-helptip"
+          label="О версиях ядра и модулей"
+          text="Версия активного прокси-ядра (Mihomo), веб-панели XKeen Route и модуля обхода DPI (Zapret); цветная метка со стрелкой означает доступное обновление."
+        />
       </div>
 
-      {/* 4. ЗАПУСК / ОСТАНОВКА (82px: высота 38px, красный только для остановки) */}
+      {/* 4. ЗАПУСК / ОСТАНОВКА (красный только для остановки с защитой от случайного клика) */}
       <div className="header-service-actions">
         <button
           type="button"
@@ -681,32 +730,88 @@ export default function Header({
           data-testid="header-restart-btn"
           onClick={handleRestart}
           disabled={pending}
+          aria-label="Перезапустить все службы"
           title={pending ? 'Выполняется перезапуск служб…' : 'Перезапустить все службы (XKeen, Mihomo, Zapret, Панель)'}
         >
-          <IconRefresh className={pending ? 'spin-icon' : ''} />
+          <IconRefresh size={16} className={pending ? 'spin-icon' : ''} />
         </button>
-        <button
-          type="button"
-          data-testid="header-toggle-btn"
-          className={`header-action-btn ${isRunning ? 'header-action-btn-stop' : 'header-action-btn-start'}`}
-          onClick={handleToggle}
-          disabled={pending || !status}
-          title={pending ? 'Выполняется переключение служб…' : (isRunning ? 'Остановить сервис (все службы остановятся, прямой выход для всех устройств)' : 'Запустить сервис')}
-        >
-          {isRunning ? <IconStop /> : <IconPlay />}
-        </button>
+
+        <div className="header-stop-wrap" ref={stopWrapRef}>
+          <button
+            type="button"
+            data-testid="header-toggle-btn"
+            aria-label={isRunning ? 'Остановить службы' : 'Запустить службы'}
+            aria-expanded={isRunning ? showStopConfirm : undefined}
+            className={`header-action-btn ${isRunning ? 'header-action-btn-stop' : 'header-action-btn-start'}`}
+            onClick={() => {
+              if (isRunning) {
+                setShowStopConfirm((prev) => !prev)
+              } else {
+                void handleToggle()
+              }
+            }}
+            disabled={pending || !status}
+            title={
+              pending
+                ? 'Выполняется переключение служб…'
+                : isRunning
+                ? 'Остановить службы (с подтверждением)'
+                : 'Запустить службы'
+            }
+          >
+            {isRunning ? <IconStop size={14} /> : <IconPlay />}
+          </button>
+
+          {isRunning && showStopConfirm && !pending && (
+            <div
+              className="header-stop-confirm"
+              role="dialog"
+              aria-label="Подтверждение остановки служб"
+              data-testid="header-stop-confirm"
+            >
+              <div className="header-stop-confirm-title">Остановить все службы?</div>
+              <div className="header-stop-confirm-desc">
+                XKeen, Mihomo и Zapret будут остановлены, а весь трафик пойдёт напрямую (DIRECT).
+              </div>
+              <div className="header-stop-confirm-actions">
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  data-testid="header-stop-cancel-btn"
+                  onClick={() => setShowStopConfirm(false)}
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  className="btn sm btn-danger"
+                  data-testid="header-stop-confirm-btn"
+                  onClick={() => {
+                    setShowStopConfirm(false)
+                    void handleToggle()
+                  }}
+                >
+                  Остановить
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* 5. ЧЕТЫРЕ СЛУЖЕБНЫЕ КНОПКИ (159px: высота 38px, промежуток 5px, синий только активный) */}
+      {/* 5. СЛУЖЕБНЫЕ КНОПКИ (нейтральные 16px SVG, синий только при активной вкладке) */}
       <div className="header-utility-actions header-actions-right">
         <button
           type="button"
           className={`header-action-btn ${activeTab === 'help' ? 'active' : ''}`}
           onClick={() => onSwitchTab('help')}
           title="Справка, руководство пользователя и API документация"
+          aria-label="Справка"
           data-testid="header-help-btn"
         >
-          <span className="header-action-icon">❓</span>
+          <span className="header-action-icon">
+            <IconHelp size={16} />
+          </span>
         </button>
 
         <button
@@ -714,9 +819,12 @@ export default function Header({
           className={`header-action-btn ${activeTab === 'settings' ? 'active' : ''}`}
           onClick={() => onSwitchTab('settings')}
           title="Настройки"
+          aria-label="Настройки"
           data-testid="header-settings-btn"
         >
-          <span className="header-action-icon">⚙️</span>
+          <span className="header-action-icon">
+            <IconSettings size={16} />
+          </span>
         </button>
 
         {onOpenEditor && (
@@ -725,8 +833,11 @@ export default function Header({
             className="header-action-btn"
             onClick={onOpenEditor}
             title="Редактор конфигов"
+            aria-label="Редактор конфигов"
           >
-            <span className="header-action-icon">📝</span>
+            <span className="header-action-icon">
+              <IconEdit size={16} />
+            </span>
           </button>
         )}
 
@@ -736,8 +847,11 @@ export default function Header({
             className="header-action-btn"
             onClick={onToggleTheme}
             title={theme === 'dark' ? 'Переключить на светлую тему' : 'Переключить на тёмную тему'}
+            aria-label={theme === 'dark' ? 'Переключить на светлую тему' : 'Переключить на тёмную тему'}
           >
-            <span className="header-action-icon">{theme === 'dark' ? '🌙' : '☀️'}</span>
+            <span className="header-action-icon">
+              {theme === 'dark' ? <IconMoon size={16} /> : <IconSun size={16} />}
+            </span>
           </button>
         )}
 
@@ -747,8 +861,11 @@ export default function Header({
             className="header-action-btn"
             onClick={onLogout}
             title="Выйти из панели"
+            aria-label="Выйти из панели"
           >
-            <span className="header-action-icon">🚪</span>
+            <span className="header-action-icon">
+              <IconLogOut />
+            </span>
           </button>
         )}
       </div>

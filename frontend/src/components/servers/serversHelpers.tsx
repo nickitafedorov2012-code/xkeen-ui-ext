@@ -105,10 +105,28 @@ export function formatQuotaBytes(bytes: number): string {
 export function isPoolServer(s: ServerInfo): boolean {
   if (s.is_pool) return true
   const proto = (s.protocol || '').toUpperCase()
-  if (proto.includes('POOL') || proto === 'URL-TEST' || proto === 'FALLBACK' || proto === 'SELECTOR' || proto === 'LOAD-BALANCE') {
+  if (
+    proto.includes('POOL') ||
+    proto.includes('SELECTOR') ||
+    proto === 'URL-TEST' ||
+    proto === 'FALLBACK' ||
+    proto === 'SELECTOR' ||
+    proto === 'LOAD-BALANCE' ||
+    proto === 'FREE-VPN' ||
+    proto === 'FREE-WL'
+  ) {
     return true
   }
-  if (s.id === 'Fastest' || s.id === 'Fallback' || s.id === 'PROXY' || s.id === 'GLOBAL') {
+  const idUpper = (s.id || '').toUpperCase()
+  const nameUpper = (s.name || '').toUpperCase()
+  if (
+    idUpper === 'FASTEST' ||
+    idUpper === 'FALLBACK' ||
+    idUpper === 'PROXY' ||
+    idUpper === 'GLOBAL' ||
+    idUpper === 'CANARY PROBE' ||
+    nameUpper === 'CANARY PROBE'
+  ) {
     return true
   }
   return false

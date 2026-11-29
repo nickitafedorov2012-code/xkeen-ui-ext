@@ -155,11 +155,11 @@
 }
 
 .agh-tab.active {
-  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
-  border-color: #10b981;
+  background: linear-gradient(135deg, var(--accent-blue, #3b82f6) 0%, #2563eb 100%);
+  border-color: var(--accent-blue, #3b82f6);
   color: #ffffff;
   font-weight: 600;
-  box-shadow: 0 4px 14px rgba(16, 185, 129, 0.35);
+  box-shadow: 0 4px 14px rgba(59, 130, 246, 0.35);
 }
 
 /* 4-column Metrics Grid */
@@ -547,14 +547,14 @@
 }
 
 .agh-rules-editor:focus {
-  border-color: #10b981;
-  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2);
+  border-color: var(--accent-blue, #3b82f6);
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
 }
 
 /* Light Theme support */
 [data-theme="light"] .agh-hero-card {
   background: linear-gradient(135deg, #ffffff 0%, #f8fafc 100%);
-  border-color: rgba(16, 185, 129, 0.3);
+  border-color: rgba(59, 130, 246, 0.28);
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.06);
 }
 
@@ -578,7 +578,8 @@
 }
 
 [data-theme="light"] .agh-tab.active {
-  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  background: linear-gradient(135deg, var(--accent-blue, #3b82f6) 0%, #2563eb 100%);
+  border-color: var(--accent-blue, #3b82f6);
   color: #ffffff;
 }
 

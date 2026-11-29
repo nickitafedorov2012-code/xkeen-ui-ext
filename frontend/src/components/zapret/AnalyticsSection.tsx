@@ -50,14 +50,15 @@ export function AnalyticsSection({
                 </h3>
                 <span
                   className="badge"
+                  data-testid="zapret-live-netfilter-badge"
                   style={{
-                    background: 'rgba(34, 197, 94, 0.15)',
-                    color: '#22c55e',
-                    border: '1px solid rgba(34, 197, 94, 0.3)',
+                    background: isRunning ? 'rgba(34, 197, 94, 0.15)' : 'rgba(148, 163, 184, 0.12)',
+                    color: isRunning ? '#22c55e' : 'var(--text-secondary, #94a3b8)',
+                    border: isRunning ? '1px solid rgba(34, 197, 94, 0.3)' : '1px solid var(--separator, rgba(148, 163, 184, 0.25))',
                     fontSize: 11,
                   }}
                 >
-                  ● LIVE NETFILTER
+                  {isRunning ? '● LIVE NETFILTER' : '○ ОСТАНОВЛЕН'}
                 </span>
               </div>
               <div className="muted small" style={{ marginTop: 2 }}>

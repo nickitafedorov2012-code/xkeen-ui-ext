@@ -1,6 +1,8 @@
 import React from 'react'
 import type { VkTurnStatus } from '../../types'
 import { installProgressText, type VkTurnAuthMode } from './vkturnHelpers'
+import { HelpTip } from '../ui/HelpTip'
+import { IconLock } from '../ui/Icons'
 
 export interface VkTurnSetupWizardProps {
   status: VkTurnStatus | null
@@ -77,7 +79,11 @@ export function VkTurnSetupWizard({
 
       {coreUpdateBanner}
 
-      <h3 style={{ margin: '0 0 12px 0', fontSize: 15 }}>1️⃣ Сервер csqtt на VPS</h3>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 12px 0' }}>
+        <span className="badge" style={{ fontSize: 11, padding: '2px 7px', background: 'var(--accent-blue, #3b82f6)', color: '#fff', borderRadius: 10 }}>1</span>
+        <h3 style={{ margin: 0, fontSize: 15 }}>Сервер csqtt на VPS</h3>
+        <HelpTip text="Зашифрованный профиль конфигурации VK-туннеля (сервер, пароль и порт)" />
+      </div>
       <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 16 }}>
         <div style={{ flex: '1 1 260px', maxWidth: 420 }}>
           <label style={{ display: 'block', fontSize: 13, marginBottom: 6, fontWeight: 600 }}>
@@ -113,7 +119,10 @@ export function VkTurnSetupWizard({
         </div>
       </div>
 
-      <h3 style={{ margin: '20px 0 12px 0', fontSize: 15 }}>2️⃣ Пароль подключения</h3>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '20px 0 12px 0' }}>
+        <span className="badge" style={{ fontSize: 11, padding: '2px 7px', background: 'var(--accent-blue, #3b82f6)', color: '#fff', borderRadius: 10 }}>2</span>
+        <h3 style={{ margin: 0, fontSize: 15 }}>Пароль подключения</h3>
+      </div>
       <div style={{ marginBottom: 8, maxWidth: 420 }}>
         <input
           type="password"
@@ -128,13 +137,20 @@ export function VkTurnSetupWizard({
           style={{ width: '100%' }}
         />
       </div>
-      <p className="muted" style={{ fontSize: 13, marginTop: 0, marginBottom: 0 }}>
-        {status?.has_password
-          ? '🔑 Пароль уже сохранён на роутере — можно оставить поле пустым или ввести новый.'
-          : '🔑 Это пароль туннеля, заданный при установке сервера csqtt (или выданный владельцем сервера). Адрес внутри туннеля сервер выдаст сам.'}
+      <p className="muted" style={{ fontSize: 13, marginTop: 0, marginBottom: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
+        <IconLock size={14} style={{ flexShrink: 0 }} />
+        <span>
+          {status?.has_password
+            ? 'Пароль уже сохранён на роутере — можно оставить поле пустым или ввести новый.'
+            : 'Это пароль туннеля, заданный при установке сервера csqtt (или выданный владельцем сервера). Адрес внутри туннеля сервер выдаст сам.'}
+        </span>
       </p>
 
-      <h3 style={{ margin: '20px 0 12px 0', fontSize: 15 }}>3️⃣ Авторизация ВКонтакте и звонки</h3>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '20px 0 12px 0' }}>
+        <span className="badge" style={{ fontSize: 11, padding: '2px 7px', background: 'var(--accent-blue, #3b82f6)', color: '#fff', borderRadius: 10 }}>3</span>
+        <h3 style={{ margin: 0, fontSize: 15 }}>Авторизация ВКонтакте и звонки</h3>
+        <HelpTip text="VK ID автоматически создаёт и поддерживает звонки; ручной режим использует до 6 ваших ссылок" />
+      </div>
       {renderVkAccountCard()}
 
       {(status?.has_token || profileToken || status?.has_profile_token) && (
@@ -179,7 +195,7 @@ export function VkTurnSetupWizard({
       {selectedSource === 'manual' && (
         <>
           <p className="muted" style={{ fontSize: 13, marginTop: 12, marginBottom: 12 }}>
-            💡 Или укажите прямые ссылки на звонки ВК вручную (до {maxLinks} ссылок):
+            Или укажите прямые ссылки на звонки ВК вручную (до {maxLinks} ссылок):
           </p>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 14 }}>

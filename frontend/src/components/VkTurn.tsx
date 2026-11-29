@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { HelpTip } from './ui/HelpTip'
 import {
   apiPost,
   getVkTurnStatus,
@@ -976,7 +977,9 @@ export default function VkTurn({ notify }: VkTurnProps) {
                 borderRadius: 8,
               }}
             >
-              <span>🔵</span>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M15.684 0H8.316C2.992 0 0 2.992 0 8.316v7.368C0 21.008 2.992 24 8.316 24h7.368C21.008 24 24 21.008 24 15.684V8.316C24 2.992 21.008 0 15.684 0zm3.692 17.124h-1.744c-.66 0-.862-.524-2.05-1.713-1.034-1.01-1.493-1.139-1.751-1.139-.366 0-.473.108-.473.624v1.549c0 .409-.129.678-1.226.678-1.808 0-3.819-1.097-5.24-3.142-2.13-3.033-2.733-5.315-2.733-5.788 0-.258.107-.495.624-.495h1.743c.473 0 .645.215.84.731 1.01 2.948 2.71 5.53 3.42 5.53.258 0 .387-.129.387-.818v-3.185c-.086-1.463-.861-1.592-.861-2.108 0-.215.172-.43.452-.43h2.819c.387 0 .538.215.538.688v4.282c0 .388.172.538.28.538.237 0 .43-.15.861-.581 1.334-1.485 2.28-3.787 2.28-3.787.129-.258.344-.473.818-.473h1.743c.516 0 .645.28.538.688-.237 1.076-2.474 4.218-2.582 4.411-.215.344-.301.495 0 .904.215.301.925.904 1.42 1.485 1.033 1.14 1.808 2.109 2.023 2.776.215.645-.108.99-.753.99z"/>
+              </svg>
               <span>Войти через ВКонтакте (VK ID)</span>
             </button>
           </div>
@@ -1636,7 +1639,10 @@ export default function VkTurn({ notify }: VkTurnProps) {
               </label>
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
-                <span>Режим SRTP (srtp_mode)</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  Режим SRTP (srtp_mode)
+                  <HelpTip text="Параметры маскировки трафика VK-звонков от DPI-фильтров провайдера" />
+                </span>
                 <select
                   className="input"
                   data-testid="select-srtp-mode"
@@ -1650,7 +1656,10 @@ export default function VkTurn({ notify }: VkTurnProps) {
               </label>
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
-                <span>Обфускация (obfs_mode)</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  Обфускация (obfs_mode)
+                  <HelpTip text="Маскировка пакетов под аудио/видео RTP-потоки для обхода ТСПУ" />
+                </span>
                 <select
                   className="input"
                   data-testid="select-obfs-mode"

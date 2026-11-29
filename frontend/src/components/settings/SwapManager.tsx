@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../../api'
 import type { SwapStatus, SwapSizePresetMb } from '../../types'
+import { HelpTip } from '../ui/HelpTip'
 
 export function SwapManager({ notify }: { notify: (msg: string, isErr?: boolean) => void }) {
   const [status, setStatus] = useState<SwapStatus | null>(null)
@@ -70,7 +71,10 @@ export function SwapManager({ notify }: { notify: (msg: string, isErr?: boolean)
       </div>
       <p className="muted small" style={{ margin: '8px 0 16px' }}>
         Технология защиты от вылетов ядра и нехватки ОЗУ на роутере Keenetic.
-        Используется щадящий режим флешки (swappiness=10).
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          Используется щадящий режим флешки (swappiness=10).
+          <HelpTip text="swappiness=10 означает, что система использует Swap на флешке только при нехватке ОЗУ, продлевая срок службы накопителя." />
+        </span>
       </p>
 
       {/* Метрики памяти */}

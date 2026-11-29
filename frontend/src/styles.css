@@ -1,4 +1,6 @@
-﻿@import './styles/base-header.css';
+﻿@import './styles/tokens.css';
+@import './styles/hig-primitives.css';
+@import './styles/base-header.css';
 @import './styles/cards-servers.css';
 @import './styles/devices-whitelist.css';
 @import './styles/antigravity-tab.css';
@@ -10,18 +12,77 @@
 @import './styles/telemetry-settings-modals.css';
 @import './styles/adguard.css';
 
-/* Fixed column widths for Devices table (preserved in styles.css for anti-regression & layout invariants) */
-table.devices-table th:nth-child(1) { width: 34px; } /* checkbox */
-table.devices-table th:nth-child(2) { width: 190px; } /* device */
-table.devices-table th:nth-child(3) { width: 115px; } /* IP */
-table.devices-table th:nth-child(4) { width: 115px; } /* policy */
-table.devices-table th:nth-child(5) { width: 75px; } /* speed */
-table.devices-table th:nth-child(6) { width: 80px; } /* traffic */
-table.devices-table th:nth-child(7) { width: 180px; min-width: 170px; } /* server */
-table.devices-table th:nth-child(8) { width: 112px; min-width: 112px; text-align: center; } /* zapret */
-table.devices-table th:nth-child(9) { width: 105px; min-width: 105px; text-align: center; } /* gaming */
-table.devices-table th:nth-child(10) { width: 72px; min-width: 72px; text-align: center; } /* whitelist (БС) */
-table.devices-table th:nth-child(11) { width: 72px; min-width: 50px; text-align: center; } /* gear */
+/* Re-assert legacy token aliases & Apple HIG typography/layers after base-header.css */
+:root {
+  --bg: var(--bg-canvas);
+  --panel: var(--bg-surface);
+  --panel-2: var(--bg-elevated);
+  --card-bg: var(--bg-surface);
+  --bg-tertiary: var(--bg-elevated);
+  --border: var(--separator-strong);
+  --border-focus: var(--accent-blue);
+  --text: var(--text-primary);
+  --text-bright: var(--text-primary);
+  --text-secondary: #9CA3AF;
+  --text-dim: var(--text-secondary);
+  --muted: var(--text-secondary);
+  --muted-dim: var(--text-tertiary);
+  --text-muted: var(--text-secondary);
+  --accent: var(--accent-blue);
+  --accent-2: var(--accent-blue-hover);
+  --green: var(--accent-green);
+  --yellow: var(--accent-amber);
+  --red: var(--accent-red);
+}
+
+html,
+body {
+  font-family: var(--font-sans);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--font-mono);
+}
+
+.header-bar,
+.toolbar.header-bar {
+  z-index: var(--z-header);
+  backdrop-filter: var(--glass-backdrop);
+  -webkit-backdrop-filter: var(--glass-backdrop);
+}
+
+.header-status-popover,
+.header-stack-mem-tooltip {
+  z-index: var(--z-popover);
+}
+
+.modal-backdrop,
+.modal-overlay {
+  z-index: var(--z-modal);
+  backdrop-filter: var(--glass-backdrop);
+  -webkit-backdrop-filter: var(--glass-backdrop);
+}
+
+.toasts {
+  z-index: var(--z-toast);
+}
+
+/* Fixed column widths for Devices table (total 1062px <= 1080px, no horizontal scroll at 1440px) */
+table.devices-table th:nth-child(1) { width: 30px; } /* checkbox */
+table.devices-table th:nth-child(2) { width: 185px; } /* device */
+table.devices-table th:nth-child(3) { width: 104px; } /* IP */
+table.devices-table th:nth-child(4) { width: 116px; } /* policy */
+table.devices-table th:nth-child(5) { width: 76px; } /* speed */
+table.devices-table th:nth-child(6) { width: 74px; } /* traffic */
+table.devices-table th:nth-child(7) { width: 155px; min-width: 145px; } /* server */
+table.devices-table th:nth-child(8) { width: 98px; min-width: 96px; text-align: center; } /* zapret */
+table.devices-table th:nth-child(9) { width: 88px; min-width: 86px; text-align: center; } /* gaming */
+table.devices-table th:nth-child(10) { width: 74px; min-width: 72px; text-align: center; } /* whitelist (БС) */
+table.devices-table th:nth-child(11) { width: 62px; min-width: 60px; text-align: center; } /* gear & schedule */
 
 /* Antigravity page wrapper invariants */
 /* ==========================================================================
@@ -272,7 +333,7 @@ table.devices-table th:nth-child(11) { width: 72px; min-width: 50px; text-align:
   .tabs {
     position: sticky;
     top: 0;
-    z-index: 900;
+    z-index: calc(var(--z-header) - 10);
     background: var(--bg);
     padding-top: 8px;
     margin-top: -6px;

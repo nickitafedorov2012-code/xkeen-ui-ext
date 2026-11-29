@@ -605,7 +605,7 @@ pub async fn add_provider(State(state): State<AppState>, Json(req): Json<AddProv
         Err(e) => return api_err(e),
     };
 
-    let (new_yaml, parsed_mobile_count) = if let Some((conv_yaml, count)) = mobile_yaml_opt {
+    let (mut new_yaml, parsed_mobile_count) = if let Some((conv_yaml, count)) = mobile_yaml_opt {
         let providers_dir = std::path::Path::new(&tx.config().mihomo.config_path)
             .parent()
             .map(|p| p.join("providers"))
@@ -644,6 +644,12 @@ pub async fn add_provider(State(state): State<AppState>, Json(req): Json<AddProv
         };
         (ny, None)
     };
+
+    tx.config_mut().disabled_providers.retain(|p| !p.eq_ignore_ascii_case(id));
+    new_yaml = crate::routing::add_provider_to_proxy_groups(&new_yaml, id);
+    if let Ok((routed_yaml, _)) = crate::routing::apply_routing(&new_yaml, tx.config()) {
+        new_yaml = routed_yaml;
+    }
 
     if let Err(e) = tx.set_yaml(new_yaml) {
         return api_err(format!("Ошибка валидации YAML: {e}"));

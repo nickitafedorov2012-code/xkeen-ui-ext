@@ -1,4 +1,5 @@
 import type { GamingConfig, GamingMode } from '../../types'
+import { HelpTip } from '../ui/HelpTip'
 
 export interface GamingPresetsSectionProps {
   cfg: GamingConfig
@@ -20,6 +21,7 @@ export function GamingPresetsSection({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ fontSize: 20 }}>📋</span>
           <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Пресет маршрутизации трафика</h3>
+          <HelpTip text="Compatibility — весь трафик приставки в VPN; BypassRu — всё кроме РФ; KnownServices — только игровые платформы" />
         </div>
         <p className="muted small" style={{ margin: '4px 0 0', fontSize: 12 }}>
           Выберите поведение игрового режима для выбранных устройств (механизм аналогичен XKeen UI)
@@ -30,7 +32,7 @@ export function GamingPresetsSection({
       </span>
     </div>
 
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12, alignItems: 'stretch' }}>
       {/* Пресет 1: Все в прокси кроме RU */}
       <div
         onClick={() => handleModeChange('bypass_ru')}
@@ -44,6 +46,7 @@ export function GamingPresetsSection({
           flexDirection: 'column',
           justifyContent: 'space-between',
           transition: 'all 0.15s ease',
+          minHeight: 180,
         }}
       >
         <div>
@@ -60,10 +63,7 @@ export function GamingPresetsSection({
             Весь интернет-трафик и игры идут через туннель, а российские домены (.RU, госуслуги, банки) и GeoIP RU идут напрямую (DIRECT).
           </p>
         </div>
-        <div style={{ marginTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-          <span style={{ fontSize: 11, color: cfg.mode === 'bypass_ru' ? '#38bdf8' : '#94a3b8', fontWeight: 600 }}>
-            {cfg.mode === 'bypass_ru' ? '✓ Выбранный пресет' : 'Выбрать пресет'}
-          </span>
+        <div style={{ marginTop: 14 }}>
           <button
             type="button"
             className={`btn sm ${cfg.enabled && cfg.mode === 'bypass_ru' ? 'btn-danger' : 'btn-primary'}`}
@@ -76,9 +76,9 @@ export function GamingPresetsSection({
               }
             }}
             disabled={toggling}
-            style={{ fontSize: 11 }}
+            style={{ fontSize: 11, width: '100%', justifyContent: 'center' }}
           >
-            {cfg.enabled && cfg.mode === 'bypass_ru' ? '⏹ Отключить режим' : '▶ Включить обход RU'}
+            {cfg.enabled && cfg.mode === 'bypass_ru' ? '⏹ Отключить режим' : 'Включить обход RU'}
           </button>
         </div>
       </div>
@@ -96,6 +96,7 @@ export function GamingPresetsSection({
           flexDirection: 'column',
           justifyContent: 'space-between',
           transition: 'all 0.15s ease',
+          minHeight: 180,
         }}
       >
         <div>
@@ -125,10 +126,7 @@ export function GamingPresetsSection({
             ⚠️ <b>Важно:</b> этот режим <b>не охватывает неизвестные игры</b>. Роутер не может классифицировать закрытые игровые протоколы без доменов.
           </div>
         </div>
-        <div style={{ marginTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-          <span style={{ fontSize: 11, color: cfg.mode === 'known_services' ? '#c084fc' : '#94a3b8', fontWeight: 600 }}>
-            {cfg.mode === 'known_services' ? '✓ Выбранный пресет' : 'Выбрать пресет'}
-          </span>
+        <div style={{ marginTop: 14 }}>
           <button
             type="button"
             className={`btn sm ${cfg.enabled && cfg.mode === 'known_services' ? 'btn-danger' : 'btn-secondary'}`}
@@ -141,9 +139,9 @@ export function GamingPresetsSection({
               }
             }}
             disabled={toggling}
-            style={{ fontSize: 11 }}
+            style={{ fontSize: 11, width: '100%', justifyContent: 'center' }}
           >
-            {cfg.enabled && cfg.mode === 'known_services' ? '⏹ Отключить известные сервисы' : '▶ Включить режим известных сервисов'}
+            {cfg.enabled && cfg.mode === 'known_services' ? '⏹ Отключить известные сервисы' : 'Включить режим известных сервисов'}
           </button>
         </div>
       </div>
@@ -161,6 +159,7 @@ export function GamingPresetsSection({
           flexDirection: 'column',
           justifyContent: 'space-between',
           transition: 'all 0.15s ease',
+          minHeight: 180,
         }}
       >
         <div>
@@ -177,10 +176,7 @@ export function GamingPresetsSection({
             100% трафика устройства без исключений идет через игровой узел. Решает проблемы со Strict NAT (Type 3) и блокировками серверов консолей.
           </p>
         </div>
-        <div style={{ marginTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-          <span style={{ fontSize: 11, color: cfg.mode === 'compatibility' ? '#fbbf24' : '#94a3b8', fontWeight: 600 }}>
-            {cfg.mode === 'compatibility' ? '✓ Выбранный пресет' : 'Выбрать пресет'}
-          </span>
+        <div style={{ marginTop: 14 }}>
           <button
             type="button"
             className={`btn sm ${cfg.enabled && cfg.mode === 'compatibility' ? 'btn-danger' : 'btn-primary'}`}
@@ -193,9 +189,9 @@ export function GamingPresetsSection({
               }
             }}
             disabled={toggling}
-            style={{ fontSize: 11 }}
+            style={{ fontSize: 11, width: '100%', justifyContent: 'center' }}
           >
-            {cfg.enabled && cfg.mode === 'compatibility' ? '⏹ Отключить совместимость' : '▶ Включить полную совместимость'}
+            {cfg.enabled && cfg.mode === 'compatibility' ? '⏹ Отключить совместимость' : 'Включить полную совместимость'}
           </button>
         </div>
       </div>

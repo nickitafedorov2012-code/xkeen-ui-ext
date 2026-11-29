@@ -147,6 +147,37 @@ describe('XboxDns Component — Xbox Live & SmartDNS Management', () => {
     expect(container?.textContent).toContain('ip host auth.xboxlive.com 188.68.214.130')
   })
 
+  it('triggers apply Keenetic Zero-Touch automation on button click', async () => {
+    vi.spyOn(api, 'apiGet').mockResolvedValue(mockStatus)
+    const postSpy = vi.spyOn(api, 'apiPost').mockResolvedValue({
+      ok: true,
+      applied: 3,
+      dns_ip: '188.68.214.130',
+      domains: ['auth.xboxlive.com'],
+      message: 'Применено 3 доменов',
+    })
+
+    await act(async () => {
+      root!.render(<XboxDns notify={notifyMock} />)
+    })
+
+    const buttons = Array.from(container?.querySelectorAll('button') || [])
+    const keeneticTab = buttons.find((b) => b.textContent?.includes('Роутер Keenetic'))
+    await act(async () => {
+      keeneticTab!.click()
+    })
+
+    const applyBtn = container?.querySelector('[data-testid="xbox-dns-apply-keenetic-btn"]') as HTMLButtonElement
+    expect(applyBtn).not.toBeNull()
+
+    await act(async () => {
+      applyBtn.click()
+    })
+
+    expect(postSpy).toHaveBeenCalledWith('xbox-dns/apply-keenetic', {})
+    expect(notifyMock).toHaveBeenCalledWith('Применено 3 доменов')
+  })
+
   it('displays integration details with Google Antigravity & AI Flow', async () => {
     vi.spyOn(api, 'apiGet').mockResolvedValue(mockStatus)
 

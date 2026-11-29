@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../../api'
 import { pingClass, getFlowStatus, type FreeSubMode, type FreeSubStatus, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../../types'
-import { Sparkline } from './serversHelpers'
+import { Sparkline, isPoolServer } from './serversHelpers'
 import { FreeSubPoolSubmenu } from './FreeSubPoolSubmenu'
 
 export interface ServerListProps {
@@ -280,7 +280,10 @@ export function ServerList({
       ) : viewMode === 'detailed' ? (
         /* ПОДРОБНЫЙ ВИД (КАРТОЧКИ) */
         <div className={`server-list cols-${columns}`}>
-          {filtered.slice(0, limit).map((s) => (
+          {filtered.slice(0, limit).map((s) => {
+            const isFreeSub = s.protocol === 'FREE-VPN' || s.protocol === 'FREE-WL'
+            const isPool = isPoolServer(s)
+            return (
             <div key={s.id} className={'server-card' + (s.is_active ? ' active' : '')}>
               {/* 1. Верхняя строка: метаданные слева, метрики справа */}
               <div className="server-card-top">
@@ -293,7 +296,7 @@ export function ServerList({
                       color: '#4ade80',
                     } : undefined}
                   >{s.protocol}</span>
-                  {s.provider && (
+                  {s.provider && !isFreeSub && (
                     <span
                       className="tag-provider"
                       title={`Подписка: ${s.provider_name || s.provider} (кликните для управления)`}
@@ -352,7 +355,7 @@ export function ServerList({
                       style={{ flex: 1, fontSize: 13 }}
                       value={aliasInput}
                       onChange={(e) => setAliasInput(e.target.value)}
-                      placeholder="Пользовательское имя (или пусто для сброса)"
+                      placeholder="Новое имя (пусто — сброс)"
                       autoFocus
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') saveAlias(s.id)
@@ -503,7 +506,7 @@ export function ServerList({
                       <span>📞</span>
                       <span className="btn-label-optional">Настройки ВК</span>
                     </button>
-                  ) : (
+                  ) : !isPool ? (
                     <button
                       type="button"
                       className="btn sm ghost"
@@ -513,7 +516,7 @@ export function ServerList({
                       <span>🔗</span>
                       <span className="btn-label-optional">Ссылка</span>
                     </button>
-                  )}
+                  ) : null}
 
                   {(() => {
                     const chainIdx = failoverChain.indexOf(s.id)
@@ -624,7 +627,8 @@ export function ServerList({
                 )
               })()}
             </div>
-          ))}
+            )
+          })}
           {filtered.length > limit && (
             <button
               className="btn wide"
@@ -640,6 +644,7 @@ export function ServerList({
         <div className={`server-compact-list cols-${columns}`}>
           {filtered.slice(0, limit).map((s) => {
             const isFreeSub = s.protocol === 'FREE-VPN' || s.protocol === 'FREE-WL'
+            const isPool = isPoolServer(s)
             const compactMode: FreeSubMode = s.protocol === 'FREE-WL' ? 'whitelist' : 'vpn'
             const compactStatus = isFreeSub
               ? (freeSubStatuses[compactMode] ?? (freeSubStatus?.mode === compactMode ? freeSubStatus : null))
@@ -657,7 +662,7 @@ export function ServerList({
               <span className="badge" style={{ minWidth: 46, textAlign: 'center', whiteSpace: 'nowrap', flexShrink: 0 }}>
                 {s.protocol}
               </span>
-              {s.provider && (
+              {s.provider && !isFreeSub && (
                 <span
                   className="sub-marker-dot"
                   title={s.provider_name || s.provider}
@@ -754,7 +759,7 @@ export function ServerList({
                   >
                     📞
                   </button>
-                ) : (
+                ) : !isPool ? (
                   <button
                     className="btn sm ghost"
                     onClick={() => setShareServer(s)}
@@ -763,7 +768,7 @@ export function ServerList({
                   >
                     🔗
                   </button>
-                ))}
+                ) : null)}
                 {!isFreeSub && (
                   <button
                     className={`btn sm ghost btn-speedtest ${speedtestingId === s.id ? 'loading' : ''}`}

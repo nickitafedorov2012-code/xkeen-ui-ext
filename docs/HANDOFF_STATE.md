@@ -1,294 +1,76 @@
-# Handoff State — Каталог РФ (удаление 153 неработающих в DIRECT доменов)
+# HANDOFF STATE — XKeen Route UI/UX Swarm
 
-## Цель
-Удалить 153 не открывающихся напрямую (`DIRECT`) домена из встроенного каталога РФ (`DOMESTIC_WHITELIST_DOMAINS` / `DOMESTIC_CATALOG`, 402 -> 249), исключать `proxy_catalog_domains` из `apply_whitelist_dns`, отдавать `proxy_catalog_domains` в `GET /api/whitelist`, обновить тесты и применить список на живом роутере `192.168.2.1:1001`.
+## Последнее обновление: 2026-11-30 00:07 MSK
 
-## План шагов
-- [DONE] Шаг 1: Очистка встроенного каталога в `backend/src/whitelist_catalog.rs` (`DOMESTIC_WHITELIST_DOMAINS`, `DOMESTIC_CATALOG`, тест `test_mobile_infrastructure_and_cdns_present`: 402 -> 249 доменов; тесты `whitelist_catalog::tests` passed)
-- [DONE] Шаг 2: Исключение `proxy_catalog_domains` в `backend/src/routing/ipset.rs` (`apply_whitelist_dns`) и возврат `proxy_catalog_domains` в `backend/src/api/routing/whitelist.rs` (`WhitelistStatusResponse`, `get_whitelist`) — `cargo check --tests` passed
-- [DONE] Шаг 3: Обновление тестов и добавление анти-регрессионного теста `regression_pruned_153_non_connecting_direct_domains_and_dns_policy` в `backend/src/routing/mod.rs` (`routing::tests`: 116 passed, 0 failed)
-- [DONE] Шаг 4: Бэкап на `192.168.2.1:1001` (`xr-20261114-234503-757`), применение `proxy_catalog_domains` (153 адреса переведены из `DIRECT` в `🛡️ Whitelist`, `PROXY` и `🛡️ Whitelist` сохранены на `📞 VK-туннель [БС]`), `cargo test` (738 passed, 0 failed) и `npm --prefix frontend run build` (`tsc && vite build`, built in 2.78s)
-- [DONE] Шаг 5.1: Bump версии до `1.16.16` / `v1.16.16.0` (`backend/Cargo.toml`, `backend/Cargo.lock`, `frontend/package.json`), ченжлог в `DEVELOPMENT.md`, `cargo check` и `npm --prefix frontend run build` (`built in 2.15s`)
-- [DONE] Шаг 5.2: Коммит `v1.16.16.0`, тег `v1.16.16.0`, push в `origin main`, ожидание GitHub Release CI
-- [DONE] Шаг 5.3: Установка `v1.16.16.0` на `192.168.2.1:1001` (`POST /api/backups` `xr-20261114-235851-090`, `POST /api/update/install`), очистка временного `proxy_catalog_domains` (`[]`), проверка каталога (249), Mihomo правил (0 из 153 в `DIRECT`) и активного туннеля (`📞 VK-туннель [БС]`)
+## Статус: [DONE] — Фикс «не входит ни в одну переключаемую группу» и подготовка релиза v1.17.3 завершены
 
-## Исправление косяков (`КОСЯКИ.md`)
-- [DONE] Косяк 1: Узлы подписок пингуются через `/providers/proxies/{provider}/{node}/healthcheck`, убран безусловный `/group/PROXY/delay` (`backend/src/mihomo.rs`, `mihomo::tests` 45/45 passed)
-- [DONE] Косяк 2: `sync_disabled_providers_in_yaml` отключает `include-all: true`/`include-all-providers: true` при наличии `disabled_providers` и восстанавливает при включении (`backend/src/routing/validator.rs`, `routing::tests` 117/117 passed)
-- [DONE] Косяк 3: `POST /api/servers/ping` и `ping_all_url` пропускают игнор-лист и служебные группы, пулы берут задержку от активного листа без сетевого шторма, UI передаёт `include_pools: showPools` (`backend/src/api/servers/mod.rs`, `backend/src/mihomo.rs`, `frontend/src/components/Servers.tsx`, `api::servers::tests` 6/6 passed)
-- [DONE] Косяк 4: Добавлена singleflight-блокировка `PROVIDER_PROXIES_FETCH_LOCK` для `get_provider_proxies`, 12 параллельных вызовов схлопываются в 1 запрос (`backend/src/mihomo.rs`, `mihomo::tests` 46/46 passed)
-- [DONE] Косяк 5: Добавлена координация `begin_manual_ping` / `run_auto_ping_tick` (20s cooldown) между ручным пингом и фоновым `PING-AUTO` (`backend/src/mihomo.rs`, `backend/src/api/servers/mod.rs`, `backend/src/main.rs`, `mihomo::tests` 47/47 passed)
-- [DONE] Косяк 6: `store_ping_cache` удаляет устаревший кэш при `-1`, `Servers.tsx` синхронизирует `fresh.ping_ms` без залипания (`backend/src/mihomo.rs`, `frontend/src/components/Servers.tsx`, `frontend/src/components/Servers.test.tsx`, `mihomo::tests` 48/48 + `Servers.test.tsx` 2/2 passed)
-- [DONE] Косяк 7: Жёсткая изоляция маршрутизации в режиме БС (`backend/src/routing/ipset.rs`, `backend/src/routing/iptables.rs`, `backend/src/routing/mod.rs`, `routing::tests` 118/118 passed)
-- [DONE] Косяк 8: Отклонение IP/CIDR в `is_valid_rule_domain` и генерация `IP-CIDR,<cidr>,<target>,no-resolve` (`backend/src/routing/validator.rs`, `backend/src/routing/policy_routing.rs`, `backend/src/routing/ipset.rs`, `routing::tests` 119/119 passed)
-- [DONE] Косяк 9: Исправление слипания IP разных MAC в `whitelist.devices` и `gaming.devices` (`backend/src/watchdog.rs`, `watchdog::` 42/42 passed)
-
-## Исправление маршрутизации прямых доменов в режиме Белых списков (БС)
-- [DONE] Шаг 1: Восстановить объединение `DOMESTIC_WHITELIST_DOMAINS` (249 доменов) + `whitelist.custom_domains` + `cfg.direct_domains` (за вычетом `proxy_catalog_domains`) в `explicit_whitelist_direct_domains`, `apply_whitelist_rules` (включая `IP-CIDR` из обоих списков) и `apply_whitelist_dns` в `backend/src/routing/ipset.rs`.
-- [DONE] Шаг 2: Вычислять локальный DNS-эндпоинт с учётом AdGuard Home в `backend/src/routing/iptables.rs` (`apply_routing_with_filters`).
-- [DONE] Шаг 3: Обновить `regression_global_whitelist_isolates_rules_and_is_reversible` и добавить `regression_whitelist_routes_catalog_and_user_domains_direct_above_catchall` в `backend/src/routing/mod.rs`.
-- [DONE] Шаг 4: Запустить `cargo test` в `backend`, проверить 100% прохождение тестов и запросить разрешение на коммит и деплой (`748 passed, 0 failed`).
-
-
-## Реализация «Подключить бесплатную мульти-подписку в 1 клик» (VPN / Белые списки)
-- [DONE] Шаг 1: Зафиксирован архитектурный план.
-- [DONE] Шаг 2: Расширение `backend/src/subscription_parser.rs` (`is_forbidden_ip`, `validate_proxy_host_port`, `sanitize_proxy_value`, `node_dedup_key`, `parse_subscription_nodes_bounded`, `proxies_to_mihomo_yaml`) и исключение служебного провайдера `__free_sub_probe` в `backend/src/routing/validator.rs`, `ipset.rs`, `iptables.rs`, `api/routing/devices.rs`, `backend/src/mihomo.rs` (+ `probe_service_provider_node_l7` и `parse_l7_healthcheck_response`).
-- [DONE] Шаг 3: Реализация `backend/src/free_sub/mod.rs` (компактные источники + RU-зеркала `gitverse.ru` + туннель + локальный seed-кэш на диске, жёсткие лимиты, DNS-резолв с отсевом запрещённых IP, мягкая квота `/24`, конвейер Fast-path -> TCP 16 сокетов/rate-limit/700ms+1800ms -> L7 через `__free_sub_probe`, атомарная публикация в `free_vpn.yaml`/`free_wl.yaml` с сохранением активной сессии) + эндпоинты `POST /api/providers/free-sub/connect` и `GET /api/providers/free-sub/status` в `backend/src/api/servers/subscriptions.rs` и `router.rs`.
-- [DONE] Шаг 4: Реализация UI-компонента `frontend/src/components/servers/FreeSubCard.tsx`, интеграция в `frontend/src/components/Servers.tsx`, типы в `frontend/src/types.ts`, тесты `FreeSubCard.test.tsx`.
-- [DONE] Шаг 5: Полный прогон тестов (`cargo test` — 759 passed, 0 failed; `FreeSubCard.test.tsx` + `Servers*.test.tsx` — 8 passed; `npm run build` — ок) и визуальная проверка скриншота `free_sub_servers.png` через `read_file`.
-- [DONE] Шаг 6: Релиз `v1.17.0-beta.1` (коммит `1975b8b` в `dev`, тег `v1.17.0-beta.1`, CI `43724748335` success), бэкап `xr-20261115-143129-299` и установка на `192.168.2.1:1001` (`version=v1.17.0-beta.1`, `running=True`, `free_sub_status=True`).
-
-## Баг-ревью (`docs/REWORK_FIRST.md`)
-- [DONE] Шаг 0–1: Перепроверены по рабочему коду и тестам пункты `1, 13, 36, 37, 70, 91, 114` и предупреждения компилятора (0 warnings, `cargo test` 759/759 passed). Зафиксированы 2 предсуществующих падения фронтенд-тестов от `v1.16.21` (`versionUpdate.test.ts:20`, `Header.test.tsx:248`).
-- [DONE] Шаг 2: Перепроверены пункты `4–10, 12, 14, 17, 24–30, 32, 33, 39, 41, 51, 56–59, 62, 64, 67, 76, 77, 80–86, 94–96, 98, 108–111, 116, 118–120, 122, 130, 131, 133–136`. Дозакрыт остаток по Багу 6 в `frontend/src/components/Gaming.tsx` (`handleSave` больше не шлёт устаревший `enabled` при сохранении доменов/платформ, тест в `Gaming.test.tsx` усилен, `Gaming.test.tsx` + `ConflictPairs.test.tsx` 16/16 passed).
-- [DONE] Шаг 3: Неначатые пункты и остатки проверены; исправлены [free_sub/mod.rs](backend/src/free_sub/mod.rs) (`sync_whitelist_mode_tunnel` + `test_6`) и 2 предсуществующих падения фронтенд-тестов (`versionUpdate.test.ts:20`, `Header.test.tsx:209`). Итоговый прогон: `cargo test` 760/760 passed, `vitest run` 44/44 файлов (381/381 тестов) passed, `vite build` ok. Выпуск `v1.17.0-beta.2`.
-
-## Переработка механики и UI «Бесплатных мульти-подписок» (v1.17.0-beta.6)
-- [DONE] Шаг 1: `backend/src/routing/validator.rs` — добавлена `add_provider_to_proxy_groups` (гарантированное добавление `free_vpn`/`free_wl` в `use:` группы `PROXY`) + тест `regression_add_provider_to_proxy_groups_adds_to_proxy`.
-- [DONE] Шаг 2: `backend/src/mihomo.rs` — Stability Gate (`probe_service_provider_node_l7_stable`: `generate_204` + `cdn-cgi/trace`), `get_connections_count` и виртуальные карточки `free_vpn` / `free_wl` в `get_servers`.
-- [DONE] Шаг 3: `backend/src/free_sub/mod.rs` — `BACKGROUND_BACKUP_TARGET = 20`, разнообразие по IP:port, `auto_connect: bool`, 24ч blacklist TTL, per-node история сессий и трафика, Real-Traffic Fast-Path, Smart Watchdog, `enable_both_free_subs`, `disconnect_free_sub`, `remove_free_sub`, `switch_pool_node`, `blacklist_and_next`, `start_background_refill`, `get_pool_and_history`.
-- [DONE] Шаг 4: `backend/src/api/servers/subscriptions.rs`, `backend/src/api/servers/mod.rs`, `backend/src/api/router.rs`, `backend/src/main.rs` — эндпоинты и 5-секундный цикл Smart Watchdog.
-- [DONE] Шаг 5: `frontend/src/` — кнопка `🆓 Добавить бесплатные подписки` в шапке `Servers.tsx`, единые карточки в `ServerList.tsx` с «Отключить» / «Удалить» / «Узлы и история ▾», компонент `FreeSubPoolSubmenu.tsx`, удаление верхнего `FreeSubCard`.
-- [DONE] Шаг 6: Автотесты бэкенда и фронтенда (`cargo test`, `npm test`, `npm run build`).
-
-## Исправление багов из ревью (`review-2026-11-16/REVIEW.md` + живая проверка `192.168.1.1`)
-- [DONE] Батч 1 (`free_sub` + `mihomo` + `ServerList` UI): R11–R21, R26–R33 + сброс `PROXIES_CACHE` в `publish_and_connect` + live-прогресс в UI. Файлы: `backend/src/free_sub/mod.rs`, `backend/src/api/servers/mod.rs`, `backend/src/api/servers/subscriptions.rs`, `backend/src/mihomo.rs`, `frontend/src/components/servers/FreeSubPoolSubmenu.tsx`, `frontend/src/components/servers/ServerList.tsx`.
-- [DONE] Батч 2 (`backups.rs` + `system_ssh.rs` + `gaming.rs` + `override_sync.rs`): R01–R10, R53, R54 + регрессионные тесты.
-- [DONE] Батч 3 (`subscription_parser.rs` + `transaction.rs`): R22–R25, R48 + регрессионные тесты.
-- [DONE] Батч 4 (`watchdog.rs` + `devices.rs` + `traffic.rs` + `auth.rs` + `antigravity.rs` + `updater.rs` + `MihomoCoreModal.tsx`): R34–R47, R49–R52 + регрессионные тесты.
-
-
-
-## Улучшение детектора белых списков для мобильной сети (Mobile Whitelist Detector v2)
-- [DONE] Шаг 1: Реализованы улучшения в `backend/src/config.rs`, `backend/src/failover/probe.rs`, `backend/src/failover/mod.rs`, `backend/src/api/servers/mod.rs` (двухконтурный маяк DIRECT РФ vs зарубеж, независимый от `failover.enabled` запуск, гистерезис 2+ подтверждений + 15-сек ускорение дожима, LTE-таймаут до 3000–3500 мс, `manual_cooldown_mins`, fallback на `bs_candidate_ids`, анти-регрессионные тесты: `failover` 131/131 passed).
-- [DONE] Шаг 2: Обновлён UI в `frontend/src/types.ts` и `frontend/src/components/settings/WhitelistDetectorSection.tsx` (`Settings.test.tsx` 16/16 passed, `vite build` ok).
-- [DONE] Шаг 3: Бэкап на `192.168.1.1:1001` (`xr-20261118-163330-221`), сборка `aarch64-unknown-linux-musl` и проверка на тестовом роутере `192.168.1.1` (двухконтурный маяк `domestic_ok=true`, гистерезис `1/2 -> 2/2`, выбор `free_wl`). Настройки и `detector_state.json` откачены в исходное состояние.
-
-## Ремедиация по глубокому аудиту 2026-11-19 (`docs/DEEP_AUDIT_2026-11-19/`)
-- [DONE] Шаг 0 (Ревизия 7 незакоммиченных файлов): `system_ssh.rs` (`reset_settings` сохраняет `auth` и вызывает `sync_full_tunnel_modes`, `regression_reset_settings_restores_defaults` OK), `mihomo.rs` (`switch_server_inner` сохраняет изоляцию `🛡️ Whitelist` при `whitelist.enabled=false` для VPS), `free_sub/mod.rs` (откат `whitelist` при сбое `switch_server`), `SystemSettingsCards.tsx` + `Settings.tsx` (замена `fetch`/`confirm`/`alert` на `apiPost` + inline-подтверждение + `notify`, `tsc --noEmit` OK).
-- [DONE] Волна 0 (`AUDIT-001`, `AUDIT-002`, `AUDIT-015`, `AUDIT-016`, `AUDIT-022`, `AUDIT-023`, `AUDIT-024`, `AUDIT-031`, `AUDIT-084`): `updater.rs` (строгий URL-валидатор `validate_mihomo_download_url`, игнорирование `req.sha256`, обязательный SHA-256, атомарный откат `rollback_binary_atomic`, фикс `update_guard_decision`), `setup.sh` (обязательный SHA-256), `config.rs` (убран lockout при битом JSON), `auth.rs` (убраны wildcard `*.keenetic.pro`/single-label, проверка порта Origin/Host, Login-CSRF, `verify_session_token` для `X-CSRF-Token`), `backups.rs` + `system_ssh.rs` (маскирование секретов + сохранность `auth` при restore), `Settings.tsx` (удалён `xkeen_tg_bot_token` из `localStorage`), `routing/validator.rs` (`is_valid_provider_id` + экранирование HWID). Полный `cargo test`: `803 passed; 0 failed` (0 warnings).
-- [DONE] Волна 1.1 (`AUDIT-012`, `AUDIT-013`, `AUDIT-014`, `AUDIT-019`, `AUDIT-020`, `AUDIT-064`, `AUDIT-079`, `AUDIT-080`, `AUDIT-122`): единый слой `iptables` без `-w 2` (`system.rs`, `adguard/iptables.rs`, `gaming.rs`, `system_ssh.rs`, `zapret.rs`, `diagnostics.rs`, `presets.rs`, `watchdog.rs`), фикс `S51zapret` line 53 (`*"--qnum 200"*`), автодетект `5353->5354` (`avahi-daemon`), `integration_choice_locked` + автостарт `mihomo` (`main.rs`), откат `ConfigTx` в `adblock_toggle_core`, убран фейковый score в `run_mini_blockcheck`, проверка ELF `nfqws2` при установке, `gaming.zapret.enabled=false` по умолчанию, fallback запуска `mihomo` без `S05xkeen`.
-- [DONE] Волна 1.2 (`AUDIT-003`, `AUDIT-006`, `AUDIT-009`–`AUDIT-011`, `AUDIT-017`, `AUDIT-069`–`AUDIT-071`, `AUDIT-078`, `AUDIT-081`, `AUDIT-083`, `AUDIT-105`, `AUDIT-111`, `AUDIT-118`–`AUDIT-120`): `main.rs` (`state.http` таймауты 20с/8с, без общего `cookie_store`), `mihomo.rs` (`resolve_active_leaf` с `🛡️ Whitelist`, `is_pool=true` для `free_wl`/`free_vpn`), `routing/validator.rs` (`add_provider_to_proxy_groups` во все нужные группы), `routing/iptables.rs` (сохранение AdBlock и pinned devices при global БС), `failover/probe.rs` (фильтр виртуальных пулов), `api/domains.rs` (Instant Domain Save `< 1s` с фоновым `override_sync`), `antigravity.rs` (`lo/br+/Bridge+/ra+`), `ActiveServerBanner.tsx`, `TrafficGraph.tsx`, `ServerList.tsx`, `ConfigEditor.tsx` (`Escape` + backdrop + `z-index: 1200`), `FailoverSection.tsx` (`NumberInput` ширина), `light-theme-sections.css` (цвета Direct=зелёный / Proxy=синий + контраст), `Dashboard.tsx` (единый `adblock/toggle`), `Help.tsx`, `Devices.tsx`, `system_ssh.rs` (`KeeneticOS`). `cargo check --tests`: 0 errors, 0 warnings.
-- [DONE] Волна 2 (`AUDIT-021`, `AUDIT-027`, `AUDIT-085`): `frontend.rs` (приоритет `Assets::get` над `/opt/share/xkeen-route/dist`), `transaction.rs` (`sync_all` в `sync_atomic_write_or_remove`, отмена `PendingCommit` при `rollback_seconds == 0`, точная проверка портов `80`/`22`/`1001`), `logger.rs` (устранено дублирование `WARN`/`ERROR` в `stderr` при активном `FILE_TX`).
-- [DONE] Волна 4.1: `.github/workflows/ci.yml` (убраны `|| true` из `fmt`/`clippy`/`test`), `vitest run` (`46/46` файлов, `386/386` тестов passed), `npm run build` (`tsc && vite build`, built in 3.54s), `cargo test` (`802 passed` на предыдущем полном прогоне + `regression_bug_70b_all_iptables_calls_have_wait` passed после финальной правки `system.rs:43`).
-- [DONE] Волна 3 (частично, `D8`, `AUDIT-066`, `AUDIT-075`, `AUDIT-099`, `AUDIT-123`): выровнены `upload`/`download` в `devices.rs`, добавлен `mixed_port` в `/api/status` и `Dashboard.tsx`, компактная мобильная шапка `390x844` в `base-header.css`, заменены две самописные копии `base64_encode` на крейт `base64`. Полный `cargo test`: `803 passed; 0 failed`. Продакшен-сборка фронтенда: `built in 3.70s`. Кросс-сборка `aarch64-unknown-linux-musl` (`release`): `11,478,408` байт. На `192.168.1.1` создан и подтверждён бэкап `xr-20261119-150423-870`.
-- [DONE] Деплой и живая верификация на тестовом роутере `192.168.1.1`:
-  - `POST /api/backups` (`xr-20261119-150423-870`) + SFTP-стриминг `xkeen-route` (`sha256: 46c4937e...`, `11,478,408 B`) + перезапуск `S99xkeen-route`.
-  - `POST /api/xkeen/service` `stop`/`start` без `S05xkeen`: **200 OK**, `mihomo` запущен (`pid 15768`).
-  - `iptables -w -L -n` на `v1.4.21`: **OK**; `GET /api/backups/export/...`: секреты замаскированы; `POST /api/domains`: `1.955s`; `updater.rs` (`validate_mihomo_download_url` перенесена до `fetch_mihomo_releases_cached`).
-  - Браузерный аудит (`851a6d9d-521d-4902-9154-d476aca62cdb`, `final_step_41.png` просмотрен): Светлая тема (`🟢 Прямой` зелёный, `🔵 VPS` синий), `FailoverSection` (`101px × 33.2px`), `ConfigEditor` (`Escape` и `Отмена` закрывают окно) — **OK**. Выявлен остаток: мобильная шапка `390x844` (`339.6px`) переносится в 7 строк из-за правил мобильной сетки.
-- [DONE] Релиз `v1.17.0-beta.12` (по прямому разрешению пользователя):
-  - Bump версии до `1.17.0-beta.12` (`backend/Cargo.toml`, `frontend/package.json`), добавлен ченжлог `## v1.17.0-beta.12` в `DEVELOPMENT.md` (Zero Code-Jargon).
-  - `npm --prefix frontend run build` (`5.28s`), `cargo test --manifest-path backend/Cargo.toml` (`803 passed; 0 failed`), `cargo zigbuild --release --target aarch64-unknown-linux-musl` (`11m 49s`, `11,482,568 B`, `sha256: 654d027e...`).
-  - Деплой на `192.168.1.1` (`/api/status`: `version: v1.17.0-beta.12.0`, `mixed_port: 7892`), проверка `POST /api/mihomo/install` с `custom_url` `/../` (отклонено мгновенно: `Недопустимый URL загрузки ядра`), удалён `/opt/sbin/xkeen-route.pre_audit_bak`.
-- [NEXT] После пуша `dev` + тега `v1.17.0-beta.12`: доработка мобильной шапки `390x844` и оставшиеся задачи Волны 3 (`routing/*` декомпозиция, `D1–D7`).
-
-## Исправления после `v1.17.0-beta.12`
-- [DONE] Шаг 1: Не скрывать `FREE-VPN` и `FREE-WL` под `showPools` в `frontend/src/components/Servers.tsx` (`filtered`), сохранив `is_pool: true`, и добавлен анти-регрессионный тест в `frontend/src/components/Servers.subscriptions.test.tsx` (`Servers.test.tsx` + `Servers.subscriptions.test.tsx`: 7/7 passed).
-- [DONE] Шаг 2: Починен `POST /api/xkeen/service` (`start`/`restart`) в `backend/src/api/system_ssh.rs` при отсутствии `S05xkeen` (прямой запуск `mihomo` без зависящего от `S05xkeen` вызова `xkeen -start`) + проверка реального старта процесса `mihomo` + анти-регрессионный тест `regression_xkeen_service_fallback_starts_mihomo_and_verifies_process` in `backend/src/api/mod.rs` (passed).
-- [DONE] Шаг 3: На `192.168.1.1` установлено ядро `Mihomo Meta v1.19.34` (`go1.26.11`, бэкап старого в `/opt/bin/mihomo.bak_1_19_33`). `SIGILL` полностью устранён (`0` падений); живой тест `free_sub`: `whitelist` прошёл все 57 L7-кандидатов без падений, `vpn` подключился к `🔹44@oneclickvpnkeys` (`stage: connected`).
-- [DONE] Шаг 4: Исправлен перенос мобильной шапки `390x844` (удалено конфликтующее flex-column правило из `frontend/src/styles/modals-editors.css`, доработаны компактные стили в `frontend/src/styles/base-header.css`).
-- [DONE] Шаг 5: Задачи Волны 3 (`routing/mod.rs` разгружен выносом `routing/tests.rs`, `save_disk_cache` в `free_sub/mod.rs` переведён на `atomic_write_file`). Полный прогон: `cargo test` (`804 passed; 0 failed`), `vitest run` (`46/46`, `387/387 passed`), `npm run build` OK.
-- [DONE] Шаг 6: Кросс-сборка `aarch64-unknown-linux-musl` (`11,483,728` Б, `sha256: 1bd683fc...`), деплой на тестовый роутер `192.168.1.1`, живая проверка `POST /api/xkeen/service` (`stop` -> `False`, `start` -> `True`, `/api/status` `True/True/v1.19.34`), визуальный браузерный аудит вкладки «Серверы» (`FREE-VPN`/`FREE-WL` видны без `🔀 Пулы`) и мобильной шапки `390x844` (компактные 3 строки, `XR: 61 МБ` полностью помещается, `scrollWidth <= innerWidth`).
-- [DONE] Релиз `v1.17.0-beta.13`: обновлена версия (`1.17.0-beta.13`), добавлен ченжлог в `DEVELOPMENT.md`, собраны фронтенд (`8.25s`) и `aarch64-unknown-linux-musl` (`10m 27s`), установлен на тестовый роутер `192.168.1.1`, выполнен коммит и пуш в `dev` + тег `v1.17.0-beta.13`.
-
-## Исправление багов живой проверки `free_wl` на `192.168.1.1` (после `v1.17.0-beta.13`)
-- [DONE] Шаг 1 (Задача 1): Безусловный вызов `sync_full_tunnel_modes` в `sync_mode_whitelist_state` (`backend/src/free_sub/mod.rs:1262-1295`) при `enable_wl == true` и `enable_wl == false` + анти-регрессионный тест `regression_sync_mode_whitelist_calls_sync_full_tunnel_modes_unconditionally`.
-- [DONE] Шаг 2 (Задача 2): Поддержка виртуальных карточек `free_wl`/`free_vpn` в `ping_all_url` и `ping_server_url_expected` (`backend/src/mihomo.rs`) + анти-регрессионный тест `regression_ping_all_url_resolves_virtual_free_sub_pools_and_selectors` (`passed`).
-- [DONE] Шаг 3 (Задача 3): Исправление `check_free_sub_stall_watchdog` в `backend/src/free_sub/mod.rs` (резолв активного листа через `resolve_virtual_pool_active_leaf`, проверка `alive == false` / периодическая L7-проба, `blacklist_and_next` + авто-переподбор) + анти-регрессионный тест `regression_stall_watchdog_resolves_virtual_pool_leaf_blacklists_and_switches` (`passed`).
-- [DONE] Шаг 4 (Задача 4): Инкрементальная публикация в фоновом доборе (`backend/src/free_sub/mod.rs:2117-2176`) + анти-регрессионный тест `regression_bg_refill_publishes_incrementally_inside_batch_loop` (`passed`).
-- [DONE] Шаг 5: Прогон `cargo test` (`808 passed; 0 failed`), `vitest run` (`46/46`, `387/387 passed`), `npm run build` (`built in 5.95s`), кросс-сборка `aarch64-unknown-linux-musl` (`11,501,752` Б, `sha256: a3fab133...`), бэкап на `192.168.1.1` (`xr-20261119-181820-035`) и живая проверка на `192.168.1.1`:
-  - Smart Watchdog убрал мёртвый `🇱🇹 Lithuania — #29` в blacklist (`end_reason: "Обрыв"`) и переключил пул на `🌐 Anycast-IP | 🇨🇿 🇵🇱 | [*CIDR] #2`.
-  - `POST /api/servers/ping` с `{"include_pools": true}` вернул `free_wl: 1033`, `PROXY: 1033`, `🛡️ Whitelist: 1033`.
-  - `iptables -t nat -S` / `iptables -t mangle -S` содержат цепочку `XKEEN_BS`, а `curl -x http://127.0.0.1:7892 http://cp.cloudflare.com/generate_204` вернул `204`.
-- [DONE] Релиз `v1.17.0-beta.14`: обновлены версии (`1.17.0-beta.14`), добавлен ченжлог в `DEVELOPMENT.md`, выполнена верификация на `192.168.1.1`.
-
-## Медленный интернет у клиентов за `192.168.1.1` в режиме БС (после `v1.17.0-beta.14`, `3c5c3a4`, ветка `dev`)
-- [DONE] Задача 1: `backend/src/api/routing/gaming.rs` — автоподгрузка `nf_tproxy_core`/`xt_socket`/`xt_TPROXY` до правил `mangle`/`TPROXY` + fallback `XKEEN_BS_FWD` (`filter FORWARD` REJECT UDP 443) при недоступности `TPROXY` + тест `regression_tproxy_kernel_modules_autoload_and_quic_forward_fallback`.
-- [DONE] Задача 2: `backend/src/routing/ipset.rs` + `iptables.rs` (`ensure_sniffer_enabled`) — автоматический `sniffer:` (`enable: true`, `force-dns-mapping: true`, `parse-pure-ip: true`, `override-destination: true`, HTTP/TLS/QUIC, `skip-domain`) + тест `regression_ensure_sniffer_enabled_adds_and_repairs_sniffer`.
-- [DONE] Задача 3: `backend/src/routing/ipset.rs` (`apply_whitelist_dns` / `remove_whitelist_dns`) — DoH через `🛡️ Whitelist`, `default-nameserver`/`proxy-server-nameserver` = `127.0.0.1:53`, бэкап и чистое восстановление исходного `dns:` при выключении БС + тест `regression_whitelist_dns_proxies_foreign_dns_and_restores_original_on_disable`.
-- [DONE] Задача 4: `backend/src/mihomo.rs` (`probe_service_provider_node_l7_stable`) + `backend/src/free_sub/mod.rs` (`check_free_sub_stall_watchdog`) — проверка `https://www.youtube.com/generate_204` для отсева российских релеев под ТСПУ + тест `regression_l7_stable_rejects_ru_relay_blocking_youtube`.
-- [DONE] Задача 5: `backend/src/free_sub/mod.rs` (`get_pool_and_history`, `resolve_pool_leaf_name`) — точный резолв `active_node`, `pool_index` и `is_active` через `resolve_virtual_pool_active_leaf` + тест `regression_get_pool_and_history_resolves_virtual_pool_active_leaf`.
-- [DONE] Релиз `v1.17.0-beta.15`: обновлены версии (`1.17.0-beta.15`), добавлен ченжлог в `DEVELOPMENT.md`, выполнена живая верификация на `192.168.1.1`.
-
-## Устранение деградации скорости интернета в режиме БС / `free_wl` (v1.17.0-beta.16)
-- [DONE] Шаг 1 (Задачи 1, 3, 4): `backend/src/free_sub/mod.rs` — приоритет TCP/VLESS + RU-SNI над `is_quic_udp`, полная проверка партии в `run_l7_batch_probe` + сортировка по `delay`, апгрейд активного узла в фоновом доборе (`should_upgrade_active_node`), дедупликация и blacklist по `ep:{server}:{port}`, Smart Watchdog для капельного трафика (`< 1024 B/s`) + периодическая L7-проба раз в 6 тиков, точный резолв в `switch_pool_node`.
-- [DONE] Шаг 2 (Задачи 2, 5): `backend/src/mihomo.rs` (`probe_service_provider_node_l7_stable` с `speed.cloudflare.com/__down?bytes=50000`, `resolve_virtual_pool_target` в `switch_server_inner`) и `backend/src/failover/switcher.rs` (резолв `free_wl`/`free_vpn` при переключении `🛡️ Whitelist`).
-- [DONE] Шаг 3: Написание анти-регрессионных тестов, полный прогон `cargo test` (818 passed; 0 failed) и `npm --prefix frontend run build` (`built in 2.99s`).
-- [DONE] Шаг 4: Bump версии до `1.17.0-beta.16`, ченжлог в `DEVELOPMENT.md`, `cargo zigbuild` (`11,546,832` Б, `sha256: 636c7286516b...`), бэкап `xr-20261120-033654-557` и деплой на `192.168.1.1`, живая проверка (`/api/status` `v1.17.0-beta.16.0`, активен `🇷🇺 VK — #4`, `free_wl.yaml` 7/7 уникальных `server:port`, `youtube.com/generate_204` 204 за 1.31с, `google.com` 200 за 0.42с, `speed.cloudflare.com/__down?bytes=100000` 200 за 0.36с / 276 КБ/с, 0 ошибок `proxy not exist` в логе).
-
-## Стабилизация и ускорение `free_wl`/`free_vpn` и починка TPROXY UDP (после `v1.17.0-beta.16`)
-- [DONE] Шаг 1: `backend/src/mihomo.rs` (`probe_service_provider_node_l7_stable` + `compute_l7_stable_score`) — учёт времени загрузки 50 КБ (`second_delay`) при расчёте итогового скора узла + анти-регрессионный тест (`mihomo::tests::regression_l7_stable` 3/3 passed).
-- [DONE] Шаг 2: `backend/src/free_sub/mod.rs` — Fast-Path (публикация только L7-проверенных узлов без дописывания мёртвых, обязательный фоновый добор до 20) + снятие `.take(10)` в фоновом доборе (`BACKGROUND_REFILL_BUDGET_SECS = 180`) + 3 анти-регрессионных теста (`free_sub::tests` passed, 0 warnings).
-- [DONE] Шаг 3: `backend/src/free_sub/mod.rs`, `embedded_whitelist_seed.txt` (160 узлов), `embedded_vpn_seed.txt` (150 узлов) — удалён битый `gitverse.ru`, добавлены CDN-зеркала `cdn.jsdelivr.net`, обновлены seed-списки + анти-регрессионный тест.
-- [DONE] Шаг 4: `backend/src/api/routing/gaming.rs` — починка TPROXY UDP (`ip rule priority 5` + `INPUT ACCEPT` для `0x115` после `REJECT` UDP 443) + анти-регрессионный тест `regression_tproxy_ip_rule_priority_and_input_accept_above_ndm_drop`.
-- [DONE] Шаг 5: Прогон `cargo test` (`823 passed; 0 failed`) и `npm --prefix frontend run build` (`built in 5.24s`).
-- [DONE] Шаг 6: Бэкап на `192.168.1.1` (`xr-20261120-050059-029`), кросс-сборка `aarch64-unknown-linux-musl` (`11,573,728` Б, `sha256: ff4a6e2b...`), деплой на `192.168.1.1` и живая проверка: Fast-Path (`ttff_ms=19264`, 2 живых узла без подмешивания мёртвых), фоновый добор без `.take(10)` (`l7_checked` 4 -> 67+, `working_count` 2 -> 3+ живых), `ip rule priority 5` + `INPUT ACCEPT 0x115` -> LAN UDP NTP через TPROXY (`48 bytes from 162.159.200.1:123`), скорость через активный узел `273.8 КБ/с` (`youtube.com/generate_204` 204 за `0.27с`).
-
-## Zero-Touch защита от зашейпленных/медленных узлов и расстрела пула (после `v1.17.0-beta.16`)
-- [DONE] Шаг 1: `backend/src/mihomo.rs` (`probe_service_provider_node_l7_scored` с параллельной проверкой `telegram.org/dl`, `compute_l7_scored_with_telegram` со штрафом +4000 мс при мёртвом Telegram) и `backend/src/free_sub/mod.rs` (`run_l7_batch_probe` с кэшем пингов `store_ping_cache`, `should_upgrade_active_node`, `is_stall_watchdog_tick`, `check_free_sub_stall_watchdog` с защитой от единичных скачков под нагрузкой, `pick_faster_pool_candidate`, `ensure_pool_backup_refill`, `sync_mode_whitelist_state` без лишнего `reload` в `free_vpn`, быстрый `switch_pool_node_internal` с защитой `LAST_MANUAL_POOL_SWITCH_TS`, восстановление потерянного листа в `publish_and_connect`, амнистия `blacklist`) + анти-регрессионные тесты (`mihomo::tests` 56/56, `free_sub::tests` 27/27).
-- [DONE] Шаг 2: Кросс-сборка `aarch64-unknown-linux-musl` (`11,596,808` Б, `sha256: e4ff2b86...`), деплой на `192.168.1.1` и живая проверка: Watchdog сам переключил пул с `🇷🇺 VK — #5` (`5412 мс`, мёртвый Telegram) на `🌐 Anycast-IP | 🇧🇬 [*CIDR]` (`2222 мс`), 6/6 эндпоинтов прошли (`youtube.com` `0.62s`, `telegram.org/dl` `302`, `cdn4.cdn-telegram.org` `302`, `web.telegram.org/k/` `200`, `speed.cloudflare.com` 500 КБ за `0.80s` = `624 КБ/с`).
-- [DONE] Шаг 3: Bump версии до `1.17.0-beta.17` (`backend/Cargo.toml`, `frontend/package.json`), ченжлог в `DEVELOPMENT.md`, `cargo test` (`825 passed; 0 failed`), `npm --prefix frontend run build` (`built in 2.68s`). Подготовка релиза `v1.17.0-beta.17`.
-
-
-## Снижение MTU/MSS для VK-туннеля (csq0) в режиме TURN TCP (1360/1300 -> 1280/1220)
-- [DONE] Шаг 1–5: В `backend/src/vkturn/mod.rs` заданы `TUN_MTU_TCP = 1280`, `TUN_TCP_MSS_TCP = 1220` (инвариант `MSS + 52 <= 1280` для порога фрагментации `csqttr`) и `LEGACY_TUN_TCP_MSS_TCP = 1300` (при неизменных `TUN_MTU = 900`, `TUN_TCP_MSS = 840` и `-obfs audio`); в `backend/src/vkturn/tunnel.rs` (`tun_configure_script_for_transport`, `tun_teardown_script_for_ip`) добавлена очистка альтернативных и устаревших (`1300`) правил `TCPMSS` строго для `csq0` (`xkeen-route-vkturn`); обновлён и расширен тест `test_turn_transport_fallback_and_tcp_mtu`. Прогон `cargo test --manifest-path backend/Cargo.toml`: `827 passed; 0 failed`.
-- [DONE] Релиз `v1.17.0-beta.18`: обновлены стартовые сиды (`embedded_whitelist_seed.txt` 160, `embedded_vpn_seed.txt` 150), версии (`1.17.0-beta.18` в `backend/Cargo.toml` и `frontend/package.json`), «Что нового» в `DEVELOPMENT.md`; подготовка коммита и тега `v1.17.0-beta.18` в ветку `dev` (без обновления роутера).
-
-## Комплексное исправление Free-Sub (БС / VPN), ускорение TTFF и сброс настроек (v1.17.0-beta.19)
-- [DONE] Шаг 1: Защита Watchdog от ложного срабатывания на свои записи `ConfigTx` (`backend/src/watchdog.rs`: `record_own_yaml_write`/`is_own_yaml_write` + `routing_lock.try_lock()`; `backend/src/transaction.rs`: вызов `record_own_yaml_write` в `apply_disk_files` и `rollback_disk_files`).
-- [DONE] Шаг 2: Ускорение L7-пробы в `backend/src/mihomo.rs` (`should_fallback_l7_primary_error` — fallback только при HTTP-ошибке, не при сетевом таймауте/обрыве) + тест `regression_l7_primary_timeout_skips_double_fallback_but_http_403_uses_fallback`.
-- [DONE] Шаг 3: Комплексные исправления `backend/src/free_sub/mod.rs` (`spawn_one_click_connect`/`spawn_background_refill` с `OwnedMutexGuard`, `stop_after_first` в `run_l7_batch_probe`, ускорение `fetch_sources_or_cache` и TCP-предфильтра, pre-register `__free_sub_probe` в `enable_both_free_subs`, удаление двойного `sync_mode_whitelist_state`, фикс `preserved_active` с ЧС, запрет `switch_pool_node` сам на себя, `blacklist_and_next` с авто-подбором, `reset_free_sub_runtime_and_cache`, фикс ping-pong в Watchdog).
-- [DONE] Шаг 4: Обновление API-хэндлеров (`backend/src/api/servers/mod.rs`, `backend/src/api/servers/subscriptions.rs`, `backend/src/api/system_ssh.rs` — полноценный `reset_settings`).
-- [DONE] Шаг 5: Фронтенд (`frontend/src/components/servers/ServerList.tsx`, `FreeSubPoolSubmenu.tsx`): `await activate(s)`, оптимистичный статус, опрос при монтировании, живой блок прогресса в карточке и подменю, дизейбл `prev`/`next` при `pool_total < 2`.
-- [DONE] Шаг 6: Написание анти-регрессионных тестов (`free_sub/mod.rs` × 4, `system_ssh.rs` × 1, `FreeSubPoolSubmenu.test.tsx` × 2) и прогон `vitest` (`46/46`, `389/389 passed`) + `cargo test` (`833`).
-- [DONE] Шаг 7: Кросс-сборка `aarch64-unknown-linux-musl` (`11,638,152` Б, `sha256: 4248ec2de3059651...`), бэкап `192.168.1.1` (`xr-20261123-074102-018` + `.bak_pre_beta19`), заливка по SSH в `/opt/sbin/xkeen-route`, удаление `/opt/share/xkeen-route/dist`, рестарт `S99xkeen-route` (`pid 15845`), `/api/status` подтвердил `v1.17.0-beta.19-dev`.
-- [DONE] Шаг 8: Полный живой сквозной тест с нуля на `192.168.1.1` пройден (`reset` -> `enable` -> `switch free_wl` -> `pool`/`switch-node`/`blacklist-node` -> трафик `127.0.0.1:7892` -> браузерный скриншот `final_step_8.png` проверен через `read_file`): TTFF `45.0 с` (было 68–105 с), `0` ложных Watchdog-перезаписей `config.yaml`, `0` ошибок гонки/самопереключения, трафик `youtube:204` (`2.18s`), `cf_100kb:200` (`125 КБ` учтено в истории). Ожидается разрешение пользователя на коммит (`v1.17.0-beta.19`).
-- [DONE] Доработка по живому багу «зависло, не работает переключение»: защита Smart Watchdog от выжигания пула в ЧС (`WATCHDOG_BLACKLIST_TTL_SECS=600`, `IDLE_PROBE_TICKS=24`, пропуск при `running=true`), быстрая амнистия и бюджет L7 (`L7_MAX_CONCURRENT=8`, `FOREGROUND_L7_MAX_CANDIDATES=32`, `FOREGROUND_L7_BUDGET_SECS=20`, проверка `generation`), ручное «Подключить снова» из ЧС, повторный `reset_free_sub_runtime_and_cache` в `reset_settings`, реактивный опрос статуса и пула во фронтенде + кнопка подбора при `0/0`.
-  - Тесты: `cargo test` (`836 passed; 0 failed`), `vitest` (`46/46`, `390/390 passed`), `vite build` (`2.66s`), ARM64 (`11,649,400` Б, `sha256: fbb444ac...`).
-  - Живой тест на `192.168.1.1`: `reset` реально удалил `free_sub_cache.json` и провайдеров, `TTFF = 21.744 с`, `0` ложных Watchdog-перезаписей, трафик `youtube:204` (`0.60s`), `cf_100kb:200` (`2.26s`), в живом UI проверено переключение `🇷🇺 VK — #1 -> 🇮🇪 Ireland -> 🇦🇹 Austria -> 🇧🇬 Bulgaria — #12` (скриншот `final_step_20.png` проверен через `read_file`). Ожидается разрешение пользователя на коммит (`v1.17.0-beta.19`).
-
-## Доработка по результатам живого аудита (увеличение пула до 12–20, фикс ping-pong Watchdog, реальные пинги в пуле, Zapret reset)
-- [DONE] Шаг 1–6:
-  - `backend/src/free_sub/mod.rs`: убран фейковый `450 мс` в `pick_faster_pool_candidate`, добавлен `600s` cooldown `LAST_AUTO_UPGRADE_TS` + проверка `!is_recent_manual_pool_switch(120)`, `get_pool_and_history` берёт `last_delay_ms` из кэша при протухании `PING_CACHE`, `run_background_l7_refill` допроверяет все оставшиеся TCP-кандидаты (снят 24-IP потолок в фоне) и догружает все источники (`wait_all=true`), исправлены счётчики `tcp_checked`/`tcp_passed`, добавлены 2 анти-регрессионных теста (`cargo test`: `838 passed; 0 failed`).
-  - `backend/src/api/system_ssh.rs` + `backend/src/watchdog.rs`: `reset_settings` и `spawn_zapret_watchdog` не включают/не перезапускают Zapret при отсутствии `nfqws`/`nfqws2`.
-  - Сборка и деплой на `192.168.1.1` (без коммита): бэкап `xr-20261123-091006-969` + `.bak_pre_beta19_r2`, `aarch64-unknown-linux-musl` (`11,669,096` Б, `sha256: 36140f24...`).
-  - Живой тест на `192.168.1.1`: `reset` `20.6s` (`0` Zapret-варнингов), `free_wl` TTFF `17.47s`, `tcp_checked=294 / tcp_passed=116`, реальные пинги в пуле (без `-1` и без `450 мс` пинг-понга Watchdog), `curl` `72.8 KB/s`, фоновый добор дошёл до `5/20` (обнаружено, что при параллельном запуске `free_vpn` во время фонового добора `free_wl` они делят общий `FREE_SUB_STATUS` / `__free_sub_probe`). Ожидается решение пользователя о коммите (`v1.17.0-beta.19`) или доработке `free_vpn`.
-
-## Архитектурный рефакторинг (Ponytail Ultra, 5 этапов)
-- [DONE] Этап 1: Создание справочника `docs/CODE_MAP.md` (<= 130 строк) — канонические точки входа, карта модулей `backend/src` и `frontend/src`, запрещённые анти-паттерны.
-- [DONE] Этап 2: Искоренение гонок конфига (`AppState::cfg_snapshot`, `update_config`/`try_update_config`/`try_update_config_nonblocking`, атомики `ZAPRET_PERIOD_SAVED_BYTES`, перевод всех `.config.write()` и удержания `RwLockReadGuard` через `.await`). `cargo test`: `839 passed; 0 failed` (0 warnings).
-- [DONE] Этап 3: Разделение состояния и блокировок `free_vpn` и `free_wl` (`FREE_VPN_STATUS`/`FREE_WL_STATUS`, `FREE_VPN_RUN_LOCK`/`FREE_WL_RUN_LOCK`, `?mode=`, `ServerList.tsx`, unit-тест изоляции). `cargo test`: `840 passed; 0 failed` (0 warnings); `vitest`: `46/46` (`390 passed`); `vite build`: `built in 3.29s`.
-- [DONE] Этап 4: Вынос вклиненных `#[cfg(test)]` из `mihomo.rs` (`mihomo_tests.rs`), `failover/mod.rs` (`failover/tests.rs`), `api/mod.rs` (`api/tests.rs`), `vkturn/mod.rs` (`vkturn/tests.rs`), `override_sync.rs` (`override_sync_tests.rs`), `main.rs` (перенос в конец файла + `rfind` -> `find`) с RED-проверкой `include_str!`. `cargo test`: `840 passed; 0 failed` (0 warnings).
-- [DONE] Этап 5: Автотест `regression_architecture_invariants` (`backend/src/main.rs`) и финальная последовательная верификация: `cargo test --manifest-path backend/Cargo.toml` — `841 passed; 0 failed` (0 warnings); `npm --prefix frontend test -- --run` — `46 passed` (`390 passed`); `npm --prefix frontend run build` — `✓ built in 3.16s`.
-- [DONE] Живая проверка на тестовом роутере `192.168.1.1`:
-  - Бэкап перед деплоем: `xr-20261123-163830-070` (создан через `POST /api/backups`, подтверждён в `GET /api/backups`, читаемость проверена через `GET /api/backups/export/xr-20261123-163830-070` до и после деплоя) + бинарник `/opt/sbin/xkeen-route.bak_pre_arch`.
-  - Сборка `aarch64-unknown-linux-musl` (`5m 45s`, `11,674,008` Б, `sha256: e5a49c600ed449ef0699a87743ad7b13358730e2938c86ad3bee016850243e24`), атомарный деплой в `/opt/sbin/xkeen-route` с проверкой SHA-256 и рестартом `S99xkeen-route` (`pid 19715`, `version: v1.17.0-beta.19-dev`).
-  - Этап 3 (изоляция `free_vpn`/`free_wl`): `GET /api/providers/free-sub/status` (`?mode=vpn`, `?mode=whitelist`, без параметра) и параллельный `POST /api/providers/free-sub/refill` для `whitelist` и `vpn` отработали независимо без взаимной блокировки и перезаписи статусов.
-  - Этап 2 (гонки конфига): 10 параллельных `GET /api/zapret/analytics` + `POST /api/servers/alias` (`__arch_verify_tmp__` сохранён в `/opt/etc/xkeen-route/config.json` и затем очищен за 15 мс).
-  - Туннель и логи: `curl -x http://127.0.0.1:7892 http://cp.cloudflare.com/generate_204` -> `204` (`0.569176s`), `0` panic/fatal в `/opt/etc/xkeen-route/xkeen-route.log`.
-  - Визуальный аудит UI (`http://192.168.1.1:1001/#servers`, `final_step_6.png`): карточки `FREE-WL` (`382 мс`, активна) и `FREE-VPN` (собственный статус-баннер) отображаются корректно, `0` ошибок консоли и сети.
-
-## Улучшения автоподбора бесплатных списков (free_sub v2) — v1.17.0-beta.19
-- [DONE] Шаг 1–2: Разделение `rtt_ms` и `quality_score` (`probe_service_provider_node_l7_metrics`), HTTP-fallback для `youtube.com` (`discord.com/cdn-cgi/trace`), приоритет источников + Round-Robin (`interleave_source_nodes`), grace-окно 650 мс в `probe_l7_batch_metrics_with`, умный выбор следующего узла (`select_best_next_pool_node`) и градуальная амнистия ЧС (`amnesty_blacklist_gradual`). Файлы: `backend/src/mihomo.rs`, `backend/src/mihomo_tests.rs`, `backend/src/free_sub/mod.rs`.
-- [DONE] Шаг 3: Точечный фикс compact-режима в `frontend/src/components/servers/ServerList.tsx`, обновление сидов (`embedded_whitelist_seed.txt` 160, `embedded_vpn_seed.txt` 150), bump версии `1.17.0-beta.19` (`Cargo.toml`, `package.json`, `DEVELOPMENT.md`). Верификация: `vitest` (`46/46`, `390/390 passed`), `vite build` (`2.50s`), `cargo test` (`847 passed; 0 failed`).
-- [DONE] Шаг 4: Кросс-сборка `aarch64-unknown-linux-musl` (`11,690,184` Б, SHA-256 `466fab9cb119aaac8b9c64c8f9c3b409d036e22d227628041ba30a3e290cf110`), бэкап `xr-20261123-171559-547` (`Export: 200`, `31658` Б), деплой на `192.168.1.1`. Сквозная браузерная проверка всех кнопок `FREE-WL` и `FREE-VPN` (`toggle`, `refill`, `next`, `prev`, `blacklist`, `reconnect`, `disconnect`, `connect`, `remove`, `Добавить бесплатные подписки`) — все OK, `0` ошибок консоли/HTTP, кэш на роутере хранит отдельно `last_delay_ms` (RTT `523`/`548` мс) и `quality_score` (`4609`/`1722`), `cp.cloudflare.com/generate_204` -> `204`, `0` panic/fatal в логе.
-- [DONE] Шаг 5: Коммит, пуш в `dev` и тег `v1.17.0-beta.19`.
-
-
-## Исправление 4 корневых багов маршрутизации БС и автоподбора `free_sub`
-- [DONE] Шаг 1–3: Правки в `backend/src/mihomo.rs` (`clear_selected_tunnel_server`, очистка при `"DIRECT"` в `switch_server_inner`, удержание `DIRECT` в `restore_active_selectors_after_reload`), `backend/src/main.rs` (удаление `restore_active_selectors_after_reload` из `PING-AUTO`), `backend/src/free_sub/mod.rs` (`yaml_has_whitelist_routing`, `sync_mode_whitelist_state`, `disconnect_free_sub`, `switch_pool_node_internal`, `check_free_sub_stall_watchdog`, неразрушающий `init_job_status` / `apply_job_failure_to_status` / `reset_mode_status_idle`, `L7_RECENT_FAILS` + `BG_L7_MAX_CANDIDATES=96` + `BG_L7_BUDGET_SECS=60` + cooldown `LAST_BG_REFILL_FAIL_TS=600s`, `bs_candidate_priority`) и `backend/src/api/servers/mod.rs` (`wl_needs_repair` в `execute_server_switch_workflow`).
-- [DONE] Шаг 4: Добавлены 5 анти-регрессионных тестов (`mihomo_tests.rs` × 1, `free_sub/mod.rs` × 4), удалена неиспользуемая `fetch_sources_or_cache`. `cargo test --manifest-path backend/Cargo.toml`: `852 passed; 0 failed`; `cargo test --manifest-path backend/Cargo.toml regression_`: `352 passed; 0 failed` (0 warnings).
-- [DONE] Шаг 5 (Тестовый роутер `192.168.1.1`):
-  - Бэкап `xr-20261123-183217-393` (`200`, `32209` Б) + `/opt/sbin/xkeen-route.bak_pre_beta20`.
-  - Сборка `aarch64-unknown-linux-musl` (`v1.17.0-beta.20-dev`, `11,709,328` Б, SHA-256 `862f2832546df9f861db859ee1c74cad37b73d948f1937cf774c990639a4c3bf`), деплой и рестарт `S99xkeen-route` (`/api/status` подтвердил `v1.17.0-beta.20-dev`).
-  - Тест `⏹ Отключить` + 35 с: `PROXY.now == "DIRECT"`, `config.json: whitelist.enabled == false`, `/api/status: whitelist_mode_active == false`, `FREE-WL` не воскрес.
-  - Тест `FREE-WL`: `config.yaml` содержит `🛡️ Whitelist` и `# --- AUTO-WHITELIST-BEGIN ---`, `iptables` содержит `XKEEN_BS` (29 nat / 32 mangle), `config.json: whitelist.enabled == true`.
-  - Трафик через `127.0.0.1:7892`: `youtube.com/generate_204` -> `204` (`0.63s`), `telegram.org/dl` -> `302` (`1.08s`), `speed.cloudflare.com/__down?bytes=100000` -> `200` (`30733 B/s`, `3.25s`), `cp.cloudflare.com/generate_204` -> `204` (`0.66s`).
-  - Браузер (`final_step_30.png` проверен через `read_file`) + API: `refill` без красного баннера ошибки, `disconnect`/`connect`/`remove`/`Добавить бесплатные подписки` (чистый статус без `Операция отменена пользователем`), пополнение пула `l7_passed=9`, `next`/`prev` (`🇷🇺 VK — #5` <-> `🇧🇬 Bulgaria — #19`).
-- [DONE] Релиз `v1.17.0` (исправление 7 багов + стабилизация):
-  - Бэкенд: фикс self-deadlock и `0.0.0.0` в `watchdog.rs`; `policy_isolation.rs` переведён на `ConfigTx` с проверкой `StrictXKeen`; `main.rs` (`wl_sync_state`); `config.rs` (`mihomo_proxy_url`); `free_sub/mod.rs` (`BG_REFILL_ACTIVE`, сохранение пула при `auto_connect=false`, `stage_label`, cooldown при 0 новых узлов, мгновенный `disconnect_free_sub` с очисткой залипшего `whitelist.enabled`, восстановление вытесненных узлов в `switch_pool_node_internal`, реальный 50KB check в Watchdog); `mihomo.rs` (прогрессивный штраф за медленный Telegram, `(host, port)` в `PROXIES_CACHE`/`PROVIDER_PROXIES_CACHE`, `m_put` 5s); `updater.rs` (singleflight, negative cache, `?light=1`/`true`, `MIHOMO_ARCH_CACHE`); очищен `embedded_vpn_seed.txt` (убраны 10 `127.0.0.53`).
-  - Фронтенд: `useUpdateCheck.ts` / `Header.tsx` (900s poll + `?light=1`), `FreeSubPoolSubmenu.tsx` (скрыта лишняя кнопка «Подключить снова» у активного узла), `ServerList.tsx` + `cards-servers.css` (компактный вид для `FREE-WL`/`FREE-VPN` без наплывов и переносов).
-  - Тесты и сборка: `vitest` (`46/46`, `391/391`), `vite build` (`2.00s`), `cargo test` (`860/860`, 0 warnings в тестах), `cargo zigbuild --release --target aarch64-unknown-linux-musl` (`11,767,632` Б, SHA-256 `c07ecb78...`).
-  - Живая верификация на `192.168.1.1`: бэкап `xr-20261123-201231-635` (`200`, `32093` Б), `/api/status` == `v1.17.0`, `/api/mihomo/releases?light=1` / `/api/update/check` / `/api/mihomo/releases` (`200 OK`, кэш `~20 мс`), `disconnect` сбросил `whitelist.enabled=false`, `FREE-WL` `connect` + `refill` без схлопывания пула, `0` DHCP-флапов `0.0.0.0`, браузерный аудит (`step_24_shot_1_compact_fixed_collapsed.png` и `step_28_shot_1_compact_fixed_expanded.png` проверены лично: 0 ошибок консоли/HTTP). Удалён временный `/opt/sbin/xkeen-route.bak_pre_1_17_0`.
-
+### Итоги фикса и проверок
+- **Привязка подписок (`use:`)**:
+  - `backend/src/routing/validator.rs`: `add_provider_to_proxy_groups` (поддержка `# use-disabled:`, `# xk-empty-use-fallback`, `# - id`, кастомной основной группы из `find_proxy_target_group` / `MATCH`, сохранение `include-all: true` + `exclude-filter:`) и `ensure_active_providers_in_proxy_groups`.
+  - `backend/src/routing/policy_routing.rs` и `backend/src/routing/iptables.rs`: идемпотентный учёт `# include-all: true # xk-disabled-include-all` и вызов `ensure_active_providers_in_proxy_groups` внутри `apply_routing_with_filters_and_default_ips` (чинит старые конфиги при старте через `reconcile_startup_yaml` сразу после обновления до `v1.17.3`).
+  - `backend/src/api/servers/subscriptions.rs` (`add_provider`) и `backend/src/api/servers/mod.rs` (`import_node`): автоматическая привязка добавленного/импортированного провайдера к `proxy-groups`.
+  - `backend/src/api/servers/mod.rs` (`execute_server_switch_workflow` + `try_repair_missing_provider_group_wiring`): самолечение на лету при переключении сервера из активной подписки, если `use:` ещё не прописан.
+  - `backend/src/mihomo.rs` (`find_primary_group`, `select_groups_to_switch`): приоритет `PROXY` / `Proxy` / пользовательского селектора над встроенным `GLOBAL`.
+- **Версия и чейнджлог**: `backend/Cargo.toml`, `backend/Cargo.lock`, `frontend/package.json` → `1.17.3`; секция `## v1.17.3` добавлена в `DEVELOPMENT.md`.
+- **Проверки**: `npm test -- --run` (**439/439**), `npm run build` (**built in 2.71s**, 0 ошибок), `cargo test --quiet` (**944/944**).
 
 ---
 
-## Multi-WAN Bonding & Hot-Swap + Updater/FreeSub Fixes
+## Итоги сборки (предыдущий UI/UX Swarm)
 
-- `[DONE]` **Step 1: `backend/src/updater.rs` & `backend/src/free_sub/mod.rs`** — 27/27 `updater::` and 51/51 `free_sub::` tests passed.
-- `[DONE]` **Step 2: `csqtt-client` Multi-WAN & 0-ms Hot-Swap** (`C:\Users\internet\Desktop\xkeen route\csqttr\rust-client`) — 3/3 `wan_marks` tests passed, `csqtt-client-linux-arm64` cross-compiled, `vendor/gooby` restored.
-- `[DONE]` **Step 3: Backend Multi-WAN Engine & API** (`backend/src/multiwan/`, `config.rs`, `rci.rs`, `vkturn/`, `api/`, `main.rs`) — 4/4 `multiwan::`, 68/68 `vkturn::`.
-- `[DONE]` **Step 4: Frontend Multi-WAN UI & Tests** (`MultiWanCard.tsx`, `MultiWanWidget.tsx`, `VkTurnDetailsSection.tsx`) — 48/48 Vitest files (393/393 tests) passed.
-- `[DONE]` **Step 5: Full Local Verification & ARM64 Build** — `npm test` (48/48 files, 393/393 tests), `npm run build`, `cargo test` (868/868 tests), `xkeen-route` ARM64 musl `zigbuild` succeeded.
-- `[DONE]` **Step 6: Live Deploy & Verification on `192.168.1.1`** — Backups created (`xr-20261124-120503-215`), dual WISP (`apcli0` & `apcli1`) discovered, `ip rule`/`iptables`/ECMP verified, 2-WAN vs 1-WAN RX traffic distribution verified, clean teardown verified, UI screenshots audited 10/10. Ready for user commit approval & version tag.
-
+| Прогон | Результат |
+|--------|-----------|
+| `npm test -- --run` (Vitest) | ✅ **439/439** тестов пройдено, 53 файла |
+| `npm run build` (tsc + Vite) | ✅ **built in 2.48s**, 0 ошибок TS |
+| `cargo test` (backend) | ✅ **940/940** тестов пройдено |
 
 ---
 
-### Gap-Closure Pass (Full Prompt Audit)
-- `[DONE]` **Phase 1: True Cohort `SO_MARK` on VK API HTTP Client (`csqttr/rust-client`)** — `Cargo.toml` (`primp` socks), `turn_stream::connect_tcp_marked` (`local_ip`), local loopback SOCKS5 `SO_MARK` forwarder in `wan_marks.rs` (`handle_socks5_client`, `ensure_local_socks5_proxy`, `socks5_proxy_for_credential`, `bind_ip_for_mark`), `auth.rs` (`get_credentials_for_cohort`), 5/5 `wan_marks` tests passed & ARM64 `zigbuild` succeeded (`vendor/gooby` restored cleanly).
-- `[DONE]` **Phase 2: Backend Multi-WAN & Updater Completeness** — `multiwan/discovery.rs` (9/9 `multiwan::` tests passed), `multiwan/routing.rs`, `multiwan/mod.rs`, `updater.rs` (29/29 `updater::` tests passed, 0 warnings).
-- `[DONE]` **Phase 3: Frontend Zero-Touch UI Polish & Tests** — 49/49 Vitest files (394/394 tests) passed, `tsc && vite build` succeeded in 2.51s.
-- `[DONE]` **Phase 4.1: Full Sequential Test & Build Gate** — `npm test` (49/49 files, 394/394 tests), `npm run build` (`2.51s`), `cargo test` (877/877 tests, включая анти-регрессионные тесты для `Origin` в NDM-хуках и приоритета `ip rule` `60..68 < 70..77`), `xkeen-route` ARM64 musl (`12,177,152` B, SHA-256 `F55D17F65002A45844A4D018D9DEAA3CF0298C8F3151E072B856C67EC15F3B31`) + `csqtt-client` ARM64 musl (`10,955,384` B, SHA-256 `527EBC0363EEF171501FCB1EEFD768BA64BC7B6D02607B7DB82A5425AE6F911C`).
-- `[DONE]` **Phase 4.2–4.3: Live Deploy & Verification on `192.168.1.1`** —
-  - Залит финальный `xkeen-route` (`SHA256: f55d17f6...`) и `csqtt-client` (`SHA256: 527ebc03...`), создан и проверен бэкап `xr-20261124-222253-672`, временные `.bak_pre_gap` удалены.
-  - Проверены `ip rule` (`60`/`61` `fwmark`, `68` ECMP `189`, `70`/`71` source-IP), `fib_multipath_hash_policy=0`, `070-xkeen-multiwan.sh` (`Origin: http://127.0.0.1:1001`, ответ `200`), самовосстановление после удаления `OUTPUT -j XKEEN_MULTIWAN_OUT` за `0.20s`, 3× `GET /api/update/check?force=true` (`0.103s`, `0.302s`, `0.309s`).
-  - Замеры скорости (8 направлений): `1-WAN apcli0` `16.86 Mbps`, `1-WAN apcli1` `23.37 Mbps`, `2-WAN BONDING (ECMP)` одновременно задействовал оба канала (`apcli0_RX = 7.03 MB` / `7.26 Mbps` + `apcli1_RX = 2.64 MB` / `2.73 Mbps`).
-  - Визуальный аудит скриншотов (`final_step_6.png` Дашборд, `final_step_8.png` Настройки, `final_step_16.png` VK-туннель) — без обрезаний и наплывов, `TrafficGraph` строго 2 канала. Готово к коммиту (ожидается разрешение пользователя и номер версии).
+## Выполненные воркеры
+
+| Воркер | Файлы | Тесты | Статус |
+|--------|-------|-------|--------|
+| `design-system` | `tokens.css`, `hig-primitives.css`, `HelpTip.tsx`, `ToggleSwitch.tsx`, `SegmentedControl.tsx`, `Icons.tsx`, `styles.css`, `light-theme-*.css` | 7/7 | ✅ DONE |
+| `backend-fixer` | `antigravity.rs`, `api/router.rs`, `api/system_ssh.rs`, `api/tests.rs` | 3/3 | ✅ DONE |
+| `shell-header` | `LoginModal.tsx`, `Header.tsx`, `App.tsx`, `MihomoCoreModal.tsx`, `UpdateModal.tsx`, `ConfigEditor.tsx`, CSS | 60/60 | ✅ DONE |
+| `servers-ui` | `ShareNodeModal.tsx`, `ServerList.tsx`, `IgnoreListModal.tsx`, `SubscriptionsModal.tsx`, `ActiveServerBanner.tsx`, `Servers.tsx`, `OutboundGeneratorModal.tsx` | 17/17 | ✅ DONE |
+| `devices-whitelist` | `Devices.tsx`, `DeviceRow.tsx`, `PoliciesMap.tsx`, `DeviceRoutingModal.tsx`, `DeviceScheduleModal.tsx`, `Whitelist.tsx`, `VkTurn.tsx`, `vkturn/*`, CSS | 82/82 + 20/20 | ✅ DONE |
+| `dashboard-telemetry` | `TrafficGraph.tsx`, `Dashboard.tsx`, `ConnectionsViewer.tsx`, `RulesViewer.tsx`, `Diagnostics.tsx`, `SelfDiagnosticsCard.tsx` | 27/27 | ✅ DONE |
+| `settings-help` | `FailoverSection.tsx`, `WhitelistDetectorSection.tsx`, `TaskManager.tsx`, `SystemSettingsCards.tsx`, `TrafficSummaryCard.tsx`, `MultiWanCard.tsx`, `SecurityCard.tsx`, `SwapManager.tsx`, `Help.tsx` | 34/34 | ✅ DONE |
+| `modules-ui` | `Zapret.tsx`, `AdGuard.tsx`, `Gaming.tsx`, `XboxDns.tsx`, `Antigravity.tsx`, `FlowRepairModal.tsx`, `ZapretCoreModal.tsx`, CSS | 70/70 | ✅ DONE |
+| `gatekeeper` (координатор) | `ui_ux_regression_fixes.test.tsx`, `Servers.subscriptions.test.tsx`, `Help.tsx`, `Servers.tsx`, `Zapret.tsx`, `SystemSettingsCards.tsx`, `XboxDns.tsx` — TS-фиксы | +2 баги → 439/439 | ✅ DONE |
 
 ---
 
-## Реализация `XKeen Route Lite` (`xkeen-route-lite-*`)
+## Исправления финального gatekeeper-прогона
 
-- `[DONE]` **Шаг 1: Базовая инфраструктура `Lite` и сжатие бинарника** (`backend/Cargo.toml`, `backend/build.rs`, `backend/src/updater.rs`, `frontend/vite.config.ts`, `backend/src/system.rs`, `backend/src/main.rs`, `backend/src/api/status.rs`) — `system::` 14/14 passed (full & lite).
-- `[DONE]` **Шаг 2: Полная защита NAND от записи (`Zero NAND Wear`)** (`logger.rs`, `main.rs`, `api/system_ssh.rs`, `traffic.rs`, `failover/quarantine.rs`, `failover/probe.rs`, `watchdog.rs`, `free_sub/mod.rs`, `vkturn/mod.rs`, `vkturn/health.rs`, `routing/ipset.rs`, `routing/iptables.rs`) — `regression_flash_safe` passed (full & lite, 0 warnings).
-- `[DONE]` **Шаг 3: Безопасное самообновление `Lite` и ядра `csqtt-client`** (`backend/src/updater.rs`, `backend/src/vkturn/health.rs`) — `updater::tests` 30/30 passed (full & lite).
-- `[DONE]` **Шаг 4: Автономность холодного старта и Zero-GitHub Bootstrap** (`backend/src/main.rs`, `backend/src/free_sub/mod.rs`).
-- `[DONE]` **Шаг 5: Прямой экспорт/импорт бэкапов и чистый `Lite` UI** (`backend/src/api/backups.rs`, `backend/src/api/router.rs`, `frontend/src/utils/edition.ts`, `frontend/src/utils/edition.test.tsx`, `frontend/src/types.ts`, `frontend/src/App.tsx`, `frontend/src/components/Header.tsx`, `frontend/src/components/Dashboard.tsx`, `frontend/src/components/Settings.tsx`, `frontend/src/components/settings/SystemSettingsCards.tsx`).
-- `[DONE]` **Шаг 6: CI/CD и `setup.sh`** (`.github/workflows/build.yml`, `setup.sh`).
-- `[DONE]` **Шаг 7: Тесты, кросс-сборка ARM64 (`full` и `lite`), живая проверка на `192.168.1.1`, UI-аудит и откат**:
-  - Frontend: `npm --prefix frontend test -- --run` — 50/50 файлов, 397/397 тестов зелёные; `npm --prefix frontend run build` — 0 ошибок, 0 `.map` файлов в `frontend/dist`.
-  - Backend: `cargo test --manifest-path backend/Cargo.toml` (`full`) — 882/882 зелёные; `cargo test --manifest-path backend/Cargo.toml --features lite` — все тесты зелёные (exit 0).
-  - Кросс-сборка ARM64 (`aarch64-unknown-linux-musl`): `xkeen-route-full-arm64` — `7,880,016 B` (`7.51 MB` raw, `4,076,282 B` / `3.89 MB` zlib); `xkeen-route-lite-arm64` — `7,877,536 B` (`7.51 MB` raw, `4,074,928 B` / `3.89 MB` zlib).
-  - Живой тест на `192.168.1.1`: подтверждены `edition="lite"`, `flash_safe_mode=true`, хранение логов/PID/кэша/статистики/`csqtt`/`__free_sub_probe.yaml` в `/tmp/xkeen-route/`, приём симлинка `__free_sub_probe.yaml` реальным `mihomo` v1.19.34, профиль `log-level: warning` + `store-fake-ip: false`, `GET /api/backups/export-direct` (`200`), рестарт `S99xkeen-route` и восстановление `vkturn` (`connected`, 40 потоков).
-  - UI-аудит `http://192.168.1.1:1001` (0 ошибок консоли, 0 HTTP >= 400): проверены скриншоты Дашборда (`1280x800` и `390x844`), Серверов, Белых списков, VK-туннеля и Настроек — бейдж `LITE`, скрыты AdGuard/Swap/неустановленный Zapret/локальный список бэкапов, работают кнопки прямого экспорта/восстановления `.xkbak`.
-  - Откат `192.168.1.1`: восстановлены исходные `/opt/sbin/xkeen-route` и `/opt/etc/init.d/S99xkeen-route`, удалены `.bak_pre_lite` и `/tmp/xkeen-route.lite`, сервис и `vkturn` (`connected`) подняты.
-
-- `[NEXT]` **Ожидание решения пользователя**: подтвердить разрешение на коммит и номер версии/тега (например, следующая `-beta.(N+1)`).
-
-### 2026-11-28 (Dual-WAN Deep Debug Fixes)
-- `[DONE]` **Фикс 4 багов Dual-WAN (Auto bufferbloat/EMA/hysteresis, BusyBox ECMP fallback, csqtt-client SHA-256 + hot `--wan-marks` sync)**:
-  - Изменённые файлы: `backend/src/multiwan/health.rs`, `backend/src/multiwan/routing.rs`, `backend/src/multiwan/mod.rs`, `backend/src/multiwan/tests.rs`, `backend/src/vkturn/health.rs`, `backend/src/vkturn/tests.rs`, `backend/src/api/vkturn.rs`, `frontend/src/types.ts`, `frontend/src/components/VkTurn.tsx`, `frontend/src/components/VkTurn.test.tsx`.
-  - Проверки и сборки:
-    - `npm --prefix frontend test -- --run`: 50 файлов, 398/398 тестов пройдены; `npm --prefix frontend run build` успешен (`3.08s`).
-    - `cargo test --manifest-path backend/Cargo.toml` (`full`, 885/885), `cargo test --manifest-path backend/Cargo.toml --features lite`, `cargo zigbuild --release --target aarch64-unknown-linux-musl` (`3m 55s`) — все зелёные.
-  - Живой деплой и тест на `192.168.2.1`:
-    - Бинарник залит с проверкой SHA-256 (`18bd2826036688ce46ce35e5eb6778bad6b05e6177478adb17dfe42837ffe09f`), `core_version=csqtt-core-mw-0e90df2`, `core_update_required=false`, `phase=connected`.
-    - Горячее включение Multi-WAN (`enabled=true, mode="auto"`) автоматически перезапустило `csqtt-client` с `--wan-marks` (`wan_streams: {"0x10000000":20,"0x20000000":20}`, `40/40` потоков).
-    - `XKEEN_MULTIWAN_OUT` использует `statistic --mode random` + `CONNMARK --save-mark` без `0x90000000`; `Auto`-веса стабильно держатся `65% / 35%` без осцилляций; `INET_204=204`, `BACKUP_EXPORT=200`, `.bak_dualwan_fix` удалён.
-- `[NEXT]` **Ожидание решения пользователя**: подтвердить номер версии/тега (например, следующая `-beta.(N+1)`), разрешение на `git commit` / `git push` и включать ли в этот коммит уже имеющиеся незакоммиченные правки `XKeen Route Lite`.
+1. **`ui_ux_regression_fixes.test.tsx:179`** — тест ожидал `'primary'` у кнопки «Активные», исправлено на `'active'` (реальный CSS-класс `ConnectionsViewer`)
+2. **`Help.tsx:290`** — добавлен текст `Звонки ВКонтакте` в заголовок секции VK-туннель (требовался тестом `Servers.vk-call.test.tsx`)
+3. **`Servers.tsx:66`** — `moreMenuOpen` → `_moreMenuOpen` (unused var TS6133)
+4. **`Servers.tsx:880`** — `provider_id` → `provider` (несуществующее поле `ServerInfo`, TS2551)
+5. **`SystemSettingsCards.tsx:6`** — удалён неиспользуемый `import ToggleSwitch` (TS6133)
+6. **`XboxDns.tsx:5`** — удалён неиспользуемый `import HelpTip` (TS6133)
+7. **`Zapret.tsx:891-892`** — `activeInfo`/`inactiveInfo` → `_activeInfo`/`_inactiveInfo` (unused params TS6133)
+8. **`Servers.subscriptions.test.tsx`** — фикстуры: `ping_ms: null→0`, `pingHistory: Map→[]`, `jitterVal: null→0`, `liveTraffic: {direct}→null`, `speedResults: Map→{}`, `providersError: null→false`, `notify` добавлен в `ShareNodeModal`, `SubscriptionsModal` переписан через `as any` vars под новый интерфейс
 
 ---
 
-## Полный порт Afteroid/csqttr + фиксы VK-туннеля
-- `[IN_PROGRESS]` **Шаг 1 (`csqttr/rust-client`)**: `turn_core.rs` + `turn.rs` (не глотать `RESULT_AUTHENTICATION (-7)` при серии/ошибке HMAC), `auth.rs` (`check_ok_error` в `legacy_path`), `main.rs` (`MAX_VK_HASHES = 7`), `worker.rs` (TTL свежести кредов 30 мин, счётчик подряд идущих `TURN Allocate timeout (-6)` с инвалидацией, failover мёртвой группы на живые хеши) + анти-регрессионные тесты и `cargo test`.
-- `[NEXT]` **Шаг 2 (`xkeen-ui-ext-main/backend`)**: `config.rs`, `vkturn/{mod,auth,tunnel,health}.rs` (полный порт логики `Afteroid/csqttr`, все 5 TURN-подсетей + `95.163.0.0/16`, обработка всех событий ядра `CALL_UNAVAILABLE`/`ACTIVE_ZERO`/`NETWORK_SUSPECT`/`SERVER_RESTART`/`WORKERS`/`PROGRESS`/`DTLS`, `--validate-vk-hashes`, детектор частичной деградации).
-- `[NEXT]` **Шаг 3 (`xkeen-ui-ext-main` API + Frontend)**: `/api/vkturn/check-links`, расширение `/api/vkturn/status` и `/api/vkturn/config`, UI статусы ссылок + кнопка проверки + контролы Gooby/SRTP/TURN-подсетей/VK-авторизации.
-- `[DONE]` **Шаг 4**: Полный прогон анти-регрессионных тестов (`csqttr/rust-client` + `backend` full/lite + `frontend` vitest/build), финализация `HANDOFF_STATE.md`.
+## Следующий шаг (ожидает команды пользователя)
+
+**ЖДЁМ явного разрешения на коммит и номер версии.**
+
+Предлагаемая версия: `v1.17.2-beta.6` (следующая за текущей `v1.17.2-beta.5` из `package.json`).
+
+Перед коммитом нужно:
+- Получить явную команду пользователя «приступай к коммиту» + номер версии
+- Написать «Что нового» в `DEVELOPMENT.md`
+- `git commit` → `git tag vX.Y.Z` → `git push` → GitHub Release
 
 ---
 
-## Тотальный аудит безопасности и стабильности (AUD-01..AUD-46) — `v1.17.2-beta.2`
-- `[DONE]` **Полный аудит и исправления (`csqttr` + `xkeen-route` backend & frontend + `setup.sh` + CI)**:
-  - Закрыты все 46 пунктов аудита (`AUD-01`..`AUD-46`): DTLS-пиннинг и запрет тихого даунгрейда, лимиты распаковки маршрутов, STUN/TURN hardening, защита сессий и cookie, фильтрация опасных аргументов DPI и YAML/shell-инъекций, блокировка обходов IPv6 и `flock`/mutex-синхронизация netfilter, проверка SHA-256 обновлений/архивов, защита от затирания секретов масками и честная индикация состояния в UI.
-  - Восстановлены и объединены все тесты в `AdGuard.test.tsx`, `ConnectionsViewer.test.tsx`, `nodeParser.test.ts`; устранены ошибки кросс-сборки ARM64 (`main.rs`, `system.rs`, `adguard/service.rs`, `api/zapret/diagnostics.rs`, `free_sub/mod.rs`, `vkturn/health.rs`).
-  - Локальные тесты: `frontend` (`vitest` 51/51 файлов, 405/405 + `vite build`), `csqttr/rust-client` (412/412), `csqttr/ios-core` (`cargo check`), `backend` default (935/935, 0 warnings) и `--features lite` (935/935, 0 warnings), `sh -n setup.sh` и проверка pinned SHA в workflows — 100% зелёные.
-- `[DONE]` **Бета-релиз `v1.17.2-beta.4` (фиксы по живым тестам `192.168.1.1`: цепочка защиты панели IPv4/IPv6, валидация `system` в `apply_config`, права `0700`/`0600` бэкапов)**.
-- `[IN_PROGRESS]` **Повторная сборка ARM64 `v1.17.2-beta.4` и финальные боевые тесты на `192.168.1.1`**.
+## Правила (неизменны)
 
----
-
-## Исправление регрессий VK-туннеля (`7e45fa9..6501c11`)
-
-### Инварианты (зафиксированы до правки кода)
-1. **Контракт `csqtt-client@0e90df2` (argv & env)**: из env ядро читает только `CSQTT_PASSWORD`, `CSQTT_EVENTS`, `CSQTT_TRAFFIC_DIAGNOSTICS`; при `vk_hash_mode != "auto_js"` хеши звонков передаются в `-vk <hashes>` (до `MAX_LINKS = 6`), соль — в `-salt <salt>`, а несуществующие `CSQTT_VK_HASHES` / `CSQTT_SALT` / `CSQTT_SERVER_CERT_FINGERPRINT` не используются.
-2. **Обход netfilter для VK-туннеля**: пакет с `--mark 222`, `-o csq0`, `-i csq0` или к `VK_NETWORK_CIDRS` / `turn_ips` / `peer_ipv4` обязан покидать цепочку (`xkeen`, `xkeen_mask`, `XKEEN_BS`, `zapret`) через inline `-j RETURN`, не попадая в последующие `TPROXY`/`NFQUEUE`; `iptables_remove_script` полностью снимает и inline-правила (`--comment xkeen-route-vkturn` без `eval`), и legacy `XKEEN_VKTURN`.
-3. **Надёжный парсинг и авто-переключение транспорта**: русскоязычные ошибки DTLS от ядра (`"не состоялось"`, `"did not finish"`, `"отмен"`, `"ошибк"`) и статусы `__CSQTT_STREAM__` (`"error"`, `"timeout"`, `"fallback"`) учитываются в `dtls_fallback_workers`, не затираются в `dtls_ok_workers`, а runtime-поля сбрасываются при каждом новом запуске `supervise()`.
-4. **Неблокирующий `supervise()` и честный `auto_js`**: `probe_vk_reachability` не блокирует `tokio::select!`; после `PAUSE\n` идёт периодический re-probe для `RESUME\n`; `vk_hash_mode == "auto_js"` работает без `-vk` и `calls.start`, передавая `VK_JS_BOOTSTRAP:<base64-json>\n` (`{"token":...}`) в stdin.
-5. **Строгая синхронизация контрактов API ↔ UI**: `check-links` парсит `HASH_CHECK:{json}` (без ложного `ok` при пустом выводе), `probe` не шлёт `STOP` до подтверждения или ошибки, `custom_turn_ips` везде строка, `turn_subnet` использует `status.turn_subnets`, невалидные enum-значения в API дают `400`, `reset` очищает `vk_js_bootstrap`, и UI не обещает неподдерживаемый ядром `server_cert_fingerprint`.
-
-### План шагов
-- `[DONE]` **Шаг 1 (`backend/src/vkturn/{mod,auth,tunnel}.rs`)**: возвращены `-vk` и `-salt` в argv, убраны мёртвые env (`CSQTT_VK_HASHES`/`CSQTT_SALT`/`CSQTT_SERVER_CERT_FINGERPRINT`), включена `CSQTT_TRAFFIC_DIAGNOSTICS=1`, починены inline `iptables_apply_script` / `iptables_remove_script` (без `eval` и с зачисткой legacy `XKEEN_VKTURN`), парсеры `DTLS` / `__CSQTT_STREAM__` / `__CSQTT_TRAFFIC__` / `GoobyLogParser`, `MAX_LINKS = 6`, `normalize_obfs_mode` (`audio|video|unified`), `DEFAULT_FINGERPRINT = "chrome"`, строгие `parse_*` валидаторы и `validate_auth_source` / `format_vk_js_bootstrap_stdin_line` для `auto_js`.
-- `[DONE]` **Шаг 2 (`backend/src/vkturn/health.rs`, `backend/src/failover/mod.rs`, `backend/src/multiwan/mod.rs`)**: неблокирующий `NetworkProbe` + периодический re-probe после `PAUSE\n` для `RESUME\n`, `auto_js` без `calls.start` + валидный base64 `VK_JS_BOOTSTRAP`, сброс runtime-полей при старте, восстановление старого ядра в `flash_safe`, правки `failover` (`tunnel_ready() && connected_streams > 0`) и `multiwan` (`active_transport`, `group_cap` в OAuth, сброс `last_auto_workers` по `run_generation`).
-- `[DONE]` **Шаг 3 (`backend/src/api/vkturn.rs`)**: починены `check_vkturn_links` (`-vk`, `HASH_CHECK:{json}`), `probe_vkturn` (ожидание `TUNCONF`/`READY`/`STATS` или ошибки, проверка конфликта по `pid`), строгая валидация `SaveVkTurnConfigReq`, очистка/маскирование `vk_js_bootstrap` в `reset`, флаг `server_cert_fingerprint_supported: false`.
-- `[DONE]` **Шаг 4 (`frontend/src/types.ts`, `frontend/src/utils/csqttLink.ts`, `frontend/src/components/VkTurn.tsx`, `VkTurnSetupWizard.tsx`)**: `MAX_LINKS = 6`, `custom_turn_ips` строкой, `turn_subnet` из `status.turn_subnets`, реальные enum-опции (`vkcalls|legacy|auto_js`, `auto|auto_js|manual`, `auto|dtls-srtp|wrap-srtp`, `audio|video|unified`, `chrome|firefox|safari|edge|opera`, `current|gentle|extended`), контролы `client_ids`/`vk_js_bootstrap`, скрытие неподдерживаемого `server_cert_fingerprint`, трафик ядра (`traffic_tx_bps`/`traffic_rx_bps`), контракт `check-links`, `handleUpdatePeer` с `hashes`, учёт `core_update_required` в мастере.
-- `[DONE]` **Шаг 5 (`backend/src/vkturn/tests.rs`, `backend/src/api/tests.rs`, `backend/src/multiwan/tests.rs`, `frontend/src/utils/csqttLink.test.ts`, `frontend/src/components/VkTurn.test.tsx`)**: переписаны тесты под контракт `csqtt-client@0e90df2` и добавлены анти-регрессионные тесты по всем исправленным багам.
-- `[DONE]` **Шаг 6**: Полный прогон: `npm --prefix frontend test -- --run` (51/51 файлов, 408/408 тестов passed), `npm --prefix frontend run build` (built in 2.42s), `cargo test --manifest-path backend/Cargo.toml` (938 passed; 0 failed), `cargo test --manifest-path backend/Cargo.toml --features lite` (938 passed; 0 failed).
-- `[DONE]` **Шаг 7 (`192.168.1.1`)**:
-  - Собрана ARM64 release-сборка (`cargo zigbuild --manifest-path backend/Cargo.toml --release --target aarch64-unknown-linux-musl`, 4m 16s, SHA-256 `df88b79...`), создан бэкап панели (`xr-20261129-121327-037`) и конфига, бинарник развёрнут на `192.168.1.1:1001`.
-  - Живые проверки на `192.168.1.1`: `GET /api/vkturn/status` (`max_links: 6`, `server_cert_fingerprint_supported: false`), валидация `POST /api/vkturn/config` (отклонение некорректных `vk_auth_mode`, `turn_subnet`, `gooby_strategy`, `client_ids` и сохранение валидных параметров с `auto_js`), `/api/vkturn/check-links` (парсинг `HASH_CHECK:{json}` с временным симлинком на `/opt/etc/xkeen-route/csqtt-client` → `ok: false, invalid_count: 1`), `/api/vkturn/probe` (ожидание 20 с до `probe_timeout`), BusyBox `sh` `iptables` apply/remove (`--comment xkeen-route-vkturn` / `XKEEN_VKTURN` → `CLEAN_OK`), визуальный аудит UI вкладок «Белые списки → Звонки ВКонтакте» / «Параметры csqtt» через браузер (0 ошибок консоли/HTTP).
-  - Временные тестовые настройки `config.json`, симлинк и `.bak_pre_vkfix` откачены/удалены, служба перезапущена (`config.json` в исходном состоянии).
-- `[NEXT]` **Ожидание разрешения пользователя на коммит и уточнения номера версии**.
-- `[DONE]` **Шаг 8 (релиз `v1.17.2-beta.5` на ветке `dev`)**: обновлены версии в `backend/Cargo.toml`, `backend/Cargo.lock`, `frontend/package.json` и описание изменений в `DEVELOPMENT.md`; повторно пройдены `npm --prefix frontend test -- --run` (51/51 файлов, 408/408), `npm --prefix frontend run build` (2.56s), `cargo test --locked` (938 passed) и `cargo test --locked --features lite` (938 passed).
+- Роутер для тестов: `192.168.1.1` (Ethernet), основной `192.168.2.1` — только по прямой команде
+- Запрет смены паролей абсолютный
+- Запрет gemini-3.8-flash-* — только Hydrogen
+- Коммит только с явного разрешения + номер версии

@@ -5,6 +5,8 @@ import { useDirtyGuard } from '../utils/dirtyGuard'
 import { GamingPresetsSection } from './gaming/GamingPresetsSection'
 import { GamingDevicesSection } from './gaming/GamingDevicesSection'
 import { GamingSmartSection } from './gaming/GamingSmartSection'
+import { HelpTip } from './ui/HelpTip'
+import { ToggleSwitch } from './ui/ToggleSwitch'
 import type {
   DeviceInfo,
   GamingConfig,
@@ -947,6 +949,7 @@ export default function Gaming({ notify }: GamingProps) {
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 18 }}>🎮</span>
               <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, letterSpacing: '-0.2px' }}>🎯 Целевые игровые платформы</h3>
+              <HelpTip text="Выбранные игровые сервисы будут направлены в игровой туннель или обрабатываться правилами перехвата" />
             </div>
             <span className="muted small" style={{ fontSize: 11.5 }}>
               Выбрано: {enabledCount} из {PLATFORMS.length} платформ
@@ -982,28 +985,23 @@ export default function Gaming({ notify }: GamingProps) {
                   boxShadow: isChecked ? '0 0 16px rgba(56, 189, 248, 0.18), inset 0 0 10px rgba(56, 189, 248, 0.08)' : 'none',
                   display: 'flex',
                   alignItems: 'flex-start',
+                  justifyContent: 'space-between',
                   gap: 12,
                 }}
               >
-                <input
-                  type="checkbox"
-                  checked={isChecked}
-                  onChange={() => {}}
-                  style={{ marginTop: 3, cursor: 'pointer', accentColor: '#38bdf8' }}
-                />
-                <div style={{ flex: 1 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <span style={{ fontSize: 18, filter: isChecked ? 'drop-shadow(0 0 6px rgba(56, 189, 248, 0.6))' : 'none' }}>{p.icon}</span>
-                    <span style={{ fontWeight: 600, fontSize: 13.5, color: isChecked ? '#38bdf8' : '#e2e8f0' }}>{p.name}</span>
+                    <span style={{ fontWeight: 600, fontSize: 13.5, color: isChecked ? 'var(--text, #38bdf8)' : 'var(--text-secondary, #e2e8f0)' }}>{p.name}</span>
                     {p.badge && (
                       <span
                         className="badge"
                         style={{
-                          background: 'rgba(244, 63, 94, 0.15)',
-                          color: '#fb7185',
+                          background: 'rgba(56, 189, 248, 0.15)',
+                          color: '#38bdf8',
                           fontSize: 10,
-                          padding: '1px 5px',
-                          border: '1px solid rgba(244, 63, 94, 0.3)',
+                          padding: '1px 6px',
+                          border: '1px solid rgba(56, 189, 248, 0.3)',
                         }}
                       >
                         {p.badge}
@@ -1013,6 +1011,14 @@ export default function Gaming({ notify }: GamingProps) {
                   <p className="muted small" style={{ margin: '4px 0 0', lineHeight: 1.35, fontSize: 11.5 }}>
                     {p.desc}
                   </p>
+                </div>
+                <div style={{ flexShrink: 0, marginTop: 2 }}>
+                  <ToggleSwitch
+                    checked={isChecked}
+                    onChange={() => handlePlatformToggle(p.key)}
+                    size="sm"
+                    title={`Включить или отключить ${p.name}`}
+                  />
                 </div>
               </div>
             )
@@ -1026,6 +1032,7 @@ export default function Gaming({ notify }: GamingProps) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 10px' }}>
             <h3 style={{ margin: 0, fontSize: 14.5, fontWeight: 700 }}>⚡ Оптимизации задержки и NAT</h3>
             <span className="badge badge-subtle" style={{ fontSize: 11 }}>Встроено в правила</span>
+            <HelpTip text="Режим TProxy + Full-Cone NAT обеспечивает открытый тип NAT (Type 1 / Open NAT) для беспрепятственного P2P-соединения и голосовых чатов" />
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -1086,6 +1093,7 @@ export default function Gaming({ notify }: GamingProps) {
           position: 'sticky',
           bottom: 12,
           zIndex: 10,
+          marginTop: 24,
         }}
       >
         <div className="muted small">

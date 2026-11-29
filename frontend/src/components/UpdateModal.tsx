@@ -2,6 +2,8 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
 import { useUpdateCheck, type UpdateChannel } from '../hooks/useUpdateCheck'
 import { compareVersions } from '../utils/version'
+import { SegmentedControl } from './ui/SegmentedControl'
+import { IconAlert, IconRefresh, IconSparkles } from './ui/Icons'
 
 interface UpdateModalProps {
   isOpen: boolean
@@ -56,6 +58,18 @@ export default function UpdateModal({
     if (!isOpen) return
     checkUpdates(false)
   }, [isOpen, checkUpdates])
+
+  useEffect(() => {
+    if (!isOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !installing) {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isOpen, installing, onClose])
 
   const channel: UpdateChannel = sharedInfo?.channel ?? (initialCurrent.includes('-') ? 'beta' : 'stable')
   const curVer = sharedInfo?.current || initialCurrent || '—'
@@ -205,16 +219,20 @@ export default function UpdateModal({
             <div className="muted small" style={{ marginBottom: 4 }}>Текущая версия панели на роутере</div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="upd-dot" style={{ background: '#38bdf8', boxShadow: '0 0 8px #38bdf8' }} />
-              <span style={{ fontWeight: 700, fontSize: 16, color: 'var(--text-bright)' }}>
+              <span style={{ fontWeight: 700, fontSize: 16, color: 'var(--text-bright)' }} className="tabular-nums">
                 {curVer}
               </span>
               {hasUpdate ? (
                 <span className="badge update-version-badge">
-                  ★ Доступна {latVer}
+                  Доступна {latVer}
+                </span>
+              ) : canDowngrade ? (
+                <span className="badge update-version-badge is-beta">
+                  Бета-ветка
                 </span>
               ) : (
                 <span className="badge update-version-badge is-current">
-                  ✓ Актуальная версия
+                  Актуальная версия
                 </span>
               )}
             </div>
@@ -222,15 +240,17 @@ export default function UpdateModal({
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <button
+              type="button"
               className="btn sm"
               onClick={() => checkUpdates(true)}
-              disabled={checking || installing}
+              disabled={checking || installing || hookLoading}
               title="Проверить наличие новой версии на GitHub"
             >
-              {checking ? '⏳ Проверка…' : '🔄 Проверить обновления'}
+              {checking || hookLoading ? 'Проверка…' : 'Проверить обновления'}
             </button>
             {hasUpdate && !installing && (
               <button
+                type="button"
                 className="btn primary sm"
                 disabled={!assetReady}
                 onClick={() => handleInstall(false)}
@@ -242,7 +262,7 @@ export default function UpdateModal({
                   fontWeight: 600,
                 }}
               >
-                🚀 Установить {latVer}
+                Установить {latVer}
               </button>
             )}
           </div>
@@ -290,7 +310,9 @@ export default function UpdateModal({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span style={{ fontSize: 20 }}>⚠️</span>
+              <span style={{ color: 'var(--accent-red, #f87171)', display: 'inline-flex' }}>
+                <IconAlert size={18} />
+              </span>
               <div>
                 <div style={{ fontWeight: 600, color: '#f87171', fontSize: 13.5 }}>Ошибка установки обновления</div>
                 <div className="muted small" style={{ color: '#fca5a5' }}>{installError}</div>
@@ -300,67 +322,25 @@ export default function UpdateModal({
               type="button"
               className="btn sm"
               onClick={() => handleInstall(lastAllowDowngrade)}
-              style={{ borderColor: '#f87171', color: '#f87171', flexShrink: 0 }}
+              style={{ borderColor: '#f87171', color: '#f87171', flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 5 }}
             >
-              🔄 Повторить
+              <IconRefresh size={14} />
+              <span>Повторить</span>
             </button>
           </div>
         )}
 
-        {/* Переключатель канала обновлений + кнопка проверки */}
+        {/* Переключатель канала обновлений */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}>
-          <div
-            role="group"
-            aria-label="Канал обновлений"
-            style={{
-              display: 'inline-flex',
-              background: 'rgba(15, 23, 42, 0.5)',
-              border: '1px solid var(--border-color)',
-              borderRadius: 8,
-              padding: 2,
-              gap: 2,
-            }}
-          >
-            {(['stable', 'beta'] as const).map((ch) => {
-              const active = channel === ch
-              return (
-                <button
-                  key={ch}
-                  type="button"
-                  disabled={installing || checking || hookLoading}
-                  onClick={() => handleChannelSwitch(ch)}
-                  style={{
-                    padding: '5px 12px',
-                    borderRadius: 6,
-                    border: 'none',
-                    fontSize: 12.5,
-                    fontWeight: active ? 600 : 400,
-                    cursor: installing ? 'not-allowed' : 'pointer',
-                    background: active
-                      ? ch === 'beta'
-                        ? 'rgba(245, 158, 11, 0.2)'
-                        : 'rgba(56, 189, 248, 0.2)'
-                      : 'transparent',
-                    color: active
-                      ? ch === 'beta'
-                        ? '#fbbf24'
-                        : '#38bdf8'
-                      : 'var(--text-muted)',
-                  }}
-                >
-                  {ch === 'stable' ? 'Стабильный' : 'Бета'}
-                </button>
-              )
-            })}
-          </div>
-          <button
-            type="button"
-            className="btn sm"
-            disabled={installing || checking || hookLoading}
-            onClick={() => checkUpdates(true)}
-          >
-            {checking || hookLoading ? '⏳ Проверка…' : '🔄 Проверить обновления'}
-          </button>
+          <SegmentedControl
+            size="sm"
+            value={channel}
+            onChange={(next) => handleChannelSwitch(next as UpdateChannel)}
+            options={[
+              { value: 'stable', label: 'Стабильный', disabled: installing || checking || hookLoading },
+              { value: 'beta', label: 'Бета', disabled: installing || checking || hookLoading },
+            ]}
+          />
         </div>
 
         {channel === 'beta' && (
@@ -373,9 +353,13 @@ export default function UpdateModal({
               marginBottom: 12,
               fontSize: 12,
               color: '#fbbf24',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
             }}
           >
-            ⚠️ Тестовые бета-сборки могут содержать экспериментальные изменения и работать нестабильно.
+            <IconAlert size={15} />
+            <span>Тестовые бета-сборки могут содержать экспериментальные изменения и работать нестабильно.</span>
           </div>
         )}
 
@@ -397,26 +381,42 @@ export default function UpdateModal({
 
         {/* Блок списка изменений или статуса актуальности */}
         <div style={{ flex: 1, overflowY: 'auto', marginBottom: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {!hasUpdate && (
+          {!hasUpdate && !apiError && canDowngrade && (
             <div
+              data-testid="update-beta-on-stable-banner"
+              style={{
+                background: 'rgba(245, 158, 11, 0.08)',
+                border: '1px solid rgba(245, 158, 11, 0.3)',
+                borderRadius: 10,
+                padding: '12px 16px',
+              }}
+            >
+              <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-bright)' }}>
+                Установлена бета-версия панели ({curVer})
+              </div>
+              <div className="muted small" style={{ marginTop: 2 }}>
+                Актуальный стабильный релиз: {latVer}. При необходимости можно вернуться на стабильную версию ниже.
+              </div>
+            </div>
+          )}
+
+          {!hasUpdate && !apiError && !canDowngrade && (
+            <div
+              data-testid="update-uptodate-banner"
               style={{
                 background: 'rgba(34, 197, 94, 0.08)',
                 border: '1px solid rgba(34, 197, 94, 0.28)',
                 borderRadius: 10,
                 padding: '12px 16px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 12,
               }}
             >
-              <span style={{ fontSize: 22 }}>✨</span>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-bright)' }}>
-                  У вас установлена последняя стабильная версия панели ({curVer})
-                </div>
-                <div className="muted small">
-                  Все модули, компоненты и оптимизации работают в актуальном состоянии.
-                </div>
+              <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-bright)' }}>
+                {channel === 'beta' || curVer.includes('-')
+                  ? `У вас установлена актуальная бета-версия панели (${curVer})`
+                  : `У вас установлена последняя стабильная версия панели (${curVer})`}
+              </div>
+              <div className="muted small" style={{ marginTop: 2 }}>
+                Все модули, компоненты и оптимизации работают в актуальном состоянии.
               </div>
             </div>
           )}
@@ -424,7 +424,7 @@ export default function UpdateModal({
           {notesList.length > 0 && (
             <div className="update-notes-card">
               <div className="update-notes-title">
-                <span>✨</span>
+                <IconSparkles size={15} />
                 <span>Что нового в {hasUpdate ? latVer : curVer}:</span>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -465,7 +465,7 @@ export default function UpdateModal({
           )}
           {hasUpdate && !assetReady && !installing && (
             <span className="muted small" style={{ color: '#fbbf24' }}>
-              ⏳ Сборка для вашей архитектуры ещё готовится CI, попробуйте через пару минут
+              Сборка для вашей архитектуры ещё готовится CI, попробуйте через пару минут
             </span>
           )}
           {hasUpdate && !installing && (
@@ -483,7 +483,7 @@ export default function UpdateModal({
                 cursor: assetReady ? 'pointer' : 'not-allowed',
               }}
             >
-              🚀 Обновить до {latVer} в 1 клик
+              Обновить до {latVer} в 1 клик
             </button>
           )}
           {canDowngrade && !installing && (
@@ -499,7 +499,7 @@ export default function UpdateModal({
                 borderColor: '#38bdf8',
               }}
             >
-              ↩️ Вернуться на стабильную {latVer}
+              Вернуться на стабильную {latVer}
             </button>
           )}
         </div>

@@ -366,35 +366,37 @@ export function ZapretMainCard({
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, width: '100%' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                data-testid="upgrade-zapret2-btn"
-                className="btn sm"
-                disabled={busy || upgradingEngine}
-                onClick={handleUpgradeZapret2}
-                style={{
-                  background: status?.update_available
-                    ? 'linear-gradient(135deg, #16a34a 0%, #22c55e 100%)'
-                    : 'linear-gradient(135deg, #0284c7 0%, #7c3aed 100%)',
-                  color: '#fff',
-                  border: 'none',
-                  fontWeight: 600,
-                  boxShadow: status?.update_available
-                    ? '0 4px 14px rgba(34, 197, 94, 0.35)'
-                    : '0 4px 14px rgba(56, 189, 248, 0.25)',
-                }}
-                title="В 1 клик скачать актуальный бинарник nfqws2 и Lua-библиотеки в /opt/zapret2 с сохранением резервной копии v1"
-              >
-                {upgradingEngine
-                  ? '⏳ Скачивание nfqws2 и Lua в /opt/zapret2…'
-                  : status?.update_available
-                  ? `🚀 Обновить Zapret 2 (${status.latest_version || 'v2'})`
-                  : activeEngine === 'v2'
-                  ? '🚀 Переустановить Zapret 2 (nfqws2)'
-                  : '🚀 Обновить до Zapret 2 (nfqws2)'}
-              </button>
+              {isInstalled && (
+                <button
+                  type="button"
+                  data-testid="upgrade-zapret2-btn"
+                  className="btn sm"
+                  disabled={busy || upgradingEngine}
+                  onClick={handleUpgradeZapret2}
+                  style={{
+                    background: status?.update_available
+                      ? 'linear-gradient(135deg, #16a34a 0%, #22c55e 100%)'
+                      : 'linear-gradient(135deg, #0284c7 0%, #7c3aed 100%)',
+                    color: '#fff',
+                    border: 'none',
+                    fontWeight: 600,
+                    boxShadow: status?.update_available
+                      ? '0 4px 14px rgba(34, 197, 94, 0.35)'
+                      : '0 4px 14px rgba(56, 189, 248, 0.25)',
+                  }}
+                  title="В 1 клик скачать актуальный бинарник nfqws2 и Lua-библиотеки в /opt/zapret2 с сохранением резервной копии v1"
+                >
+                  {upgradingEngine
+                    ? 'Скачивание nfqws2 и Lua в /opt/zapret2…'
+                    : status?.update_available
+                    ? `Обновить Zapret 2 (${status.latest_version || 'v2'})`
+                    : activeEngine === 'v2'
+                    ? 'Переустановить Zapret 2 (nfqws2)'
+                    : 'Обновить до Zapret 2 (nfqws2)'}
+                </button>
+              )}
 
-              {canRollbackV1 && activeEngine === 'v2' && (
+              {isInstalled && canRollbackV1 && activeEngine === 'v2' && (
                 <button
                   type="button"
                   data-testid="rollback-v1-btn"
@@ -407,7 +409,7 @@ export function ZapretMainCard({
                   }}
                   title="Безопасный откат на движок Zapret v1 (nfqws) с автоматической конвертацией аргументов"
                 >
-                  {switchingEngine ? '⏳ Откат на v1…' : '⏪ Откатить на v1 (Legacy 1.x)'}
+                  {switchingEngine ? 'Откат на v1…' : 'Откатить на v1 (Legacy 1.x)'}
                 </button>
               )}
             </div>

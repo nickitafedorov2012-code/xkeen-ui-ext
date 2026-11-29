@@ -1,5 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
+import { IconActivity, IconRefresh } from './ui/Icons'
+import { HelpTip } from './ui/HelpTip'
 
 interface TrafficGraphProps {
   notify?: (msg: string, error?: boolean) => void
@@ -246,13 +248,17 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
   }
 
   // Стабильное квантование шкалы скорости без скачков и дрожания
-  const rawMax = Math.max(
+  const actualMax = Math.max(
     ...history.map((h) => Math.max(getValue(h, 'direct'), getValue(h, 'tunnel'))),
-    1024 * 32
+    0
   )
+  const isIdleTraffic = actualMax <= 0
 
   const getQuantizedMax = (val: number): number => {
     const tiers = [
+      4 * 1024,
+      8 * 1024,
+      16 * 1024,
       32 * 1024,
       64 * 1024,
       128 * 1024,
@@ -275,7 +281,7 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
     return Math.ceil(val / (100 * 1024 * 1024)) * 100 * 1024 * 1024
   }
 
-  const maxVal = getQuantizedMax(rawMax)
+  const maxVal = isIdleTraffic ? 1 : getQuantizedMax(actualMax)
 
   const width = 640
   const height = 130
@@ -300,10 +306,6 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
     const l = lineD(pts)
     return `${l} L ${width} ${height} L 0 ${height} Z`
   }
-
-  const activeTunnelDown = isWhitelistActive ? currentWhitelist.down : currentProxy.down
-  const activeTunnelUp = isWhitelistActive ? currentWhitelist.up : currentProxy.up
-  const totalSpeed = currentDirect.down + currentDirect.up + activeTunnelDown + activeTunnelUp
 
   // Hover Tooltip состояние в стиле KeeneticOS
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
@@ -343,17 +345,25 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
     <div className="traffic-graph-card card">
       <div className="traffic-graph-header">
         <div className="traffic-graph-title">
-          <span className="traffic-icon">📈</span>
+          <span className="traffic-icon" aria-hidden="true">
+            <IconActivity size={18} />
+          </span>
           <div>
-            <h3 style={{ margin: 0, fontSize: 15 }}>Трафик в реальном времени</h3>
-            {/* Строго два канала: 🟢 Прямой трафик (всегда) + активный туннель (БС фиолетовый / VPS синий) */}
+            <h3>
+              Трафик в реальном времени
+              <HelpTip
+                text="Скорость трафика напрямую и через активный туннель (VPS или БС); кнопка сброса обнуляет накопленный счётчик"
+                label="О каналах трафика"
+              />
+            </h3>
+            {/* Строго два канала: Прямой трафик (всегда) + активный туннель (БС фиолетовый / VPS синий) */}
             <div className="traffic-legend-chips">
               <span className="legend-chip direct">
                 <span className="legend-dot green" /> Прямой трафик {isDirectEstimated && <span style={{ opacity: 0.75, fontSize: '0.85em' }}>(оценка)</span>}
               </span>
               {isWhitelistActive ? (
-                <span className="legend-chip whitelist" style={{ color: '#c084fc' }}>
-                  <span className="legend-dot purple" style={{ background: '#a855f7' }} /> Туннель белых списков
+                <span className="legend-chip whitelist">
+                  <span className="legend-dot purple" /> Туннель белых списков
                 </span>
               ) : (
                 <span className="legend-chip proxy">
@@ -394,16 +404,19 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
           </div>
 
           <div className="traffic-stats">
-            {/* Канал 1: 🟢 Прямой трафик — ВСЕГДА отображается */}
+            {/* Канал 1: Прямой трафик — ВСЕГДА отображается */}
             <div
-              className="traffic-badge direct"
+              className="traffic-badge direct tabular-nums"
               title={`Прямой трафик роутера (мимо прокси${isDirectEstimated ? ', оценочный расчёт' : ''})\nНакоплено: ${formatBytes(directBytes)}\nПик: ${formatSpeed(peakDirect)}`}
             >
-              <span className="badge-label">🟢 Прямой{isDirectEstimated ? ' (оценка)' : ''}:</span>
+              <span className="badge-label">
+                <span className="legend-dot green" />
+                Прямой{isDirectEstimated ? ' (оценка)' : ''}:
+              </span>
               <span className="badge-arrow">↓</span>
-              <span className="badge-val">{formatSpeed(currentDirect.down)}</span>
+              <span className="badge-val tabular-nums">{formatSpeed(currentDirect.down)}</span>
               <span className="badge-arrow">↑</span>
-              <span className="badge-val">{formatSpeed(currentDirect.up)}</span>
+              <span className="badge-val tabular-nums">{formatSpeed(currentDirect.up)}</span>
               <button
                 type="button"
                 className="traffic-reset-btn"
@@ -415,22 +428,24 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
                   handleResetTraffic('direct', 'Прямой трафик')
                 }}
               >
-                {resettingTarget === 'direct' ? '⏳' : '↺'}
+                <IconRefresh size={11} className={resettingTarget === 'direct' ? 'spin' : undefined} />
               </button>
             </div>
 
-            {/* Канал 2: Проксированный туннель — динамически БС или VPS (никогда не оба сразу) */}
+            {/* Канал 2: Проксированный туннель — строго БС или VPS (никогда не оба и без пилюли «Всего») */}
             {isWhitelistActive ? (
               <div
-                className="traffic-badge whitelist"
-                style={{ background: 'rgba(168, 85, 247, 0.12)', borderColor: 'rgba(168, 85, 247, 0.4)' }}
+                className="traffic-badge whitelist tabular-nums"
                 title={`Туннель белых списков (ноды [БС] с лимитом)\nНакоплено: ${formatBytes(whitelistBytes)}\nПик: ${formatSpeed(peakTunnel)}`}
               >
-                <span className="badge-label" style={{ color: '#c084fc', fontWeight: 600 }}>🟣 БС:</span>
-                <span className="badge-arrow" style={{ color: '#c084fc' }}>↓</span>
-                <span className="badge-val">{formatSpeed(currentWhitelist.down)}</span>
-                <span className="badge-arrow" style={{ color: '#c084fc' }}>↑</span>
-                <span className="badge-val">{formatSpeed(currentWhitelist.up)}</span>
+                <span className="badge-label">
+                  <span className="legend-dot purple" />
+                  БС:
+                </span>
+                <span className="badge-arrow">↓</span>
+                <span className="badge-val tabular-nums">{formatSpeed(currentWhitelist.down)}</span>
+                <span className="badge-arrow">↑</span>
+                <span className="badge-val tabular-nums">{formatSpeed(currentWhitelist.up)}</span>
                 <button
                   type="button"
                   className="traffic-reset-btn"
@@ -442,21 +457,22 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
                     handleResetTraffic('whitelist', 'Туннель БС')
                   }}
                 >
-                  {resettingTarget === 'whitelist' ? '⏳' : '↺'}
+                  <IconRefresh size={11} className={resettingTarget === 'whitelist' ? 'spin' : undefined} />
                 </button>
               </div>
-            ) : null}
-
-            {!isWhitelistActive && (
+            ) : (
               <div
-                className="traffic-badge proxy"
+                className="traffic-badge proxy tabular-nums"
                 title={`Трафик через серверы VPS (безлимитные)\nНакоплено: ${formatBytes(proxyBytes)}\nПик: ${formatSpeed(peakTunnel)}`}
               >
-                <span className="badge-label">🔵 VPS:</span>
+                <span className="badge-label">
+                  <span className="legend-dot blue" />
+                  VPS:
+                </span>
                 <span className="badge-arrow">↓</span>
-                <span className="badge-val">{formatSpeed(currentProxy.down)}</span>
+                <span className="badge-val tabular-nums">{formatSpeed(currentProxy.down)}</span>
                 <span className="badge-arrow">↑</span>
-                <span className="badge-val">{formatSpeed(currentProxy.up)}</span>
+                <span className="badge-val tabular-nums">{formatSpeed(currentProxy.up)}</span>
                 <button
                   type="button"
                   className="traffic-reset-btn"
@@ -468,16 +484,10 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
                     handleResetTraffic('vps', 'VPS трафик')
                   }}
                 >
-                  {resettingTarget === 'vps' ? '⏳' : '↺'}
+                  <IconRefresh size={11} className={resettingTarget === 'vps' ? 'spin' : undefined} />
                 </button>
               </div>
             )}
-
-            {/* Суммарный трафик: честная сумма прямого и активного туннеля */}
-            <div className="traffic-badge total" title="Суммарная нагрузка на канал WAN (входящий + исходящий трафик)">
-              <span className="badge-label">Всего:</span>
-              <span className="badge-val">{formatSpeed(totalSpeed)}</span>
-            </div>
           </div>
         </div>
       </div>
@@ -614,14 +624,20 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
 
         {/* Бейджи шкалы скорости (HTML оверлей — без горизонтального растяжения) */}
         {!hoverPos && (
-          <>
-            <div className="traffic-scale-badge top">
-              <span className="traffic-scale-text">{formatSpeed(maxVal)}</span>
+          isIdleTraffic ? (
+            <div className="traffic-scale-badge idle tabular-nums" data-testid="traffic-scale-idle">
+              <span className="traffic-scale-text-dim">0 B/s</span>
             </div>
-            <div className="traffic-scale-badge mid">
-              <span className="traffic-scale-text-dim">{formatSpeed(maxVal * 0.5)}</span>
-            </div>
-          </>
+          ) : (
+            <>
+              <div className="traffic-scale-badge top tabular-nums">
+                <span className="traffic-scale-text">{formatSpeed(maxVal)}</span>
+              </div>
+              <div className="traffic-scale-badge mid tabular-nums">
+                <span className="traffic-scale-text-dim">{formatSpeed(maxVal * 0.5)}</span>
+              </div>
+            </>
+          )
         )}
       </div>
     </div>

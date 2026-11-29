@@ -1,5 +1,6 @@
 import { useEffect, useState, useRef } from 'react'
 import { apiGet, apiPost, getWsUrl } from '../api'
+import { IconServer, IconSettings, IconTrash } from './ui/Icons'
 
 interface LogsViewerProps {
   notify: (msg: string, error?: boolean) => void
@@ -138,14 +139,18 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
           <button
             className={`btn btn-sm ${source === 'daemon' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setSource('daemon')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
-            🖥 XKeen Route Daemon
+            <IconServer size={13} />
+            XKeen Route Daemon
           </button>
           <button
             className={`btn btn-sm ${source === 'mihomo' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setSource('mihomo')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
           >
-            ⚙️ Mihomo Core (Ядро)
+            <IconSettings size={13} />
+            Mihomo Core (Ядро)
           </button>
         </div>
 
@@ -153,7 +158,7 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
           <input
             type="text"
             className="input-text logs-search"
-            placeholder="🔍 Поиск в логах…"
+            placeholder="Поиск в логах..."
             value={filterQuery}
             onChange={(e) => setFilterQuery(e.target.value)}
           />
@@ -164,28 +169,28 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
               className={`logs-pill ${filterLevel === 'all' ? 'active' : ''}`}
               onClick={() => setFilterLevel('all')}
             >
-              Все <span className="logs-pill-badge">{countAll}</span>
+              Все <span className="logs-pill-badge tabular-nums">{countAll}</span>
             </button>
             <button
               type="button"
               className={`logs-pill logs-pill-info ${filterLevel === 'info' ? 'active' : ''}`}
               onClick={() => setFilterLevel('info')}
             >
-              🟢 INFO <span className="logs-pill-badge">{countInfo}</span>
+              <span className="diagnostic-status-dot ok" /> INFO <span className="logs-pill-badge tabular-nums">{countInfo}</span>
             </button>
             <button
               type="button"
               className={`logs-pill logs-pill-warn ${filterLevel === 'warn' ? 'active' : ''}`}
               onClick={() => setFilterLevel('warn')}
             >
-              🟡 WARN <span className="logs-pill-badge">{countWarn}</span>
+              <span className="diagnostic-status-dot warn" /> WARN <span className="logs-pill-badge tabular-nums">{countWarn}</span>
             </button>
             <button
               type="button"
               className={`logs-pill logs-pill-error ${filterLevel === 'error' ? 'active' : ''}`}
               onClick={() => setFilterLevel('error')}
             >
-              🔴 ERROR <span className="logs-pill-badge">{countErr}</span>
+              <span className="diagnostic-status-dot fail" /> ERROR <span className="logs-pill-badge tabular-nums">{countErr}</span>
             </button>
           </div>
 
@@ -194,7 +199,7 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
             onClick={() => setPaused(!paused)}
             title={paused ? 'Возобновить автоскролл' : 'Приостановить поток'}
           >
-            {paused ? '▶ Продолжить' : '⏸ Пауза'}
+            {paused ? 'Продолжить' : 'Пауза'}
           </button>
 
           <a
@@ -203,11 +208,17 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
             className="btn btn-sm btn-secondary"
             title="Скачать полный лог"
           >
-            📥 Скачать
+            Скачать
           </a>
 
-          <button className="btn btn-sm btn-secondary" onClick={handleClear} title="Очистить лог">
-            🗑 Очистить
+          <button
+            className="btn btn-sm btn-secondary"
+            onClick={handleClear}
+            title="Очистить лог"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+          >
+            <IconTrash size={13} />
+            Очистить
           </button>
         </div>
       </div>
@@ -215,7 +226,7 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
       {/* Терминал вывода логов */}
       <div className="logs-terminal" ref={terminalRef}>
         {loading && lines.length === 0 ? (
-          <div className="logs-loading">⏳ Загрузка журнала событий…</div>
+          <div className="logs-loading">Загрузка журнала событий…</div>
         ) : filteredLines.length === 0 ? (
           <div className="logs-empty muted">(Логи отсутствуют или отфильтрованы)</div>
         ) : (
@@ -240,8 +251,8 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
 
       <div className="logs-status-bar muted">
         <span>Источник: <b>{source === 'daemon' ? `xkeen-route (порт ${window.location.port || '1001'})` : 'Mihomo Core (REST API)'}</b></span>
-        <span>Отображается строк: <b>{filteredLines.length}</b> из {lines.length}</span>
-        {paused && <span className="logs-paused-badge">⏸ Поток на паузе</span>}
+        <span className="tabular-nums">Отображается строк: <b>{filteredLines.length}</b> из {lines.length}</span>
+        {paused && <span className="logs-paused-badge">Поток на паузе</span>}
       </div>
     </div>
   )

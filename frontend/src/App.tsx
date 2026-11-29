@@ -31,19 +31,43 @@ import type { AuthStatus, StatusInfo } from './types'
 import { useUpdateCheck } from './hooks/useUpdateCheck'
 import { tabFromHash, type TabId } from './utils/tabHash'
 import { isLiteEdition } from './utils/edition'
+import {
+  IconActivity,
+  IconAlert,
+  IconCheck,
+  IconDevices,
+  IconGamepad,
+  IconRoute,
+  IconServer,
+  IconShield,
+  IconSliders,
+  IconSparkles,
+  IconStethoscope,
+  IconZap,
+} from './components/ui/Icons'
 
-const TABS: { id: TabId; label: string }[] = [
-  { id: 'dashboard', label: '📊 Дашборд' },
-  { id: 'servers', label: '🛰 Серверы' },
-  { id: 'devices', label: '📱 Устройства' },
-  { id: 'whitelist', label: '🛡️ Белые списки' },
-  { id: 'zapret', label: '⚡ Zapret' },
-  { id: 'gaming', label: '🎮 Игры' },
-  { id: 'google-ai', label: '🤖 Google AI' },
-  { id: 'adguard', label: '🛡️ AdGuard' },
-  { id: 'connections', label: '🌐 Соединения' },
-  { id: 'rules', label: '📋 Правила' },
-  { id: 'diagnostics', label: '🩺 Диагностика' },
+function IconGlobe() {
+  return (
+    <svg className="hig-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="10" />
+      <line x1="2" y1="12" x2="22" y2="12" />
+      <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+    </svg>
+  )
+}
+
+const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
+  { id: 'dashboard', label: 'Дашборд', icon: <IconActivity size={16} /> },
+  { id: 'servers', label: 'Серверы', icon: <IconServer size={16} /> },
+  { id: 'devices', label: 'Устройства', icon: <IconDevices size={16} /> },
+  { id: 'whitelist', label: 'Белые списки', icon: <IconRoute size={16} /> },
+  { id: 'zapret', label: 'Zapret', icon: <IconZap size={16} /> },
+  { id: 'gaming', label: 'Игры', icon: <IconGamepad size={16} /> },
+  { id: 'google-ai', label: 'Google AI', icon: <IconSparkles size={16} /> },
+  { id: 'adguard', label: 'AdGuard', icon: <IconShield size={16} /> },
+  { id: 'connections', label: 'Соединения', icon: <IconGlobe /> },
+  { id: 'rules', label: 'Правила', icon: <IconSliders size={16} /> },
+  { id: 'diagnostics', label: 'Диагностика', icon: <IconStethoscope size={16} /> },
 ]
 
 interface Toast {
@@ -70,7 +94,10 @@ class ErrorBoundary extends React.Component<
     if (this.state.error) {
       return (
         <section className="card">
-          <h2>⚠️ Ошибка интерфейса</h2>
+          <h2 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <IconAlert size={18} />
+            <span>Ошибка интерфейса</span>
+          </h2>
           <p className="muted">{this.state.error.message}</p>
           <button className="btn" onClick={() => this.setState({ error: null })}>Перезагрузить</button>
         </section>
@@ -103,6 +130,35 @@ export default function App() {
     if (t.id === 'zapret' && status?.zapret && !status.zapret.installed) return false
     return true
   })
+
+  const tabsRef = useRef<HTMLElement | null>(null)
+  const [canScrollLeft, setCanScrollLeft] = useState(false)
+  const [canScrollRight, setCanScrollRight] = useState(false)
+
+  const updateTabScrollHints = useCallback(() => {
+    const el = tabsRef.current
+    if (!el) return
+    const left = el.scrollLeft > 4
+    const right = el.scrollWidth - el.clientWidth - el.scrollLeft > 4
+    setCanScrollLeft(left)
+    setCanScrollRight(right)
+  }, [])
+
+  useEffect(() => {
+    updateTabScrollHints()
+    window.addEventListener('resize', updateTabScrollHints)
+    return () => window.removeEventListener('resize', updateTabScrollHints)
+  }, [updateTabScrollHints, visibleTabs.length])
+
+  useEffect(() => {
+    const nav = tabsRef.current
+    if (!nav) return
+    const activeBtn = nav.querySelector<HTMLElement>('.tab.active')
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+    }
+    updateTabScrollHints()
+  }, [tab, liteMode, updateTabScrollHints])
 
   useEffect(() => {
     if (liteMode && tab === 'adguard') {
@@ -348,17 +404,25 @@ export default function App() {
         />
       </ErrorBoundary>
 
-      <nav className="tabs">
-        {visibleTabs.map((t) => (
-          <button
-            key={t.id}
-            className={'tab' + (tab === t.id || (tab === 'vkturn' && t.id === 'whitelist') ? ' active' : '')}
-            onClick={() => switchTab(t.id)}
-          >
-            {t.label}
-          </button>
-        ))}
-      </nav>
+      <div className={`tabs-scroll-wrap${canScrollLeft ? ' can-scroll-left' : ''}${canScrollRight ? ' can-scroll-right' : ''}`}>
+        <nav ref={tabsRef} className="tabs" onScroll={updateTabScrollHints}>
+          {visibleTabs.map((t) => {
+            const isActive = tab === t.id || (tab === 'vkturn' && t.id === 'whitelist')
+            return (
+              <button
+                key={t.id}
+                type="button"
+                data-tab={t.id}
+                className={'tab' + (isActive ? ' active' : '')}
+                onClick={() => switchTab(t.id)}
+              >
+                {t.icon}
+                <span>{t.label}</span>
+              </button>
+            )
+          })}
+        </nav>
+      </div>
 
       {/* FE-03: бета-баннер убран — вводил в заблуждение в релизных версиях */}
 
@@ -370,9 +434,14 @@ export default function App() {
             padding: '8px 16px',
             textAlign: 'center',
             fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
           }}
         >
-          ⚠ Нет связи с роутером — переподключение…
+          <IconAlert size={16} />
+          <span>Нет связи с роутером — переподключение…</span>
         </div>
       )}
 
@@ -384,20 +453,26 @@ export default function App() {
             {tab === 'devices' && <Devices notify={notify} />}
             {(tab === 'whitelist' || tab === 'vkturn') && (
               <div className="whitelist-workspace">
-                <section className="whitelist-workspace-header" aria-label="Разделы белых списков">
-                  <div className="whitelist-workspace-intro">
-                    <h2>🛡️ Белые списки</h2>
-                    <p>Настройте работу сети и подключение через звонки ВКонтакте.</p>
-                  </div>
-                  <nav className="whitelist-workspace-nav" aria-label="Настройки белых списков">
-                    <button type="button" className="whitelist-workspace-tab" aria-current={tab === 'whitelist' ? 'page' : undefined} onClick={() => switchTab('whitelist')}>
-                      <span>🛡️ Режим и устройства</span><small>Маршруты, исключения и домены</small>
-                    </button>
-                    <button type="button" className="whitelist-workspace-tab" aria-current={tab === 'vkturn' ? 'page' : undefined} onClick={() => switchTab('vkturn')}>
-                      <span>📞 Звонки ВКонтакте</span><small>Подключение и состояние туннеля</small>
-                    </button>
-                  </nav>
-                </section>
+                <nav className="hig-segmented whitelist-workspace-segmented" aria-label="Настройки белых списков">
+                  <button
+                    type="button"
+                    className={`hig-segmented-item${tab === 'whitelist' ? ' is-active' : ''}`}
+                    aria-current={tab === 'whitelist' ? 'page' : undefined}
+                    onClick={() => switchTab('whitelist')}
+                  >
+                    <IconRoute size={15} />
+                    <span>Режим и устройства</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`hig-segmented-item${tab === 'vkturn' ? ' is-active' : ''}`}
+                    aria-current={tab === 'vkturn' ? 'page' : undefined}
+                    onClick={() => switchTab('vkturn')}
+                  >
+                    <IconShield size={15} />
+                    <span>Звонки ВКонтакте</span>
+                  </button>
+                </nav>
                 {tab === 'whitelist' ? <Whitelist notify={notify} status={status} refresh={refresh} /> : <VkTurn notify={notify} />}
               </div>
             )}
@@ -417,7 +492,9 @@ export default function App() {
       <div className="toasts">
         {toasts.map((t) => (
           <div key={t.id} className={'toast' + (t.error ? ' err' : '') + (t.exiting ? ' toast-exit' : '')}>
-            <span className="toast-icon">{t.error ? '❌' : '✅'}</span>
+            <span className="toast-icon" style={{ color: t.error ? 'var(--accent-red, #ef4444)' : 'var(--accent-green, #22c55e)' }}>
+              {t.error ? <IconAlert size={15} /> : <IconCheck size={15} />}
+            </span>
             <span>{t.msg}</span>
           </div>
         ))}
@@ -466,6 +543,7 @@ export default function App() {
             onClose={() => setMihomoModalOpen(false)}
             notify={notify}
             onUpdated={refresh}
+            currentVersion={status?.mihomo_version}
           />
         </Suspense>
       )}

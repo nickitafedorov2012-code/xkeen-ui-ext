@@ -341,6 +341,75 @@ pub fn stabilize_post_switch_ping(prev_ms: Option<i64>, attempt1_ms: i64, attemp
     prev_ms.filter(|&p| p > 0)
 }
 
+/// Если сервер принадлежит активной подписке из `proxy-providers`, но её `use:`
+/// отсутствует в переключаемых группах `config.yaml`, автоматически прописывает
+/// провайдер в группы, перезагружает Mihomo и возвращает `true`.
+async fn try_repair_missing_provider_group_wiring(state: &AppState, server_id: &str) -> bool {
+    let cfg = state.cfg_snapshot().await;
+    let Ok(provider_proxies) = mihomo::get_provider_proxies(&state.http, &cfg).await else {
+        return false;
+    };
+    let Some(proxy_val) = provider_proxies.get(server_id) else {
+        return false;
+    };
+
+    let mut candidate_providers: Vec<String> = Vec::new();
+    if let Some(arr) = proxy_val.get("_providers").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(p) = item.as_str() {
+                if !p.trim().is_empty() && !candidate_providers.iter().any(|x| x == p) {
+                    candidate_providers.push(p.to_string());
+                }
+            }
+        }
+    }
+    if let Some(p) = proxy_val.get("_provider").and_then(|v| v.as_str()) {
+        if !p.trim().is_empty() && !candidate_providers.iter().any(|x| x == p) {
+            candidate_providers.push(p.to_string());
+        }
+    }
+
+    let active_candidates: Vec<String> = candidate_providers
+        .into_iter()
+        .filter(|p| !cfg.disabled_providers.iter().any(|dp| dp.eq_ignore_ascii_case(p)))
+        .collect();
+    if active_candidates.is_empty() {
+        return false;
+    }
+
+    let Ok(mut tx) = crate::transaction::ConfigTx::begin(state).await else {
+        return false;
+    };
+    let Ok(yaml) = tx.read_yaml().await else {
+        return false;
+    };
+
+    let registered = crate::routing::parse_user_provider_names(&yaml);
+    let mut updated = yaml.clone();
+    for prov in &active_candidates {
+        if registered.iter().any(|r| r.eq_ignore_ascii_case(prov)) {
+            updated = crate::routing::add_provider_to_proxy_groups(&updated, prov);
+        }
+    }
+    if let Ok((routed, _)) = crate::routing::apply_routing(&updated, tx.config()) {
+        updated = routed;
+    }
+    if updated == yaml {
+        return false;
+    }
+
+    if tx.set_yaml(updated).is_err() {
+        return false;
+    }
+    if let Err(e) = tx.commit_and_reload().await {
+        crate::log_w!("Автопочинка групп подписки для '{server_id}' не применилась: {e}");
+        return false;
+    }
+    mihomo::invalidate_proxies_cache();
+    log_i!("Автоматически привязаны подписки {active_candidates:?} к переключаемым группам для '{server_id}'");
+    true
+}
+
 /// Единый обработчик переключения сервера (из API веб-панели и Telegram-бота).
 /// Выполняет полный рабочий процесс:
 /// 1. Отмена активного замера скорости
@@ -397,7 +466,15 @@ pub async fn execute_server_switch_workflow(state: &AppState, server_id: &str) -
     // Немедленно прерываем запущенный Speedtest и отменяем возврат старого узла
     crate::speedtest::cancel_active_speedtest();
     let cfg = state.config.read().await.clone();
-    let switched = mihomo::switch_server(&state.http, &cfg, server_id).await;
+    let mut switched = mihomo::switch_server(&state.http, &cfg, server_id).await;
+    if let Err(ref err_msg) = switched {
+        if err_msg.contains("не входит ни в одну переключаемую группу")
+            && try_repair_missing_provider_group_wiring(state, server_id).await
+        {
+            let refreshed_cfg = state.cfg_snapshot().await;
+            switched = mihomo::switch_server(&state.http, &refreshed_cfg, server_id).await;
+        }
+    }
     match switched {
         Ok(msg) => {
             log_i!("Смена сервера: {} — {}", server_id, msg);
@@ -1284,19 +1361,27 @@ pub async fn import_node(
             Err(e) => return api_err(e),
         };
         let existing_provs = crate::routing::parse_provider_names(&config_yaml);
+        let mut updated_yaml = config_yaml.clone();
         if !existing_provs.iter().any(|p| p.eq_ignore_ascii_case(prov_name)) {
             let health_url = tx.config().health_check_url();
             let interval = tx.config().mihomo.health_check_interval;
             if let Ok(new_yaml) = crate::routing::add_provider_to_yaml(
-                &config_yaml,
+                &updated_yaml,
                 &prov_name,
                 &format!("file:///opt/etc/mihomo/providers/{}.yaml", prov_name),
                 Some(health_url),
                 Some(interval),
             ) {
-                if let Err(e) = tx.set_yaml(new_yaml) {
-                    return api_err(e);
-                }
+                updated_yaml = new_yaml;
+            }
+        }
+        updated_yaml = crate::routing::add_provider_to_proxy_groups(&updated_yaml, prov_name);
+        if let Ok((routed, _)) = crate::routing::apply_routing(&updated_yaml, tx.config()) {
+            updated_yaml = routed;
+        }
+        if updated_yaml != config_yaml {
+            if let Err(e) = tx.set_yaml(updated_yaml) {
+                return api_err(e);
             }
         }
 

@@ -1,5 +1,16 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../api'
+import SelfDiagnosticsCard from './SelfDiagnosticsCard'
+import { HelpTip } from './ui/HelpTip'
+import {
+  IconActivity,
+  IconAlert,
+  IconCheck,
+  IconInfo,
+  IconRefresh,
+  IconSearch,
+  IconStethoscope,
+} from './ui/Icons'
 
 interface DiagnosticCheck {
   id: string
@@ -11,6 +22,13 @@ interface DiagnosticCheck {
 
 interface HealthResponse {
   checks: DiagnosticCheck[]
+}
+
+export function formatDiagnosticMessage(msg: string): string {
+  if (!msg) return ''
+  return msg.replace(/\/tmp\/mnt\/([0-9a-fA-F-]{12,})/g, (_m, uuid: string) => {
+    return `/tmp/mnt/${uuid.slice(0, 4)}…${uuid.slice(-4)}`
+  })
 }
 
 interface DnsTestResponse {
@@ -35,6 +53,7 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
   const [loadingHealth, setLoadingHealth] = useState(true)
   const [lastHealthCheckTime, setLastHealthCheckTime] = useState<Date | null>(null)
   const [healthError, setHealthError] = useState<string | null>(null)
+  const [rciEndpoint, setRciEndpoint] = useState<string>('127.0.0.1:79')
 
   // Smart DNS
   const [domain, setDomain] = useState('chatgpt.com')
@@ -42,13 +61,20 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
   const [testingDns, setTestingDns] = useState(false)
   const [lastDnsTestTime, setLastDnsTestTime] = useState<Date | null>(null)
   const [dnsError, setDnsError] = useState<string | null>(null)
+  const smartDnsInputRef = useRef<HTMLInputElement | null>(null)
 
   const runHealthCheck = async () => {
     setLoadingHealth(true)
     setHealthError(null)
     try {
-      const res = await apiGet<HealthResponse>('diagnostics/health')
+      const [res, statusRes] = await Promise.all([
+        apiGet<HealthResponse>('diagnostics/health'),
+        apiGet<{ rci?: { host?: string; port?: number } }>('status').catch(() => null),
+      ])
       setChecks(res.checks || [])
+      if (statusRes?.rci?.host && statusRes?.rci?.port) {
+        setRciEndpoint(`${statusRes.rci.host}:${statusRes.rci.port}`)
+      }
       setLastHealthCheckTime(new Date())
       setHealthError(null)
     } catch (e: any) {
@@ -89,25 +115,32 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
     <div className="diagnostics-view">
       <div className="section-header">
         <div>
-          <h2>🩺 Диагностика и здоровье сети</h2>
+          <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <IconStethoscope size={20} />
+            Диагностика и здоровье сети
+          </h2>
           <p className="muted">
             Комплексная проверка доступности ключевых узлов роутера, ядра Mihomo, прямого интернета и интеллектуальный DNS-тест.
           </p>
         </div>
         <button
+          type="button"
           className="btn btn-sm btn-primary"
           onClick={runHealthCheck}
           disabled={loadingHealth}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
         >
-          {loadingHealth ? '⏳ Проверка…' : '🔄 Запустить диагностику'}
+          <IconRefresh size={13} className={loadingHealth ? 'spin' : undefined} />
+          {loadingHealth ? 'Проверка…' : 'Запустить диагностику'}
         </button>
       </div>
 
       {healthError && (
-        <div className="alert alert-error" style={{ marginBottom: '1rem', padding: '0.75rem 1rem', background: 'rgba(239, 68, 68, 0.1)', border: '1px solid #ef4444', borderRadius: '6px' }}>
-          <span>⚠️ <strong>Ошибка диагностики:</strong> {healthError}</span>
+        <div className="alert alert-error" style={{ marginBottom: '1rem', padding: '0.75rem 1rem', background: 'rgba(239, 68, 68, 0.1)', border: '1px solid #ef4444', borderRadius: '6px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <IconAlert size={16} style={{ color: '#ef4444', flexShrink: 0 }} />
+          <span><strong>Ошибка диагностики:</strong> {healthError}</span>
           {lastHealthCheckTime && (
-            <span className="muted" style={{ marginLeft: '1rem', fontSize: '0.85em' }}>
+            <span className="muted" style={{ marginLeft: '0.5rem', fontSize: '0.85em' }}>
               (Данные устарели. Последнее обновление: {lastHealthCheckTime.toLocaleTimeString()})
             </span>
           )}
@@ -119,34 +152,80 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
         </div>
       )}
 
-      {/* Проверки компонентов */}
+      {/* Проверки компонентов (3×2 сетка) */}
       <div className="diagnostics-grid">
         {loadingHealth ? (
-          <div className="card loading-placeholder">⏳ Опрос сетевых интерфейсов и служб…</div>
+          <div className="card loading-placeholder">Опрос сетевых интерфейсов и служб…</div>
         ) : (
-          checks.map((c) => (
-            <div key={c.id} className={`diagnostic-card ${c.status}`}>
+          <>
+            {checks.map((c) => {
+              const displayMsg = formatDiagnosticMessage(c.message)
+              return (
+                <div key={c.id} className={`diagnostic-card ${c.status}`}>
+                  <div className="diagnostic-header">
+                    <span className={`diagnostic-status-dot ${c.status}`} aria-hidden="true" />
+                    <span className="diagnostic-name">{c.name}</span>
+                    {c.latency_ms !== undefined && (
+                      <span className="diagnostic-latency">{c.latency_ms} мс</span>
+                    )}
+                  </div>
+                  <div className="diagnostic-message" title={c.message !== displayMsg ? c.message : undefined}>
+                    {displayMsg}
+                  </div>
+                  {c.id === 'dns' && c.status === 'fail' && (
+                    <div className="diagnostic-dns-hint" data-testid="diagnostics-dns-fail-hint">
+                      <span>
+                        Проверьте подключение к интернету (WAN) и настройки AdGuard Home, либо запустите Smart DNS Test ниже.
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-secondary"
+                        style={{ alignSelf: 'flex-start' }}
+                        onClick={() => {
+                          smartDnsInputRef.current?.focus()
+                          smartDnsInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                        }}
+                      >
+                        Проверить домен в Smart DNS
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            {/* 6-я карточка: Keenetic RCI API (перенесено из шапки для ровной сетки 3×2) */}
+            <div className="diagnostic-card ok" data-testid="diagnostic-card-rci">
               <div className="diagnostic-header">
-                <span className="diagnostic-status-icon">
-                  {c.status === 'ok' ? '🟢' : c.status === 'warn' ? '🟡' : '🔴'}
+                <span className="diagnostic-status-dot ok" aria-hidden="true" />
+                <span className="diagnostic-name">
+                  Keenetic RCI API
+                  <HelpTip
+                    text="Локальный API-порт KeeneticOS, через который панель управляет роутером"
+                    label="О Keenetic RCI API"
+                  />
                 </span>
-                <span className="diagnostic-name">{c.name}</span>
-                {c.latency_ms !== undefined && (
-                  <span className="diagnostic-latency">{c.latency_ms} мс</span>
-                )}
               </div>
-              <div className="diagnostic-message">{c.message}</div>
+              <div className="diagnostic-message tabular-nums">
+                RCI <code>{rciEndpoint}</code> · локальный интерфейс управления
+              </div>
             </div>
-          ))
+          </>
         )}
       </div>
+
+      {/* Самодиагностика и Zero-Touch лечение компонентов */}
+      <SelfDiagnosticsCard notify={notify} />
 
       {/* Smart DNS Test */}
       <section className="card smart-dns-card">
         <div className="card-header">
-          <div className="card-title">
-            <span className="card-icon">🧠</span>
-            <h3>Smart DNS Test: «Почему не открывается сайт?»</h3>
+          <div className="card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <IconActivity size={18} style={{ color: 'var(--accent-blue, #38bdf8)' }} />
+            <h3 style={{ margin: 0 }}>Smart DNS Test: «Почему не открывается сайт?»</h3>
+            <HelpTip
+              text="Проверяет, не подменяет ли провайдер или фильтр IP сайта на 127.0.0.1 и проходит ли прямое соединение"
+              label="О Smart DNS Test"
+            />
           </div>
           <span className="badge badge-accent">Авто-вердикт</span>
         </div>
@@ -157,6 +236,7 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
         <form onSubmit={handleDnsTest} className="smart-dns-form">
           <div className="input-group-horizontal">
             <input
+              ref={smartDnsInputRef}
               type="text"
               className="input-text"
               placeholder="Введите домен: rutracker.org, chatgpt.com, instagram.com..."
@@ -164,17 +244,24 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
               onChange={(e) => setDomain(e.target.value)}
               required
             />
-            <button type="submit" className="btn btn-primary" disabled={testingDns || !domain.trim()}>
-              {testingDns ? '⏳ Тестирование…' : '🔍 Проверить домен'}
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={testingDns || !domain.trim()}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              <IconSearch size={14} />
+              {testingDns ? 'Тестирование…' : 'Проверить домен'}
             </button>
           </div>
         </form>
 
         {dnsError && (
-          <div className="alert alert-error" style={{ marginTop: '1rem', padding: '0.75rem 1rem', background: 'rgba(239, 68, 68, 0.1)', border: '1px solid #ef4444', borderRadius: '6px' }}>
-            <span>⚠️ <strong>Ошибка DNS-теста:</strong> {dnsError}</span>
+          <div className="alert alert-error" style={{ marginTop: '1rem', padding: '0.75rem 1rem', background: 'rgba(239, 68, 68, 0.1)', border: '1px solid #ef4444', borderRadius: '6px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <IconAlert size={16} style={{ color: '#ef4444', flexShrink: 0 }} />
+            <span><strong>Ошибка DNS-теста:</strong> {dnsError}</span>
             {lastDnsTestTime && (
-              <span className="muted" style={{ marginLeft: '1rem', fontSize: '0.85em' }}>
+              <span className="muted" style={{ marginLeft: '0.5rem', fontSize: '0.85em' }}>
                 (Последняя проверка: {lastDnsTestTime.toLocaleTimeString()})
               </span>
             )}
@@ -222,24 +309,29 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
 
                 <div className="dns-detail-row">
                   <span className="detail-label">DNS-фильтрация / Адрес-заглушка:</span>
-                  <span className={`detail-value ${dnsResult.is_poisoned ? 'val-danger' : 'val-ok'}`}>
-                    {dnsResult.is_poisoned ? '❌ Обнаружен адрес-заглушка (127.0.0.1 / 0.0.0.0)' : '✅ Адрес-заглушка не обнаружен'}
+                  <span className={`detail-value ${dnsResult.is_poisoned ? 'val-danger' : 'val-ok'}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    {dnsResult.is_poisoned ? <IconAlert size={13} /> : <IconCheck size={13} />}
+                    {dnsResult.is_poisoned ? 'Обнаружен адрес-заглушка (127.0.0.1 / 0.0.0.0)' : 'Адрес-заглушка не обнаружен'}
                   </span>
                 </div>
 
                 <div className="dns-detail-row">
                   <span className="detail-label">Прямое HTTPS подключение:</span>
-                  <span className={`detail-value ${dnsResult.http_direct_ok ? 'val-ok' : 'val-danger'}`}>
-                    {dnsResult.http_direct_ok ? '✅ Успешно' : '❌ Сброшено или таймаут'}
+                  <span className={`detail-value ${dnsResult.http_direct_ok ? 'val-ok' : 'val-danger'}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    {dnsResult.http_direct_ok ? <IconCheck size={13} /> : <IconAlert size={13} />}
+                    {dnsResult.http_direct_ok ? 'Успешно' : 'Сброшено или таймаут'}
                   </span>
                 </div>
               </div>
 
               <div className="dns-verdict-box">
-                <div className="verdict-title">📋 Вердикт:</div>
+                <div className="verdict-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <IconInfo size={14} />
+                  Вердикт:
+                </div>
                 <div className="verdict-body">{dnsResult.verdict}</div>
                 <div className="verdict-recom">
-                  👉 <strong>Рекомендация:</strong> {dnsResult.recommendation}
+                  <strong>Рекомендация:</strong> {dnsResult.recommendation}
                 </div>
               </div>
             </div>

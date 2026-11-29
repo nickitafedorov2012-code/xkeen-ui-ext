@@ -117,9 +117,10 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
       root!.render(<Dashboard status={baseStatus} notify={notifyMock} refresh={refreshMock} />)
     })
 
-    const toggle = container?.querySelector('[data-testid="dashboard-smart-failover-toggle"]') as HTMLInputElement
+    const toggle = container?.querySelector('[data-testid="dashboard-smart-failover-toggle"]') as HTMLButtonElement
     expect(toggle).toBeTruthy()
-    expect(toggle.checked).toBe(true)
+    expect(toggle.getAttribute('role')).toBe('switch')
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
 
     await act(async () => {
       toggle.click()
@@ -151,10 +152,11 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
     // 2. Fake "(10 мин)" must be completely absent from zombie counter
     expect(text).not.toContain('(10 мин)')
 
-    // 3. Clean zombie badge present
+    // 3. Clean zombie badge present (without emoji)
     const zombieCount = container?.querySelector('[data-testid="dashboard-zombie-count"]')
     expect(zombieCount).toBeTruthy()
-    expect(zombieCount?.textContent).toContain('🧟 2 в карантине')
+    expect(zombieCount?.textContent).toContain('2 в карантине')
+    expect(zombieCount?.textContent).not.toContain('🧟')
   })
 
   it('does not render Whitelist episode traffic row when on Tier 1 with 0 bytes', async () => {
@@ -210,9 +212,11 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
     const widget = container?.querySelector('[data-testid="dashboard-whitelist-detector-widget"]')
     expect(widget).toBeTruthy()
 
-    // 2. Toggle button in header
-    const toggleBtn = container?.querySelector('[data-testid="detector-toggle-btn"]')
-    expect(toggleBtn?.textContent).toContain('Авто: ВКЛ 🟢')
+    // 2. Toggle switch in header
+    const toggleBtn = container?.querySelector('[data-testid="detector-toggle-btn"]') as HTMLButtonElement
+    expect(toggleBtn).toBeTruthy()
+    expect(toggleBtn.getAttribute('role')).toBe('switch')
+    expect(toggleBtn.getAttribute('aria-checked')).toBe('true')
 
     // 3. Honest interval card shows minutes (10 мин), not 15s
     const intervalCard = container?.querySelector('[data-testid="card-detector-interval"]')
@@ -279,7 +283,8 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
 
     const aghBtn = container?.querySelector('[data-testid="dashboard-adguard-btn"]') as HTMLButtonElement
     expect(aghBtn).toBeTruthy()
-    expect(aghBtn.textContent).toContain('ВЫКЛ')
+    expect(aghBtn.getAttribute('role')).toBe('switch')
+    expect(aghBtn.getAttribute('aria-checked')).toBe('false')
 
     await act(async () => {
       aghBtn.click()
@@ -287,7 +292,48 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
 
     expect(postSpy).toHaveBeenCalledWith('adblock/toggle', { enabled: true })
     expect(notifyMock).toHaveBeenCalledWith('Ошибка переключения AdGuard: iptables failed', true)
-    expect(aghBtn.textContent).toContain('ВЫКЛ')
-    expect(aghBtn.textContent).not.toContain('ВКЛ 🟢')
+    expect(aghBtn.getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('shows monitoring-paused banner in Failover events log when failover.enabled is false (never green active banner)', async () => {
+    const disabledFailoverStatus: any = {
+      ...baseStatus,
+      failover: {
+        ...baseStatus.failover!,
+        enabled: false,
+      },
+    }
+
+    await act(async () => {
+      root!.render(<Dashboard status={disabledFailoverStatus} notify={notifyMock} refresh={refreshMock} />)
+    })
+
+    const banner = container?.querySelector('[data-testid="failover-events-empty-banner"]')
+    expect(banner).toBeTruthy()
+    expect(banner?.className).toContain('paused')
+    expect(banner?.textContent).toContain('Автоматический мониторинг выключен')
+    expect(banner?.textContent).not.toContain('Автоматический мониторинг активен')
+  })
+
+  it('renders CTA buttons in empty active server card and omits RCI from top info strip', async () => {
+    const switchTabMock = vi.fn()
+    const emptyServerStatus: any = {
+      ...baseStatus,
+      active_server: null,
+      rci: { host: '127.0.0.1', port: 79 },
+    }
+
+    await act(async () => {
+      root!.render(
+        <Dashboard status={emptyServerStatus} notify={notifyMock} refresh={refreshMock} onSwitchTab={switchTabMock} />
+      )
+    })
+
+    const emptyCard = container?.querySelector('[data-testid="dashboard-empty-server"]')
+    expect(emptyCard).toBeTruthy()
+    expect(emptyCard?.textContent).toContain('Выбрать сервер')
+
+    const strip = container?.querySelector('.dash-info-strip')
+    expect(strip?.textContent).not.toContain('RCI 127.0.0.1:79')
   })
 })

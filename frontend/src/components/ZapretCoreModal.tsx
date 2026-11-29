@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { apiGet, apiPost } from '../api'
 import type { ZapretStatus } from '../types'
+import { HelpTip } from './ui/HelpTip'
 
 interface ZapretUpdateCheckResp {
   current_engine?: 'v1' | 'v2'
@@ -129,27 +130,32 @@ export default function ZapretCoreModal({ isOpen, onClose, notify, onUpdated }: 
 
   const changelogItems = [
     {
-      title: '⚡ Новый движок nfqws2 на базе Lua',
+      title: 'Движок nfqws2 на базе Lua',
       desc: 'Поддержка современных модулей десинхронизации --lua-desync, Lua-скриптов обработки трафика и расширенной модификации пакетов.',
+      tip: 'Очередь ядра Linux для модификации DPI-пакетов; v2 добавляет Lua-стратегии и кастомные сценарии desync',
     },
     {
-      title: '🎥 YouTube Web + googlevideo CDN',
+      title: 'YouTube Web + googlevideo CDN',
       desc: 'Десинхронизация TCP/TLS соединений для YouTube Web и googlevideo CDN без необходимости маршрутизации через внешний прокси.',
+      tip: 'GGC — локальные кэш-серверы Google/YouTube у провайдера; при Direct дают максимальную скорость',
     },
     {
-      title: '💬 Discord Web + Голосовые каналы (UDP Voice)',
+      title: 'Discord Web + Голосовые каналы (UDP Voice)',
       desc: 'Пакетная модификация и десинхронизация для веб-клиента и голосовых UDP-потоков Discord.',
+      tip: 'QUIC / UDP 443 DROP блокирует HTTP/3, переводя сайты на TCP, где работает Zapret',
     },
     {
-      title: '🛡️ Стойкость к ТСПУ v2 нового поколения',
+      title: 'Стойкость к ТСПУ v2 нового поколения',
       desc: 'Алгоритмы multisplit, multidisorder, фейковые TLS SNI, рандомизация Session ID (rnd_sid) и перекрытие последовательностей (seqovl_ack).',
+      tip: 'DPI Tuning (Fake+Split2 / seqovl+midsld) — технические способы разбиения и маскировки первых пакетов соединения для обхода блокировок',
     },
     {
-      title: '🔄 Мгновенный и безопасный откат',
-      desc: 'Автоматическое сохранение резервной копии конфигурации v1 в /opt/etc/zapret/zapret.v1.conf.bak для быстрого возврата в любой момент.',
+      title: 'Безопасный откат и защита от падения сети',
+      desc: 'Автоматическое сохранение резервной копии конфигурации v1 в zapret.v1.conf.bak для быстрого возврата в любой момент.',
+      tip: '--queue-bypass пропускает пакеты напрямую, если демон Zapret остановился, чтобы не падал интернет',
     },
     {
-      title: '📊 Детальная аналитика за период',
+      title: 'Детальная аналитика за период',
       desc: 'Накопительный счётчик спасённого трафика, сохраняющийся между перезапусками служб роутера.',
     },
   ]
@@ -326,7 +332,10 @@ export default function ZapretCoreModal({ isOpen, onClose, notify, onUpdated }: 
                   gap: 4,
                 }}
               >
-                <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-bright)' }}>{item.title}</div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-bright)' }}>{item.title}</div>
+                  {item.tip && <HelpTip text={item.tip} />}
+                </div>
                 <div className="muted small" style={{ fontSize: 11.5, lineHeight: 1.45 }}>{item.desc}</div>
               </div>
             ))}

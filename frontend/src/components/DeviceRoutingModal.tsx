@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../api'
 import { pingClass, type DeviceDomainRule, type ServerInfo } from '../types'
 import NumberInput from './NumberInput'
+import { HelpTip } from './ui/HelpTip'
+import { ToggleSwitch } from './ui/ToggleSwitch'
 
 export interface DrModalState {
   ip: string
@@ -91,22 +93,27 @@ export default function DeviceRoutingModal({
     onSave()
   }
 
+  const cleanDeviceName = (modal.name || modal.ip).replace(/\s*-\s*Home network.*$/i, '').trim() || modal.name
+
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal" style={{ maxWidth: 640 }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-          <h2 style={{ margin: 0 }}>🛡️ Маршрутизация — {modal.name}</h2>
+          <h2 style={{ margin: 0 }}>Маршрутизация — {cleanDeviceName}</h2>
           <button type="button" className="btn sm ghost" onClick={onClose} style={{ fontSize: 16, padding: '2px 8px' }}>
             ✕
           </button>
         </div>
         <p className="muted small" style={{ margin: '0 0 12px' }}>
-          IP-адрес: <b style={{ fontFamily: 'monospace' }}>{modal.ip}</b>. Настройка цепочки отказоустойчивости (failover) и персональных доменных правил для этого устройства.
+          IP-адрес: <b style={{ fontFamily: 'monospace' }}>{modal.ip}</b>{modal.name && modal.name !== cleanDeviceName ? ` · ${modal.name}` : ''}. Настройка цепочки отказоустойчивости (failover) и персональных доменных правил для этого устройства.
         </p>
 
         {/* СЕКЦИЯ 1: ЦЕПОЧКА СЕРВЕРОВ */}
         <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: 12, marginBottom: 14 }}>
-          <b style={{ fontSize: 13, display: 'block', marginBottom: 6 }}>🛰 Цепочка серверов (Failover)</b>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+            <b style={{ fontSize: 13 }}>Цепочка серверов (Failover)</b>
+            <HelpTip text="Запасные серверы для этого устройства и автоматический возврат на первый сервер при восстановлении" />
+          </div>
           <p className="muted small" style={{ margin: '0 0 8px' }}>
             Первый — основной, остальные — резервы при сбое или высоком пинге.
           </p>
@@ -153,7 +160,7 @@ export default function DeviceRoutingModal({
               ))}
           </select>
 
-          <div style={{ display: 'flex', gap: 12, marginTop: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 12, marginTop: 10, flexWrap: 'wrap', alignItems: 'center' }}>
             <label className="check" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontSize: 13 }}>
               Порог пинга:
               <NumberInput
@@ -166,30 +173,36 @@ export default function DeviceRoutingModal({
               />
               мс
             </label>
-            <label className="check" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontSize: 13 }}>
-              <input
-                type="checkbox"
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+              <ToggleSwitch
                 checked={modal.autoRestore}
-                onChange={(e) => onChange({ ...modal, autoRestore: e.target.checked })}
+                onChange={(checked) => onChange({ ...modal, autoRestore: checked })}
+                size="sm"
+                label="Автовозврат на основной"
               />
-              автовозврат на основной
-            </label>
+              <span>автовозврат на основной</span>
+            </div>
             {hasWhitelistConfigured && (
-              <label className="check" style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontSize: 13 }} title="При активации узла из белых списков перенаправлять 100% трафика в туннель">
-                <input
-                  type="checkbox"
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <ToggleSwitch
                   checked={modal.followWhitelist ?? true}
-                  onChange={(e) => onChange({ ...modal, followWhitelist: e.target.checked })}
+                  onChange={(checked) => onChange({ ...modal, followWhitelist: checked })}
+                  size="sm"
+                  label="Следовать белым спискам"
                 />
-                🟣 следовать белым спискам (100% туннель)
-              </label>
+                <span>следовать белым спискам (100% туннель)</span>
+                <HelpTip text="При включении режима БС это устройство также переводится в резервный туннель" />
+              </div>
             )}
           </div>
         </div>
 
         {/* СЕКЦИЯ 2: ПЕРСОНАЛЬНЫЕ ПРАВИЛА ДЛЯ ДОМЕНОВ */}
         <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: 12, marginBottom: 14 }}>
-          <b style={{ fontSize: 13, display: 'block', marginBottom: 4 }}>🎯 Персональные правила доменов</b>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+            <b style={{ fontSize: 13 }}>Персональные правила доменов</b>
+            <HelpTip text="DIRECT — пустить сайт напрямую мимо прокси; REJECT — полностью заблокировать доступ" />
+          </div>
           <p className="muted small" style={{ margin: '0 0 8px' }}>
             Направлять конкретные сайты с этого устройства через отдельный сервер, DIRECT или REJECT.
           </p>
@@ -263,7 +276,7 @@ export default function DeviceRoutingModal({
             </button>
           )}
           <button type="button" className="btn primary" disabled={busy || savingRules} onClick={handleSaveAll}>
-            {busy || savingRules ? 'Сохранение…' : '💾 Сохранить всё'}
+            {busy || savingRules ? 'Сохранение…' : 'Сохранить всё'}
           </button>
         </div>
       </div>

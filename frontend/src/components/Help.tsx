@@ -1,20 +1,21 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import type { StatusInfo } from '../types'
+import { IconHelp } from './ui/Icons'
 
 interface Props {
   status: StatusInfo | null
 }
 
-function SectionCard({ title, badge, icon, children }: { title: string; badge?: string; icon: string; children: ReactNode }) {
+function SectionCard({ title, badge, icon, children }: { title: string; badge?: string; icon?: ReactNode; children: ReactNode }) {
   return (
     <section className="card" style={{ marginBottom: 16 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ fontSize: 20 }}>{icon}</span>
+          {icon ? <span style={{ fontSize: 18, display: 'inline-flex', alignItems: 'center' }}>{icon}</span> : null}
           <h2 style={{ margin: 0, fontSize: 16.5, color: 'var(--text)' }}>{title}</h2>
         </div>
         {badge && (
-          <span className="badge" style={{ fontSize: 11, background: 'var(--panel-2)', border: '1px solid var(--border)', color: 'var(--accent)' }}>
+          <span className="badge" style={{ fontSize: 11, background: 'var(--panel-2)', border: '1px solid var(--border)', color: 'var(--accent)', whiteSpace: 'nowrap' }}>
             {badge}
           </span>
         )}
@@ -30,7 +31,7 @@ function P({ children }: { children: ReactNode }) {
 
 function K({ children }: { children: ReactNode }) {
   return (
-    <code style={{ background: 'var(--panel-2)', border: '1px solid var(--border)', borderRadius: 4, padding: '1px 6px', fontSize: 12.5, color: 'var(--accent)', fontFamily: 'Consolas, monospace' }}>
+    <code style={{ background: 'var(--panel-2)', border: '1px solid var(--border)', borderRadius: 4, padding: '1px 6px', fontSize: 12.5, color: 'var(--accent)', fontFamily: 'Consolas, monospace', whiteSpace: 'nowrap' }}>
       {children}
     </code>
   )
@@ -43,18 +44,13 @@ function FeatureList({ items }: { items: { name: string; desc: ReactNode }[] }) 
         <li
           key={idx}
           style={{
-            padding: '10px 12px',
-            borderRadius: 8,
-            background: idx % 2 === 0 ? 'rgba(255, 255, 255, 0.02)' : 'transparent',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 4,
+            padding: '7px 0',
+            borderBottom: idx === items.length - 1 ? 'none' : '1px solid rgba(255,255,255,0.06)',
             fontSize: 13.5,
             lineHeight: 1.5,
-            borderBottom: '1px solid rgba(255, 255, 255, 0.03)',
           }}
         >
-          <span style={{ fontWeight: 600, color: 'var(--text)' }}>{it.name}</span>
+          <strong style={{ color: 'var(--text)' }}>{it.name}:</strong>{' '}
           <span style={{ color: 'var(--muted)' }}>{it.desc}</span>
         </li>
       ))}
@@ -62,140 +58,109 @@ function FeatureList({ items }: { items: { name: string; desc: ReactNode }[] }) 
   )
 }
 
-function StepList({ steps }: { steps: { step: number; title: string; desc: ReactNode }[] }) {
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, margin: '12px 0' }}>
-      {steps.map((s) => (
-        <div
-          key={s.step}
-          style={{
-            display: 'flex',
-            gap: 12,
-            alignItems: 'flex-start',
-            background: 'var(--panel-2)',
-            padding: '10px 14px',
-            borderRadius: 8,
-            border: '1px solid var(--border)',
-          }}
-        >
-          <div
-            style={{
-              minWidth: 26,
-              height: 26,
-              borderRadius: '50%',
-              background: 'var(--accent)',
-              color: '#fff',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 'bold',
-              fontSize: 12.5,
-              marginTop: 1,
-            }}
-          >
-            {s.step}
-          </div>
-          <div style={{ flex: 1 }}>
-            <div style={{ fontWeight: 600, color: 'var(--text)', fontSize: 13.5, marginBottom: 2 }}>{s.title}</div>
-            <div style={{ color: 'var(--muted)', fontSize: 13, lineHeight: 1.55 }}>{s.desc}</div>
-          </div>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-function AlertBox({ type, title, children }: { type: 'tip' | 'warning' | 'info'; title?: string; children: ReactNode }) {
-  const colors = {
-    tip: { bg: 'rgba(63, 191, 111, 0.08)', border: 'rgba(63, 191, 111, 0.3)', icon: '💡', title: 'var(--green)' },
-    warning: { bg: 'rgba(230, 184, 79, 0.08)', border: 'rgba(230, 184, 79, 0.3)', icon: '⚠️', title: 'var(--yellow)' },
-    info: { bg: 'rgba(79, 140, 255, 0.08)', border: 'rgba(79, 140, 255, 0.3)', icon: 'ℹ️', title: 'var(--accent)' },
-  }[type]
-
-  return (
-    <div style={{ background: colors.bg, border: `1px solid ${colors.border}`, borderRadius: 8, padding: '10px 14px', margin: '12px 0' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, color: colors.title, fontSize: 13.5, marginBottom: 4 }}>
-        <span>{colors.icon}</span>
-        <span>{title || (type === 'tip' ? 'Совет' : type === 'warning' ? 'Важно' : 'Информация')}</span>
-      </div>
-      <div style={{ color: 'var(--text)', fontSize: 13, lineHeight: 1.55 }}>{children}</div>
-    </div>
-  )
-}
-
-type SectionKey =
+export type SectionKey =
   | 'all'
   | 'quickstart'
   | 'failover'
   | 'zapret'
-  | 'whitelist'
-  | 'gaming'
-  | 'adguard'
-  | 'troubleshooting'
+  | 'google-ai'
+  | 'multiwan'
+  | 'freesub'
+  | 'vkturn'
   | 'devices'
   | 'traffic'
+  | 'dnsmode'
+  | 'diagnostics-smart'
+  | 'rules-sim'
+  | 'taskmanager'
+  | 'backups'
+  | 'lite'
   | 'editor'
   | 'shortcuts'
+  | 'troubleshooting'
 
 export default function Help({ status }: Props) {
-  const [activeSec, setActiveSec] = useState<SectionKey>('all')
   const [query, setQuery] = useState('')
+  const [activeFilter, setActiveFilter] = useState<SectionKey>('all')
 
   const q = query.trim().toLowerCase()
 
-  const shouldShow = (sec: SectionKey, textContent: string) => {
-    if (activeSec !== 'all' && activeSec !== sec) return false
+  const matches = (key: SectionKey, ...keywords: string[]) => {
+    if (activeFilter !== 'all' && activeFilter !== key) return false
     if (!q) return true
-    return textContent.toLowerCase().includes(q)
+    return keywords.some((k) => k.toLowerCase().includes(q))
   }
 
-  const sections = useMemo(() => [
-    { key: 'all' as SectionKey, label: 'Все разделы' },
-    { key: 'quickstart' as SectionKey, label: '🚀 Быстрый старт' },
-    { key: 'failover' as SectionKey, label: '🧠 Smart Failover 2.0' },
-    { key: 'zapret' as SectionKey, label: '⚡ Zapret (DPI)' },
-    { key: 'whitelist' as SectionKey, label: '🛡️ Белые списки' },
-    { key: 'gaming' as SectionKey, label: '🎮 Игры & Консоли' },
-    { key: 'adguard' as SectionKey, label: '🛡️ AdGuard Home' },
-    { key: 'troubleshooting' as SectionKey, label: '❓ Вопросы & Ошибки' },
-    { key: 'devices' as SectionKey, label: '📱 Устройства' },
-    { key: 'traffic' as SectionKey, label: '📈 График трафика' },
-    { key: 'editor' as SectionKey, label: '📝 Редактор' },
-    { key: 'shortcuts' as SectionKey, label: '⌨️ Горячие клавиши' },
-  ], [])
+  const sections = useMemo(
+    () => [
+      { key: 'all' as SectionKey, label: 'Все разделы' },
+      { key: 'quickstart' as SectionKey, label: 'Быстрый старт' },
+      { key: 'failover' as SectionKey, label: 'Failover и БС' },
+      { key: 'zapret' as SectionKey, label: 'Zapret и Xbox' },
+      { key: 'google-ai' as SectionKey, label: 'Google AI' },
+      { key: 'multiwan' as SectionKey, label: 'Multi-WAN' },
+      { key: 'freesub' as SectionKey, label: 'Подписки' },
+      { key: 'vkturn' as SectionKey, label: 'VK-туннель' },
+      { key: 'devices' as SectionKey, label: 'Устройства' },
+      { key: 'traffic' as SectionKey, label: 'Трафик' },
+      { key: 'dnsmode' as SectionKey, label: 'DNS и Fake-IP' },
+      { key: 'diagnostics-smart' as SectionKey, label: 'Диагностика' },
+      { key: 'rules-sim' as SectionKey, label: 'Правила' },
+      { key: 'taskmanager' as SectionKey, label: 'Процессы и Swap' },
+      { key: 'backups' as SectionKey, label: 'Бэкапы и Пресеты' },
+      { key: 'lite' as SectionKey, label: 'Lite-режим' },
+      { key: 'editor' as SectionKey, label: 'Редактор' },
+      { key: 'shortcuts' as SectionKey, label: 'Горячие клавиши' },
+      { key: 'troubleshooting' as SectionKey, label: 'Вопросы и Ошибки' },
+    ],
+    []
+  )
 
   return (
     <div style={{ maxWidth: 980, margin: '0 auto' }}>
-      {/* Главный заголовок и поисковая панель */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
           <div>
-            <h1 style={{ margin: '0 0 4px', fontSize: 20, color: 'var(--text)' }}>📖 Руководство пользователя XKeen Route</h1>
+            <h1 style={{ margin: '0 0 4px', fontSize: 20, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: 8 }}>
+              <IconHelp size={20} />
+              <span>Руководство пользователя XKeen Route</span>
+            </h1>
             <P>
-              Понятная и наглядная инструкция по всем возможностям панели без сложного технического жаргона.
-              Установленная версия: <K>{status?.version || 'v1.9.60'}</K>.
+              Понятная инструкция по всем возможностям панели без сложного технического жаргона.
+              Установленная версия: <K>{status?.version || '1.17.2'}</K>.
             </P>
           </div>
-          <div style={{ minWidth: 260, flex: 1, maxWidth: 360 }}>
+          <div style={{ minWidth: 240, flex: 1, maxWidth: 360 }}>
             <input
               type="text"
               className="input"
               style={{ width: '100%', boxSizing: 'border-box' }}
-              placeholder="🔍 Быстрый поиск по всем разделам..."
+              placeholder="Быстрый поиск по всем разделам..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
         </div>
 
-        {/* Навигационные табы категорий */}
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+        <div
+          style={{
+            display: 'flex',
+            gap: 6,
+            marginTop: 12,
+            overflowX: 'auto',
+            paddingBottom: 4,
+            WebkitOverflowScrolling: 'touch',
+          }}
+          data-testid="help-filter-chips"
+        >
           {sections.map((s) => (
             <button
               key={s.key}
               type="button"
-              className={`btn sm ${activeSec === s.key ? 'primary' : 'ghost'}`}
-              onClick={() => setActiveSec(s.key)}
+              className={`btn sm ${activeFilter === s.key ? 'primary' : 'ghost'}`}
+              style={{ fontSize: 12, padding: '4px 10px', whiteSpace: 'nowrap', flexShrink: 0 }}
+              onClick={() => setActiveFilter(s.key)}
+              data-testid={`help-chip-${s.key}`}
             >
               {s.label}
             </button>
@@ -203,439 +168,264 @@ export default function Help({ status }: Props) {
         </div>
       </div>
 
-      {/* СЕКЦИЯ 1: БЫСТРЫЙ СТАРТ */}
-      {shouldShow('quickstart', 'быстрый старт подключиться выбрать сервер забыть подписка qr ссылка как начать прокси роутер') && (
-        <SectionCard title="Раздел 1: Быстрый старт — как подключиться и всё забыть" icon="🚀" badge="За 2 минуты">
-          <P>
-            XKeen Route превращает ваш роутер в автономный центр раздельной маршрутизации. Вам больше не нужно включать
-            VPN-приложения на каждом телефоне, смарт-телевизоре или компьютере — всё работает прозрачно для всей локальной сети.
-          </P>
-          <StepList
-            steps={[
-              {
-                step: 1,
-                title: 'Загрузите подписку или добавьте сервер',
-                desc: (
-                  <>
-                    Откройте вкладку <b>«🛰 Серверы»</b>. Нажмите <b>«📥 Импорт ссылок»</b> и вставьте ключ/ссылку от провайдера
-                    (или нажмите <b>«📦 Подписки»</b> для регулярного автообновления). Все локации и узлы сразу добавятся в общий список.
-                  </>
-                ),
-              },
-              {
-                step: 2,
-                title: 'Проверьте задержку и выберите лучший сервер',
-                desc: (
-                  <>
-                    Нажмите кнопку <b>«🔍 Пинг»</b>. Панель моментально измерит задержку до каждого узла. Зелёный цвет индикатора
-                    означает отличный отклик (до 100 мс). Кликните по подходящему серверу (например, Германия, Нидерланды или Финляндия) — он станет основным.
-                  </>
-                ),
-              },
-              {
-                step: 3,
-                title: 'Всё готово: раздельный интернет работает сам!',
-                desc: (
-                  <>
-                    Отечественные сервисы (Госуслуги, Сбер, Т-Банк, Кинопоиск, Яндекс) открываются напрямую на полной скорости тарифа.
-                    Заблокированные сайты, YouTube, Instagram и зарубежные сервисы мягко направляются через выбранный зарубежный сервер.
-                  </>
-                ),
-              },
-            ]}
-          />
-          <AlertBox type="tip" title="Принцип «Настроил и забыл»">
-            Вы можете закрыть вкладку браузера или выключить компьютер. Роутер продолжает самостоятельно обслуживать сеть 24/7,
-            проверять доступность серверов и страховать от любых блокировок.
-          </AlertBox>
-        </SectionCard>
-      )}
-
-      {/* СЕКЦИЯ 2: SMART FAILOVER 2.0 */}
-      {shouldShow('failover', 'smart failover 2.0 tier 1 vps tier 2 белые списки порог изоляции порог снятия тспу глушилки сбои резервирование зомби канарейка') && (
-        <SectionCard title="Раздел 2: 🧠 Smart Failover 2.0 — почему интернет не упадёт при глушилках" icon="🧠" badge="Авто-защита">
-          <P>
-            <b>Smart Failover 2.0</b> — это интеллектуальный автопилот панели. Если зарубежные каналы внезапно заблокированы
-            провайдером (ТСПУ) или зарубежный хостинг вышел из строя, система мгновенно переключит вас на устойчивый резерв без потери связи.
-          </P>
+      {matches('quickstart', 'быстрый старт', 'подписка', 'добавить сервер', 'vless', 'настройка') && (
+        <SectionCard title="Раздел 1: Быстрый старт (3 простых шага)" badge="Новичкам" icon="🚀">
+          <P>Если вы впервые открыли панель, выполните эти 3 шага:</P>
           <FeatureList
             items={[
               {
-                name: '🛰 Tier 1 (VPS) — Скоростные зарубежные серверы',
-                desc: (
-                  <>
-                    Это ваши основные быстрые узлы в Европе и по всему миру (Германия, Нидерланды, Швеция, США). Они обеспечивают
-                    высокую скорость скачивания, просмотр видео в 4K и доступ к мировым сервисам и нейросетям.
-                  </>
-                ),
+                name: 'Шаг 1 — Добавьте серверы или подписку',
+                desc: 'Перейдите на вкладку «Серверы». Вставьте ссылку подписки (https://...) или единичный ключ (vless://, trojan://, vmess://). Можно также включить «Бесплатные подписки» в 1 клик.',
               },
               {
-                name: '🛡️ Tier 2 (Белые списки) — Неуязвимый отечественный резерв',
-                desc: (
-                  <>
-                    Защищённые шлюзы (протоколы VLESS Reality, маскирующиеся под разрешённый трафик внутри РФ).
-                    Они подключаются автоматически только тогда, когда основные зарубежные каналы Tier 1 заблокированы или недоступны.
-                  </>
-                ),
+                name: 'Шаг 2 — Выберите активный сервер',
+                desc: 'Нажмите «Пинг всех» и кликните по подходящему серверу с минимальной задержкой. Трафик сразу пойдёт через него.',
               },
               {
-                name: '📉 Порог изоляции простыми словами (по умолчанию 80%)',
-                desc: (
-                  <>
-                    Это доля зарубежных серверов, переставших отвечать. Если 8 из 10 ваших серверов Tier 1 внезапно перестали проходить проверку
-                    (явный сигнал массовой фильтрации протоколов цензурой), система объявляет тревогу и мгновенно активирует <b>Tier 2 (Белые списки)</b>.
-                  </>
-                ),
-              },
-              {
-                name: '📈 Порог снятия ТСПУ простыми словами (по умолчанию 45%)',
-                desc: (
-                  <>
-                    Это процент оживших серверов, необходимый для возврата на скоростной маршрут. Как только блокировка прекращается
-                    и более половины основных скоростных узлов Tier 1 снова стабильно отвечают, умный алгоритм возвращает сеть на быстрые зарубежные серверы.
-                  </>
-                ),
-              },
-              {
-                name: '🧟 Авто-карантин «зомби-серверов» и канареечный тест (Canary)',
-                desc: (
-                  <>
-                    Если сервер формально пингуется, но трафик через него не проходит (узел стал «зомби»), панель помещает его в карантин
-                    на 15 минут, предотвращая отправку данных в черную дыру.
-                  </>
-                ),
+                name: 'Шаг 3 — Настройте домены и устройства',
+                desc: 'Во вкладке «Настройки» добавьте нужные сайты в список проксирования (или используйте готовые пресеты), а во вкладке «Устройства» выберите режим работы для каждого устройства в доме.',
               },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* СЕКЦИЯ 3: ZAPRET (DPI) */}
-      {shouldShow('zapret', 'zapret dpi youtube 4k discord rtc голос обход блокировок без vps nfqws nfqws2 тспу пакеты') && (
-        <SectionCard title="Раздел 3: ⚡ Zapret (DPI) — YouTube 4K на скорости провайдера без траты VPS" icon="⚡" badge="DPI Bypass">
+      {matches('failover', 'failover', 'резервирование', 'best-ping', 'автодетектор', 'бс', 'тспу', 'canary', 'зомби') && (
+        <SectionCard title="Раздел 2: Best-Ping Failover и Автодетектор БС" badge="Надёжность" icon="⚡">
           <P>
-            <b>Zapret</b> — это передовая технология локального обхода цензуры прямо на процессоре вашего роутера. Она не гонит гигабайты
-            через удалённые серверы, а тонко модифицирует первые служебные пакеты соединения, сбивая с толку фильтры провайдера (ТСПУ).
+            Система автоматического резервирования следит за задержкой и доступностью узлов, мгновенно переключая трафик при сбое.
           </P>
           <FeatureList
             items={[
               {
-                name: '🎬 YouTube в 4K/8K на честной скорости вашего тарифа',
-                desc: (
-                  <>
-                    Видеопотоки загружаются напрямую с серверов Google внутри страны. Трафик не расходует лимиты зарубежного VPS,
-                    а видео стартует мгновенно без буферизации даже в ультра-высоком разрешении.
-                  </>
-                ),
+                name: 'Best-Ping Failover и цепочка приоритетов',
+                desc: 'В разделе «Настройки → Резервирование» задайте цепочку узлов или используйте пресеты. При превышении порога пинга панель переключит роутер на следующий узел.',
               },
               {
-                name: '🎙️ Голосовой Discord (RTC) без задержек и заиканий',
-                desc: (
-                  <>
-                    Zapret обрабатывает голосовые UDP-пакеты Discord, устраняя вечное зависание на «Подключение к RTC» и сохраняя
-                    идеальную слышимость при общении в играх.
-                  </>
-                ),
+                name: 'Canary / Soak Test (Тест возврата)',
+                desc: 'Перед возвратом трафика на основной узел система выдерживает контрольное время стабильности, чтобы исключить частые переключения.',
               },
               {
-                name: '⚙️ Автоматический подбор стратегий (Mini-Blockcheck)',
-                desc: (
-                  <>
-                    У каждого интернет-провайдера используется собственная модификация оборудования DPI. На вкладке <b>«⚡ Zapret»</b> есть кнопка
-                    <b>«🚀 Подобрать лучшую стратегию»</b>: роутер проверит популярные методы десинхронизации и включит самый эффективный вариант.
-                  </>
-                ),
+                name: 'Карантин (Зомби-узлы)',
+                desc: 'Нестабильные серверы временно помещаются в карантин и не участвуют в автовыборе до восстановления.',
               },
               {
-                name: '🚀 Движок Zapret 2 (nfqws2) и обновление в 1 клик',
-                desc: (
-                  <>
-                    Поддерживает как ультракомпактный движок v1 для моделей с небольшим объёмом памяти, так и современный Zapret 2
-                    с расширенными возможностями обхода агрессивных блокировок.
-                  </>
-                ),
+                name: 'Автодетектор БС (ТСПУ)',
+                desc: 'Постоянно проверяет РФ-маяки (DIRECT) и зарубежные узлы. При ковровой блокировке автоматически переводит трафик на шлюз белых списков [БС] и возвращает на VPS после снятия ограничений.',
               },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* СЕКЦИЯ 4: БЕЛЫЕ СПИСКИ */}
-      {shouldShow('whitelist', 'белые списки госуслуги банки отечественные шлюзы рунет исключения direct провайдер звонки вконтакте vkturn csqtt vk id потоки') && (
-        <SectionCard title="Раздел 4: 🛡️ Белые списки — как не терять Госуслуги, банки и сервисы РФ" icon="🛡️" badge="Надёжный Рунет">
+      {matches('zapret', 'zapret', 'nfqws', 'youtube', 'discord', 'dpi', 'xbox', 'fix_xbox_dns') && (
+        <SectionCard title="Раздел 3: Zapret (NFQWS) и Xbox / Smart DNS" badge="DPI и Консоли" icon="🛡️">
           <P>
-            Многие российские государственные порталы и банковские сервисы блокируют вход с зарубежных IP-адресов.
-            Благодаря технологии раздельной маршрутизации XKeen Route ваши важные отечественные ресурсы работают безупречно.
+            Zapret работает на уровне сетевых пакетов без внешнего сервера, помогая открывать заблокированные ресурсы напрямую.
           </P>
           <FeatureList
             items={[
               {
-                name: '🏛️ Раздельная маршрутизация (Split-Routing)',
-                desc: (
-                  <>
-                    Все домены зоны <K>.ru</K>, <K>.рф</K>, подсети российских провайдеров и государственные сайты (Госуслуги, Налог, Сбербанк,
-                    ВТБ, Т-Банк, Альфа, Маркетплейсы, Яндекс) направляются <b>напрямую через вашего провайдера (Direct)</b>, минуя любые туннели.
-                  </>
-                ),
+                name: 'Запуск и пресеты Zapret',
+                desc: 'Во вкладке «Zapret» выберите готовый профиль (например, YouTube / Discord) и включите службу. Примечание: автоматический подбор стратегии (Mini-Blockcheck) временно недоступен — используйте проверенные пресеты.',
               },
               {
-                name: '🇷🇺 Мгновенное добавление исключений',
-                desc: (
-                  <>
-                    Если какой-то редкий сайт открывается некорректно, откройте вкладку <b>«🌐 Домены»</b>, введите его адрес и нажмите
-                    <b>«Напрямую (Direct)»</b>. Правило применится за доли секунды.
-                  </>
-                ),
-              },
-              {
-                name: '🔄 Резервные шлюзы Рунета',
-                desc: (
-                  <>
-                    В случае экстремальных внешних сбоев система задействует локальные шлюзы, сохраняя связь с критически важными сервисами РФ.
-                  </>
-                ),
-              },
-              {
-                name: '📞 Звонки ВКонтакте (VK-туннель csqtt://) — аварийный канал при БС',
-                desc: (
-                  <>
-                    Если мобильный или домашний оператор блокирует обычные VPN и работают только сервисы из белого списка (ВКонтакте), откройте
-                    <b> «🛡️ Белые списки → 📞 Звонки ВКонтакте»</b>. Вставьте профиль <K>csqtt://</K> с вашего VPS-сервера (или укажите IP:порт и пароль)
-                    и выберите удобный источник звонков: автоматический вход через <b>VK ID (OAuth)</b>, <b>токен из профиля csqtt://</b> или <b>ручные ссылки на звонки</b>.
-                  </>
-                ),
-              },
-              {
-                name: '⚡ Мощность VK-туннеля (потоки) и безопасность аккаунта',
-                desc: (
-                  <>
-                    По умолчанию используется оптимальная мощность <K>20</K> потоков (от 3 до 100). Чем больше потоков, тем выше стабильность на загрузках,
-                    но выше нагрузка на роутер. В любой момент можно переключить источник звонков или выйти из аккаунта ВКонтакте без потери настроек сервера VPS.
-                  </>
-                ),
+                name: 'Xbox и Keenetic 1-click',
+                desc: 'Для игровых консолей доступен режим без ручной настройки: нажмите кнопку «Применить DNS на Keenetic в 1 клик» в разделе Xbox DNS или используйте утилиту fix_xbox_dns.cmd на ПК.',
               },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* СЕКЦИЯ 5: ИГРОВОЙ РЕЖИМ И КОНСОЛИ */}
-      {shouldShow('gaming', 'игровой режим консоли xbox ps5 psn nintendo ping nat fix_xbox_dns.cmd 0x80a40401 dns smartdns игры steam discord voice') && (
-        <SectionCard title="Раздел 5: 🎮 Игровой режим и консоли (ПК, Xbox, PS5) без лагов" icon="🎮" badge="Гейминг без задержек">
+      {matches('google-ai', 'google ai', 'flow', 'antigravity', 'fix_antigravity') && (
+        <SectionCard title="Раздел 4: Google AI (Flow, Antigravity)" badge="ИИ-сервисы" icon="✨">
           <P>
-            Сетевые онлайн-игры требуют минимального отклика и стабильного соединения. Вкладка <b>«🎮 Игры»</b> оптимизирует сетевой
-            стек для максимальной производительности игровых ПК и консолей.
+            Специальный профиль маршрутизации для стабильной работы сервисов Google AI, Flow и IDE Antigravity.
           </P>
           <FeatureList
             items={[
               {
-                name: '🎯 Игровой трафик по кратчайшему пути — минимальный пинг и открытый NAT',
-                desc: (
-                  <>
-                    Игровые пакеты (CS2, Dota 2, Call of Duty, Fortnite, Battlefield, GTA Online, PUBG) маршрутизируются в обход прокси напрямую
-                    к серверам разработчиков, исключая паразитные задержки, дропы и высокий джиттер.
-                  </>
-                ),
+                name: 'Автоматическая маршрутизация доменов',
+                desc: 'Включает проксирование доменов Google AI, Gemini, Flow и Antigravity через выбранный зарубежный узел.',
               },
               {
-                name: '🟢 Устранение ошибки авторизации Xbox (0x80a40401)',
-                desc: (
-                  <>
-                    Консоли Xbox часто блокируют вход в профиль в регионе РФ. Встроенный сервис SmartDNS автоматически подменяет адреса
-                    авторизации Microsoft, восстанавливая вход в аккаунт и сетевую игру.
-                  </>
-                ),
-              },
-              {
-                name: '📥 Настройка Windows ПК в 1 клик через fix_xbox_dns.cmd',
-                desc: (
-                  <>
-                    Нажмите кнопку <b>«📥 Скачать fix_xbox_dns.cmd»</b> на вкладке «🎮 Игры» (или «Xbox DNS»). Запустите скачанный файл от имени
-                    Администратора. Скрипт мгновенно настроит безопасные DNS (<K>111.88.96.54</K>, <K>111.88.96.55</K>) и очистит кэш Windows.
-                  </>
-                ),
-              },
-              {
-                name: '🎮 Быстрая настройка PlayStation 5 и Xbox вручную',
-                desc: (
-                  <>
-                    В сетевых настройках консоли выберите ручную установку DNS: Основной <K>111.88.96.54</K>, Дополнительный <K>111.88.96.55</K>.
-                    После этого авторизация и сетевые службы заработают в штатном режиме.
-                  </>
-                ),
+                name: 'Скрипт fix_antigravity.cmd',
+                desc: 'Для Windows-ПК в комплекте предусмотрен скрипт fix_antigravity.cmd, который очищает локальный DNS-кэш и настраивает корректное разрешение имён для Antigravity.',
               },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* СЕКЦИЯ 6: ADGUARD HOME */}
-      {shouldShow('adguard', 'adguard home реклама блокировка dns баннеры трекеры фильтры родительский контроль вся квартира без плагинов') && (
-        <SectionCard title="Раздел 6: 🛡️ AdGuard Home — блокировка рекламы для всей квартиры" icon="🛡️" badge="Чистый интернет">
+      {matches('multiwan', 'multi-wan', 'мультиван', 'веса', 'балансировка', 'бан за 2 ip') && (
+        <SectionCard title="Раздел 5: Multi-WAN (Суммирование и Хотсвап)" badge="Несколько провайдеров" icon="🌐">
           <P>
-            Интеграция с <b>AdGuard Home</b> позволяет блокировать баннеры, всплывающую рекламу, фишинг и назойливые трекеры
-            на всех устройствах домашней сети одновременно — даже на Smart TV и мобильных устройствах без браузерных расширений.
+            Позволяет объединить несколько интернет-каналов (Ethernet, USB-модем, WISP Wi-Fi) для балансировки нагрузки и резервирования.
           </P>
           <FeatureList
             items={[
               {
-                name: '🚫 Блокировка рекламы на уровне DNS',
-                desc: (
-                  <>
-                    Рекламные запросы отсекаются ещё до того, как страница начнёт загружаться. В результате сайты открываются быстрее,
-                    а видео в приложениях не прерывается баннерами.
-                  </>
-                ),
+                name: 'Веса каналов (Авто / Вручную)',
+                desc: 'В автоматическом режиме трафик распределяется по скорости и пингу. В ручном режиме вы сами задаёте долю каждого канала в процентах.',
               },
               {
-                name: '📺 Чистые телевизоры и медиаприставки',
-                desc: (
-                  <>
-                    На Smart TV невозможно поставить обычные блокировщики рекламы. AdGuard Home фильтрует трафик на входе в роутер,
-                    защищая телевизоры всей семьи.
-                  </>
-                ),
-              },
-              {
-                name: '⚡ Удобный контроль прямо из панели',
-                desc: (
-                  <>
-                    На вкладке <b>«AdGuard»</b> можно смотреть журнал запросов (Query Log), временно отключать защиту, добавлять
-                    пользовательские DNS-правила или обновлять фильтры в один клик.
-                  </>
-                ),
+                name: 'Защита платных подписок от бана за 2 IP',
+                desc: 'При включении этой опции все запросы к серверам подписок идут строго через один основной WAN-канал.',
               },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* СЕКЦИЯ 7: ВОПРОСЫ И ПРОБЛЕМЫ */}
-      {shouldShow('troubleshooting', 'частые вопросы проблемы сайт не открывается сброс соединений 1 клик ошибка 418 капча connections cloudflare перезапуск') && (
-        <SectionCard title="Раздел 7: ❓ Частые вопросы и решение проблем" icon="❓" badge="Скорая помощь">
+      {matches('freesub', 'бесплатные подписки', 'подписки', 'зеркала') && (
+        <SectionCard title="Раздел 6: Бесплатные подписки" badge="Стартовые списки" icon="🎁">
           <P>
-            Простые решения для распространённых ситуаций:
+            Во вкладке «Серверы» можно в один клик добавить встроенные публичные пулы серверов (VPN и БС) с автоматическим обновлением.
+          </P>
+        </SectionCard>
+      )}
+
+      {matches('vkturn', 'vk', 'вк', 'туннель', 'csqtt', 'обход') && (
+        <SectionCard title="Раздел 7: VK-туннель (csqtt://) — Звонки ВКонтакте" badge="Спецтранспорт" icon="🟣">
+          <P>
+            Поддержка туннелирования трафика через VK-транспорт (<K>csqtt://</K>) для обхода жёстких ограничений мобильных операторов и ТСПУ.
+            Позволяет использовать Звонки ВКонтакте и другие VK-сервисы там, где они заблокированы.
           </P>
           <FeatureList
             items={[
               {
-                name: '🌐 Что делать, если нужный зарубежный сайт перестал открываться?',
-                desc: (
-                  <>
-                    1. Перейдите на вкладку <b>«🛰 Серверы»</b> и переключитесь на другой узел (возможно, текущий сервер попал под фильтр сайта).<br />
-                    2. Перейдите на вкладку <b>«🧭 Маршрутизация»</b> или <b>«🌐 Домены»</b> и убедитесь, что домен направлен через <K>PROXY</K>.<br />
-                    3. Воспользуйтесь <b>«✨ Каталогом пресетов»</b> для добавления всех сопутствующих поддоменов в 1 клик.
-                  </>
-                ),
-              },
-              {
-                name: '🔄 Зависшие соединения и сброс в 1 клик',
-                desc: (
-                  <>
-                    После смены сервера браузер может удерживать старые сессии. Откройте вкладку <b>«🔌 Соединения»</b> и нажмите
-                    кнопку <b>«Закрыть все»</b>. Роутер разорвёт старые зависшие сессии, и сайт немедленно загрузится через новый сервер.
-                  </>
-                ),
-              },
-              {
-                name: '☕ Ошибки 418, бесконечные капчи Cloudflare и ограничения хостинга',
-                desc: (
-                  <>
-                    Ошибка <b>418 (I am a teapot)</b> или постоянная проверка «Проверка безопасности...» возникает, когда защита Cloudflare
-                    считает IP-адрес сервера подозрительным. Просто переключитесь на другой узел из списка (лучше всего узлы с чистым статусом Google Flow).
-                  </>
-                ),
-              },
-              {
-                name: '🔄 Полный перезапуск XKeen за 4 секунды',
-                desc: (
-                  <>
-                    Если что-то пошло не так, нажмите иконку обновления (🔄) в верхнем правом углу шапки. Демон и маршрутизация перезапустятся,
-                    сохранив всю вашу конфигурацию.
-                  </>
-                ),
+                name: 'Генератор исходящих (Outbound)',
+                desc: 'Во вкладке «Серверы» используйте кнопку генератора для создания конфигурации VK-туннеля и добавления её в общий список узлов.',
               },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* ДОПОЛНИТЕЛЬНО: УСТРОЙСТВА */}
-      {shouldShow('devices', 'устройства devices назначить сервер гаджет телевизор телефон скорость родительский контроль') && (
-        <SectionCard title="Управление домашними устройствами" icon="📱" badge="Разделение комнат">
+      {matches('devices', 'устройства', 'политики', 'mac', 'ip', 'игры', 'gaming') && (
+        <SectionCard title="Раздел 8: Устройства и политики маршрутизации" badge="Локальная сеть" icon="📱">
           <P>
-            На вкладке <b>«📱 Устройства»</b> представлен полный список компьютеров, телефонов и телевизоров:
+            Во вкладке «Устройства» отображаются все подключённые клиенты роутера с индивидуальными режимами: Прокси, Напрямую (Direct), Блокировка и Игровой режим (Gaming).
           </P>
+        </SectionCard>
+      )}
+
+      {matches('traffic', 'трафик', 'график', 'соединения', 'direct', 'бс', 'vps') && (
+        <SectionCard title="Раздел 9: График трафика и Соединения" badge="Мониторинг" icon="📈">
+          <P>
+            На Дашборде отображаются два независимых канала: 🟢 Direct (прямой трафик) и активный туннель (🔵 VPS или 🟣 БС).
+            Детальные активные сессии доступны во вкладке «Соединения».
+          </P>
+        </SectionCard>
+      )}
+
+      {matches('dnsmode', 'dns', 'fake-ip', 'redir-host', 'adguard', '5353') && (
+        <SectionCard title="Раздел 10: DNS-режимы (Fake-IP vs Redir-Host) и AdGuard" badge="DNS" icon="🧭">
           <FeatureList
             items={[
               {
-                name: '🛰 Персональный сервер для выбранного гаджета',
-                desc: 'В колонке Server можно назначить персональный прокси для конкретного ТВ или смартфона, не влияя на остальных жильцов.',
+                name: 'Fake-IP',
+                desc: 'Роутер мгновенно возвращает виртуальный IP-адрес без ожидания внешнего DNS-ответа, ускоряя открытие сайтов.',
               },
               {
-                name: '🚦 Ограничение скорости (Speed Limit)',
-                desc: 'Позволяет задать скоростной лимит (10, 30, 100 Мбит/с) гостевым устройствам, чтобы они не забивали общий канал.',
+                name: 'Redir-Host',
+                desc: 'Классический режим с реальными IP-адресами. Рекомендуется, если какие-либо устройства или игры несовместимы с Fake-IP.',
               },
               {
-                name: '🛡️ Защитный маркер «you»',
-                desc: 'Панель выделяет ваше текущее устройство синим маркером, предотвращая случайное отключение собственного интернета.',
+                name: 'AdGuard Home (53 → 5353)',
+                desc: 'Переключатель AdGuard в шапке и на Дашборде автоматически синхронизирует правила iptables для фильтрации рекламы без ручной настройки.',
               },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* ДОПОЛНИТЕЛЬНО: ГРАФИК ТРАФИКА */}
-      {shouldShow('traffic', 'график трафика direct proxy загрузка отдача скорость kb/s mb/s gb/s') && (
-        <SectionCard title="График сетевой активности (Direct vs Proxy)" icon="📈" badge="Мониторинг канала">
+      {matches('diagnostics-smart', 'диагностика', 'smart dns', 'пинг', 'проверка') && (
+        <SectionCard title="Раздел 11: Диагностика и Smart DNS" badge="Проверка сети" icon="🩺">
           <P>
-            Интерактивный график на главной странице отображает сетевые потоки в реальном времени:
+            Вкладка «Диагностика» проверяет доступность RCI роутера, состояние DNS, портов прокси и работу Smart DNS для консолей и Smart TV.
           </P>
+        </SectionCard>
+      )}
+
+      {matches('rules-sim', 'правила', 'симулятор', 'маршрут', 'домен') && (
+        <SectionCard title="Раздел 12: Правила и симулятор маршрутизации" badge="Проверка доменов" icon="⚖️">
+          <P>
+            Во вкладке «Правила» можно проверить любой домен или IP в симуляторе и сразу увидеть, через какой канал (Direct, VPS или БС) пойдёт запрос.
+          </P>
+        </SectionCard>
+      )}
+
+      {matches('taskmanager', 'диспетчер задач', 'процессы', 'swap', 'память', 'swappiness') && (
+        <SectionCard title="Раздел 13: Диспетчер задач и Swap" badge="Система" icon="🧰">
           <FeatureList
             items={[
               {
-                name: '🟢 Прямой поток (Direct)',
-                desc: 'Показывает объём данных российских сайтов, банков и сервисов без проксирования, которые идут напрямую на полной скорости провайдера.',
+                name: 'Диспетчер задач',
+                desc: 'Показывает пользовательские процессы роутера (mihomo, xray, nfqws и др.). Системные потоки ядра скрыты по умолчанию для безопасности.',
               },
               {
-                name: '🔵 Обычные серверы VPS / 🟣 Белые списки (БС)',
-                desc: 'Отображает проксированный трафик: синяя линия для обычных VPS-туннелей или фиолетовая линия при активном режиме белых списков.',
+                name: 'Файл подкачки (Swap)',
+                desc: 'Создание Swap на USB-накопителе в 1 клик с щадящим режимом (swappiness=10) для предотвращения нехватки ОЗУ.',
               },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* ДОПОЛНИТЕЛЬНО: РЕДАКТОР КОНФИГУРАЦИЙ */}
-      {shouldShow('editor', 'редактор конфигов yaml json hot reload ctrl s валидация') && (
-        <SectionCard title="Встроенный веб-редактор конфигураций" icon="📝" badge="Для опытных">
+      {matches('backups', 'бэкап', 'xkbak', 'пресеты', 'каталог') && (
+        <SectionCard title="Раздел 14: Бэкапы (.xkbak) и Каталог пресетов" badge="Сохранность" icon="💾">
           <P>
-            Прямо в браузере доступен защищённый редактор системных файлов:
+            В разделе «Настройки» можно экспортировать полную резервную копию конфигурации в файл <K>.xkbak</K> и восстановить её на любом роутере, а также загрузить готовые пресеты доменов из каталога.
           </P>
+        </SectionCard>
+      )}
+
+      {matches('lite', 'lite', 'облегчённый', 'лайт') && (
+        <SectionCard title="Раздел 15: XKeen Route Lite" badge="Мини-режим" icon="🪶">
+          <P>
+            Облегчённый режим интерфейса для слабых устройств и быстрого доступа к основным переключателям без тяжёлых графиков.
+          </P>
+        </SectionCard>
+      )}
+
+      {matches('editor', 'редактор', 'config', 'yaml', 'json') && (
+        <SectionCard title="Раздел 16: Редактор конфигураций" badge="Продвинутым" icon="📝">
+          <P>
+            Позволяет просматривать и редактировать <K>config.yaml</K> и <K>config.json</K> с подсветкой синтаксиса и поиском (<K>Ctrl/Cmd + F</K>).
+          </P>
+        </SectionCard>
+      )}
+
+      {matches('shortcuts', 'горячие клавиши', 'хоткеи', 'ctrl', 'alt', 'esc') && (
+        <SectionCard title="Раздел 17: Горячие клавиши" badge="Продуктивность" icon="⌨️">
           <FeatureList
             items={[
-              {
-                name: '🛡️ Валидация синтаксиса',
-                desc: 'Редактор проверяет структуру YAML и JSON перед записью на диск, защищая роутер от опечаток и сбоев.',
-              },
-              {
-                name: '🔄 Мгновенный Hot Reload',
-                desc: 'После сохранения ядро сразу применяет новые правила без необходимости ручного перезапуска.',
-              },
+              { name: 'Ctrl/Cmd + K', desc: 'Быстрая палитра команд и поиск по серверам/вкладкам.' },
+              { name: 'Ctrl/Cmd + ,', desc: 'Быстрый переход во вкладку «Настройки».' },
+              { name: 'Ctrl/Cmd + P', desc: 'Запуск пинга всех серверов.' },
+              { name: 'Ctrl/Cmd + F', desc: 'Поиск текста внутри редактора конфигураций.' },
+              { name: 'Ctrl/Cmd + S', desc: 'Сохранение изменений в редакторе или настройках.' },
+              { name: 'Alt + R', desc: 'Обновление данных текущей вкладки.' },
+              { name: 'Esc', desc: 'Закрытие открытых модальных окон и подсказок.' },
             ]}
           />
         </SectionCard>
       )}
 
-      {/* ДОПОЛНИТЕЛЬНО: ГОРЯЧИЕ КЛАВИШИ */}
-      {shouldShow('shortcuts', 'горячие клавиши shortcuts ctrl k ctrl p alt r ctrl s') && (
-        <SectionCard title="Глобальные горячие клавиши" icon="⌨️" badge="Быстрая навигация">
+      {matches('troubleshooting', 'вопросы', 'ошибки', 'не работает', 'помощь') && (
+        <SectionCard title="Раздел 18: Частые вопросы и решение проблем" badge="FAQ" icon="❓">
           <FeatureList
             items={[
-              { name: '🔍 Ctrl + K (Cmd + K)', desc: 'Быстро перейти к списку серверов и строке поиска.' },
-              { name: '⚡ Ctrl + P (Cmd + P)', desc: 'Запустить измерение задержки всех серверов.' },
-              { name: '🔄 Alt + R (Shift + R)', desc: 'Обновить системный статус без перезагрузки вкладки.' },
-              { name: '💾 Ctrl + S (в редакторе)', desc: 'Сохранить конфигурационный файл с проверкой синтаксиса.' },
+              {
+                name: 'Не открывается сайт после включения прокси',
+                desc: 'Проверьте активный сервер во вкладке «Серверы» и убедитесь, что домен добавлен в список проксирования в «Настройках».',
+              },
+              {
+                name: 'Где хранится конфиг панели?',
+                desc: <>Основной файл конфигурации расположен по пути <K>/opt/etc/xkeen-route/config.json</K>.</>,
+              },
             ]}
           />
         </SectionCard>

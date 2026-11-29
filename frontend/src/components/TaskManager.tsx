@@ -9,6 +9,17 @@ interface TaskManagerProps {
 type SortField = 'pid' | 'cpu_percent' | 'mem_percent' | 'mem_rss_kb' | 'threads' | 'name' | 'user'
 type SortOrder = 'asc' | 'desc'
 
+const KERNEL_THREAD_NAME_RE = /^(kthreadd|kworker(?:\/|$)|bioset$|kswapd\d*$|migration\/\d+|ksoftirqd\/\d+|rcu_[a-z0-9_]+|khungtaskd$|oom_reaper$|kcompactd\d*$|kblockd$|kdevtmpfs$|kauditd$|watchdogd$|watchdog\/\d+|cpuhp\/\d+|idle_inject\/\d+|irq\/\d+|jbd2\/|ext4-rsv|writeback$|ksmd$|khugepaged$|crypto$|netns$|deferwq$|kintegrityd$|kthrotld$|scsi_eh_\d+|scsi_tmf_|loop\d+$|ipv6_addrconf$|inet_frag_wq$|devfreq_wq$|edac-poller$|blkcg_punt_bios$|pool_workqueue)/i
+
+export function isKernelThread(p: ProcessInfo): boolean {
+  if (p.pid === 2 || p.ppid === 2) return true
+  const cmd = (p.cmdline || '').trim()
+  if (cmd.startsWith('[') && cmd.endsWith(']')) return true
+  const rawName = (p.name || '').trim().replace(/^\[|\]$/g, '')
+  if (p.name.trim().startsWith('[') && p.name.trim().endsWith(']')) return true
+  return KERNEL_THREAD_NAME_RE.test(rawName)
+}
+
 export default function TaskManager({ notify }: TaskManagerProps) {
   const [snapshot, setSnapshot] = useState<TaskManagerSnapshot | null>(null)
   const [loading, setLoading] = useState(false)
@@ -22,6 +33,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedCategory, setSelectedCategory] = useState<ProcessCategory | 'all'>('all')
   const [onlyActive, setOnlyActive] = useState(false)
+  const [showKernelThreads, setShowKernelThreads] = useState(false)
 
   // Сортировка
   const [sortField, setSortField] = useState<SortField>('cpu_percent')
@@ -100,12 +112,21 @@ export default function TaskManager({ notify }: TaskManagerProps) {
     }
   }
 
+  const kernelThreadCount = useMemo(() => {
+    if (!snapshot?.processes) return 0
+    return snapshot.processes.reduce((acc, p) => acc + (isKernelThread(p) ? 1 : 0), 0)
+  }, [snapshot])
+
   // Фильтрация процессов
   const filteredProcesses = useMemo(() => {
     if (!snapshot?.processes) return []
 
     return snapshot.processes
       .filter((p) => {
+        // Скрываем потоки ядра Linux по умолчанию
+        if (!showKernelThreads && isKernelThread(p)) {
+          return false
+        }
         // Фильтр по категории
         if (selectedCategory !== 'all' && p.category !== selectedCategory) {
           return false
@@ -140,13 +161,14 @@ export default function TaskManager({ notify }: TaskManagerProps) {
         if (valA > valB) return sortOrder === 'asc' ? 1 : -1
         return 0
       })
-  }, [snapshot, selectedCategory, onlyActive, searchQuery, sortField, sortOrder])
+  }, [snapshot, showKernelThreads, selectedCategory, onlyActive, searchQuery, sortField, sortOrder])
 
-  // Категории для подсчета количеств
+  // Категории для подсчета количеств (с учётом фильтра потоков ядра)
   const categoryCounts = useMemo(() => {
     if (!snapshot?.processes) return { all: 0, xkeen: 0, zapret: 0, keenetic: 0, system: 0 }
-    const counts = { all: snapshot.processes.length, xkeen: 0, zapret: 0, keenetic: 0, system: 0 }
-    for (const p of snapshot.processes) {
+    const visible = showKernelThreads ? snapshot.processes : snapshot.processes.filter((p) => !isKernelThread(p))
+    const counts = { all: visible.length, xkeen: 0, zapret: 0, keenetic: 0, system: 0 }
+    for (const p of visible) {
       if (counts[p.category] !== undefined) {
         counts[p.category]++
       } else {
@@ -154,7 +176,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
       }
     }
     return counts
-  }, [snapshot])
+  }, [snapshot, showKernelThreads])
 
   // Форматирование RSS памяти
   const formatRss = (kb?: number | null) => {
@@ -264,13 +286,13 @@ export default function TaskManager({ notify }: TaskManagerProps) {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
             gap: 12,
-            background: 'rgba(13, 17, 23, 0.7)',
+            background: 'var(--bg-grouped, rgba(13, 17, 23, 0.7))',
             border: '1px solid var(--border)',
-            borderRadius: 8,
+            borderRadius: 10,
             padding: 14,
-            fontFamily: 'monospace',
+            fontFamily: 'var(--font-mono, monospace)',
             fontSize: 13,
           }}
         >
@@ -421,8 +443,8 @@ export default function TaskManager({ notify }: TaskManagerProps) {
           </button>
         </div>
 
-        {/* Поиск и тумблер активности */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        {/* Поиск и тумблеры фильтров */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -430,6 +452,18 @@ export default function TaskManager({ notify }: TaskManagerProps) {
               onChange={(e) => setOnlyActive(e.target.checked)}
             />
             <span className="muted">Только с нагрузкой</span>
+          </label>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={showKernelThreads}
+              onChange={(e) => setShowKernelThreads(e.target.checked)}
+              data-testid="task-manager-show-kernel-threads"
+            />
+            <span className="muted">
+              Показать системные потоки ядра{kernelThreadCount > 0 ? ` (${kernelThreadCount})` : ''}
+            </span>
           </label>
 
           <div style={{ position: 'relative', width: 220 }}>
@@ -536,6 +570,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
             ) : (
               filteredProcesses.map((p) => {
                 const isSelected = confirmProcess?.pid === p.pid
+                const kernelThread = isKernelThread(p)
                 let stateBadgeColor = 'var(--muted)'
                 if (p.state === 'R') stateBadgeColor = '#22c55e'
                 else if (p.state === 'D') stateBadgeColor = '#f59e0b'
@@ -544,8 +579,9 @@ export default function TaskManager({ notify }: TaskManagerProps) {
                 return (
                   <tr
                     key={p.pid}
+                    data-kernel-thread={kernelThread ? 'true' : undefined}
                     style={{
-                      borderBottom: '1px solid rgba(255, 255, 255, 0.05)',
+                      borderBottom: '1px solid var(--separator, rgba(255, 255, 255, 0.05))',
                       background: isSelected ? 'rgba(0, 211, 242, 0.1)' : 'transparent',
                     }}
                   >
@@ -619,6 +655,11 @@ export default function TaskManager({ notify }: TaskManagerProps) {
                           KEENETIC
                         </span>
                       )}
+                      {kernelThread && (
+                        <span style={{ display: 'inline-block', fontSize: 10, padding: '1px 5px', borderRadius: 3, background: 'rgba(148, 163, 184, 0.16)', color: 'var(--muted)', border: '1px solid var(--border)', marginRight: 6 }}>
+                          KERNEL
+                        </span>
+                      )}
                       <b style={{ color: 'var(--text-bright)', marginRight: 6 }}>{p.name}</b>
                       <span className="muted" style={{ fontSize: 12 }}>
                         {p.cmdline !== `[${p.name}]` && p.cmdline !== p.name ? p.cmdline : ''}
@@ -627,7 +668,30 @@ export default function TaskManager({ notify }: TaskManagerProps) {
 
                     {/* ACTIONS */}
                     <td style={{ padding: '7px 12px', textAlign: 'center' }}>
-                      {p.protected ? (
+                      {kernelThread ? (
+                        <div style={{ display: 'inline-flex', gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn sm ghost"
+                            disabled
+                            style={{ padding: '2px 6px', fontSize: 11, opacity: 0.4, cursor: 'not-allowed' }}
+                            title="Поток ядра Linux нельзя завершить"
+                            data-testid={`task-term-btn-${p.pid}`}
+                          >
+                            🛑 Term
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm ghost"
+                            disabled
+                            style={{ padding: '2px 6px', fontSize: 11, opacity: 0.4, cursor: 'not-allowed' }}
+                            title="Поток ядра Linux нельзя убить"
+                            data-testid={`task-kill-btn-${p.pid}`}
+                          >
+                            ⚡ Kill
+                          </button>
+                        </div>
+                      ) : p.protected ? (
                         <span
                           style={{
                             display: 'inline-flex',
@@ -635,7 +699,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
                             gap: 3,
                             fontSize: 11,
                             color: 'var(--muted)',
-                            background: 'rgba(255, 255, 255, 0.04)',
+                            background: 'var(--bg-grouped, rgba(255, 255, 255, 0.04))',
                             padding: '2px 6px',
                             borderRadius: 4,
                           }}
@@ -654,6 +718,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
                               setKillSignal('TERM')
                             }}
                             title={`Завершить процесс ${p.name} сигналом SIGTERM`}
+                            data-testid={`task-term-btn-${p.pid}`}
                           >
                             🛑 Term
                           </button>
@@ -666,6 +731,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
                               setKillSignal('KILL')
                             }}
                             title={`Принудительно убить процесс ${p.name} сигналом SIGKILL (-9)`}
+                            data-testid={`task-kill-btn-${p.pid}`}
                           >
                             ⚡ Kill
                           </button>
@@ -682,7 +748,10 @@ export default function TaskManager({ notify }: TaskManagerProps) {
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: 'var(--muted)', flexWrap: 'wrap', gap: 8 }}>
         <span>
-          Отображено процессов: <b>{filteredProcesses.length}</b> из <b>{snapshot?.processes?.length || 0}</b>
+          Отображено процессов: <b>{filteredProcesses.length}</b> из <b>{categoryCounts.all}</b>
+          {kernelThreadCount > 0 && !showKernelThreads && (
+            <span> (скрыто потоков ядра: {kernelThreadCount})</span>
+          )}
         </span>
         <span>
           💡 Совет: Для сортировки нажмите на заголовок любого столбца (CPU%, MEM%, PID).

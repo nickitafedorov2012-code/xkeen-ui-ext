@@ -1,7 +1,7 @@
 import React from 'react'
 import { pingClass, getFlowStatus, type ProviderInfo, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../../types'
 import { getJitterColor } from '../../utils/jitter'
-import { Sparkline, formatSpeed, formatBytes, formatQuotaBytes } from './serversHelpers'
+import { Sparkline, formatSpeed, formatBytes, formatQuotaBytes, isPoolServer } from './serversHelpers'
 
 export interface ActiveServerBannerProps {
   activeServer: ServerInfo | null
@@ -26,10 +26,17 @@ export interface ActiveServerBannerProps {
   editingAliasId: string | null
   aliasInput: string
   aliasSaving: boolean
+  hasServers?: boolean
+  hasFreeSubs?: boolean
+  startingMihomo?: boolean
   setEditingAliasId: React.Dispatch<React.SetStateAction<string | null>>
   setAliasInput: React.Dispatch<React.SetStateAction<string>>
   setShareServer: React.Dispatch<React.SetStateAction<ServerInfo | null>>
   openProvidersModal: () => void
+  onSelectServer?: () => void
+  onImportLinks?: () => void
+  onAddFreeSubs?: () => void
+  onStartMihomo?: () => void
   saveAlias: (id: string) => void
   saveAliasWithVal: (id: string, val: string) => void
   runSpeedtest: (s: ServerInfo) => void
@@ -54,10 +61,17 @@ export function ActiveServerBanner({
   editingAliasId,
   aliasInput,
   aliasSaving,
+  hasServers,
+  hasFreeSubs,
+  startingMihomo,
   setEditingAliasId,
   setAliasInput,
   setShareServer,
   openProvidersModal,
+  onSelectServer,
+  onImportLinks,
+  onAddFreeSubs,
+  onStartMihomo,
   saveAlias,
   saveAliasWithVal,
   runSpeedtest,
@@ -66,8 +80,9 @@ export function ActiveServerBanner({
   makeServerNormal,
   addToFailover,
 }: ActiveServerBannerProps) {
+  const isMihomoStopped = Boolean(status?.service_stopped || status?.mihomo_available === false)
   return (
-  <div className="servers-active-deck-card">
+  <div className={`servers-active-deck-card${activeServer ? '' : ' is-empty'}`}>
     {activeServer ? (
       <>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -114,7 +129,7 @@ export function ActiveServerBanner({
                 style={{ flex: 1, fontSize: 13 }}
                 value={aliasInput}
                 onChange={(e) => setAliasInput(e.target.value)}
-                placeholder="Пользовательский псевдоним (пусто = сброс)"
+                placeholder="Новое имя (пусто — сброс)"
                 autoFocus
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') saveAlias(activeServer.id)
@@ -361,18 +376,18 @@ export function ActiveServerBanner({
                 onClick={() => window.dispatchEvent(new CustomEvent('xr:switch-tab', { detail: 'vkturn' }))}
                 title="Открыть настройки VK-туннеля"
               >
-                📞 Настройки ВК
+                Настройки ВК
               </button>
-            ) : (
+            ) : !isPoolServer(activeServer) ? (
               <button
                 type="button"
                 className="btn sm ghost"
                 onClick={() => setShareServer(activeServer)}
                 title="Ссылка подключения и QR-код"
               >
-                🔗 Ссылка
+                Ссылка
               </button>
-            )}
+            ) : null}
             {(() => {
               const chainIdx = failoverChain.indexOf(activeServer.id)
               const isStart = chainIdx === 0
@@ -423,8 +438,68 @@ export function ActiveServerBanner({
         </div>
       </>
     ) : (
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 90 }} className="muted">
-        Нет подключенного сервера
+      <div className="servers-empty-state" data-testid="active-server-empty">
+        <div className="servers-empty-head">
+          <strong style={{ fontSize: 14, color: 'var(--text-primary, var(--text-bright))' }}>
+            Активный сервер
+          </strong>
+          <span className="badge" style={{ fontSize: 11 }}>
+            {isMihomoStopped ? 'Mihomo остановлен' : 'Не выбран'}
+          </span>
+        </div>
+        <p className="muted small" style={{ margin: 0, lineHeight: 1.4 }}>
+          {isMihomoStopped
+            ? 'Ядро маршрутизации остановлено. Запустите Mihomo или выберите сервер после старта.'
+            : hasServers
+            ? 'Выберите сервер из списка ниже или добавьте новую подписку.'
+            : 'Добавьте подписку, импортируйте ссылку или подключите бесплатные серверы.'}
+        </p>
+        <div className="servers-empty-cta">
+          {isMihomoStopped && onStartMihomo && (
+            <button
+              type="button"
+              className="btn sm primary"
+              onClick={onStartMihomo}
+              disabled={startingMihomo}
+            >
+              {startingMihomo ? 'Запуск…' : 'Запустить Mihomo'}
+            </button>
+          )}
+          {hasServers && onSelectServer && (
+            <button
+              type="button"
+              className={`btn sm ${isMihomoStopped ? '' : 'primary'}`}
+              onClick={onSelectServer}
+            >
+              Выбрать сервер
+            </button>
+          )}
+          <button
+            type="button"
+            className={`btn sm ${!hasServers && !isMihomoStopped ? 'primary' : ''}`}
+            onClick={openProvidersModal}
+          >
+            Добавить подписку
+          </button>
+          {!hasFreeSubs && onAddFreeSubs && (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={onAddFreeSubs}
+            >
+              Добавить бесплатные подписки
+            </button>
+          )}
+          {onImportLinks && (
+            <button
+              type="button"
+              className="btn sm ghost"
+              onClick={onImportLinks}
+            >
+              Импорт ссылки
+            </button>
+          )}
+        </div>
       </div>
     )}
   </div>

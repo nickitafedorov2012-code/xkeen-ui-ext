@@ -41,7 +41,7 @@ describe('DeviceRow Component — Per-Device Whitelist Toggle (Milestone 3)', ()
     }
   })
 
-  it('renders inactive whitelist button (БС OFF) by default', async () => {
+  it('renders inactive whitelist button (БС ВЫКЛ) by default', async () => {
     const onToggleWhitelistMock = vi.fn()
 
     await act(async () => {
@@ -72,7 +72,7 @@ describe('DeviceRow Component — Per-Device Whitelist Toggle (Milestone 3)', ()
     const btn = container?.querySelector('button.device-whitelist-btn') as HTMLButtonElement
     expect(btn).toBeTruthy()
     expect(btn.className).toContain('inactive')
-    expect(btn.textContent).toContain('БС OFF')
+    expect(btn.textContent).toContain('БС ВЫКЛ')
     expect(btn.getAttribute('data-testid')).toBe(`device-whitelist-btn-${mockDevice.mac}`)
 
     // Click triggers toggle with enabled=true
@@ -84,7 +84,7 @@ describe('DeviceRow Component — Per-Device Whitelist Toggle (Milestone 3)', ()
     expect(onToggleWhitelistMock).toHaveBeenCalledWith('192.168.1.55', '11:22:33:44:55:66', true)
   })
 
-  it('renders active whitelist button (БС ON) when whitelistActive is true', async () => {
+  it('renders active whitelist button (БС ВКЛ) when whitelistActive is true', async () => {
     const onToggleWhitelistMock = vi.fn()
 
     await act(async () => {
@@ -115,7 +115,7 @@ describe('DeviceRow Component — Per-Device Whitelist Toggle (Milestone 3)', ()
     const btn = container?.querySelector('button.device-whitelist-btn') as HTMLButtonElement
     expect(btn).toBeTruthy()
     expect(btn.className).toContain('active')
-    expect(btn.textContent).toContain('БС ON')
+    expect(btn.textContent).toContain('БС ВКЛ')
 
     // Click triggers toggle with enabled=false
     await act(async () => {

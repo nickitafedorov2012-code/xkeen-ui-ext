@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../api'
+import { HelpTip } from './ui/HelpTip'
+import {
+  IconAlert,
+  IconDevices,
+  IconInfo,
+  IconRefresh,
+  IconRoute,
+  IconZap,
+} from './ui/Icons'
 
 interface RuleItem {
   type: string
@@ -73,13 +82,13 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
   }
 
   const QUICK_DOMAINS = [
-    { label: '🎬 YouTube', domain: 'youtube.com' },
-    { label: '💬 Discord', domain: 'discord.com' },
-    { label: '✨ Gemini Labs', domain: 'aistudio.google.com' },
-    { label: '🤖 ChatGPT', domain: 'chatgpt.com' },
-    { label: '✈️ Telegram', domain: 'telegram.org' },
-    { label: '⚡ 2ip.ru', domain: '2ip.ru' },
-    { label: '🐙 GitHub', domain: 'github.com' },
+    { label: 'YouTube', domain: 'youtube.com' },
+    { label: 'Discord', domain: 'discord.com' },
+    { label: 'Gemini Labs', domain: 'aistudio.google.com' },
+    { label: 'ChatGPT', domain: 'chatgpt.com' },
+    { label: 'Telegram', domain: 'telegram.org' },
+    { label: '2ip.ru', domain: '2ip.ru' },
+    { label: 'GitHub', domain: 'github.com' },
   ]
 
   // Фильтрация правил
@@ -98,7 +107,10 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
     <div className="rules-view">
       <div className="section-header">
         <div>
-          <h2>📋 Правила маршрутизации</h2>
+          <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <IconRoute size={20} />
+            Правила маршрутизации
+          </h2>
           <p className="muted">
             Активные правила ядра Mihomo: доменные списки, AdBlock, маршрутизация по устройствам и финальный выбор прокси.
           </p>
@@ -109,7 +121,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
       <section className="card simulator-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span style={{ fontSize: 22 }}>🎯</span>
+            <IconRoute size={20} style={{ color: 'var(--accent-blue, #38bdf8)' }} />
             <div>
               <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Интерактивный симулятор маршрутизации</h3>
               <p className="muted small" style={{ margin: 0 }}>
@@ -117,8 +129,9 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               </p>
             </div>
           </div>
-          <span className="simulator-fast-pill">
-            ⚡ Быстрая симуляция
+          <span className="simulator-fast-pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <IconZap size={12} />
+            Быстрая симуляция
           </span>
         </div>
 
@@ -169,9 +182,10 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               type="submit"
               className="btn sm primary"
               disabled={testing}
-              style={{ minWidth: 150, height: 34, fontWeight: 600 }}
+              style={{ minWidth: 150, height: 34, fontWeight: 600, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
             >
-              {testing ? '⏳ Анализ маршрута…' : '🚀 Проверить путь'}
+              <IconZap size={14} />
+              {testing ? 'Анализ маршрута…' : 'Проверить путь'}
             </button>
           </div>
         </form>
@@ -204,7 +218,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
                   gap: 8,
                 }}
               >
-                <span>⚠️</span>
+                <IconAlert size={16} style={{ flexShrink: 0 }} />
                 <div>
                   <strong>Оценочный расчёт:</strong> {testResult.limitations || 'Расчёт произведён по статическому дереву правил (рантайм ядра Mihomo недоступен).'}
                 </div>
@@ -232,8 +246,9 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
                   gap: 4,
                 }}
               >
-                <span style={{ fontSize: 10.5, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--muted)', fontWeight: 600 }}>
-                  💻 Клиент
+                <span style={{ fontSize: 10.5, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--muted)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <IconDevices size={12} />
+                  Клиент
                 </span>
                 <span style={{ fontSize: 13, fontWeight: 600, fontFamily: 'Consolas, monospace', color: 'var(--text)' }}>
                   {testIp ? testIp : 'Любое устройство'}
@@ -253,7 +268,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
                 }}
               >
                 <span style={{ fontSize: 10.5, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--muted)', fontWeight: 600 }}>
-                  📜 Правило
+                  Правило
                 </span>
                 <span
                   style={{
@@ -284,7 +299,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
                 }}
               >
                 <span style={{ fontSize: 10.5, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--muted)', fontWeight: 600 }}>
-                  🎯 Группа / Маршрут
+                  Группа / Маршрут
                 </span>
                 <div>
                   <span
@@ -326,7 +341,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
                 }}
               >
                 <span style={{ fontSize: 10.5, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--muted)', fontWeight: 600 }}>
-                  🚀 Выходной узел
+                  Выходной узел
                 </span>
                 <span
                   style={{
@@ -366,7 +381,11 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
                     : '1px solid rgba(56, 189, 248, 0.25)',
               }}
             >
-              💡 <strong>Вердикт маршрутизатора:</strong> {testResult.reason}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <IconInfo size={14} />
+                <strong>Вердикт маршрутизатора:</strong>
+              </span>{' '}
+              {testResult.reason}
             </div>
           </div>
         )}
@@ -378,14 +397,21 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
           <input
             type="text"
             className="input-text rules-search"
-            placeholder="🔍 Поиск правил по шаблону, домену или группе назначения…"
+            placeholder="Поиск по домену, шаблону или группе..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
 
           <div className="rules-actions-group">
-            <button className="btn btn-sm btn-secondary" onClick={loadRules} title="Обновить список правил">
-              🔄 Обновить список
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={loadRules}
+              title="Обновить список правил"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              <IconRefresh size={13} className={loading ? 'spin' : undefined} />
+              Обновить список
             </button>
           </div>
 
@@ -406,7 +432,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
 
       {/* Список правил */}
       {loading ? (
-        <div className="card loading-placeholder">⏳ Загрузка правил ядра…</div>
+        <div className="card loading-placeholder">Загрузка правил ядра…</div>
       ) : filtered.length === 0 ? (
         <div className="card empty-placeholder">Правила не найдены</div>
       ) : (
@@ -416,30 +442,59 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               <thead>
                 <tr>
                   <th style={{ width: '60px' }}>#</th>
-                  <th>Тип правила</th>
+                  <th>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      Тип правила
+                      <HelpTip
+                        text="Тип условия: суффикс домена (DomainSuffix), категория сайтов (GEOSITE), подсеть/IP устройства (SRC-IP-CIDR) или правило по умолчанию (MATCH)"
+                        label="О типах правил"
+                      />
+                    </span>
+                  </th>
                   <th>Шаблон / Параметр (Payload)</th>
-                  <th>Группа назначения (Proxy)</th>
+                  <th>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      Группа назначения (Proxy)
+                      <HelpTip
+                        text="Целевая группа маршрутизации: прокси-туннель (PROXY), напрямую мимо VPN (DIRECT) или блокировка (REJECT)"
+                        label="О группах назначения"
+                      />
+                    </span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((r, i) => (
-                  <tr key={i}>
-                    <td className="muted">{i + 1}</td>
-                    <td>
-                      <span className={`rule-type-badge ${r.type.toLowerCase().replace(/[^a-z0-9]/g, '-')}`}>
-                        {r.type}
-                      </span>
-                    </td>
-                    <td className="payload-cell">
-                      <code>{r.payload || '—'}</code>
-                    </td>
-                    <td>
-                      <span className={`proxy-target-badge ${r.proxy === 'REJECT' ? 'reject' : r.proxy === 'DIRECT' ? 'direct' : 'proxy'}`}>
-                        {r.proxy}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                {filtered.map((r, i) => {
+                  const isQuicReject =
+                    r.proxy === 'REJECT' &&
+                    ((r.payload || '').toLowerCase().includes('udp') && (r.payload || '').includes('443'))
+                  return (
+                    <tr key={i}>
+                      <td className="muted tabular-nums">{i + 1}</td>
+                      <td>
+                        <span className={`rule-type-badge ${r.type.toLowerCase().replace(/[^a-z0-9]/g, '-')}`}>
+                          {r.type}
+                        </span>
+                      </td>
+                      <td className="payload-cell">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <code>{r.payload || '—'}</code>
+                          {isQuicReject && (
+                            <HelpTip
+                              text="Отключает протокол QUIC (UDP 443), чтобы браузеры корректно работали через TCP-обход"
+                              label="Зачем блокируется QUIC"
+                            />
+                          )}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={`proxy-target-badge ${r.proxy === 'REJECT' ? 'reject' : r.proxy === 'DIRECT' ? 'direct' : 'proxy'}`}>
+                          {r.proxy}
+                        </span>
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>

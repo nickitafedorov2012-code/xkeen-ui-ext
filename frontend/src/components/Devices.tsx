@@ -4,6 +4,7 @@ import DeviceRow from './DeviceRow'
 import DeviceRoutingModal from './DeviceRoutingModal'
 import DeviceScheduleModal from './DeviceScheduleModal'
 import PoliciesMap from './PoliciesMap'
+import { HelpTip } from './ui/HelpTip'
 import {
   type DeviceInfo,
   type DeviceRoutingEntry,
@@ -607,60 +608,7 @@ export default function Devices({ notify }: Props) {
   return (
     <section className="devices-card">
       <div className="devices-toolbar-wrap">
-        {/* Верхняя строка управления */}
-        <div className="devices-toolbar">
-          <div className="devices-search-box">
-            <span className="devices-search-icon">🔍</span>
-            <input
-              type="text"
-              className="devices-search-input"
-              placeholder="Search devices..."
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-            />
-          </div>
-
-          <div className="devices-filter-pills">
-            <button
-              type="button"
-              className={`devices-pill-btn ${statusFilter === 'online' ? 'active' : ''}`}
-              onClick={() => setStatusFilter('online')}
-            >
-              <span className="devices-pill-dot online" />
-              <span>Online</span>
-              <span className="devices-pill-count">{onlineTotal}</span>
-            </button>
-            <button
-              type="button"
-              className={`devices-pill-btn ${statusFilter === 'offline' ? 'active' : ''}`}
-              onClick={() => setStatusFilter('offline')}
-            >
-              <span className="devices-pill-dot offline" />
-              <span>Offline</span>
-              <span className="devices-pill-count">{offlineTotal}</span>
-            </button>
-            <button
-              type="button"
-              className={`devices-pill-btn ${statusFilter === 'all' ? 'active' : ''}`}
-              onClick={() => setStatusFilter('all')}
-            >
-              <span>All</span>
-              <span className="devices-pill-count">{devices.length}</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            className="devices-refresh-btn"
-            onClick={load}
-            disabled={busy}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67" />
-            </svg>
-            <span>Refresh</span>
-          </button>
-
+        <div className="devices-header-bar">
           <div className="devices-view-switcher" style={{ display: 'inline-flex', gap: 4, background: 'rgba(0,0,0,0.25)', padding: 3, borderRadius: 8 }}>
             <button
               type="button"
@@ -681,15 +629,74 @@ export default function Devices({ notify }: Props) {
           </div>
         </div>
 
-        {/* Сводка количества и трафика */}
-        <div className="devices-summary-text" style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span>{onlineTotal} online / {offlineTotal} offline out of {devices.length} devices</span>
-          {(totalDownBytes > 0 || totalUpBytes > 0) && (
-            <span style={{ fontFamily: 'Consolas, monospace', fontSize: 12, color: 'var(--accent)' }}>
-              ⚡ Трафик: ↓ {fmtBytes(totalDownBytes)} · ↑ {fmtBytes(totalUpBytes)}
-            </span>
-          )}
-        </div>
+        {activeView === 'table' && (
+          <>
+            {/* Верхняя строка управления */}
+            <div className="devices-toolbar" data-testid="devices-table-toolbar">
+              <div className="devices-search-box">
+                <span className="devices-search-icon">🔍</span>
+                <input
+                  type="text"
+                  className="devices-search-input"
+                  placeholder="Поиск устройств..."
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                />
+              </div>
+
+              <div className="devices-filter-pills">
+                <button
+                  type="button"
+                  className={`devices-pill-btn ${statusFilter === 'online' ? 'active' : ''}`}
+                  onClick={() => setStatusFilter('online')}
+                >
+                  <span className="devices-pill-dot online" />
+                  <span>В сети</span>
+                  <span className="devices-pill-count">{onlineTotal}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`devices-pill-btn ${statusFilter === 'offline' ? 'active' : ''}`}
+                  onClick={() => setStatusFilter('offline')}
+                >
+                  <span className="devices-pill-dot offline" />
+                  <span>Не в сети</span>
+                  <span className="devices-pill-count">{offlineTotal}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`devices-pill-btn ${statusFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setStatusFilter('all')}
+                >
+                  <span>Все</span>
+                  <span className="devices-pill-count">{devices.length}</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="devices-refresh-btn"
+                onClick={load}
+                disabled={busy}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67" />
+                </svg>
+                <span>Обновить</span>
+              </button>
+            </div>
+
+            {/* Сводка количества и трафика */}
+            <div className="devices-summary-text" style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span>{onlineTotal} в сети / {offlineTotal} не в сети из {devices.length} устройств</span>
+              {(totalDownBytes > 0 || totalUpBytes > 0) && (
+                <span style={{ fontFamily: 'Consolas, monospace', fontSize: 12, color: 'var(--accent)' }}>
+                  ⚡ Трафик: ↓ {fmtBytes(totalDownBytes)} · ↑ {fmtBytes(totalUpBytes)}
+                </span>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       {loading ? (
@@ -735,17 +742,17 @@ export default function Devices({ notify }: Props) {
         <div className="devices-table-wrap">
           <table className="devices-table devices-main-table">
             <colgroup>
-              <col style={{ width: '32px' }} />
-              <col />
-              <col style={{ width: '108px' }} />
-              <col style={{ width: '154px' }} />
-              <col style={{ width: '92px' }} />
-              <col style={{ width: '80px' }} />
-              <col style={{ width: '188px' }} />
-              <col style={{ width: '112px' }} />
-              <col style={{ width: '94px' }} />
-              <col style={{ width: '82px' }} />
+              <col style={{ width: '30px' }} />
+              <col style={{ minWidth: '185px' }} />
+              <col style={{ width: '104px' }} />
+              <col style={{ width: '116px' }} />
+              <col style={{ width: '76px' }} />
               <col style={{ width: '74px' }} />
+              <col style={{ width: '155px' }} />
+              <col style={{ width: '98px' }} />
+              <col style={{ width: '88px' }} />
+              <col style={{ width: '74px' }} />
+              <col style={{ width: '62px' }} />
             </colgroup>
             <thead>
               <tr>
@@ -763,7 +770,10 @@ export default function Devices({ notify }: Props) {
                   IP{sortIndicator('ip')}
                 </th>
                 <th className="sortable" onClick={() => handleSort('policy')}>
-                  Политика{sortIndicator('policy')}
+                  <span className="th-inner">
+                    Политика{sortIndicator('policy')}
+                    <HelpTip text="Профиль маршрутизации KeeneticOS, определяющий, идёт ли трафик устройства через XKeen или напрямую" />
+                  </span>
                 </th>
                 <th className="sortable" onClick={() => handleSort('speed')}>
                   Скорость{sortIndicator('speed')}
@@ -774,7 +784,12 @@ export default function Devices({ notify }: Props) {
                 <th className="sortable" onClick={() => handleSort('server')}>
                   Сервер{sortIndicator('server')}
                 </th>
-                <th style={{ textAlign: 'center' }}>Zapret (DPI)</th>
+                <th style={{ textAlign: 'center' }}>
+                  <span className="th-inner" style={{ justifyContent: 'center' }}>
+                    Zapret (DPI)
+                    <HelpTip text="Персональные правила для устройства: обход DPI (Zapret), игровой маршрут или туннель белых списков" />
+                  </span>
+                </th>
                 <th style={{ textAlign: 'center' }}>Игры 🎮</th>
                 <th style={{ textAlign: 'center' }} title="Режим белых списков (БС)">БС 🛡️</th>
                 <th />
@@ -891,14 +906,14 @@ export default function Devices({ notify }: Props) {
                   <tr>
                     <td colSpan={11} style={{ padding: '12px 14px 4px', borderBottom: 'none' }}>
                       <span className="devices-group-header">
-                        Offline ({sortedOffline.length})
+                        Не в сети ({sortedOffline.length})
                       </span>
                     </td>
                   </tr>
                   {sortedOffline.length === 0 && (
                     <tr>
                       <td colSpan={11} className="muted small" style={{ padding: '10px 14px' }}>
-                        Нет офлайн-устройств
+                        Нет устройств не в сети
                       </td>
                     </tr>
                   )}

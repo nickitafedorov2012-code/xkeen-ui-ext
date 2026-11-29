@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { apiPost } from '../api'
 import { copyToClipboard } from '../utils/clipboard'
+import { HelpTip } from './ui/HelpTip'
 
 interface FlowRepairModalProps {
   isOpen: boolean
@@ -95,9 +96,12 @@ export default function FlowRepairModal({
           <div className="modal-title-group">
             <span className="modal-icon">🔓</span>
             <div>
-              <h2 style={{ margin: 0, fontSize: 16 }}>Разблокировка Google Flow</h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <h2 style={{ margin: 0, fontSize: 16 }}>Разблокировка Google Flow</h2>
+                <HelpTip text="Обход регионального фильтра cPZSdc (Google AI Sandbox) и сброс зависшего редиректа" />
+              </div>
               <p className="muted small" style={{ margin: '2px 0 0' }}>
-                Обход регионального фильтра cPZSdc (Google AI Sandbox)
+                Восстановление доступа к генератору видео Google Flow
               </p>
             </div>
           </div>
@@ -178,8 +182,11 @@ export default function FlowRepairModal({
               }}
             >
               <div style={{ minWidth: 0, flex: '1 1 200px' }}>
-                <div style={{ fontWeight: 600, color: 'var(--text)', fontSize: 13 }}>
-                  Маршрутизация Google Flow
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span style={{ fontWeight: 600, color: 'var(--text)', fontSize: 13 }}>
+                    Маршрутизация Google Flow
+                  </span>
+                  <HelpTip text="Закрывает старые сетевые соединения, чтобы браузер сразу пошёл через новый AI-узел" />
                 </div>
                 <div className="muted small" style={{ marginTop: 2 }}>
                   Сброс TCP-сокетов ядра и применение маршрута Flow

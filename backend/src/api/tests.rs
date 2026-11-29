@@ -3606,4 +3606,378 @@ mod core_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_xbox_dns_apply_keenetic_validation() {
+        let default_req = XboxDnsApplyKeeneticReq::default();
+        let (ip, domains) = resolve_xbox_dns_apply_targets(&default_req).expect("default req must succeed");
+        assert_eq!(ip.to_string(), "188.68.214.130");
+        assert_eq!(
+            domains,
+            vec![
+                "auth.xboxlive.com".to_string(),
+                "xsts.auth.xboxlive.com".to_string(),
+                "title.mgt.xboxlive.com".to_string(),
+            ]
+        );
+
+        let alt_req = XboxDnsApplyKeeneticReq {
+            server_id: Some("xbox-dns-alt".into()),
+            dns_ip: None,
+            domains: Some(vec![" Auth.XboxLive.com ".into(), "auth.xboxlive.com".into()]),
+        };
+        let (alt_ip, alt_domains) = resolve_xbox_dns_apply_targets(&alt_req).expect("alt req must succeed");
+        assert_eq!(alt_ip.to_string(), "188.68.214.143");
+        assert_eq!(alt_domains, vec!["auth.xboxlive.com".to_string()]);
+
+        // Некорректный IP / loopback / injection / неизвестный server_id / пустой список доменов должны отклоняться
+        for bad in [
+            XboxDnsApplyKeeneticReq { dns_ip: Some("not-an-ip".into()), ..Default::default() },
+            XboxDnsApplyKeeneticReq { dns_ip: Some("127.0.0.1".into()), ..Default::default() },
+            XboxDnsApplyKeeneticReq { dns_ip: Some("0.0.0.0".into()), ..Default::default() },
+            XboxDnsApplyKeeneticReq { server_id: Some("unknown-pool".into()), ..Default::default() },
+            XboxDnsApplyKeeneticReq { domains: Some(vec![]), ..Default::default() },
+            XboxDnsApplyKeeneticReq { domains: Some(vec!["auth.xboxlive.com; rm -rf /".into()]), ..Default::default() },
+            XboxDnsApplyKeeneticReq { domains: Some(vec!["localhost".into()]), ..Default::default() },
+        ] {
+            assert!(resolve_xbox_dns_apply_targets(&bad).is_err(), "должно отклоняться: {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_xbox_dns_apply_keenetic_route_rci_and_fix_cmd() {
+        use axum::{extract::State as AxumState, http::HeaderMap, routing::{get, post}, Json as AxumJson, Router};
+        use std::sync::{Arc, Mutex};
+
+        let recorded_hosts: Arc<Mutex<Vec<(String, String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let save_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+        let mock_rci = Router::new()
+            .route("/rci/show/version", get(|| async { AxumJson(serde_json::json!({ "model": "Keenetic Hopper" })) }))
+            .route(
+                "/rci/ip/host",
+                post({
+                    let recorded_hosts = recorded_hosts.clone();
+                    move |headers: HeaderMap, AxumJson(val): AxumJson<serde_json::Value>| {
+                        let recorded_hosts = recorded_hosts.clone();
+                        async move {
+                            let tkn = headers.get("X-Ndma-Tkn").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+                            let d = val.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let a = val.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            recorded_hosts.lock().unwrap().push((d, a, tkn));
+                            AxumJson(serde_json::json!({ "status": "ok" }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/rci/system/configuration/save",
+                post({
+                    let save_count = save_count.clone();
+                    move |AxumState(_): AxumState<()>| {
+                        let save_count = save_count.clone();
+                        async move {
+                            *save_count.lock().unwrap() += 1;
+                            AxumJson(serde_json::json!({ "status": "saved" }))
+                        }
+                    }
+                }),
+            )
+            .with_state(());
+
+        let rci_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rci_addr = rci_listener.local_addr().unwrap();
+        let rci_server = tokio::spawn(async move {
+            let _ = axum::serve(rci_listener, mock_rci).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("xkeen_xbox_dns_{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("config.json");
+        let mut app_cfg = config::AppConfig::default();
+        app_cfg.rci.host = "127.0.0.1".into();
+        app_cfg.rci.port = rci_addr.port();
+        app_cfg.rci.token = "mock-rci-tkn".into();
+        crate::config::save(&json_path, &app_cfg).await.unwrap();
+
+        let cfg_lock = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(app_cfg)));
+        let state = AppState {
+            config: cfg_lock.clone(),
+            config_path: std::sync::Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(cfg_lock)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let app = crate::build_app_router(state.clone());
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_addr = app_listener.local_addr().unwrap();
+        let app_server = tokio::spawn(async move {
+            let _ = axum::serve(
+                app_listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let host_hdr = format!("127.0.0.1:{}", app_addr.port());
+
+        // 1. Валидный 1-click запрос
+        let resp = client
+            .post(format!("http://{app_addr}/api/xbox-dns/apply-keenetic"))
+            .header("Host", &host_hdr)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["success"], true, "unexpected response: {body}");
+        assert_eq!(body["data"]["ok"], true);
+        assert_eq!(body["data"]["applied"], 3);
+        assert_eq!(body["data"]["dns_ip"], "188.68.214.130");
+        let msg = body["data"]["message"].as_str().unwrap_or("");
+        assert!(!msg.is_empty());
+        assert!(!msg.contains("antigravity.rs"));
+
+        {
+            let hosts = recorded_hosts.lock().unwrap();
+            assert_eq!(hosts.len(), 3);
+            assert_eq!(hosts[0], ("auth.xboxlive.com".into(), "188.68.214.130".into(), Some("mock-rci-tkn".into())));
+            assert_eq!(hosts[1], ("xsts.auth.xboxlive.com".into(), "188.68.214.130".into(), Some("mock-rci-tkn".into())));
+            assert_eq!(hosts[2], ("title.mgt.xboxlive.com".into(), "188.68.214.130".into(), Some("mock-rci-tkn".into())));
+            assert_eq!(*save_count.lock().unwrap(), 1);
+        }
+
+        // 2. Невалидный домен отклоняется до обращения к RCI (HTTP 400)
+        let bad_resp = client
+            .post(format!("http://{app_addr}/api/xbox-dns/apply-keenetic"))
+            .header("Host", &host_hdr)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&serde_json::json!({ "domains": ["evil.com; id"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(recorded_hosts.lock().unwrap().len(), 3, "invalid request must not call RCI");
+
+        // 3. Проверка динамического адаптера в /api/xbox-dns/fix.cmd (без хардкода "Ethernet")
+        let cmd_resp = client
+            .get(format!("http://{app_addr}/api/xbox-dns/fix.cmd"))
+            .header("Host", &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.status(), reqwest::StatusCode::OK);
+        let cmd_text = cmd_resp.text().await.unwrap();
+        assert!(!cmd_text.contains("\"Ethernet\""), "fix.cmd must not hardcode Ethernet adapter name");
+        assert!(cmd_text.contains("Get-NetRoute -DestinationPrefix '0.0.0.0/0'"));
+        assert!(cmd_text.contains("Get-NetAdapter | Where-Object"));
+        assert!(!cmd_text.contains("antigravity.rs"));
+
+        // 4. Недоступный Keenetic RCI возвращает понятную ошибку
+        rci_server.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let down_resp = client
+            .post(format!("http://{app_addr}/api/xbox-dns/apply-keenetic"))
+            .header("Host", &host_hdr)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&serde_json::json!({ "server_id": "xbox-dns-alt" }))
+            .send()
+            .await
+            .unwrap();
+        let down_body: serde_json::Value = down_resp.json().await.unwrap();
+        assert_eq!(down_body["success"], false);
+        let err_msg = down_body["error"].as_str().unwrap_or("");
+        assert!(err_msg.contains("RCI") && err_msg.contains("недоступ"), "unexpected error: {err_msg}");
+
+        app_server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_add_provider_wires_groups_and_switch_self_heals_unwired_provider() {
+        use axum::{
+            extract::{Path as AxumPath, State as AxumState},
+            http::StatusCode,
+            routing::{delete, get, put},
+            Json as AxumJson, Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::mihomo::clear_proxies_cache_for_test();
+
+        let dir = std::env::temp_dir().join(format!("xkeen_prov_wiring_{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+
+        // Симулируем старый config.yaml пользователя после обновления:
+        // провайдер osnovnaya уже есть в proxy-providers, но отсутствует в use: у PROXY и 🛡️ Whitelist.
+        let legacy_yaml = "\
+mixed-port: 7892
+proxy-providers:
+  osnovnaya:
+    type: http
+    url: \"https://example.invalid/sub\"
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+  - name: '🛡️ Whitelist'
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,PROXY
+";
+        std::fs::write(&yaml_path, legacy_yaml).unwrap();
+
+        #[derive(Clone)]
+        struct MockMihomoState {
+            yaml_path: std::path::PathBuf,
+            switched_to: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        let switched_to = Arc::new(Mutex::new(Vec::new()));
+        let mock_state = MockMihomoState {
+            yaml_path: yaml_path.clone(),
+            switched_to: switched_to.clone(),
+        };
+
+        let mock_mihomo = Router::new()
+            .route(
+                "/proxies",
+                get(|AxumState(ms): AxumState<MockMihomoState>| async move {
+                    let y = std::fs::read_to_string(&ms.yaml_path).unwrap_or_default();
+                    let wired = y.contains("      - osnovnaya") || y.contains("[osnovnaya");
+                    let proxy_all = if wired {
+                        vec!["DIRECT", "nl Нидерланды ADS"]
+                    } else {
+                        vec!["DIRECT"]
+                    };
+                    AxumJson(serde_json::json!({
+                        "proxies": {
+                            "PROXY": { "type": "Selector", "now": "DIRECT", "all": proxy_all },
+                            "🛡️ Whitelist": { "type": "Selector", "now": "DIRECT", "all": ["DIRECT"] },
+                            "DIRECT": { "type": "Direct" }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/providers/proxies",
+                get(|| async {
+                    AxumJson(serde_json::json!({
+                        "providers": {
+                            "osnovnaya": {
+                                "name": "osnovnaya",
+                                "type": "Proxy",
+                                "vehicleType": "HTTP",
+                                "proxies": [
+                                    { "name": "nl Нидерланды ADS", "type": "Vless", "server": "1.2.3.4", "port": 443 }
+                                ]
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/proxies/{group}",
+                put(
+                    |AxumState(ms): AxumState<MockMihomoState>,
+                     AxumPath(group): AxumPath<String>,
+                     AxumJson(body): AxumJson<serde_json::Value>| async move {
+                        let name = body["name"].as_str().unwrap_or("").to_string();
+                        ms.switched_to.lock().unwrap().push((group, name));
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .route("/configs", put(|| async { StatusCode::NO_CONTENT }))
+            .route("/connections", delete(|| async { StatusCode::NO_CONTENT }))
+            .with_state(mock_state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mihomo_port = listener.local_addr().unwrap().port();
+        let mihomo_srv = tokio::spawn(async move {
+            axum::serve(listener, mock_mihomo).await.unwrap();
+        });
+
+        let mut app_cfg = config::AppConfig::default();
+        app_cfg.mihomo.host = "127.0.0.1".into();
+        app_cfg.mihomo.port = mihomo_port;
+        app_cfg.mihomo.config_path = yaml_path.to_string_lossy().to_string();
+        crate::config::save(&json_path, &app_cfg).await.unwrap();
+
+        let state = AppState {
+            config: Arc::new(tokio::sync::RwLock::new(Arc::new(app_cfg.clone()))),
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: Arc::new(crate::antigravity::AntigravityManager::new(Arc::new(
+                tokio::sync::RwLock::new(Arc::new(config::AppConfig::default())),
+            ))),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        // 1. Самолечение при переключении: даже до ребута/reconcile клик на 'nl Нидерланды ADS'
+        // чинит use: в config.yaml, перезагружает ядро и успешно переключает группу PROXY.
+        let res = crate::api::servers::execute_server_switch_workflow(&state, "nl Нидерланды ADS").await;
+        assert!(res.is_ok(), "execute_server_switch_workflow must self-heal and succeed: {res:?}");
+        let healed_yaml = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(healed_yaml.contains("- osnovnaya"), "YAML must gain - osnovnaya in use:\n{healed_yaml}");
+        assert!(
+            switched_to.lock().unwrap().iter().any(|(g, n)| g == "PROXY" && n == "nl Нидерланды ADS"),
+            "PROXY must be switched to 'nl Нидерланды ADS': {:?}",
+            switched_to.lock().unwrap()
+        );
+
+        // 2. Startup reconcile на старом конфиге также чинит его сразу после обновления.
+        let startup_healed = crate::reconcile_startup_yaml(legacy_yaml, &app_cfg)
+            .expect("reconcile_startup_yaml ok")
+            .expect("legacy YAML must be updated on startup");
+        assert!(startup_healed.contains("- osnovnaya"));
+
+        // 3. Добавление новой подписки через add_provider сразу прописывает её в use: групп.
+        let add_resp = crate::api::add_provider(
+            axum::extract::State(state.clone()),
+            axum::Json(crate::api::AddProviderReq {
+                id: "new_paid".into(),
+                url: "https://1.1.1.1/sub".into(),
+                name: Some("Новая".into()),
+                hwid: None,
+                user_agent: None,
+                append_hwid_to_url: None,
+            }),
+        )
+        .await;
+        let add_bytes = axum::body::to_bytes(add_resp.into_body(), 65536).await.unwrap();
+        let add_json: serde_json::Value = serde_json::from_slice(&add_bytes).unwrap();
+        assert_eq!(add_json["success"], true, "add_provider must succeed: {add_json}");
+        let after_add = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(after_add.contains("  new_paid:"), "new_paid must be in proxy-providers:\n{after_add}");
+        assert!(after_add.contains("      - new_paid\n"), "new_paid must be wired into proxy-groups use:\n{after_add}");
+
+        mihomo_srv.abort();
+        crate::mihomo::clear_proxies_cache_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

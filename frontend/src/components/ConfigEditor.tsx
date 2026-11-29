@@ -4,6 +4,9 @@ import type { ConfigFile } from '../types'
 import { copyToClipboard } from '../utils/clipboard'
 import { validateYaml } from '../utils/yamlValidator'
 import { useDirtyGuard } from '../utils/dirtyGuard'
+import { HelpTip } from './ui/HelpTip'
+import { ToggleSwitch } from './ui/ToggleSwitch'
+import { IconAlert, IconCopy, IconSearch } from './ui/Icons'
 
 interface ConfigEditorProps {
   isOpen?: boolean
@@ -13,29 +16,11 @@ interface ConfigEditorProps {
 
 function IconFileCode() {
   return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className="hig-icon">
       <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
       <polyline points="14 2 14 8 20 8" />
       <path d="m10 13-2 2 2 2" />
       <path d="m14 17 2-2-2-2" />
-    </svg>
-  )
-}
-
-function IconSearch() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <circle cx="11" cy="11" r="8" />
-      <line x1="21" y1="21" x2="16.65" y2="16.65" />
-    </svg>
-  )
-}
-
-function IconCopy() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
     </svg>
   )
 }
@@ -289,7 +274,6 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
   return (
     <div
       className="modal-backdrop editor-backdrop"
-      style={{ zIndex: 1200 }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
@@ -363,7 +347,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
               title="Поиск в файле (Ctrl+F)"
               onClick={() => setShowSearch(!showSearch)}
             >
-              <IconSearch />
+              <IconSearch size={15} />
             </button>
 
             <button
@@ -374,7 +358,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
                 notify('Скопировано в буфер обмена')
               }}
             >
-              <IconCopy />
+              <IconCopy size={15} />
             </button>
 
             <button
@@ -392,7 +376,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
         <div className="editor-meta-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
             <span className="editor-path" title={filePath}>
-              📁 <code>{filePath || 'Загрузка…'}</code>
+              <code>{filePath || 'Загрузка…'}</code>
             </span>
             {curFile?.syntax && (
               <span className="badge" style={{ fontSize: 10, background: 'rgba(56, 189, 248, 0.12)', color: '#38bdf8', borderColor: 'rgba(56, 189, 248, 0.3)' }}>
@@ -408,7 +392,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
             {isDirty && <span className="editor-badge-dirty">● Не сохранено</span>}
             {syntaxError && <span className="editor-badge-err">{syntaxError}</span>}
-            <span className="editor-stats">
+            <span className="editor-stats tabular-nums">
               Строк: {linesCount} · Символов: {content.length}
             </span>
           </div>
@@ -416,13 +400,15 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
 
         <div className="editor-body">
           {loading ? (
-            <div className="editor-loading">⏳ Загрузка содержимого файла…</div>
+            <div className="editor-loading">Загрузка содержимого файла…</div>
           ) : loadError ? (
-            <div className="editor-load-error-banner" style={{ padding: '28px 20px', textAlign: 'center', color: '#ef4444' }}>
-              <div style={{ fontSize: 26, marginBottom: 8 }}>⚠️</div>
+            <div className="editor-load-error-banner" style={{ padding: '28px 20px', textAlign: 'center', color: 'var(--accent-red, #ef4444)' }}>
+              <div style={{ display: 'inline-flex', marginBottom: 8 }}>
+                <IconAlert size={26} />
+              </div>
               <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>Ошибка загрузки файла</div>
               <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 12 }}>{loadError}</div>
-              <div style={{ fontSize: 12, color: '#f59e0b' }}>Сохранение заблокировано для предотвращения перезаписи файла поврежденными данными.</div>
+              <div style={{ fontSize: 12, color: 'var(--accent-amber, #f59e0b)' }}>Сохранение заблокировано для предотвращения перезаписи файла поврежденными данными.</div>
             </div>
           ) : (
             <div className="editor-container">
@@ -450,14 +436,23 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
         </div>
 
         <div className="editor-footer">
-          <label className="editor-reload-toggle" title="Автоматически отправить PUT /configs в Mihomo после сохранения">
-            <input
-              type="checkbox"
+          <div className="editor-reload-toggle">
+            <ToggleSwitch
+              id="config-editor-reload-switch"
+              testId="config-editor-reload-switch"
+              size="sm"
               checked={reloadMihomo}
-              onChange={(e) => setReloadMihomo(e.target.checked)}
+              onChange={setReloadMihomo}
+              label="Горячий перезапуск ядра Mihomo (Reload)"
             />
-            <span>Горячий перезапуск ядра Mihomo (Reload)</span>
-          </label>
+            <label htmlFor="config-editor-reload-switch" style={{ cursor: 'pointer', userSelect: 'none' }}>
+              Горячий перезапуск ядра Mihomo (Reload)
+            </label>
+            <HelpTip
+              label="О горячем перезапуске Mihomo"
+              text="Применяет новый config.yaml без полного перезапуска процесса Mihomo и разрыва всех сессий"
+            />
+          </div>
 
           <div className="editor-footer-buttons">
             <button type="button" className="btn btn-secondary" onClick={onClose}>
@@ -469,7 +464,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
               disabled={saving || isReadOnlyFile || !isDirty || loading || !!loadError || loadedFileIdRef.current !== selectedFile || (curFile?.syntax === 'json' && !!syntaxError)}
               onClick={handleSave}
             >
-              {saving ? '⏳ Сохранение…' : '💾 Сохранить файл (Ctrl+S)'}
+              {saving ? 'Сохранение…' : 'Сохранить файл (Ctrl+S)'}
             </button>
           </div>
         </div>

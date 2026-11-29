@@ -85,23 +85,43 @@
 }
 
 [data-theme="light"] .traffic-badge.direct {
-  background: #ecfdf5;
-  color: #047857;
-  border-color: #a7f3d0;
+  background: rgba(52, 199, 89, 0.14);
+  color: #15803d;
+  border-color: rgba(52, 199, 89, 0.4);
 }
 
 [data-theme="light"] .traffic-badge.proxy {
-  background: #eff6ff;
-  color: #1d4ed8;
-  border-color: #93c5fd;
+  background: rgba(0, 122, 255, 0.1);
+  color: #0062cc;
+  border-color: rgba(0, 122, 255, 0.35);
 }
 
+[data-theme="light"] .traffic-badge.whitelist,
 [data-theme="light"] .btn-whitelist,
 [data-theme="light"] .tag-whitelist,
 [data-theme="light"] .badge-whitelist {
-  background: #f5f3ff;
-  color: #6d28d9;
-  border-color: #c4b5fd;
+  background: var(--accent-purple-soft);
+  color: #7e22ce;
+  border-color: rgba(175, 82, 222, 0.42);
+}
+
+[data-theme="light"] .btn-whitelist.is-whitelist {
+  background: rgba(175, 82, 222, 0.18) !important;
+  border-color: var(--accent-purple) !important;
+  color: #6b21a8 !important;
+  box-shadow: 0 2px 10px rgba(175, 82, 222, 0.18);
+}
+
+[data-theme="light"] .legend-dot.blue {
+  background: var(--accent-blue);
+}
+
+[data-theme="light"] .legend-dot.green {
+  background: var(--accent-green);
+}
+
+[data-theme="light"] .legend-dot.purple {
+  background: var(--accent-purple);
 }
 
 [data-theme="light"] .modal-card.zapret-modal-card,
@@ -231,7 +251,150 @@
 [data-theme="light"] .device-gear-btn:hover {
   background: #e2e8f0;
   color: #0f172a;
-  border-color: #2563eb;
+  border-color: var(--accent-blue);
+}
+
+[data-theme="light"] .devices-search-icon {
+  color: var(--text-tertiary);
+}
+
+[data-theme="light"] .devices-filter-pills {
+  background: var(--bg-grouped);
+  border-color: var(--separator);
+}
+
+[data-theme="light"] .devices-pill-btn {
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .devices-pill-btn:hover {
+  color: var(--text-primary);
+  background: rgba(0, 0, 0, 0.04);
+}
+
+[data-theme="light"] .devices-pill-btn.active {
+  background: var(--bg-surface);
+  border-color: var(--separator-strong);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+[data-theme="light"] .devices-pill-count {
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .devices-pill-btn.active .devices-pill-count {
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .devices-refresh-btn {
+  background: var(--bg-surface);
+  border-color: var(--separator-strong);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .devices-refresh-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+}
+
+[data-theme="light"] .devices-view-switcher {
+  background: var(--bg-grouped) !important;
+  border: 1px solid var(--separator);
+}
+
+[data-theme="light"] .devices-summary-text {
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .custom-select-trigger {
+  background: var(--bg-surface) !important;
+  border-color: var(--separator-strong) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] .custom-select-trigger:hover:not(:disabled) {
+  background: var(--bg-elevated) !important;
+  border-color: var(--accent-blue) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] .custom-select-trigger.open {
+  background: var(--bg-surface) !important;
+  border-color: var(--accent-blue) !important;
+  box-shadow: 0 0 0 2px var(--accent-blue-soft) !important;
+}
+
+[data-theme="light"] .custom-select-trigger:disabled {
+  background: var(--bg-elevated) !important;
+  color: var(--text-tertiary) !important;
+}
+
+[data-theme="light"] .custom-select-menu {
+  background: var(--glass-elevated-bg) !important;
+  border-color: var(--separator-strong) !important;
+  box-shadow: var(--shadow-lg) !important;
+}
+
+[data-theme="light"] .custom-select-option {
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] .custom-select-option.selected {
+  background: var(--accent-blue-soft) !important;
+  color: var(--accent-blue) !important;
+}
+
+[data-theme="light"] .custom-select-option:not(.selected):hover {
+  background: var(--bg-grouped) !important;
+}
+
+[data-theme="light"] .device-select {
+  background-color: var(--bg-surface);
+  border-color: var(--separator-strong);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .device-select option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .device-zapret-btn.inactive,
+[data-theme="light"] .device-gaming-btn.inactive,
+[data-theme="light"] .device-whitelist-btn.inactive {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border-color: var(--separator-strong);
+}
+
+[data-theme="light"] .device-zapret-btn.inactive:hover,
+[data-theme="light"] .device-gaming-btn.inactive:hover,
+[data-theme="light"] .device-whitelist-btn.inactive:hover {
+  background: #eef2f7;
+  color: var(--text-primary);
+  border-color: #9ca3af;
+}
+
+[data-theme="light"] .device-zapret-btn.inactive .device-zapret-icon,
+[data-theme="light"] .device-gaming-btn.inactive .device-gaming-icon,
+[data-theme="light"] .device-whitelist-btn.inactive .device-whitelist-icon,
+[data-theme="light"] .device-whitelist-btn.inactive .btn-icon {
+  opacity: 0.85;
+}
+
+/* БС strictly purple in Light Theme */
+[data-theme="light"] .device-whitelist-btn.active {
+  background: var(--accent-purple-soft);
+  color: #7e22ce;
+  border-color: var(--accent-purple);
+  box-shadow: 0 2px 8px rgba(175, 82, 222, 0.2);
+}
+
+[data-theme="light"] .device-whitelist-btn.active:hover {
+  background: rgba(175, 82, 222, 0.22);
+  border-color: #9333ea;
 }
 
 [data-theme="light"] .offline-section-title {
@@ -487,5 +650,184 @@
 [data-theme="light"] .logs-pill-badge {
   background: rgba(0, 0, 0, 0.08);
   color: inherit;
+}
+
+/* ==========================================================================
+   Zapret (Live-Monitor DPI Analytics & Engine Switcher) Light Theme
+   ========================================================================== */
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"],
+[data-theme="light"] section.card[style*="rgba(255, 255, 255, 0.02)"] {
+  background: linear-gradient(135deg, rgba(0, 122, 255, 0.04) 0%, var(--bg-surface) 100%) !important;
+  border-color: var(--separator-strong) !important;
+  color: var(--text-primary) !important;
+  box-shadow: var(--shadow-sm) !important;
+}
+
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] h2,
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] h3 {
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgba(0, 0, 0, 0.25)"] {
+  background: var(--bg-elevated) !important;
+  border-color: var(--separator) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgba(34, 197, 94, 0.06)"] {
+  background: rgba(52, 199, 89, 0.1) !important;
+  border-color: rgba(52, 199, 89, 0.35) !important;
+}
+
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="#f1f5f9"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgb(241, 245, 249)"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="#cbd5e1"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgb(203, 213, 225)"] {
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="#94a3b8"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgb(148, 163, 184)"] {
+  color: var(--text-secondary) !important;
+}
+
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="#38bdf8"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgb(56, 189, 248)"] {
+  color: #0369a1 !important;
+}
+
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="#4ade80"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgb(74, 222, 128)"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="#22c55e"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgb(34, 197, 94)"] {
+  color: #15803d !important;
+}
+
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="#86efac"],
+[data-theme="light"] section.card[style*="rgba(15, 23, 42"] [style*="rgb(134, 239, 172)"] {
+  color: #166534 !important;
+}
+
+[data-theme="light"] [data-testid="zapret-engine-panel"] {
+  background: linear-gradient(135deg, rgba(0, 122, 255, 0.06) 0%, rgba(175, 82, 222, 0.05) 100%) !important;
+  border-color: rgba(0, 122, 255, 0.25) !important;
+}
+
+[data-theme="light"] [data-testid="zapret-hardware-hint"] {
+  color: #0369a1 !important;
+}
+
+[data-theme="light"] [data-testid="zapret-engine-panel"] [role="group"] {
+  background: var(--bg-grouped) !important;
+  border-color: var(--separator-strong) !important;
+}
+
+[data-theme="light"] [data-testid="engine-switch-v1"],
+[data-theme="light"] [data-testid="engine-switch-v2"] {
+  color: var(--text-secondary) !important;
+}
+
+[data-theme="light"] [data-testid="engine-switch-v1"]:hover:not(:disabled),
+[data-theme="light"] [data-testid="engine-switch-v2"]:hover:not(:disabled) {
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] [data-testid="engine-switch-v1"][style*="234, 179, 8"] {
+  background: rgba(255, 159, 10, 0.18) !important;
+  color: #b45309 !important;
+}
+
+[data-theme="light"] [data-testid="engine-switch-v2"][style*="56, 189, 248"] {
+  background: var(--bg-surface) !important;
+  color: var(--accent-blue) !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1) !important;
+}
+
+[data-theme="light"] [data-testid="rollback-v1-btn"] {
+  color: #b45309 !important;
+  border-color: rgba(217, 119, 6, 0.45) !important;
+}
+
+[data-theme="light"] [data-testid^="zapret-card-"] {
+  background: var(--bg-surface) !important;
+  border-color: var(--separator) !important;
+}
+
+[data-theme="light"] [data-testid^="zapret-card-"] [style*="rgba(0, 0, 0, 0.25)"] {
+  background: var(--bg-grouped) !important;
+  border-color: var(--separator) !important;
+  color: var(--text-secondary) !important;
+}
+
+[data-theme="light"] [data-testid="zapret-step-log"] {
+  background: #f8fafc !important;
+  color: var(--text-primary) !important;
+  border-color: var(--separator-strong) !important;
+}
+
+/* ==========================================================================
+   Multi-WAN, Settings & Whitelist Light Theme Contrast Fixes
+   ========================================================================== */
+[data-theme="light"] [data-testid="multiwan-settings-card"] [data-testid^="multiwan-channel-"] {
+  background: var(--bg-elevated) !important;
+  border-color: var(--separator-strong) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] [data-testid="multiwan-collision-warning"],
+[data-theme="light"] [data-testid^="multiwan-flapping-warning-"] {
+  background: rgba(255, 159, 10, 0.14) !important;
+  border-color: rgba(217, 119, 6, 0.42) !important;
+  color: #92400e !important;
+}
+
+[data-theme="light"] [data-testid="multiwan-settings-card"] input[type="checkbox"],
+[data-theme="light"] .settings-container input[type="checkbox"],
+[data-theme="light"] .card input[type="checkbox"] {
+  color-scheme: light;
+  accent-color: var(--accent-blue);
+}
+
+/* Direct=green, VPS=blue, БС=purple readability on Light Theme cards */
+[data-theme="light"] .card [style*="#4ade80"],
+[data-theme="light"] .card [style*="rgb(74, 222, 128)"] {
+  color: #15803d !important;
+}
+
+[data-theme="light"] .card [style*="#c084fc"],
+[data-theme="light"] .card [style*="rgb(192, 132, 252)"] {
+  color: #7e22ce !important;
+}
+
+[data-theme="light"] .whitelist-kpi-card,
+[data-theme="light"] .whitelist-domain-card {
+  background: var(--bg-elevated);
+  border-color: var(--separator);
+}
+
+[data-theme="light"] .whitelist-kpi-value,
+[data-theme="light"] .whitelist-domain-name {
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .whitelist-kpi-label {
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .whitelist-pill {
+  background: var(--bg-grouped);
+  border-color: var(--separator);
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .whitelist-pill:hover {
+  background: rgba(0, 0, 0, 0.06);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .whitelist-master-toggle-btn.btn-inactive {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-color: var(--separator-strong);
 }
 

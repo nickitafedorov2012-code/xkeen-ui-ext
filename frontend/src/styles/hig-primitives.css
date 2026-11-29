@@ -1,0 +1,297 @@
+/* ==========================================================================
+   XKeen Route — Shared Apple HIG Primitives
+   ========================================================================== */
+
+/* --- Unified Focus Ring --- */
+.hig-helptip-btn:focus-visible,
+.badge-help-btn:focus-visible,
+.hig-switch:focus-visible,
+.hig-segmented-item:focus-visible,
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+/* --- Monochrome SVG Icon --- */
+.hig-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+  color: currentColor;
+}
+
+/* --- HelpTip (?) Button & Portal Popover --- */
+.hig-helptip-btn,
+.badge-help-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--separator-strong);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  vertical-align: middle;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease, transform 0.15s ease;
+}
+
+.hig-helptip-btn:hover,
+.hig-helptip-btn[aria-expanded="true"],
+.badge-help-btn:hover,
+.badge-help-btn.active {
+  color: var(--accent-blue);
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+}
+
+.hig-helptip-btn:active,
+.badge-help-btn:active {
+  transform: scale(0.94);
+}
+
+.hig-helptip-popover {
+  position: fixed;
+  z-index: var(--z-tooltip);
+  max-width: min(300px, calc(100vw - 16px));
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-text);
+  border: 1px solid var(--tooltip-border);
+  box-shadow: var(--shadow-lg);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  text-align: left;
+  pointer-events: auto;
+  backdrop-filter: var(--glass-backdrop);
+  -webkit-backdrop-filter: var(--glass-backdrop);
+  animation: hig-tooltip-in 0.14s cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes hig-tooltip-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* --- iOS-style ToggleSwitch (no × / ✓ inside thumb) --- */
+.hig-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+  border-radius: var(--radius-pill);
+}
+
+.hig-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.hig-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 44px;
+  height: 26px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: rgba(120, 120, 128, 0.36);
+  border: 1px solid var(--separator);
+  transition: background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.2s ease;
+  box-sizing: border-box;
+}
+
+[data-theme="light"] .hig-switch-track {
+  background: rgba(120, 120, 128, 0.24);
+}
+
+.hig-switch--sm .hig-switch-track {
+  width: 36px;
+  height: 22px;
+}
+
+.hig-switch-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-pill);
+  background: #FFFFFF;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), 0 1px 1px rgba(0, 0, 0, 0.16);
+  transform: translateX(0);
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.hig-switch--sm .hig-switch-thumb {
+  width: 16px;
+  height: 16px;
+}
+
+.hig-switch[aria-checked="true"] .hig-switch-track {
+  background: var(--accent-green);
+  border-color: var(--accent-green);
+}
+
+.hig-switch[aria-checked="true"] .hig-switch-thumb {
+  transform: translateX(18px);
+}
+
+.hig-switch--sm[aria-checked="true"] .hig-switch-thumb {
+  transform: translateX(14px);
+}
+
+.hig-switch:active:not(:disabled) .hig-switch-thumb {
+  transform: scale(0.95);
+}
+
+.hig-switch[aria-checked="true"]:active:not(:disabled) .hig-switch-thumb {
+  transform: translateX(18px) scale(0.95);
+}
+
+.hig-switch--sm[aria-checked="true"]:active:not(:disabled) .hig-switch-thumb {
+  transform: translateX(14px) scale(0.95);
+}
+
+/* --- Unified SegmentedControl (blue/neutral active pill, no green override) --- */
+.hig-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-grouped);
+  border: 1px solid var(--separator);
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.hig-segmented--full {
+  display: flex;
+  width: 100%;
+}
+
+.hig-segmented-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.hig-segmented--full .hig-segmented-item {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hig-segmented--sm .hig-segmented-item {
+  min-height: 26px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.hig-segmented-item:hover:not(:disabled):not(.is-active) {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="light"] .hig-segmented-item:hover:not(:disabled):not(.is-active) {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.hig-segmented-item.is-active {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue);
+  color: #FFFFFF;
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(10, 132, 255, 0.28);
+}
+
+.hig-segmented-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hig-segmented-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme="light"] .hig-segmented-item:not(.is-active) .hig-segmented-badge {
+  background: rgba(0, 0, 0, 0.07);
+}
+
+.hig-segmented-item.is-active .hig-segmented-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #FFFFFF;
+}
+
+@media (max-width: 640px) {
+  .hig-segmented {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .hig-segmented::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* --- Reduced Motion Support --- */
+@media (prefers-reduced-motion: reduce) {
+  .hig-helptip-popover,
+  .hig-helptip-btn,
+  .badge-help-btn,
+  .hig-switch-track,
+  .hig-switch-thumb,
+  .hig-segmented-item {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

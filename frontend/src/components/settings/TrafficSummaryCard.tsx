@@ -38,7 +38,7 @@ export function TrafficSummaryCard({
           className="btn-icon-subtle"
           title="Сбросить счетчики трафика всех направлений"
           onClick={() => handleResetTraffic('all', 'всего трафика')}
-          style={{ fontSize: 12, padding: '4px 10px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', borderRadius: 6, cursor: 'pointer', color: 'var(--text-muted)' }}
+          style={{ fontSize: 12, padding: '4px 10px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', borderRadius: 6, cursor: 'pointer', color: 'var(--text-muted)', whiteSpace: 'nowrap', flexShrink: 0 }}
         >
           🔄 Сбросить статистику
         </button>

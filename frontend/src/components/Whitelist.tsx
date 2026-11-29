@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { apiGet, apiPost, detectWhitelistServers, applyDetectedWhitelistServers, runWhitelistDetectorCheck } from '../api'
 import { useDirtyGuard } from '../utils/dirtyGuard'
+import { HelpTip } from './ui/HelpTip'
+import { ToggleSwitch } from './ui/ToggleSwitch'
+import { IconSearch, IconShield, IconSparkles } from './ui/Icons'
 import {
   type DeviceInfo,
   type ServerInfo,
@@ -565,7 +568,19 @@ export default function Whitelist({ notify, status, refresh }: Props) {
             disabled={busy}
             onClick={handleToggleMaster}
           >
-            {config.enabled ? '⏹ Выключить режим белых списков' : '▶ Включить режим белых списков'}
+            {config.enabled ? (
+              <>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="4" y="4" width="16" height="16" rx="2" />
+                </svg>
+                <span>Выключить режим белых списков</span>
+              </>
+            ) : (
+              <>
+                <IconShield size={16} />
+                <span>Включить режим белых списков</span>
+              </>
+            )}
           </button>
         </div>
 
@@ -595,7 +610,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
           </div>
           <div className="whitelist-kpi-card">
             <div className="whitelist-kpi-value" data-testid="kpi-strategy" style={{ fontSize: 15 }}>
-              {isStrictStrategy ? '🛡️ XKeen Route' : '🌐 Стандартная'}
+              {isStrictStrategy ? 'Строгий туннель' : 'Стандартная схема'}
             </div>
             <div className="whitelist-kpi-label">Логика маршрутизации</div>
           </div>
@@ -692,8 +707,10 @@ export default function Whitelist({ notify, status, refresh }: Props) {
                   disabled={wlDetectorChecking}
                   data-testid="whitelist-check-detector-btn"
                   title="Опросить контролируемые узлы прямо сейчас"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                 >
-                  {wlDetectorChecking ? '⏳ Опрос…' : '🔍 Проверить доступность'}
+                  <IconSearch size={13} />
+                  <span>{wlDetectorChecking ? 'Проверка…' : 'Проверить сейчас'}</span>
                 </button>
                 <button
                   type="button"
@@ -701,8 +718,10 @@ export default function Whitelist({ notify, status, refresh }: Props) {
                   onClick={handleOpenWlClassifier}
                   data-testid="whitelist-open-classifier-btn"
                   title="Найти узлы и подписки с тегами БС и применить"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                 >
-                  ✨ Автоопределение БС
+                  <IconSparkles size={13} />
+                  <span>Определить БС</span>
                 </button>
               </div>
             </div>
@@ -843,9 +862,12 @@ export default function Whitelist({ notify, status, refresh }: Props) {
         )
       })()}
 
-      {/* 2. Strategy Selector Card: XKeen Route vs Standard */}
+      {/* 2. Strategy Selector Card: Strict vs Standard */}
       <div className="card" id="whitelist-routing" style={{ marginBottom: 20 }}>
-        <h3 style={{ margin: '0 0 6px', fontSize: 16 }}>⚙️ Логика работы режима белых списков</h3>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 6px' }}>
+          <h3 style={{ margin: 0, fontSize: 16 }}>⚙️ Логика работы режима белых списков</h3>
+          <HelpTip text="Strict: жёсткая привязка прокси-правил БС; Standard: стандартная схема правил Mihomo" />
+        </div>
         <p className="muted small" style={{ marginBottom: 14 }}>
           Определяет, как именно маршрутизируется трафик клиентов при активном режиме белых списков.
         </p>
@@ -874,7 +896,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
             />
             <div>
               <div style={{ fontWeight: 600, color: isStrictStrategy ? '#34d399' : '#f1f5f9', fontSize: 14 }}>
-                🛡️ Специальная логика XKeen Route (Рекомендуется)
+                🛡️ Строгий туннель (Рекомендуется)
               </div>
               <div className="muted small" style={{ marginTop: 4, lineHeight: 1.5 }}>
                 • Трафик устройств направляется через сервер белых списков.<br />
@@ -908,7 +930,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
             />
             <div>
               <div style={{ fontWeight: 600, color: config.strategy === 'standard' ? '#38bdf8' : '#f1f5f9', fontSize: 14 }}>
-                🌐 Стандартная логика (как у обычного сервера)
+                🌐 Стандартная схема (как у обычного сервера)
               </div>
               <div className="muted small" style={{ marginTop: 4, lineHeight: 1.5 }}>
                 Используются обычные правила провайдеров и подписок без тотального перехвата локальных подсетей.
@@ -924,62 +946,40 @@ export default function Whitelist({ notify, status, refresh }: Props) {
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>🔄 Автоматическое включение при Failover</h3>
             <p className="muted small" style={{ margin: '4px 0 0', maxWidth: 640 }}>
-              Когда основной сервер (Германия, Нидерланды) падает и модуль Резервирования переключается на ноду 
+              Когда основной сервер падает и модуль Резервирования переключается на ноду 
               белых списков (помеченную [БС] или из провайдера БС) — режим белых списков включается автоматически. 
               При возврате на обычный сервер режим отключается, а игровой режим восстанавливается.
             </p>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
-            <label
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 8,
-                cursor: 'pointer',
-                userSelect: 'none',
-                background: config.auto_by_failover ? 'rgba(16, 185, 129, 0.15)' : 'rgba(255,255,255,0.05)',
-                border: `1px solid ${config.auto_by_failover ? '#10b981' : 'rgba(255,255,255,0.15)'}`,
-                borderRadius: 20,
-                padding: '6px 14px',
-              }}
-            >
-              <input
-                type="checkbox"
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+              <ToggleSwitch
                 checked={Boolean(config.auto_by_failover)}
-                disabled={busy}
                 onChange={handleAutoFailoverToggle}
-                data-testid="auto-failover-toggle"
+                disabled={busy}
+                testId="auto-failover-toggle"
+                label="Автоматическое включение при Failover"
               />
               <span style={{ fontWeight: 600, fontSize: 13, color: config.auto_by_failover ? '#34d399' : '#94a3b8' }}>
                 {config.auto_by_failover ? 'Авто: ВКЛ 🟢' : 'Авто: ВЫКЛ ⚪'}
               </span>
-            </label>
+            </div>
 
-            <label
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 8,
-                cursor: 'pointer',
-                userSelect: 'none',
-                background: config.follow_failover ? 'rgba(59, 130, 246, 0.12)' : 'rgba(255,255,255,0.04)',
-                border: `1px solid ${config.follow_failover ? '#3b82f6' : 'rgba(255,255,255,0.12)'}`,
-                borderRadius: 16,
-                padding: '5px 12px',
-              }}
-            >
-              <input
-                type="checkbox"
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+              <ToggleSwitch
                 checked={Boolean(config.follow_failover)}
-                disabled={busy}
                 onChange={handleFollowFailoverToggle}
-                data-testid="follow-failover-toggle"
+                disabled={busy}
+                testId="follow-failover-toggle"
+                label="Следовать за узлом Failover"
+                size="sm"
               />
               <span style={{ fontWeight: 500, fontSize: 12, color: config.follow_failover ? '#93c5fd' : '#94a3b8' }}>
                 Следовать за узлом Failover
               </span>
-            </label>
+              <HelpTip text="Разрешает устройству/БС автоматически переключаться вместе с общим фейловером" />
+            </div>
           </div>
         </div>
       </div>
@@ -1046,7 +1046,9 @@ export default function Whitelist({ notify, status, refresh }: Props) {
                         />
                       </td>
                       <td>
-                        <div style={{ fontWeight: 600, color: '#f1f5f9' }}>{d.name}</div>
+                        <div style={{ fontWeight: 600, color: '#f1f5f9' }} title={d.name}>
+                          {(d.name || d.ip || d.mac).replace(/\s*-\s*Home network.*$/i, '').trim() || d.name}
+                        </div>
                         {d.is_current_device && (
                           <span className="badge badge-accent" style={{ fontSize: 9 }}>Текущее</span>
                         )}

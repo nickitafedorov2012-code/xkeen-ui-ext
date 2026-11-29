@@ -122,6 +122,7 @@ pub fn apply_routing_with_filters_and_default_ips(
     default_policy_ips: &[String],
 ) -> Result<(String, usize), String> {
     let mut current = sync_disabled_providers_in_yaml(yaml, &cfg.disabled_providers).unwrap_or_else(|_| yaml.to_string());
+    current = ensure_active_providers_in_proxy_groups(&current, &cfg.disabled_providers);
     let global_whitelist_active = cfg.whitelist.enabled
         && cfg.whitelist.enabled_by != crate::config::WhitelistEnabledBy::Devices;
 
@@ -152,6 +153,11 @@ pub fn apply_routing_with_filters_and_default_ips(
 
         if let Ok(with_ig) = apply_ignore_to_groups(&current, &cfg.ignore_servers) {
             current = with_ig;
+        }
+        if !cfg.disabled_providers.is_empty() {
+            if let Ok(synced) = sync_disabled_providers_in_yaml(&current, &cfg.disabled_providers) {
+                current = synced;
+            }
         }
         current = apply_ignore_to_providers(&current, &cfg.ignore_servers, filters);
 
@@ -280,6 +286,11 @@ pub fn apply_routing_with_filters_and_default_ips(
     // 2. Игнор-лист
     if let Ok(with_ig) = apply_ignore_to_groups(&current, &cfg.ignore_servers) {
         current = with_ig;
+    }
+    if !cfg.disabled_providers.is_empty() {
+        if let Ok(synced) = sync_disabled_providers_in_yaml(&current, &cfg.disabled_providers) {
+            current = synced;
+        }
     }
     current = apply_ignore_to_providers(&current, &cfg.ignore_servers, filters);
 

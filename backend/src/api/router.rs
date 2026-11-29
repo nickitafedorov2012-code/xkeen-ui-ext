@@ -179,6 +179,7 @@ fn diagnostics_and_features_routes() -> Router<AppState> {
         .route("/patch", get(api::get_antigravity_patch_script))
         .route("/api/xbox-dns/status", get(api::get_xbox_dns_status))
         .route("/api/xbox-dns/check", post(api::check_xbox_dns))
+        .route("/api/xbox-dns/apply-keenetic", post(api::apply_xbox_dns_keenetic))
         .route("/api/xbox-dns/fix.cmd", get(api::get_xbox_dns_fix_cmd))
         .route("/clash/{*path}", any(api::clash_proxy))
         .route("/api/adblock", get(api::get_adblock))

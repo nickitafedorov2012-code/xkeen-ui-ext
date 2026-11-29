@@ -59,14 +59,17 @@ describe('TrafficGraph Component — Individual traffic resets & strictly 2 chan
       root!.render(<TrafficGraph notify={notifyMock} />)
     })
 
-    // Strict two-channel rule: direct badge and vps badge must exist, whitelist must NOT exist
+    // Strict two-channel rule: direct badge and vps badge must exist, whitelist & total must NOT exist
     const directBadge = container?.querySelector('.traffic-badge.direct') as HTMLElement
     const vpsBadge = container?.querySelector('.traffic-badge.proxy') as HTMLElement
     const wlBadge = container?.querySelector('.traffic-badge.whitelist') as HTMLElement
+    const totalBadge = container?.querySelector('.traffic-badge.total') as HTMLElement
 
     expect(directBadge).toBeTruthy()
     expect(vpsBadge).toBeTruthy()
     expect(wlBadge).toBeNull()
+    expect(totalBadge).toBeNull()
+    expect(container?.textContent).not.toContain('Всего:')
 
     // Reset direct traffic
     const resetDirectBtn = container?.querySelector('button[aria-label="Сбросить накопленный прямой трафик"]') as HTMLButtonElement
@@ -220,5 +223,24 @@ describe('TrafficGraph Component — Individual traffic resets & strictly 2 chan
 
     expect(container?.querySelector('.traffic-hover-guide')).toBeNull()
     expect(container?.querySelector('.traffic-tooltip')).toBeNull()
+  })
+
+  it('shows clean 0 B/s idle baseline instead of fake 32.0 KB/s / 16.0 KB/s scale when traffic is empty', async () => {
+    vi.spyOn(api, 'apiGet').mockResolvedValue({
+      direct: { down: 0, up: 0 },
+      proxy: { down: 0, up: 0 },
+      whitelist_active: false,
+    })
+
+    await act(async () => {
+      root!.render(<TrafficGraph notify={notifyMock} />)
+    })
+
+    const idleScale = container?.querySelector('[data-testid="traffic-scale-idle"]')
+    expect(idleScale).toBeTruthy()
+    expect(idleScale?.textContent).toBe('0 B/s')
+    expect(container?.textContent).not.toContain('32.0 KB/s')
+    expect(container?.textContent).not.toContain('16.0 KB/s')
+    expect(container?.textContent).not.toContain('Всего:')
   })
 })

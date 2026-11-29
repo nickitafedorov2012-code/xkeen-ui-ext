@@ -2121,3 +2121,38 @@ fn regression_aud12_mask_subscription_url_and_hwid() {
     assert_eq!(mask_hwid("abcd"), "****");
     assert_eq!(mask_hwid(""), "");
 }
+
+#[test]
+fn regression_select_groups_to_switch_prefers_custom_selector_over_global() {
+    let mut proxies = std::collections::BTreeMap::new();
+    proxies.insert(
+        "GLOBAL".to_string(),
+        serde_json::json!({
+            "type": "Selector",
+            "now": "DIRECT",
+            "all": ["DIRECT", "🌐 Proxy"]
+        }),
+    );
+    proxies.insert(
+        "🌐 Proxy".to_string(),
+        serde_json::json!({
+            "type": "Selector",
+            "now": "node-a",
+            "all": ["node-a", "nl Нидерланды ADS"]
+        }),
+    );
+    proxies.insert(
+        "🛡️ Whitelist".to_string(),
+        serde_json::json!({
+            "type": "Selector",
+            "now": "node-b",
+            "all": ["DIRECT", "node-b"]
+        }),
+    );
+    assert_eq!(find_primary_group(&proxies).as_deref(), Some("🌐 Proxy"));
+    let groups = select_groups_to_switch(&proxies, "node-a");
+    assert!(
+        groups.iter().any(|g| g == "🌐 Proxy"),
+        "Custom main selector must not be dropped because of GLOBAL: {groups:?}"
+    );
+}

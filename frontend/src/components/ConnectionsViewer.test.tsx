@@ -9,7 +9,6 @@ vi.mock('../api', () => ({
   apiPost: vi.fn(),
   apiDelete: vi.fn(),
 }))
-vi.mock('./Diagnostics', () => ({ default: () => null }))
 
 describe('ConnectionsViewer — «В прокси»', () => {
   let container: HTMLDivElement | null = null
@@ -129,5 +128,27 @@ describe('ConnectionsViewer — «В прокси»', () => {
     expect(api.apiDelete).toHaveBeenCalledWith(
       `connections/${encodeURIComponent('conn/with spaces?and#special')}`
     )
+  })
+
+  it('removes duplicate Diagnostics subtab, uses ToggleSwitch for auto-refresh, and stabilizes group button width', async () => {
+    await act(async () => {
+      root!.render(<ConnectionsViewer notify={notifyMock} />)
+    })
+
+    expect(container?.textContent).not.toContain('Диагностика сети')
+    const autoRefreshSwitch = container?.querySelector('[data-testid="connections-autorefresh-toggle"]') as HTMLButtonElement
+    expect(autoRefreshSwitch).toBeTruthy()
+    expect(autoRefreshSwitch.getAttribute('role')).toBe('switch')
+    expect(autoRefreshSwitch.getAttribute('aria-checked')).toBe('true')
+
+    const groupBtn = container?.querySelector('[data-testid="connections-group-apps-btn"]') as HTMLButtonElement
+    expect(groupBtn).toBeTruthy()
+    expect(groupBtn.className).toContain('btn-group-apps')
+    expect(groupBtn.textContent).toContain('По приложениям')
+
+    await act(async () => {
+      groupBtn.click()
+    })
+    expect(groupBtn.textContent).toContain('Группировка: Вкл')
   })
 })

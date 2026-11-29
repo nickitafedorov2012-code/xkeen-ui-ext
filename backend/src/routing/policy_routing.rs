@@ -575,6 +575,14 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
                 continue;
             }
 
+            if trimmed == "# include-all: true # xk-disabled-include-all"
+                || trimmed == "# include-all-providers: true # xk-disabled-include-all"
+            {
+                include_seen = true;
+                out.push(line.to_string());
+                continue;
+            }
+
             if trimmed == "include-all: true" {
                 include_seen = true;
                 if use_explicit {

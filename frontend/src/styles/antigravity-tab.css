@@ -438,7 +438,42 @@
 }
 
 .ag-event-msg {
-  color: #e2e8f0;
+  color: var(--text-primary, #e2e8f0);
   flex: 1;
+}
+
+.ag-cmd-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm, 8px);
+  background: rgba(9, 13, 22, 0.72);
+  border: 1px solid var(--separator, rgba(255, 255, 255, 0.12));
+  color: var(--text-primary, #e2e8f0);
+  font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+[data-theme="light"] .ag-cmd-pre {
+  background: var(--bg-grouped, #f1f5f9);
+  border-color: var(--separator, #e2e8f0);
+  color: var(--text-primary, #0f172a);
+}
+
+[data-theme="light"] .ag-instructions-card {
+  background: var(--bg-surface, #ffffff);
+  border-color: var(--separator, #e2e8f0);
+}
+
+[data-theme="light"] .ag-event-item {
+  background: var(--bg-grouped, #f8fafc);
+}
+
+[data-theme="light"] .ag-event-msg {
+  color: var(--text-primary, #0f172a);
 }
 

@@ -5,6 +5,9 @@ import { copyToClipboard as doCopy } from '../utils/clipboard'
 import { computeAntigravityParams } from '../utils/antigravity_commands'
 import FlowRepairModal from './FlowRepairModal'
 import { useDirtyGuard } from '../utils/dirtyGuard'
+import { HelpTip } from './ui/HelpTip'
+import { ToggleSwitch } from './ui/ToggleSwitch'
+import { IconActivity, IconCopy, IconCheck } from './ui/Icons'
 
 interface Props {
   notify: (msg: string, isError?: boolean) => void
@@ -317,12 +320,6 @@ export default function Antigravity({ notify }: Props) {
 
   return (
     <div className="tab-pane antigravity-page">
-      <div className="beta-banner">
-        <span style={{ fontSize: 16 }}>🧪</span>
-        <div>
-          <strong>Бета-функция:</strong> Сетевые службы (Zapret, Игровой режим, AdGuard Home) работают с изоляцией netfilter/iptables.
-        </div>
-      </div>
       {/* СЕКЦИЯ 1: GOOGLE FLOW & GEMINI LABS */}
       <section className="card" style={{ marginBottom: 20 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
@@ -388,7 +385,10 @@ export default function Antigravity({ notify }: Props) {
           </div>
 
           <div>
-            <div className="muted small">Регион по Google Search / AI</div>
+            <div className="muted small" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <span>Регион по Google Search / AI</span>
+              <HelpTip text="Проверяет, из какой страны Google видит выбранный прокси-узел (Clean Geo)" />
+            </div>
             <div style={{ fontSize: 14, fontWeight: 600, marginTop: 4 }}>
               {googleGeo?.google_country ? `${googleGeo.google_country} (${googleGeo.google_domain})` : '—'}
             </div>
@@ -400,22 +400,27 @@ export default function Antigravity({ notify }: Props) {
               onClick={checkFlowAccess}
               disabled={checkingFlow}
               title="Проверить, как Google определяет текущий узел"
-              style={{ fontSize: 12 }}
+              style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}
             >
-              {checkingFlow ? '⏳ Тестирование…' : '🧪 Проверить статус'}
+              {checkingFlow ? '⏳ Тестирование…' : (
+                <>
+                  <IconActivity size={14} />
+                  <span>Проверить статус</span>
+                </>
+              )}
             </button>
             <button
               type="button"
               className="btn sm"
               style={{
-                background: 'linear-gradient(135deg, #ec4899 0%, #8b5cf6 100%)',
+                background: 'var(--accent-blue, #3b82f6)',
                 border: 'none',
                 color: '#fff',
                 fontWeight: 600,
                 fontSize: 12,
               }}
               onClick={() => setRepairModalOpen(true)}
-              title="Обход регионального фильтра cPZSdc (Tampermonkey) и сброс зависшего редиректа"
+              title="Обход регионального фильтра cPZSdc и сброс зависшего редиректа"
             >
               🔓 Починка Flow
             </button>
@@ -472,24 +477,18 @@ export default function Antigravity({ notify }: Props) {
               )}
             </select>
 
-            <button
-              type="button"
-              className={`btn sm ${autoSelectFlow ? 'primary' : 'ghost'}`}
-              style={{
-                fontWeight: 600,
-                whiteSpace: 'nowrap',
-                background: autoSelectFlow ? 'rgba(34, 197, 94, 0.2)' : 'rgba(255, 255, 255, 0.05)',
-                borderColor: autoSelectFlow ? 'rgba(34, 197, 94, 0.6)' : 'var(--border)',
-                color: autoSelectFlow ? '#4ade80' : 'var(--muted)',
-                padding: '6px 12px',
-                fontSize: 12.5,
-              }}
-              title={autoSelectFlow ? 'Автоподбор активен: роутер пингует и выбирает чистый сервер США' : 'Включить автоматический подбор чистого и быстрого сервера США для Google AI'}
-              disabled={togglingAutoSelect}
-              onClick={toggleAutoSelect}
-            >
-              {togglingAutoSelect ? '⏳…' : autoSelectFlow ? '🤖 Авто: ВКЛ' : '🤖 Авто: ВЫКЛ'}
-            </button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <ToggleSwitch
+                checked={autoSelectFlow}
+                onChange={toggleAutoSelect}
+                disabled={togglingAutoSelect}
+                title={autoSelectFlow ? 'Автоподбор активен: роутер пингует и выбирает чистый сервер США' : 'Включить автоматический подбор чистого и быстрого сервера США для Google AI'}
+                label="Авто"
+              />
+              <span style={{ fontSize: 12, color: autoSelectFlow ? 'var(--accent-green, #4ade80)' : 'var(--muted)' }}>
+                {autoSelectFlow ? 'ВКЛ' : 'ВЫКЛ'}
+              </span>
+            </div>
 
             <button
               className="btn sm"
@@ -610,7 +609,7 @@ export default function Antigravity({ notify }: Props) {
                   maxWidth: '100%',
                 }}
               >
-                ✨ {d}
+                {d}
               </span>
             ))}
           </div>
@@ -791,7 +790,10 @@ export default function Antigravity({ notify }: Props) {
 
             <div className="ag-form-row">
               <div className="form-group flex-1">
-                <label>Порт HTTP CONNECT прокси</label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <span>Порт HTTP CONNECT прокси</span>
+                  <HelpTip text="Локальный прокси-порт на роутере (:53129) для приложений ПК, если они игнорируют системный DNS" />
+                </label>
                 <input
                   type="number"
                   className="input mono"
@@ -805,7 +807,10 @@ export default function Antigravity({ notify }: Props) {
               </div>
 
               <div className="form-group flex-1">
-                <label>Интервал warm-loop (сек)</label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <span>Интервал warm-loop (сек)</span>
+                  <HelpTip text="Как часто роутер обновляет DNS-резолв и держит соединение прогретым" />
+                </label>
                 <input
                   type="number"
                   className="input mono"
@@ -931,23 +936,45 @@ export default function Antigravity({ notify }: Props) {
               </p>
             </div>
             <div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <input
-                  type="text"
-                  readOnly
-                  className="input mono small"
-                  value={patchShell === 'ps' ? patchCommandPs : patchCommandCmd}
-                  style={{ flex: 1, fontSize: 12, padding: '8px 10px' }}
-                  onClick={(e) => (e.target as HTMLInputElement).select()}
-                />
-                <button
-                  type="button"
-                  className="btn primary"
-                  onClick={() => copyToClipboard(patchShell === 'ps' ? patchCommandPs : patchCommandCmd, 'patch')}
-                  style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <pre
+                  className="ag-cmd-pre"
+                  style={{
+                    background: 'rgba(0, 0, 0, 0.3)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 6,
+                    padding: '10px 12px',
+                    fontSize: 12,
+                    lineHeight: 1.5,
+                    fontFamily: 'monospace',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-all',
+                    margin: 0,
+                    userSelect: 'all',
+                  }}
                 >
-                  {copiedEnv === 'patch' ? '✓ Скопировано' : '📋 Скопировать'}
-                </button>
+                  <code>{patchShell === 'ps' ? patchCommandPs : patchCommandCmd}</code>
+                </pre>
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => copyToClipboard(patchShell === 'ps' ? patchCommandPs : patchCommandCmd, 'patch')}
+                    style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  >
+                    {copiedEnv === 'patch' ? (
+                      <>
+                        <IconCheck size={14} />
+                        <span>Скопировано</span>
+                      </>
+                    ) : (
+                      <>
+                        <IconCopy size={14} />
+                        <span>Скопировать команду</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -963,10 +990,22 @@ export default function Antigravity({ notify }: Props) {
 
         <div style={{ background: 'rgba(34, 197, 94, 0.05)', border: '1px solid rgba(34, 197, 94, 0.25)', borderRadius: 10, padding: '16px 20px', marginBottom: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
-            <span style={{ fontSize: 24 }}>✅</span>
+            <div style={{
+              width: 32,
+              height: 32,
+              borderRadius: '50%',
+              background: 'rgba(34, 197, 94, 0.15)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: '#22c55e',
+              flexShrink: 0,
+            }}>
+              <IconCheck size={18} />
+            </div>
             <div>
-              <h4 style={{ margin: 0, color: '#22c55e', fontSize: 16 }}>Автоматический прозрачный режим активен</h4>
-              <p style={{ margin: '4px 0 0', color: 'var(--text)', fontSize: 13 }}>
+              <h4 style={{ margin: 0, color: '#22c55e', fontSize: 15, fontWeight: 600 }}>Автоматический прозрачный режим активен</h4>
+              <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: 13 }}>
                 <strong>Настройка клиентских устройств НЕ ТРЕБУЕТСЯ.</strong> Никаких скриптов, переменных окружения и приложений на ПК запускать не нужно.
               </p>
             </div>

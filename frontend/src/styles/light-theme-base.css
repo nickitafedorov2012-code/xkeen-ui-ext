@@ -1,34 +1,43 @@
 /* ==========================================================================
    СВЕТЛАЯ ТЕМА (LIGHT THEME) - ПОЛНЫЙ ПЕРЕСЧЕТ СТИЛЕЙ
    ========================================================================== */
+:root[data-theme="light"],
 [data-theme="light"] {
-  --bg: #f8fafc;
-  --panel: #ffffff;
-  --panel-2: #f1f5f9;
-  --card-bg: #ffffff;
-  --bg-tertiary: #f1f5f9;
-  --border: #cbd5e1;
-  --border-focus: #2563eb;
-  --text: #0f172a;
-  --text-bright: #020617;
-  --text-dim: #475569;
-  --text-secondary: #475569;
-  --muted: #64748b;
-  --muted-dim: #94a3b8;
-  --text-muted: #64748b;
-  --accent: #2563eb;
-  --accent-2: #1d4ed8;
-  --green: #16a34a;
-  --yellow: #d97706;
-  --red: #dc2626;
-  --btn-secondary-bg: #e2e8f0;
+  color-scheme: light;
+  --bg: var(--bg-canvas);
+  --panel: var(--bg-surface);
+  --panel-2: var(--bg-elevated);
+  --card-bg: var(--bg-surface);
+  --bg-tertiary: var(--bg-elevated);
+  --border: var(--separator-strong);
+  --border-focus: var(--accent-blue);
+  --text: var(--text-primary);
+  --text-bright: var(--text-primary);
+  --text-dim: #4B5563;
+  --text-secondary: #4B5563;
+  --muted: #4B5563;
+  --muted-dim: #8E8E93;
+  --text-muted: #4B5563;
+  --accent: var(--accent-blue);
+  --accent-2: var(--accent-blue-hover);
+  --green: var(--accent-green);
+  --yellow: var(--accent-amber);
+  --red: var(--accent-red);
+  --btn-secondary-bg: #E5E7EB;
 }
 
 html[data-theme="light"],
 [data-theme="light"] body {
-  background: var(--bg);
-  color: var(--text);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
   min-height: 100vh;
+}
+
+[data-theme="light"] input[type="checkbox"],
+[data-theme="light"] input[type="radio"],
+[data-theme="light"] select {
+  color-scheme: light;
+  accent-color: var(--accent-blue);
 }
 
 [data-theme="light"] h1,
@@ -53,10 +62,10 @@ html[data-theme="light"],
 [data-theme="light"] .map-column,
 [data-theme="light"] .presets-card,
 [data-theme="light"] .dns-summary-card {
-  background: #ffffff;
-  border-color: #cbd5e1;
-  color: #0f172a;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+  background: var(--bg-surface);
+  border-color: var(--separator);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
 }
 
 [data-theme="light"] .status-badge-custom {

@@ -1537,9 +1537,9 @@ pub fn last_delay(p: &Value) -> i64 {
 }
 
 /// Список серверов с синтетическими Fastest/Fallback и активным листом.
-/// Определение основной селекторной группы прокси (PROXY, GLOBAL, Proxy или первый selector).
+/// Определение основной селекторной группы прокси (PROXY, Proxy, пользовательский selector или GLOBAL).
 pub fn find_primary_group(proxies: &BTreeMap<String, Value>) -> Option<String> {
-    ["PROXY", "GLOBAL", "Proxy"]
+    ["PROXY", "Proxy"]
         .iter()
         .find(|g| proxies.contains_key(**g))
         .map(|g| g.to_string())
@@ -1547,13 +1547,25 @@ pub fn find_primary_group(proxies: &BTreeMap<String, Value>) -> Option<String> {
             proxies
                 .iter()
                 .find(|(name, p)| {
+                    let lower_g = name.to_lowercase();
                     p.get("type").and_then(|t| t.as_str()).unwrap_or("").to_lowercase() == "selector"
-                        && ip_from_group_name(name).is_none()
+                        && *name != "GLOBAL"
                         && *name != "Fastest"
                         && *name != "Fallback"
+                        && ip_from_group_name(name).is_none()
+                        && !crate::routing::is_flow_group_name(name)
+                        && *name != crate::routing::WHITELIST_GROUP_NAME
+                        && !lower_g.contains("whitelist")
+                        && !lower_g.contains("белые списки")
+                        && !lower_g.contains("gaming")
+                        && !lower_g.contains("гейминг")
+                        && !name.contains("🎮")
+                        && !lower_g.contains("canary probe")
+                        && !name.contains("🛡️ Canary Probe")
                 })
                 .map(|(name, _)| name.clone())
         })
+        .or_else(|| proxies.contains_key("GLOBAL").then(|| "GLOBAL".to_string()))
 }
 
 pub async fn get_servers(
@@ -1974,19 +1986,30 @@ pub fn select_groups_to_switch(proxies: &BTreeMap<String, Value>, prev_active: &
         }
         groups.push(name.clone());
     }
-    // Известные общие имена — в начало (если существуют).
-    for pref in ["Proxy", "GLOBAL", "PROXY"] {
+    // Известные общие имена — в начало (если существуют), GLOBAL — только после кастомных селекторов.
+    for pref in ["GLOBAL", "Proxy", "PROXY"] {
         if let Some(pos) = groups.iter().position(|g| g == pref) {
             let g = groups.remove(pos);
             groups.insert(0, g);
         }
     }
-    let primary_now: Option<String> = ["PROXY", "GLOBAL", "Proxy"]
+    let primary_group = ["PROXY", "Proxy"]
         .iter()
-        .find_map(|g| proxies.get(*g).and_then(|p| p.get("now")).and_then(|n| n.as_str()).map(str::to_string));
+        .map(|g| (*g).to_string())
+        .find(|g| proxies.contains_key(g))
+        .or_else(|| groups.iter().find(|g| g.as_str() != "GLOBAL").cloned())
+        .or_else(|| proxies.contains_key("GLOBAL").then(|| "GLOBAL".to_string()));
+    let primary_now: Option<String> = primary_group
+        .as_deref()
+        .and_then(|g| proxies.get(g))
+        .and_then(|p| p.get("now"))
+        .and_then(|n| n.as_str())
+        .map(str::to_string);
     if let Some(primary_now) = primary_now {
         groups.retain(|g| {
-            if matches!(g.as_str(), "PROXY" | "GLOBAL" | "Proxy") {
+            if primary_group.as_deref() == Some(g.as_str())
+                || matches!(g.as_str(), "PROXY" | "GLOBAL" | "Proxy")
+            {
                 return true;
             }
             let now = proxies.get(g).and_then(|p| p.get("now")).and_then(|n| n.as_str()).unwrap_or("");

@@ -11,6 +11,8 @@ import type {
   AghRewriteEntry,
   AghDiagnostics,
 } from '../types'
+import { HelpTip } from './ui/HelpTip'
+import { IconRefresh } from './ui/Icons'
 
 interface AdGuardProps {
   notify: (msg: string, error?: boolean) => void
@@ -376,13 +378,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
 
   return (
     <div className="agh-container" data-testid="adguard-view">
-      <div className="beta-banner">
-        <span style={{ fontSize: 16 }}>🧪</span>
-        <div>
-          <strong>Бета-функция:</strong> Сетевые службы (Zapret, Игровой режим, AdGuard Home) работают с изоляцией netfilter/iptables.
-        </div>
-      </div>
-      {/* 0. СТАТУСНАЯ ПОЛОСКА И ДУБЛИРОВАННАЯ КНОПКА С ГЛАВНОЙ СТРАНИЦЫ */}
+      {/* 0. СТАТУСНАЯ ПОЛОСКА СЛУЖБЫ */}
       <div className="dash-info-strip" style={{ marginBottom: 14 }}>
         <div className="dash-info-group">
           <span className="dash-info-badge" title="Статус службы AdGuard Home на роутере">
@@ -395,7 +391,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
               </>
             )}
             <span className="dash-info-sep">·</span>
-            <span className="muted">DNS порт: {status?.dns_port || 53}</span>
+            <span className="muted">DNS порт: {status?.dns_port || 5354}</span>
           </span>
         </div>
 
@@ -406,7 +402,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
             onClick={handleToggleProtection}
             disabled={actionPending || loading}
             data-testid="adguard-duplicated-btn"
-            title="Быстрое включение/отключение защиты AdGuard Home (дублированная кнопка с главной страницы)"
+            title="Быстрое включение/отключение защиты AdGuard Home"
             style={{
               cursor: 'pointer',
               background: status?.protection_enabled ? 'rgba(16, 185, 129, 0.15)' : 'rgba(255, 255, 255, 0.05)',
@@ -509,16 +505,27 @@ export default function AdGuard({ notify }: AdGuardProps) {
             </button>
 
             {/* Ссылка в веб-панель AGH */}
-            <a
-              href={nativePanelUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn btn-sm btn-secondary"
-              title="Открыть нативную веб-панель AdGuard Home в новой вкладке"
-            >
-              <span>Веб-панель AGH</span>
-              <span style={{ fontSize: 11, opacity: 0.8 }}>↗</span>
-            </a>
+            {isInstalled && status?.running ? (
+              <a
+                href={nativePanelUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-sm btn-secondary"
+                title="Открыть нативную веб-панель AdGuard Home в новой вкладке"
+              >
+                <span>Веб-панель AGH</span>
+                <span style={{ fontSize: 11, opacity: 0.8 }}>↗</span>
+              </a>
+            ) : (
+              <span
+                className="btn btn-sm btn-secondary disabled"
+                style={{ opacity: 0.5, cursor: 'not-allowed' }}
+                title="Веб-панель недоступна, пока AdGuard Home не установлен или не запущен"
+              >
+                <span>Веб-панель AGH</span>
+                <span style={{ fontSize: 11, opacity: 0.8 }}>↗</span>
+              </span>
+            )}
 
             {/* Кнопка установки при отсутствии пакета */}
             {!isInstalled && !status?.running && (
@@ -533,35 +540,33 @@ export default function AdGuard({ notify }: AdGuardProps) {
                   borderColor: '#2563eb',
                   color: '#ffffff',
                 }}
-                title="Установить официальный пакет adguardhome через Entware opkg"
+                title="Автоматическая установка AdGuard Home"
               >
                 {actionPending ? '⏳ Установка…' : '📦 Установить AGH'}
               </button>
             )}
 
             {/* Быстрый перезапуск / запуск службы */}
-            <button
-              type="button"
-              onClick={() => handleServiceAction(status?.running ? 'restart' : 'start')}
-              disabled={actionPending}
-              data-testid="adguard-service-action-btn"
-              className="btn btn-sm btn-secondary"
-              title={
-                status?.running
-                  ? 'Перезапустить службу AdGuard Home'
-                  : isInstalled
-                  ? 'Запустить службу AdGuard Home'
-                  : 'Установить и запустить службу AdGuard Home'
-              }
-            >
-              {actionPending
-                ? '⏳'
-                : status?.running
-                ? '🔄 Перезапуск'
-                : isInstalled
-                ? '▶ Запуск'
-                : '🚀 Установить и запустить'}
-            </button>
+            {isInstalled && (
+              <button
+                type="button"
+                onClick={() => handleServiceAction(status?.running ? 'restart' : 'start')}
+                disabled={actionPending}
+                data-testid="adguard-service-action-btn"
+                className="btn btn-sm btn-secondary"
+                title={
+                  status?.running
+                    ? 'Перезапустить службу AdGuard Home'
+                    : 'Запустить службу AdGuard Home'
+                }
+              >
+                {actionPending
+                  ? '⏳'
+                  : status?.running
+                  ? '🔄 Перезапуск'
+                  : '▶ Запуск'}
+              </button>
+            )}
           </div>
         </div>
 
@@ -847,7 +852,10 @@ export default function AdGuard({ notify }: AdGuardProps) {
           {/* Дополнительная карточка: Апстримы и порты */}
           <div className="grid2">
             <div className="card">
-              <h2>🌐 Вышестоящие DNS-серверы (Upstreams)</h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <h2>🌐 Вышестоящие DNS-серверы (Upstreams)</h2>
+                <HelpTip text="Внешние DNS (или локальный Mihomo), куда AdGuard отправляет незаблокированные запросы" />
+              </div>
               <p className="muted" style={{ fontSize: 12.5, margin: '0 0 10px' }}>
                 Серверы разрешения внешних имен, настроенные в конфигурации AdGuard Home
               </p>
@@ -1074,8 +1082,10 @@ export default function AdGuard({ notify }: AdGuardProps) {
                 className="btn btn-sm btn-secondary"
                 onClick={loadFiltering}
                 title="Обновить список подписок"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
               >
-                🔄
+                <IconRefresh size={14} />
+                <span>Обновить</span>
               </button>
             </div>
 
@@ -1125,7 +1135,10 @@ export default function AdGuard({ notify }: AdGuardProps) {
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <div>
-                <h2>Пользовательские правила</h2>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <h2>Пользовательские правила</h2>
+                  <HelpTip text="Синтаксис Adblock: ||domain^ блокирует домен и все поддомены; @@||domain^ исключает из блокировки; ! комментарий" />
+                </div>
                 <p className="muted" style={{ fontSize: 12, margin: 0 }}>
                   Собственные правила блокировки (||domain^) и исключений (@@||domain^)
                 </p>
@@ -1187,7 +1200,10 @@ export default function AdGuard({ notify }: AdGuardProps) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {/* Форма добавления */}
           <div className="card">
-            <h2>Добавить DNS Rewrite</h2>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <h2>Добавить DNS Rewrite</h2>
+              <HelpTip text="Локальная подмена адреса сайта на нужный IP или имя внутри домашней сети" />
+            </div>
             <p className="muted" style={{ fontSize: 12.5, margin: '0 0 14px' }}>
               Переопределение доменного имени на произвольный IP-адрес или CNAME для локальной сети и сервисов
             </p>
@@ -1308,7 +1324,10 @@ export default function AdGuard({ notify }: AdGuardProps) {
             </div>
 
             <div className="card">
-              <h2>Системные файлы и watchdog</h2>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <h2>Системные файлы и watchdog</h2>
+                <HelpTip text="Автооткат правил iptables 53->5353, если AdGuard Home перестал отвечать на DNS" />
+              </div>
               <ul className="kv">
                 <li>
                   <span>Служба Entware:</span>
@@ -1339,7 +1358,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
               <ul style={{ margin: '8px 0 0', paddingLeft: 18, color: 'var(--text)' }}>
                 {diagnostics.recommendations.map((rec, i) => (
                   <li key={i} style={{ marginBottom: 4, fontSize: 13 }}>
-                    {rec}
+                    {rec.replace(/\s*или выполните\s*['"]opkg install adguardhome['"]/gi, '')}
                   </li>
                 ))}
               </ul>
@@ -1360,8 +1379,9 @@ export default function AdGuard({ notify }: AdGuardProps) {
 
           <div className="grid2" style={{ gap: 14 }}>
             <div>
-              <label style={{ display: 'block', fontSize: 12, color: 'var(--muted)', marginBottom: 6, fontWeight: 500 }}>
-                Режим интеграции
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--muted)', marginBottom: 6, fontWeight: 500 }}>
+                <span>Режим интеграции</span>
+                <HelpTip text="Managed — панель сама ставит и настраивает AdGuard на роутере; External — подключение к уже работающему серверу" />
               </label>
               <select
                 value={settingsForm.integration_mode}
@@ -1401,8 +1421,9 @@ export default function AdGuard({ notify }: AdGuardProps) {
             </div>
 
             <div>
-              <label style={{ display: 'block', fontSize: 12, color: 'var(--muted)', marginBottom: 6, fontWeight: 500 }}>
-                DNS Порт (по умолчанию 53)
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--muted)', marginBottom: 6, fontWeight: 500 }}>
+                <span>DNS Порт (по умолчанию 5354)</span>
+                <HelpTip text="Локальный DNS-порт AdGuard Home на роутере (5353/5354), на который iptables перенаправляет трафик с порта 53" />
               </label>
               <input
                 type="number"

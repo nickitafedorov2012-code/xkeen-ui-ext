@@ -63,7 +63,7 @@ export default function Servers({ notify, status, refresh }: Props) {
   const [limit, setLimit] = useState(PAGE)
   const [loading, setLoading] = useState(true)
   const [pinging, setPinging] = useState(false)
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [_moreMenuOpen, setMoreMenuOpen] = useState(false)
 
   // Apple-grade фильтры и сортировка
   const [hideOffline, setHideOffline] = useState<boolean>(() => {
@@ -608,7 +608,7 @@ export default function Servers({ notify, status, refresh }: Props) {
   }
 
   const ignoreCandidates = useMemo(() => {
-    return servers.filter((s) => s.protocol !== 'URL-TEST' && s.protocol !== 'FALLBACK')
+    return servers.filter((s) => !isPoolServer(s))
   }, [servers])
 
   const filteredIgnoreCandidates = useMemo(() => {
@@ -876,6 +876,20 @@ export default function Servers({ notify, status, refresh }: Props) {
           toggleWhitelist={toggleWhitelist}
           makeServerNormal={makeServerNormal}
           addToFailover={addToFailover}
+          hasServers={servers.length > 0}
+          hasFreeSubs={servers.some((s) => s.id === 'free_vpn' || s.id === 'free_wl' || s.provider === 'free_vpn' || s.provider === 'free_wl')}
+          onSelectServer={() => searchInputRef.current?.focus()}
+          onImportLinks={() => setGeneratorOpen(true)}
+          onAddFreeSubs={async () => {
+            try {
+              await apiPost('providers/free-sub/enable', {})
+              notify('Бесплатные подписки (VPN и Обход БС) добавлены в список серверов')
+              await load()
+              refresh?.()
+            } catch (e) {
+              notify(`Ошибка добавления бесплатных подписок: ${e instanceof Error ? e.message : String(e)}`, true)
+            }
+          }}
         />
 
         {/* Поиск, фильтры и управление */}
@@ -1172,43 +1186,15 @@ export default function Servers({ notify, status, refresh }: Props) {
               </button>
             )}
 
-            {/* ⋯ Меню */}
-            <div style={{ position: 'relative' }} ref={moreMenuRef}>
-              <button
-                type="button"
-                className="btn sm ghost"
-                onClick={() => setMoreMenuOpen((prev) => !prev)}
-                title="Дополнительные действия"
-              >
-                ⋯
-              </button>
-              {moreMenuOpen && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    right: 0,
-                    top: 'calc(100% + 4px)',
-                    background: '#181d28',
-                    border: '1px solid var(--border)',
-                    borderRadius: 8,
-                    padding: '6px',
-                    minWidth: 200,
-                    zIndex: 60,
-                    boxShadow: '0 8px 24px rgba(0,0,0,0.5)',
-                  }}
-                >
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    style={{ width: '100%', justifyContent: 'flex-start', textAlign: 'left' }}
-                    onClick={fixNames}
-                    disabled={fixing}
-                  >
-                    {fixing ? 'Исправление…' : '🩹 Исправить битые имена'}
-                  </button>
-                </div>
-              )}
-            </div>
+            <button
+              type="button"
+              className="btn sm ghost"
+              onClick={fixNames}
+              disabled={fixing}
+              title="Исправить битые имена серверов"
+            >
+              {fixing ? 'Исправление…' : 'Исправить имена'}
+            </button>
           </div>
         </div>
       </div>
