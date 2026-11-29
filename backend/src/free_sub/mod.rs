@@ -30,9 +30,10 @@ use crate::config::AppConfig;
 use crate::routing::FREE_SUB_PROBE_PROVIDER_ID;
 use crate::subscription_parser::{
     is_forbidden_ip, node_dedup_key, parse_free_subscription_nodes_bounded,
-    parse_subscription_nodes_bounded, proxies_to_mihomo_yaml, sanitize_free_proxy_value,
-    sanitize_proxy_value,
+    proxies_to_mihomo_yaml, sanitize_free_proxy_value, sanitize_proxy_value,
 };
+#[allow(unused_imports)]
+use crate::subscription_parser::parse_subscription_nodes_bounded;
 use crate::transaction::ConfigTx;
 use crate::{log_e, log_i, log_w, mihomo, AppState};
 

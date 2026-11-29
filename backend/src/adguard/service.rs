@@ -687,7 +687,7 @@ pub async fn service_action(action: &str) -> Result<String, String> {
             Err(_) => return Err(format!("Таймаут (15 сек) выполнения службы {script} {act}")),
         };
 
-        let log_content = tokio::fs::read_to_string(log_file)
+        let log_content = tokio::fs::read_to_string(&log_file)
             .await
             .unwrap_or_default()
             .trim()

@@ -188,9 +188,7 @@ pub async fn acquire_netfilter_lock() -> NetfilterLockGuard {
         {
             Ok(f) => f,
             Err(e) => {
-                crate::logger::log(&format!(
-                    "[netfilter-lock] WARN: не удалось открыть /tmp/xkeen-netfilter.lock: {e}"
-                ));
+                crate::log_w!("[netfilter-lock] WARN: не удалось открыть /tmp/xkeen-netfilter.lock: {e}");
                 return None;
             }
         };
@@ -204,9 +202,7 @@ pub async fn acquire_netfilter_lock() -> NetfilterLockGuard {
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            crate::logger::log(&format!(
-                "[netfilter-lock] WARN: flock(/tmp/xkeen-netfilter.lock) failed: {err}"
-            ));
+            crate::log_w!("[netfilter-lock] WARN: flock(/tmp/xkeen-netfilter.lock) failed: {err}");
             return None;
         }
         Some(file)

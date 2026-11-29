@@ -1193,13 +1193,17 @@ async fn ensure_wan_panel_drop(port: u16) {
     let mut insert_args = vec!["-I".to_string(), "INPUT".to_string(), "1".to_string()];
     insert_args.extend(args.iter().skip(1).cloned());
 
-    for bin in ["iptables", "ip6tables"] {
+    let _ = tokio::task::spawn_blocking(move || {
         let check_refs: Vec<&str> = check_args.iter().map(|s| s.as_str()).collect();
-        if !system::run_netfilter_ok(bin, &check_refs).await {
-            let insert_refs: Vec<&str> = insert_args.iter().map(|s| s.as_str()).collect();
-            let _ = system::run_netfilter_ok(bin, &insert_refs).await;
+        let insert_refs: Vec<&str> = insert_args.iter().map(|s| s.as_str()).collect();
+        if !system::run_iptables_ok(&check_refs) {
+            let _ = system::run_iptables_ok(&insert_refs);
         }
-    }
+        if !system::run_ip6tables_ok(&check_refs) {
+            let _ = system::run_ip6tables_ok(&insert_refs);
+        }
+    })
+    .await;
 }
 
 pub fn build_app_router(state: AppState) -> Router {

@@ -12,7 +12,9 @@ use super::presets::{
     validate_zapret_conf, zapret_set_enabled_core, ZapretActionReq,
 };
 use crate::api::{api_err, api_err_bad_request, api_ok, atomic_write_file};
-use crate::{config, AppState};
+#[cfg(test)]
+use crate::config;
+use crate::AppState;
 pub async fn zapret_action(
     State(state): State<AppState>,
     axum::extract::Json(body): axum::extract::Json<ZapretActionReq>,

@@ -1212,7 +1212,7 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = opts
