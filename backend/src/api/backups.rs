@@ -60,6 +60,16 @@ async fn set_private_dir_mode(dir: &std::path::Path) {
     let _ = dir;
 }
 
+async fn set_private_file_mode(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 async fn write_private_backup_file(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut opts = tokio::fs::OpenOptions::new();
@@ -107,12 +117,15 @@ pub async fn create_backup(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().await.clone();
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
     let name = format!("xr-{ts}");
-    let dir = backup_root(&cfg).join(&name);
-    let tmp_dir = backup_root(&cfg).join(format!("xr-{ts}.tmp"));
+    let root = backup_root(&cfg);
+    let dir = root.join(&name);
+    let tmp_dir = root.join(format!("xr-{ts}.tmp"));
 
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         return api_err(format!("Не удалось создать временный каталог бэкапа {}: {e}", tmp_dir.display()));
     }
+    set_private_dir_mode(&root).await;
+    set_private_dir_mode(&tmp_dir).await;
 
     // 1. config.yaml Mihomo
     if let Err(e) = tokio::fs::copy(&cfg.mihomo.config_path, tmp_dir.join("config.yaml")).await {
@@ -197,11 +210,24 @@ pub async fn create_backup(State(state): State<AppState>) -> Response {
                         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
                         return api_err(format!("Не удалось создать каталог providers бэкапа: {e}"));
                     }
-                    if let Err(e) = tokio::fs::copy(&p, dst_prov_dir.join(&fname)).await {
+                    set_private_dir_mode(&dst_prov_dir).await;
+                    let dst_prov_file = dst_prov_dir.join(&fname);
+                    if let Err(e) = tokio::fs::copy(&p, &dst_prov_file).await {
                         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
                         return api_err(format!("Не удалось скопировать провайдер {}: {e}", p.display()));
                     }
+                    set_private_file_mode(&dst_prov_file).await;
                 }
+            }
+        }
+    }
+
+    // AUD-11: все файлы в бэкапе имеют права 0600, каталог бэкапа и корень бэкапов — 0700
+    if let Ok(mut rd) = tokio::fs::read_dir(&tmp_dir).await {
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            let p = ent.path();
+            if p.is_file() {
+                set_private_file_mode(&p).await;
             }
         }
     }
@@ -211,6 +237,7 @@ pub async fn create_backup(State(state): State<AppState>) -> Response {
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         return api_err(format!("Ошибка фиксации бэкапа: {e}"));
     }
+    set_private_dir_mode(&dir).await;
 
     log_i!("Бэкап создан: {} ({})", name, dir.display());
     api_ok(json!({ "name": name, "dir": dir.display().to_string() }))
@@ -681,6 +708,7 @@ pub async fn import_backup(
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         return api_err(format!("Ошибка создания временного каталога бэкапа: {e}"));
     }
+    set_private_dir_mode(&backup_root(&cfg)).await;
     set_private_dir_mode(&tmp_dir).await;
 
     // Запись файлов в staging каталог (0o600 на Unix)

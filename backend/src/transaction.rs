@@ -1376,6 +1376,9 @@ pub fn validate_config_dry_run(
     if let Some(json) = json_val_opt {
         match serde_json::from_value::<config::AppConfig>(json.clone()) {
             Ok(parsed) => {
+                if let Err(e) = validate_system_paths(&parsed.system) {
+                    errors.push(e);
+                }
                 if parsed.rci.port == 1001 {
                     errors.push("Порт RCI не может быть равен 1001 (порт панели XKeen Route)".to_string());
                 }

@@ -17,6 +17,8 @@ pub struct ApplyConfigRequest {
     pub rollback_seconds: u64,
     pub config_yaml: Option<String>,
     pub config_json: Option<config::AppConfig>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_rollback_seconds() -> u64 {
@@ -27,6 +29,27 @@ pub async fn apply_config_tx(
     State(state): State<AppState>,
     Json(body): Json<ApplyConfigRequest>,
 ) -> Response {
+    if let Some(sys_val) = body.extra.get("system") {
+        let sys: config::SystemConfig = match serde_json::from_value(sys_val.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                return api_err_detailed(
+                    "CONFIG_VALIDATION_FAILED",
+                    format!("Некорректная секция system: {e}"),
+                    None,
+                    Some("Проверьте параметры system"),
+                );
+            }
+        };
+        if let Err(e) = crate::transaction::validate_system_paths(&sys) {
+            return api_err_detailed(
+                "CONFIG_VALIDATION_FAILED",
+                format!("Ошибка валидации конфигурации: {e}"),
+                Some(json!({ "errors": [e], "warnings": [] })),
+                Some("Используйте только доверенные пути в /opt/"),
+            );
+        }
+    }
     let json_val = body.config_json.as_ref().and_then(|c| serde_json::to_value(c).ok());
     let val = crate::transaction::validate_config_dry_run(
         body.config_yaml.as_deref(),
@@ -2052,5 +2075,24 @@ rules:
         let red_agh = redact_adguard_yaml(agh);
         assert!(!red_agh.contains("secretHash"));
         assert!(red_agh.contains("password: \"******\""));
+    }
+
+    #[tokio::test]
+    async fn aud_06_apply_config_tx_rejects_untrusted_system_path() {
+        let dir = std::env::temp_dir().join(format!("xr-aud06-apply-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let cfg = config::AppConfig::default();
+        let state = make_n_test_state(cfg, cfg_path);
+
+        let req: ApplyConfigRequest = serde_json::from_value(json!({
+            "system": { "xkeen_init": "/tmp/evil.sh" }
+        }))
+        .unwrap();
+        let resp = apply_config_tx(State(state), Json(req)).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["success"], false, "apply_config_tx must reject untrusted system.xkeen_init: {body}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

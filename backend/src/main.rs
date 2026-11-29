@@ -1135,27 +1135,26 @@ pub fn resolve_bind_addrs(
     }
 }
 
-pub fn wan_panel_drop_args(port: u16) -> Vec<String> {
+pub fn wan_panel_guard_rules(port: u16) -> Vec<Vec<String>> {
+    let p = port.to_string();
+    vec![
+        vec!["-A".into(), "XKEEN_PANEL_GUARD".into(), "-i".into(), "lo".into(), "-j".into(), "RETURN".into()],
+        vec!["-A".into(), "XKEEN_PANEL_GUARD".into(), "-i".into(), "br+".into(), "-j".into(), "RETURN".into()],
+        vec!["-A".into(), "XKEEN_PANEL_GUARD".into(), "-i".into(), "Bridge+".into(), "-j".into(), "RETURN".into()],
+        vec!["-A".into(), "XKEEN_PANEL_GUARD".into(), "-i".into(), "ra+".into(), "-j".into(), "RETURN".into()],
+        vec!["-A".into(), "XKEEN_PANEL_GUARD".into(), "-p".into(), "tcp".into(), "--dport".into(), p, "-j".into(), "DROP".into()],
+    ]
+}
+
+pub fn wan_panel_jump_args(port: u16) -> Vec<String> {
     vec![
         "INPUT".into(),
         "-p".into(),
         "tcp".into(),
         "--dport".into(),
         port.to_string(),
-        "!".into(),
-        "-i".into(),
-        "lo".into(),
-        "!".into(),
-        "-i".into(),
-        "br+".into(),
-        "!".into(),
-        "-i".into(),
-        "Bridge+".into(),
-        "!".into(),
-        "-i".into(),
-        "ra+".into(),
         "-j".into(),
-        "DROP".into(),
+        "XKEEN_PANEL_GUARD".into(),
     ]
 }
 
@@ -1187,21 +1186,29 @@ async fn detect_lan_bridge_ip() -> Option<std::net::IpAddr> {
 
 #[cfg(target_os = "linux")]
 async fn ensure_wan_panel_drop(port: u16) {
-    let args = wan_panel_drop_args(port);
-    let mut check_args = vec!["-C".to_string()];
-    check_args.extend(args.iter().cloned());
-    let mut insert_args = vec!["-I".to_string(), "INPUT".to_string(), "1".to_string()];
-    insert_args.extend(args.iter().skip(1).cloned());
+    let chain_rules = wan_panel_guard_rules(port);
+    let jump_args = wan_panel_jump_args(port);
+    let mut check_jump = vec!["-C".to_string()];
+    check_jump.extend(jump_args.iter().cloned());
+    let mut insert_jump = vec!["-I".to_string(), "INPUT".to_string(), "1".to_string()];
+    insert_jump.extend(jump_args.iter().skip(1).cloned());
 
     let _ = tokio::task::spawn_blocking(move || {
-        let check_refs: Vec<&str> = check_args.iter().map(|s| s.as_str()).collect();
-        let insert_refs: Vec<&str> = insert_args.iter().map(|s| s.as_str()).collect();
-        if !system::run_iptables_ok(&check_refs) {
-            let _ = system::run_iptables_ok(&insert_refs);
-        }
-        if !system::run_ip6tables_ok(&check_refs) {
-            let _ = system::run_ip6tables_ok(&insert_refs);
-        }
+        let apply_with = |run: fn(&[&str]) -> bool| {
+            let _ = run(&["-N", "XKEEN_PANEL_GUARD"]);
+            let _ = run(&["-F", "XKEEN_PANEL_GUARD"]);
+            for rule in &chain_rules {
+                let refs: Vec<&str> = rule.iter().map(|s| s.as_str()).collect();
+                let _ = run(&refs);
+            }
+            let check_refs: Vec<&str> = check_jump.iter().map(|s| s.as_str()).collect();
+            if !run(&check_refs) {
+                let insert_refs: Vec<&str> = insert_jump.iter().map(|s| s.as_str()).collect();
+                let _ = run(&insert_refs);
+            }
+        };
+        apply_with(system::run_iptables_ok);
+        apply_with(system::run_ip6tables_ok);
     })
     .await;
 }
@@ -1572,13 +1579,19 @@ mod architecture_invariant_tests {
         let cli = crate::resolve_bind_addrs(Some("127.0.0.1"), false, 1001, Some(br));
         assert_eq!(cli, vec!["127.0.0.1:1001".parse().unwrap()]);
 
-        let rule = crate::wan_panel_drop_args(1001);
-        let joined = rule.join(" ");
-        assert!(joined.contains("--dport 1001"));
-        assert!(joined.contains("! -i lo"));
-        assert!(joined.contains("! -i br+"));
-        assert!(joined.contains("! -i Bridge+"));
-        assert!(joined.contains("! -i ra+"));
-        assert!(joined.ends_with("-j DROP"));
+        let rules = crate::wan_panel_guard_rules(1001);
+        assert_eq!(rules.len(), 5);
+        for r in &rules {
+            let i_count = r.iter().filter(|a| a.as_str() == "-i").count();
+            assert!(i_count <= 1, "iptables v1.4.21 rejects multiple -i flags in one rule: {r:?}");
+        }
+        let joined: Vec<String> = rules.iter().map(|r| r.join(" ")).collect();
+        assert!(joined.iter().any(|r| r.contains("-i lo -j RETURN")));
+        assert!(joined.iter().any(|r| r.contains("-i br+ -j RETURN")));
+        assert!(joined.iter().any(|r| r.contains("-i Bridge+ -j RETURN")));
+        assert!(joined.iter().any(|r| r.contains("-i ra+ -j RETURN")));
+        assert!(joined.iter().any(|r| r.contains("--dport 1001 -j DROP")));
+        let jump = crate::wan_panel_jump_args(1001).join(" ");
+        assert!(jump.contains("--dport 1001 -j XKEEN_PANEL_GUARD"));
     }
 }
