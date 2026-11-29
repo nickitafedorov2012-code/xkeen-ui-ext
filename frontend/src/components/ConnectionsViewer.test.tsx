@@ -144,11 +144,13 @@ describe('ConnectionsViewer — «В прокси»', () => {
     const groupBtn = container?.querySelector('[data-testid="connections-group-apps-btn"]') as HTMLButtonElement
     expect(groupBtn).toBeTruthy()
     expect(groupBtn.className).toContain('btn-group-apps')
+    expect(groupBtn.style.minWidth).toBe('162px')
     expect(groupBtn.textContent).toContain('По приложениям')
 
     await act(async () => {
       groupBtn.click()
     })
     expect(groupBtn.textContent).toContain('Группировка: Вкл')
+    expect(groupBtn.style.minWidth).toBe('162px')
   })
 })

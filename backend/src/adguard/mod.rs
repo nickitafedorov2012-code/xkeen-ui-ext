@@ -554,7 +554,7 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
         let _ = agh_request(http, cfg, reqwest::Method::POST, "/control/protection", Some(body), 2).await;
 
         // 2. Снимаем системный редирект DNS в iptables и чистим NDM-хук
-        let _ = remove_adguard_iptables();
+        let _ = remove_adguard_iptables_async(None).await;
 
         // 3. Останавливаем службу и принудительно убиваем процесс AdGuardHome для освобождения RAM
         let _ = service_action("stop").await;
@@ -619,8 +619,12 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
     }
     let _ = (status, api_success);
 
-    let active_port = detect_adguard_dns_port().unwrap_or(cfg.dns_port);
-    let _ = apply_adguard_iptables(active_port);
+    let active_port = tokio::task::spawn_blocking(detect_adguard_dns_port)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(cfg.dns_port);
+    let _ = apply_adguard_iptables_async(active_port).await;
 
     Ok(true)
 }

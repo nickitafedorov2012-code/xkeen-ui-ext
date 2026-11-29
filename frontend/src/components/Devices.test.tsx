@@ -586,4 +586,115 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
     const hiddenToolbar = container?.querySelector('[data-testid="devices-table-toolbar"]')
     expect(hiddenToolbar).toBeNull()
   })
+
+  it('keeps all devices disabled for Zapret by default when zapret_enabled is false or device_mode is selected', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((endpoint: string) => {
+      if (endpoint === 'devices') return Promise.resolve({ devices: mockDevices })
+      if (endpoint === 'policies') return Promise.resolve({ policies: [{ id: 'default', name: 'Основная', is_default: true }] })
+      if (endpoint === 'servers') return Promise.resolve({ servers: [] })
+      if (endpoint === 'routing') return Promise.resolve({ assignments: [] })
+      if (endpoint === 'device-routing') return Promise.resolve({ routing: {}, device_failover_enabled: false })
+      if (endpoint === 'devices/zapret') {
+        return Promise.resolve({
+          excluded_devices: [],
+          included_devices: [],
+          device_mode: 'selected',
+          zapret_enabled: false,
+        })
+      }
+      if (endpoint === 'devices/traffic') return Promise.resolve({ download_total: 0, upload_total: 0, devices: {} })
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.render(<Devices notify={notifyMock} />)
+    })
+
+    const zapretButtons = Array.from(
+      container?.querySelectorAll('button.device-zapret-btn') || []
+    ) as HTMLButtonElement[]
+    expect(zapretButtons.length).toBe(2)
+    for (const btn of zapretButtons) {
+      expect(btn.className).toContain('inactive')
+      expect(btn.textContent).toContain('Zapret ВЫКЛ')
+    }
+  })
+
+  it('shows warning banner when xkeen policy exists and devices are in default, and supports 1-click switch & batch Zapret', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((endpoint: string) => {
+      if (endpoint === 'devices') return Promise.resolve({ devices: mockDevices })
+      if (endpoint === 'policies') {
+        return Promise.resolve({
+          policies: [
+            { id: 'default', name: 'Политика по умолчанию', is_default: true },
+            { id: 'xkeen', name: '🛡️ xkeen', is_default: false },
+          ],
+        })
+      }
+      if (endpoint === 'servers') return Promise.resolve({ servers: [] })
+      if (endpoint === 'routing') return Promise.resolve({ assignments: [] })
+      if (endpoint === 'device-routing') return Promise.resolve({ routing: {}, device_failover_enabled: false })
+      if (endpoint === 'devices/zapret') {
+        return Promise.resolve({
+          excluded_devices: [],
+          included_devices: [],
+          device_mode: 'selected',
+          zapret_enabled: false,
+        })
+      }
+      if (endpoint === 'devices/traffic') return Promise.resolve({ download_total: 0, upload_total: 0, devices: {} })
+      return Promise.resolve({})
+    })
+
+    const postSpy = vi.spyOn(api, 'apiPost').mockResolvedValue({
+      applied: 2,
+      included_devices: ['192.168.1.100', 'AA:BB:CC:DD:EE:01'],
+      excluded_devices: [],
+      device_mode: 'selected',
+    } as any)
+
+    await act(async () => {
+      root!.render(<Devices notify={notifyMock} />)
+    })
+
+    const banner = container?.querySelector('[data-testid="xkeen-policy-warning-banner"]')
+    expect(banner).not.toBeNull()
+    expect(banner?.textContent).toContain('По умолчанию')
+
+    const moveCurrentBtn = container?.querySelector('[data-testid="move-current-to-xkeen-btn"]') as HTMLButtonElement
+    expect(moveCurrentBtn).not.toBeNull()
+    await act(async () => {
+      moveCurrentBtn.click()
+    })
+    expect(postSpy).toHaveBeenCalledWith('devices/policy', {
+      macs: ['AA:BB:CC:DD:EE:02'],
+      policy_id: 'xkeen',
+    })
+
+    // Select first device row checkbox and trigger batch Zapret ON
+    const checkboxes = Array.from(container?.querySelectorAll('tbody input[type="checkbox"]') || []) as HTMLInputElement[]
+    expect(checkboxes.length).toBeGreaterThan(0)
+    await act(async () => {
+      checkboxes[0].click()
+    })
+    // Ensure batch floating bar and offline preview are fully localized in Russian (no EN leftovers)
+    const batchBar = container?.querySelector('.floating-batch-bar')
+    expect(batchBar).not.toBeNull()
+    expect(batchBar?.textContent).toContain('Выбрано: 1')
+    expect(batchBar?.textContent).toContain('Сменить политику')
+    expect(batchBar?.textContent).toContain('Сменить сервер')
+    expect(batchBar?.textContent).toContain('Удалить')
+    expect(container?.textContent).not.toContain('Change Policy')
+    expect(container?.textContent).not.toContain('Change Server')
+    expect(container?.textContent).not.toContain('No offline devices')
+
+    const batchOnBtn = container?.querySelector('[data-testid="batch-zapret-on-btn"]') as HTMLButtonElement
+    expect(batchOnBtn).not.toBeNull()
+    await act(async () => {
+      batchOnBtn.click()
+    })
+    expect(postSpy).toHaveBeenCalledWith('devices/zapret-toggle', {
+      devices: [{ ip: '192.168.1.100', mac: 'AA:BB:CC:DD:EE:01', enabled: true }],
+    })
+  })
 })

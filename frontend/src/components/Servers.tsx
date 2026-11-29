@@ -12,6 +12,7 @@ import { IgnoreListModal } from './servers/IgnoreListModal'
 import { SubscriptionsModal } from './servers/SubscriptionsModal'
 import { ActiveServerBanner } from './servers/ActiveServerBanner'
 import { ServerList } from './servers/ServerList'
+import { HelpTip } from './ui/HelpTip'
 
 export { formatQuotaBytes, isPoolServer } from './servers/serversHelpers'
 interface Props {
@@ -1068,24 +1069,28 @@ export default function Servers({ notify, status, refresh }: Props) {
             </div>
 
             {/* Столбцы */}
-            <div className="view-toggle cols-toggle" style={{ height: 32 }} title="Столбцы">
-              {[
-                { id: 0, label: 'Авто' },
-                { id: 1, label: '1' },
-                { id: 2, label: '2' },
-                { id: 3, label: '3' },
-                { id: 4, label: '4' },
-              ].map((col) => (
-                <button
-                  key={col.id}
-                  type="button"
-                  className={`view-toggle-btn ${columns === col.id ? 'active' : ''}`}
-                  style={{ padding: '0 6px', fontSize: 11 }}
-                  onClick={() => setAndSaveColumns(col.id)}
-                >
-                  {col.label}
-                </button>
-              ))}
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span className="muted small" style={{ fontSize: 11.5 }}>Колонки:</span>
+              <div className="view-toggle cols-toggle" style={{ height: 32 }} title="Число колонок сетки серверов">
+                {[
+                  { id: 0, label: 'Авто' },
+                  { id: 1, label: '1' },
+                  { id: 2, label: '2' },
+                  { id: 3, label: '3' },
+                  { id: 4, label: '4' },
+                ].map((col) => (
+                  <button
+                    key={col.id}
+                    type="button"
+                    className={`view-toggle-btn ${columns === col.id ? 'active' : ''}`}
+                    style={{ padding: '0 6px', fontSize: 11 }}
+                    onClick={() => setAndSaveColumns(col.id)}
+                  >
+                    {col.label}
+                  </button>
+                ))}
+              </div>
+              <HelpTip text="Сколько карточек серверов показывать в ряд (Авто подбирает по ширине экрана)" label="О выборе колонок" />
             </div>
           </div>
 
@@ -1145,30 +1150,36 @@ export default function Servers({ notify, status, refresh }: Props) {
             <button className="btn sm" onClick={openIgnore} title="Игнор-лист">
               🚫 Игнор{ignored.size > 0 ? ` (${ignored.size})` : ''}
             </button>
-            <button
-              type="button"
-              className={`btn sm ${flowOnly ? 'primary' : ''}`}
-              onClick={() => {
-                setFlowOnly((prev) => !prev)
-                if (!flowOnly) setPoolOnly(false)
-                setLimit(PAGE)
-              }}
-              title="Google Flow совместимые"
-            >
-              ✨ Flow ({flowCount})
-            </button>
-            {poolsCount > 0 && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <button
                 type="button"
-                className={`btn sm ${showPools ? 'primary' : 'ghost'}`}
+                className={`btn sm ${flowOnly ? 'primary' : ''}`}
                 onClick={() => {
-                  setShowPools((prev) => !prev)
+                  setFlowOnly((prev) => !prev)
+                  if (!flowOnly) setPoolOnly(false)
                   setLimit(PAGE)
                 }}
-                title={showPools ? 'Скрыть пулы серверов' : 'Показать пулы серверов в общем списке'}
+                title="Google Flow совместимые"
               >
-                🔀 Пулы ({poolsCount}) {showPools ? '▼' : '▶'}
+                ✨ Flow ({flowCount})
               </button>
+              <HelpTip text="Фильтр узлов, проверенных для Google Flow, Gemini и Cloud Code" label="О фильтре Flow" />
+            </div>
+            {poolsCount > 0 && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <button
+                  type="button"
+                  className={`btn sm ${showPools ? 'primary' : 'ghost'}`}
+                  onClick={() => {
+                    setShowPools((prev) => !prev)
+                    setLimit(PAGE)
+                  }}
+                  title={showPools ? 'Скрыть пулы серверов' : 'Показать пулы серверов в общем списке'}
+                >
+                  🔀 Пулы ({poolsCount}) {showPools ? '▼' : '▶'}
+                </button>
+                <HelpTip text="Логические группы маршрутизации Mihomo (GLOBAL, PROXY), объединяющие серверы" label="О пулах серверов" />
+              </div>
             )}
             {flowOnly && (
               <button

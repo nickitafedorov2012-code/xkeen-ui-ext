@@ -346,7 +346,7 @@ const DeviceRow = memo(function DeviceRow({
   serverLabel,
   openDrModal,
   onOpenSchedule,
-  zapretActive = true,
+  zapretActive = false,
   onToggleZapret,
   gamingActive = false,
   onToggleGaming,

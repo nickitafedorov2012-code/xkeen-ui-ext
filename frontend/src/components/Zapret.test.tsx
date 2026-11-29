@@ -1743,6 +1743,31 @@ describe('Zapret Component — Features 1, 2, 4, 5 (Mini-Blockcheck, DPI Analyti
     const toggleBtnV2 = cardV2?.querySelector('button') as HTMLButtonElement | null
     expect(toggleBtnV2?.disabled).toBe(false)
   })
+
+  it('exposes light-theme hooks on analytics/main cards, shows НЕ УСТАНОВЛЕН when uninstalled, and renders HelpTips', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path === 'zapret/status') {
+        return Promise.resolve({
+          ...mockZapretStatus,
+          installed: false,
+          running: false,
+          enabled: false,
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.render(<Zapret notify={notifyMock} />)
+    })
+
+    expect(container?.querySelector('[data-testid="zapret-main-card"]')).not.toBeNull()
+    expect(container?.querySelector('[data-testid="zapret-analytics-card"]')).not.toBeNull()
+    expect(container?.querySelector('[data-testid="zapret-live-netfilter-badge"]')?.textContent).toContain('НЕ УСТАНОВЛЕН')
+    expect(container?.querySelector('[aria-label="Что такое NFQUEUE"]')).not.toBeNull()
+    expect(container?.querySelector('[aria-label="О флаге --queue-bypass"]')).not.toBeNull()
+    expect(container?.querySelector('[aria-label="Что такое UDP 443 DROP"]')).not.toBeNull()
+  })
 })
 
 

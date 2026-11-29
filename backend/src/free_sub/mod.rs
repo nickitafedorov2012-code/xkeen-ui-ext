@@ -2203,6 +2203,7 @@ async fn publish_and_connect_with_mode(
                     .insert(provider_id.to_string(), mode.display_alias().to_string());
             }
             y = crate::routing::add_provider_to_proxy_groups(&y, provider_id);
+            y = crate::routing::ensure_default_routing_rules(&y, tx.config());
             if needs_wl_mark {
                 tx.config_mut().whitelist_providers.push(provider_id.to_string());
             }

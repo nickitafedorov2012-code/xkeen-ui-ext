@@ -8,7 +8,7 @@ use super::iptables::is_adguard_iptables_active;
 use super::yaml::{detect_agh_loop_risk, ensure_default_adguard_config, find_adguard_config};
 #[cfg(target_os = "linux")]
 use super::{
-    apply_adguard_iptables, detect_adguard_dns_port, remove_adguard_iptables,
+    apply_adguard_iptables_async, detect_adguard_dns_port, remove_adguard_iptables_async,
     sanitize_and_heal_adguard_yaml,
 };
 
@@ -476,9 +476,33 @@ pub async fn install_adguard_package() -> Result<String, String> {
 
         let mut downloaded_bytes: Option<Vec<u8>> = None;
         for url in &archive_urls {
-            if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded(url, 64 * 1024 * 1024, 180, false, &[]).await {
+            if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded(url, 64 * 1024 * 1024, 90, false, &[]).await {
                 if bytes.len() > 1_000_000 {
                     downloaded_bytes = Some(bytes);
+                    break;
+                }
+            }
+        }
+        if downloaded_bytes.is_none() {
+            for px in ["http://127.0.0.1:7890", "http://127.0.0.1:7892"] {
+                for url in archive_urls.iter().rev() {
+                    if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded_with_proxy(
+                        url,
+                        64 * 1024 * 1024,
+                        120,
+                        false,
+                        &[],
+                        Some(px),
+                    )
+                    .await
+                    {
+                        if bytes.len() > 1_000_000 {
+                            downloaded_bytes = Some(bytes);
+                            break;
+                        }
+                    }
+                }
+                if downloaded_bytes.is_some() {
                     break;
                 }
             }
@@ -492,6 +516,31 @@ pub async fn install_adguard_package() -> Result<String, String> {
             if let Ok(txt) = crate::safe_http::fetch_text_bounded(c_url, 512 * 1024, 30, false, &[]).await {
                 if !txt.trim().is_empty() {
                     checksums_txt = Some(txt);
+                    break;
+                }
+            }
+        }
+        if checksums_txt.is_none() {
+            for px in ["http://127.0.0.1:7890", "http://127.0.0.1:7892"] {
+                for c_url in checksum_urls.iter().rev() {
+                    if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded_with_proxy(
+                        c_url,
+                        512 * 1024,
+                        30,
+                        false,
+                        &[],
+                        Some(px),
+                    )
+                    .await
+                    {
+                        let txt = String::from_utf8_lossy(&bytes).to_string();
+                        if !txt.trim().is_empty() {
+                            checksums_txt = Some(txt);
+                            break;
+                        }
+                    }
+                }
+                if checksums_txt.is_some() {
                     break;
                 }
             }
@@ -635,7 +684,7 @@ pub async fn service_action(action: &str) -> Result<String, String> {
                     let _ = set_init_script_enabled(&script_path, false);
                 }
             }
-            let _ = remove_adguard_iptables();
+            let _ = remove_adguard_iptables_async(None).await;
             let _ = tokio::process::Command::new("sh")
                 .arg("-c")
                 .arg("killall -9 AdGuardHome 2>/dev/null || true; pkill -9 -f AdGuardHome 2>/dev/null || true")
@@ -729,8 +778,12 @@ pub async fn service_action(action: &str) -> Result<String, String> {
 
         if is_running {
             if act == "start" || act == "restart" {
-                let active_port = detect_adguard_dns_port().unwrap_or(DEFAULT_ADGUARD_DNS_FALLBACK_PORT);
-                let _ = apply_adguard_iptables(active_port);
+                let active_port = tokio::task::spawn_blocking(detect_adguard_dns_port)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(DEFAULT_ADGUARD_DNS_FALLBACK_PORT);
+                let _ = apply_adguard_iptables_async(active_port).await;
             }
             let msg = if !log_content.is_empty() {
                 format!("Служба AdGuard Home успешно выполнила команду '{act}': {log_content}")

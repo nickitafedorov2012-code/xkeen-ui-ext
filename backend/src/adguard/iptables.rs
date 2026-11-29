@@ -180,6 +180,13 @@ pub fn apply_adguard_iptables(dns_port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// Асинхронное применение правил XKEEN_ADGUARD (через spawn_blocking, без блокировки tokio-rt-worker).
+pub async fn apply_adguard_iptables_async(dns_port: u16) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || apply_adguard_iptables(dns_port))
+        .await
+        .map_err(|e| format!("Ошибка задачи iptables: {e}"))?
+}
+
 /// Определяет порт возврата туннелей (dns.listen Mihomo) при снятии правил AdGuard (баг 1, баг 45).
 pub fn resolve_adguard_restore_port(restore_port: Option<u16>, mihomo_config_path: &str) -> u16 {
     if let Some(p) = restore_port {
@@ -201,6 +208,20 @@ pub fn remove_adguard_iptables() -> Result<(), String> {
 pub fn remove_adguard_iptables_for_mihomo_config(mihomo_config_path: &str) -> Result<(), String> {
     let restore_port = resolve_adguard_restore_port(None, mihomo_config_path);
     remove_adguard_iptables_with_restore_port(Some(restore_port))
+}
+
+/// Асинхронное снятие правил XKEEN_ADGUARD (через spawn_blocking).
+pub async fn remove_adguard_iptables_async(restore_port: Option<u16>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || remove_adguard_iptables_with_restore_port(restore_port))
+        .await
+        .map_err(|e| format!("Ошибка задачи iptables: {e}"))?
+}
+
+/// Асинхронное снятие правил XKEEN_ADGUARD с чтением порта возврата из config.yaml.
+pub async fn remove_adguard_iptables_for_mihomo_config_async(mihomo_config_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || remove_adguard_iptables_for_mihomo_config(&mihomo_config_path))
+        .await
+        .map_err(|e| format!("Ошибка задачи iptables: {e}"))?
 }
 
 pub fn remove_adguard_iptables_with_restore_port(restore_port: Option<u16>) -> Result<(), String> {

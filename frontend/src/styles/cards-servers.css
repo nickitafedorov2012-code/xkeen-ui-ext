@@ -78,12 +78,12 @@ select option, .select option, .editor-select option {
 .btn.ghost { background: transparent; }
 .btn.btn-sm, .btn-sm, .btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
 .btn.btn-xs, .btn-xs { padding: 2px 7px; font-size: 11px; border-radius: 5px; }
-.btn.btn-danger, .btn-danger {
+.btn.btn-danger, .btn-danger, .btn.danger {
   background: rgba(239, 68, 68, 0.15);
   border-color: rgba(239, 68, 68, 0.35);
   color: #f87171;
 }
-.btn.btn-danger:hover:not(:disabled), .btn-danger:hover:not(:disabled) {
+.btn.btn-danger:hover:not(:disabled), .btn-danger:hover:not(:disabled), .btn.danger:hover:not(:disabled) {
   background: rgba(239, 68, 68, 0.28);
   border-color: #ef4444;
   color: #fca5a5;

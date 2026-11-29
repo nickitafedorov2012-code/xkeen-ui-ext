@@ -413,11 +413,14 @@ pub async fn put_settings(
                     }
                 }
                 let res = if new_cfg.adguard.enabled || new_cfg.adblock_enabled {
-                    let active_port = crate::adguard::detect_adguard_dns_port()
+                    let active_port = tokio::task::spawn_blocking(crate::adguard::detect_adguard_dns_port)
+                        .await
+                        .ok()
+                        .flatten()
                         .unwrap_or(new_cfg.adguard.dns_port);
-                    crate::adguard::apply_adguard_iptables(active_port)
+                    crate::adguard::apply_adguard_iptables_async(active_port).await
                 } else {
-                    crate::adguard::remove_adguard_iptables_for_mihomo_config(&new_cfg.mihomo.config_path)
+                    crate::adguard::remove_adguard_iptables_for_mihomo_config_async(new_cfg.mihomo.config_path.clone()).await
                 };
                 if let Err(e) = res {
                     errors.push(format!("AdGuard DNS редирект: {e}"));
@@ -1775,6 +1778,7 @@ pub async fn reset_settings(State(state): State<AppState>) -> Response {
             }
         }
         ports = crate::routing::redir_ports(&yaml);
+        let yaml = crate::routing::ensure_default_routing_rules(&yaml, tx.config());
         if let Ok((new_yaml, _)) = crate::routing::apply_routing(&yaml, tx.config()) {
             ports = crate::routing::redir_ports(&new_yaml);
             let _ = tx.set_yaml(new_yaml);

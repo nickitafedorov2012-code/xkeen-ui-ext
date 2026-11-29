@@ -1337,6 +1337,10 @@ pub fn is_valid_provider_id(id: &str) -> bool {
     s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+fn default_zapret_device_mode_legacy() -> String {
+    "all_except_excluded".to_string()
+}
+
 /// Умные режимы и гибридная маршрутизация Zapret DPI.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -1378,6 +1382,12 @@ pub struct ZapretConfig {
     pub community_hostlist_last_updated: Option<String>,
     /// Количество доменов в community hostlist
     pub community_hostlist_count: usize,
+    /// Режим выбора устройств для Zapret: "selected" (opt-in по умолчанию) или "all_except_excluded" (legacy opt-out)
+    #[serde(default = "default_zapret_device_mode_legacy")]
+    pub device_mode: String,
+    /// Включённые в Zapret устройства (по IP или MAC) при device_mode = "selected"
+    #[serde(default)]
+    pub included_devices: Vec<String>,
     /// Исключенные устройства из перехвата Zapret (по IP или MAC): для них Zapret выключен
     pub excluded_devices: Vec<String>,
     /// Выбранный движок DPI: "v2" (Modern Zapret 2.0 nfqws2 + Lua) или "v1" (Legacy Zapret 1.x nfqws)
@@ -1399,7 +1409,7 @@ pub struct ZapretConfig {
 impl Default for ZapretConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             hybrid_youtube: true,
             hybrid_discord: true,
             discord_voice_udp: true,
@@ -1418,6 +1428,8 @@ impl Default for ZapretConfig {
             community_hostlist_auto_update: false,
             community_hostlist_last_updated: None,
             community_hostlist_count: 0,
+            device_mode: "selected".to_string(),
+            included_devices: Vec::new(),
             excluded_devices: Vec::new(),
             engine: "v2".to_string(),
             last_update_check: None,
@@ -2450,5 +2462,17 @@ mod tests {
         assert!(!is_allowed_mihomo_host("192.168.1.1"));
         assert!(!is_allowed_mihomo_host("0.0.0.0"));
         assert!(!is_allowed_mihomo_host("evil.example.com"));
+    }
+
+    #[test]
+    fn test_zapret_defaults_disabled_and_opt_in_devices() {
+        let z = ZapretConfig::default();
+        assert!(!z.enabled, "Zapret must be disabled by default on clean installs");
+        assert_eq!(z.device_mode, "selected", "Devices must not be enabled in Zapret by default");
+        assert!(z.included_devices.is_empty());
+
+        let legacy: ZapretConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert!(legacy.enabled);
+        assert_eq!(legacy.device_mode, "all_except_excluded");
     }
 }

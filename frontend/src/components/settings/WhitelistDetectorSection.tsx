@@ -324,10 +324,13 @@ export function WhitelistDetectorSection({
                     </label>
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 }}>
                     {/* Порог срабатывания % */}
                     <label className="row" style={{ margin: 0, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
-                      <span style={{ fontSize: 12 }}>Порог изоляции (%)</span>
+                      <span style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        Порог изоляции (%)
+                        <HelpTip text="Доля недоступных зарубежных узлов, при которой автоматически включается режим белых списков [БС]" label="Что такое порог изоляции" />
+                      </span>
                       <NumberInput
                         min={10}
                         max={100}
@@ -398,7 +401,7 @@ export function WhitelistDetectorSection({
                     </label>
 
                     {/* Пул проверки зарубежных узлов (sample_size) */}
-                    <label style={{ margin: 0, display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4, minWidth: 0 }}>
+                    <label style={{ margin: 0, display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 4, minWidth: 0, gridColumn: '1 / -1' }}>
                       <span style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         Пул проверки зарубежных узлов
                         <HelpTip text="Сколько зарубежных узлов проверять за один цикл: 24 узла (быстрый срез за 2–3 с), 50 или 100% подписки." />

@@ -197,4 +197,45 @@ describe('SelfDiagnosticsCard Component', () => {
 
     expect(container!.textContent).toContain('Диск /opt смонтирован в режиме только для чтения')
   })
+
+  it('renders xkeen policy and MATCH,DIRECT warnings with one-click fixes', async () => {
+    const notifyMock = vi.fn()
+    const warnDiag: SystemDiagnostics = {
+      ...mockHealthyDiag,
+      status: 'degraded',
+      match_direct_without_zapret: true,
+      policy_summary: {
+        has_xkeen_policy: true,
+        xkeen_policy_id: 'xkeen',
+        xkeen_policy_name: '🛡️ xkeen',
+        active_xkeen_count: 0,
+        active_default_count: 1,
+        total_active_count: 1,
+        current_device_in_default: true,
+        current_device_mac: 'AA:BB:CC:DD:EE:02',
+        current_device_name: 'My PC',
+        current_device_ip: '192.168.1.48',
+        default_active_macs: ['AA:BB:CC:DD:EE:02'],
+      },
+    }
+
+    vi.spyOn(api, 'apiGet').mockImplementation(async (path: string) => {
+      if (path === 'system/diagnostics') return warnDiag as any
+      return {} as any
+    })
+    const postSpy = vi.spyOn(api, 'apiPost').mockResolvedValue({ applied: 1, message: 'OK' } as any)
+
+    await act(async () => {
+      root!.render(<SelfDiagnosticsCard notify={notifyMock} />)
+    })
+
+    expect(container!.querySelector('[data-testid="xkeen-policy-warning-banner"]')).not.toBeNull()
+    expect(container!.querySelector('[data-testid="match-direct-warning-banner"]')).not.toBeNull()
+
+    const initRulesBtn = container!.querySelector('[data-testid="init-default-rules-btn"]') as HTMLButtonElement
+    await act(async () => {
+      initRulesBtn.click()
+    })
+    expect(postSpy).toHaveBeenCalledWith('routing/init-default-rules')
+  })
 })

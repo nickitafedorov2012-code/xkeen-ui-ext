@@ -1379,7 +1379,7 @@ pub fn spawn_adguard_monitor(state: AppState) {
             if !enabled && !is_running_protected {
                 set_adguard_down(false);
                 if iptables_active {
-                    let _ = crate::adguard::remove_adguard_iptables_with_restore_port(Some(mihomo_restore_port));
+                    let _ = crate::adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
                 }
                 if should_stop_idle_adguard(enabled, agh_status.running, agh_status.protection_enabled) {
                     log_i!("[WATCHDOG] AdGuard Home выключен, но процесс всё ещё занимает ОЗУ — выгружаем из памяти...");
@@ -1404,7 +1404,7 @@ pub fn spawn_adguard_monitor(state: AppState) {
                         host,
                         dns_port
                     );
-                    let _ = crate::adguard::remove_adguard_iptables_with_restore_port(Some(mihomo_restore_port));
+                    let _ = crate::adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
                     iptables_temporarily_suspended = true;
                 } else if iptables_temporarily_suspended && can_restore_adguard_iptables(mihomo_down, listener_ok) {
                     // AdGuard Home восстановился (и Mihomo жив — каскадная защита)
@@ -1413,7 +1413,7 @@ pub fn spawn_adguard_monitor(state: AppState) {
                         host,
                         dns_port
                     );
-                    let _ = crate::adguard::apply_adguard_iptables(dns_port);
+                    let _ = crate::adguard::apply_adguard_iptables_async(dns_port).await;
                     iptables_temporarily_suspended = false;
                 }
             } else if (enabled || is_running_protected) && !iptables_active && !iptables_temporarily_suspended {
@@ -1421,7 +1421,7 @@ pub fn spawn_adguard_monitor(state: AppState) {
                 // Защита от каскадного сбоя: не восстанавливаем AdGuard iptables, если Mihomo упал!
                 if !mihomo_down {
                     if can_restore_adguard_iptables(mihomo_down, listener_ok) {
-                        let _ = crate::adguard::apply_adguard_iptables(dns_port);
+                        let _ = crate::adguard::apply_adguard_iptables_async(dns_port).await;
                         log_i!("[WATCHDOG] ✓ Восстановлен системный редирект XKEEN_ADGUARD iptables (порт 53 -> {})", dns_port);
                     }
                 }

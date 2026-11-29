@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../api'
 import type { SystemDiagnostics } from '../types'
+import PolicyRoutingWarningBanner from './PolicyRoutingWarningBanner'
 import {
   IconAlert,
   IconRefresh,
@@ -164,6 +165,16 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
       {/* Предупреждения и самолечение (Zero-Touch) */}
       {hasData && diag && (
         <>
+          <PolicyRoutingWarningBanner
+            policySummary={diag.policy_summary}
+            matchDirectWithoutZapret={diag.match_direct_without_zapret}
+            notify={notify}
+            onApplied={() => {
+              runDiagnostics()
+              refresh?.()
+            }}
+            compact
+          />
           {diag.components.adguard.loop_detected && (
             <div
               style={{

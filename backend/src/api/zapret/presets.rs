@@ -921,6 +921,27 @@ pub fn validate_zapret_conf(content: &str) -> Result<(), String> {
                 if clean_val != "v1" && clean_val != "v2" && clean_val != "legacy" && clean_val != "modern" {
                     return Err(format!("Недопустимое значение ZAPRET_ENGINE: '{clean_val}'. Разрешены только v1, v2"));
                 }
+            } else if k == "DEVICE_MODE" {
+                let clean_val = val.trim().trim_matches('"').trim_matches('\'');
+                if clean_val != "selected" && clean_val != "all_except_excluded" {
+                    return Err(format!(
+                        "Недопустимое значение DEVICE_MODE: '{clean_val}'. Разрешены только selected, all_except_excluded"
+                    ));
+                }
+            } else if k == "INCLUDED_IPS" {
+                let clean_val = val.trim().trim_matches('"').trim_matches('\'');
+                for ip in clean_val.split_whitespace() {
+                    if !crate::config::is_valid_ip_or_cidr(ip) {
+                        return Err(format!("Недопустимое значение в INCLUDED_IPS: '{ip}'. Разрешены только IP-адреса или CIDR"));
+                    }
+                }
+            } else if k == "INCLUDED_MACS" {
+                let clean_val = val.trim().trim_matches('"').trim_matches('\'');
+                for mac in clean_val.split_whitespace() {
+                    if !crate::config::is_valid_mac(mac) {
+                        return Err(format!("Недопустимое значение в INCLUDED_MACS: '{mac}'. Разрешены только MAC-адреса формата 00:11:22:33:44:55"));
+                    }
+                }
             } else if k == "EXCLUDED_IPS" {
                 // Z-04: значения попадают в `iptables -s "$ex_ip"` внутри S51zapret —
                 // без валидации command substitution `$(cmd)` выполнялся бы как RCE.
@@ -939,7 +960,7 @@ pub fn validate_zapret_conf(content: &str) -> Result<(), String> {
                     }
                 }
             } else if k != "DISCORD_VOICE_ENABLED" && k != "BLOCK_QUIC" && k != "SMART_TV_MODE" && k != "ADGUARD_ENABLED" {
-                return Err(format!("Неизвестный параметр в zapret.conf: '{k}'. Разрешены только ZAPRET_ENGINE, NFQWS_ARGS, DISCORD_VOICE_ENABLED, BLOCK_QUIC, SMART_TV_MODE, EXCLUDED_IPS, EXCLUDED_MACS, ADGUARD_ENABLED"));
+                return Err(format!("Неизвестный параметр в zapret.conf: '{k}'. Разрешены только ZAPRET_ENGINE, NFQWS_ARGS, DISCORD_VOICE_ENABLED, BLOCK_QUIC, SMART_TV_MODE, DEVICE_MODE, INCLUDED_IPS, INCLUDED_MACS, EXCLUDED_IPS, EXCLUDED_MACS, ADGUARD_ENABLED"));
             }
         } else {
             return Err("Некорректная строка в zapret.conf: должна быть в формате КЛЮЧ=\"ЗНАЧЕНИЕ\"".to_string());
@@ -1083,6 +1104,47 @@ pub async fn sync_zapret_files_with_config_path(
         .await
         .map_err(|e| format!("Не удалось записать /opt/etc/zapret/zapret.conf: {e}"))?;
     Ok(())
+}
+
+/// Быстрая синхронизация ТОЛЬКО `/opt/etc/zapret/zapret.conf` при пер-девайсном переключении
+/// (без пересоздания S51zapret, 3 NDM-хуков, 4x chmod и пересборки zapret-hosts.txt).
+pub async fn sync_zapret_conf_only(
+    cfg: &crate::config::ZapretConfig,
+    adguard_cfg_enabled: bool,
+) -> Result<bool, String> {
+    sync_zapret_conf_only_to_path(
+        cfg,
+        adguard_cfg_enabled,
+        std::path::Path::new("/opt/etc/zapret/zapret.conf"),
+    )
+    .await
+}
+
+pub async fn sync_zapret_conf_only_to_path(
+    cfg: &crate::config::ZapretConfig,
+    adguard_cfg_enabled: bool,
+    conf_path: &std::path::Path,
+) -> Result<bool, String> {
+    if let Some(custom) = &cfg.custom_args {
+        validate_custom_args(custom)?;
+    }
+    if let Some(parent) = conf_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("Не удалось создать {}: {e}", parent.display()))?;
+        }
+    }
+    let conf_data = crate::zapret::serialize_zapret_conf_with_adguard(cfg, adguard_cfg_enabled);
+    if let Ok(existing) = tokio::fs::read_to_string(conf_path).await {
+        if existing == conf_data {
+            return Ok(false);
+        }
+    }
+    atomic_write_file(conf_path, &conf_data)
+        .await
+        .map_err(|e| format!("Не удалось записать {}: {e}", conf_path.display()))?;
+    Ok(true)
 }
 
 pub fn format_nfqws_proc_cmdline(raw: &[u8]) -> String {
@@ -1493,7 +1555,8 @@ where
 
     if std::path::Path::new(&tx.config().mihomo.config_path).exists() {
         let raw_yaml = tx.read_yaml().await?;
-        let (new_yaml, _) = routing::apply_routing(&raw_yaml, tx.config())
+        let prepared_yaml = routing::ensure_default_routing_rules(&raw_yaml, tx.config());
+        let (new_yaml, _) = routing::apply_routing(&prepared_yaml, tx.config())
             .map_err(|e| format!("Ошибка формирования маршрутов Zapret: {e}"))?;
         tx.set_yaml(new_yaml)?;
         tx.commit_and_reload().await?;
@@ -1597,7 +1660,8 @@ pub async fn persist_zapret_enabled_strict(state: &AppState, enabled: bool) -> R
     let mut tx = crate::transaction::ConfigTx::begin(state).await?;
     tx.config_mut().zapret.enabled = enabled;
     let raw = tx.read_yaml().await?;
-    let (new_yaml, _) = routing::apply_routing(&raw, tx.config())?;
+    let prepared = routing::ensure_default_routing_rules(&raw, tx.config());
+    let (new_yaml, _) = routing::apply_routing(&prepared, tx.config())?;
     tx.set_yaml(new_yaml)?;
     tx.commit_and_reload().await
 }
@@ -1613,7 +1677,8 @@ pub async fn apply_zapret_conf_save(
 
     // Если есть config.yaml Mihomo — пересобираем правила маршрутизации
     if let Ok(yaml) = tx.read_yaml().await {
-        if let Ok((new_yaml, _)) = crate::routing::apply_routing(&yaml, &new_cfg) {
+        let prepared = crate::routing::ensure_default_routing_rules(&yaml, &new_cfg);
+        if let Ok((new_yaml, _)) = crate::routing::apply_routing(&prepared, &new_cfg) {
             tx.set_yaml(new_yaml)?;
         }
     }
@@ -1628,7 +1693,8 @@ pub async fn persist_zapret_enabled_with_routing(state: &AppState, enabled: bool
         let mut tx = crate::transaction::ConfigTx::begin(state).await?;
         tx.config_mut().zapret.enabled = enabled;
         let raw = tx.read_yaml().await?;
-        let (new_yaml, _) = routing::apply_routing(&raw, tx.config())?;
+        let prepared = routing::ensure_default_routing_rules(&raw, tx.config());
+        let (new_yaml, _) = routing::apply_routing(&prepared, tx.config())?;
         tx.set_yaml(new_yaml)?;
         if reload {
             tx.commit_and_reload().await

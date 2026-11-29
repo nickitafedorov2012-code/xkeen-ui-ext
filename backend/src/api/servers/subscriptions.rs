@@ -647,6 +647,7 @@ pub async fn add_provider(State(state): State<AppState>, Json(req): Json<AddProv
 
     tx.config_mut().disabled_providers.retain(|p| !p.eq_ignore_ascii_case(id));
     new_yaml = crate::routing::add_provider_to_proxy_groups(&new_yaml, id);
+    new_yaml = crate::routing::ensure_default_routing_rules(&new_yaml, tx.config());
     if let Ok((routed_yaml, _)) = crate::routing::apply_routing(&new_yaml, tx.config()) {
         new_yaml = routed_yaml;
     }

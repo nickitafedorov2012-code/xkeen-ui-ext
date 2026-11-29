@@ -88,6 +88,7 @@ fn devices_and_routing_routes() -> Router<AppState> {
         .route("/api/policies", get(api::get_policies))
         .route("/api/policies/map", get(api::get_policies_map))
         .route("/api/routing", get(api::get_routing).post(api::apply_routing))
+        .route("/api/routing/init-default-rules", post(api::init_default_routing_rules))
         .route("/api/device-routing", get(api::get_device_routing).post(api::set_device_routing))
         .route("/api/domains", get(api::get_domains).post(api::set_domains))
         .route("/api/domains/force-add", post(api::force_add_domain))

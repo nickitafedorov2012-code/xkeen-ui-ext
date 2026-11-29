@@ -40,15 +40,98 @@ pub fn set_cached_default_policy_ips(mut ips: Vec<String>) -> bool {
     false
 }
 
+/// Возвращает политику XKeen (`Policy0` или не-default политику с `xkeen` в названии), если она настроена на роутере.
+pub fn find_xkeen_policy(policies: &[Policy]) -> Option<&Policy> {
+    policies
+        .iter()
+        .find(|p| p.id == "Policy0" || p.id.eq_ignore_ascii_case("xkeen"))
+        .or_else(|| {
+            policies.iter().find(|p| {
+                !p.is_default
+                    && p.id != "block"
+                    && p.name.to_lowercase().contains("xkeen")
+            })
+        })
+}
+
 /// Проверяет, настроена ли на роутере политика XKeen (`Policy0` или не-default политика с `xkeen` в названии).
 /// Если политика отсутствует (установка без разделения политик), изоляция `default` не применяется.
 pub fn has_xkeen_policy(policies: &[Policy]) -> bool {
-    policies.iter().any(|p| {
-        p.id == "Policy0"
-            || (!p.is_default
-                && p.id != "block"
-                && p.name.to_lowercase().contains("xkeen"))
-    })
+    find_xkeen_policy(policies).is_some()
+}
+
+/// Сводка по распределению активных устройств между политикой `default` и политикой `xkeen`.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PolicySummary {
+    pub has_xkeen_policy: bool,
+    pub xkeen_policy_id: Option<String>,
+    pub xkeen_policy_name: Option<String>,
+    pub active_xkeen_count: usize,
+    pub active_default_count: usize,
+    pub total_active_count: usize,
+    pub current_device_in_default: bool,
+    pub current_device_mac: Option<String>,
+    pub current_device_name: Option<String>,
+    pub current_device_ip: Option<String>,
+    pub default_active_macs: Vec<String>,
+}
+
+/// Строит сводку для UI и диагностики: есть ли на роутере политика `xkeen`,
+/// сколько активных устройств в `xkeen` / `default`, и находится ли текущее устройство в `default`.
+pub fn summarize_xkeen_policy(policies: &[Policy], devices: &[Device]) -> PolicySummary {
+    let Some(xkeen_pol) = find_xkeen_policy(policies) else {
+        return PolicySummary::default();
+    };
+
+    let mut active_xkeen_count = 0usize;
+    let mut active_default_count = 0usize;
+    let mut total_active_count = 0usize;
+    let mut current_device_in_default = false;
+    let mut current_device_mac = None;
+    let mut current_device_name = None;
+    let mut current_device_ip = None;
+    let mut default_active_macs = BTreeSet::new();
+
+    for d in devices {
+        if !(d.online || d.is_current_device) {
+            continue;
+        }
+        let pol = d.policy.trim();
+        if pol == "block" {
+            continue;
+        }
+        total_active_count += 1;
+        let is_default = pol.is_empty() || pol == "default";
+        let mac = d.mac.trim().to_string();
+        if is_default {
+            active_default_count += 1;
+            if is_valid_mac(&mac.to_lowercase()) {
+                default_active_macs.insert(mac.clone());
+            }
+            if d.is_current_device {
+                current_device_in_default = true;
+                current_device_mac = if mac.is_empty() { None } else { Some(mac) };
+                current_device_name = if d.name.trim().is_empty() { None } else { Some(d.name.clone()) };
+                current_device_ip = if d.ip.trim().is_empty() { None } else { Some(d.ip.clone()) };
+            }
+        } else {
+            active_xkeen_count += 1;
+        }
+    }
+
+    PolicySummary {
+        has_xkeen_policy: true,
+        xkeen_policy_id: Some(xkeen_pol.id.clone()),
+        xkeen_policy_name: Some(xkeen_pol.name.clone()),
+        active_xkeen_count,
+        active_default_count,
+        total_active_count,
+        current_device_in_default,
+        current_device_mac,
+        current_device_name,
+        current_device_ip,
+        default_active_macs: default_active_macs.into_iter().collect(),
+    }
 }
 
 fn is_valid_mac(mac: &str) -> bool {
@@ -463,5 +546,57 @@ mod tests {
         assert!(state.config_lock.try_lock().is_ok());
         assert!(state.routing_lock.try_lock().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_summarize_xkeen_policy_detects_default_devices_and_current_device() {
+        let policies_no_xkeen = vec![Policy {
+            id: "default".into(),
+            name: "По умолчанию".into(),
+            is_default: true,
+        }];
+        let devs = vec![Device {
+            mac: "aa:bb:cc:dd:ee:01".into(),
+            name: "Laptop".into(),
+            ip: "192.168.1.48".into(),
+            ipv6: vec![],
+            policy: "default".into(),
+            policy_name: "По умолчанию".into(),
+            online: true,
+            interface: "Home".into(),
+            is_current_device: true,
+            rxbytes: 0,
+            txbytes: 0,
+            speed_limit_kbps: 0,
+        }];
+        assert!(!summarize_xkeen_policy(&policies_no_xkeen, &devs).has_xkeen_policy);
+
+        let policies_with_xkeen = vec![
+            Policy {
+                id: "default".into(),
+                name: "По умолчанию".into(),
+                is_default: true,
+            },
+            Policy {
+                id: "xkeen".into(),
+                name: "🛡️ xkeen".into(),
+                is_default: false,
+            },
+        ];
+        let summary_all_default = summarize_xkeen_policy(&policies_with_xkeen, &devs);
+        assert!(summary_all_default.has_xkeen_policy);
+        assert_eq!(summary_all_default.xkeen_policy_id.as_deref(), Some("xkeen"));
+        assert_eq!(summary_all_default.active_xkeen_count, 0);
+        assert_eq!(summary_all_default.active_default_count, 1);
+        assert!(summary_all_default.current_device_in_default);
+        assert_eq!(summary_all_default.default_active_macs, vec!["aa:bb:cc:dd:ee:01".to_string()]);
+
+        let mut devs_moved = devs.clone();
+        devs_moved[0].policy = "xkeen".into();
+        let summary_ok = summarize_xkeen_policy(&policies_with_xkeen, &devs_moved);
+        assert_eq!(summary_ok.active_xkeen_count, 1);
+        assert_eq!(summary_ok.active_default_count, 0);
+        assert!(!summary_ok.current_device_in_default);
+        assert!(summary_ok.default_active_macs.is_empty());
     }
 }

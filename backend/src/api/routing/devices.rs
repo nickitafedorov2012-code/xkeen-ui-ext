@@ -21,6 +21,7 @@ pub async fn get_devices(
     match rci::get_devices(&state.http, &cfg, &policies, &client_ip).await {
         Ok(devices) => {
             let live = mihomo::live_device_servers(&state.http, &cfg).await;
+            let policy_summary = crate::routing::summarize_xkeen_policy(&policies, &devices);
             let arr: Vec<serde_json::Value> = devices
                 .iter()
                 .map(|d| {
@@ -40,7 +41,7 @@ pub async fn get_devices(
                     })
                 })
                 .collect();
-            api_ok(json!({ "devices": arr }))
+            api_ok(json!({ "devices": arr, "policy_summary": policy_summary }))
         }
         Err(e) => api_err(e),
     }
@@ -845,6 +846,37 @@ pub async fn save_schedules(
     }
 
     api_ok(json!({ "saved": true, "revision": new_rev }))
+}
+
+/// POST /api/routing/init-default-rules — перевод финального `MATCH,DIRECT` в базовый режим без Zapret
+/// (`GEOIP,private,DIRECT,no-resolve`, `GEOSITE,category-ru,DIRECT`, `GEOIP,RU,DIRECT`, `MATCH,<PROXY>`).
+pub async fn init_default_routing_rules(State(state): State<AppState>) -> Response {
+    let mut tx = match ConfigTx::begin(&state).await {
+        Ok(t) => t,
+        Err(e) => return api_err(format!("Ошибка начала транзакции: {e}")),
+    };
+    let raw_yaml = match tx.read_yaml().await {
+        Ok(y) => y,
+        Err(e) => return api_err(format!("Ошибка чтения config.yaml: {e}")),
+    };
+    let updated_yaml = match routing::apply_default_routing_rules_force(&raw_yaml) {
+        Ok(y) => y,
+        Err(e) => return api_err(e),
+    };
+    let (routed_yaml, _) = match routing::apply_routing(&updated_yaml, tx.config()) {
+        Ok(r) => r,
+        Err(e) => return api_err(format!("Ошибка генерации правил маршрутизации: {e}")),
+    };
+    if let Err(e) = tx.set_yaml(routed_yaml) {
+        return api_err(format!("Ошибка валидации config.yaml: {e}"));
+    }
+    if let Err(e) = tx.commit_and_reload().await {
+        return api_err(format!("Ошибка применения правил в Mihomo: {e}"));
+    }
+    api_ok(json!({
+        "applied": true,
+        "message": "Базовые правила маршрутизации (РФ напрямую, остальное через VPN) применены"
+    }))
 }
 
 // ==================== ИГРОВОЙ РЕЖИМ (GAMING MODE) =============

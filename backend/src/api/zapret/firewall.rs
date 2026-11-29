@@ -523,6 +523,9 @@ NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x400 --filter-tcp=80,443 --
 DISCORD_VOICE_ENABLED="1"
 BLOCK_QUIC="0"
 SMART_TV_MODE="0"
+DEVICE_MODE="selected"
+INCLUDED_IPS=""
+INCLUDED_MACS=""
 EXCLUDED_IPS=""
 EXCLUDED_MACS=""
 ADGUARD_ENABLED="0"
@@ -567,6 +570,27 @@ if [ -f "$CONF" ]; then
         val="${val#\'}"
         val="${val%\'}"
         SMART_TV_MODE="$val"
+        ;;
+      DEVICE_MODE)
+        val="${val#\"}"
+        val="${val%\"}"
+        val="${val#\'}"
+        val="${val%\'}"
+        DEVICE_MODE="$val"
+        ;;
+      INCLUDED_IPS)
+        val="${val#\"}"
+        val="${val%\"}"
+        val="${val#\'}"
+        val="${val%\'}"
+        INCLUDED_IPS="$val"
+        ;;
+      INCLUDED_MACS)
+        val="${val#\"}"
+        val="${val%\"}"
+        val="${val#\'}"
+        val="${val%\'}"
+        INCLUDED_MACS="$val"
         ;;
       EXCLUDED_IPS)
         val="${val#\"}"
@@ -710,10 +734,28 @@ __ZAPRET_GAMING_UDP_EXEMPTIONS__    iptables -t mangle -A zapret -p udp -m multi
   fi
 
   # Hook into PREROUTING for client LAN bridge packets (both br+ and Bridge+) (HC-03)
-  for iface in br+ Bridge+; do
-    iptables -t mangle -I PREROUTING 1 -i "$iface" -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null || \
-    iptables -t mangle -I PREROUTING 1 -i "$iface" -j zapret 2>/dev/null || true
-  done
+  # In "selected" mode (opt-in default), only explicitly included IPs/MACs enter zapret chain.
+  if [ "$DEVICE_MODE" = "selected" ]; then
+    for iface in br+ Bridge+; do
+      for inc_ip in $INCLUDED_IPS; do
+        [ -n "$inc_ip" ] || continue
+        case "$inc_ip" in -*|*[!0-9a-fA-F.:/]*) continue ;; esac
+        iptables -t mangle -I PREROUTING 1 -i "$iface" -s "$inc_ip" -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null || \
+        iptables -t mangle -I PREROUTING 1 -i "$iface" -s "$inc_ip" -j zapret 2>/dev/null || true
+      done
+      for inc_mac in $INCLUDED_MACS; do
+        [ -n "$inc_mac" ] || continue
+        case "$inc_mac" in -*|*[!0-9a-fA-F:]*) continue ;; esac
+        iptables -t mangle -I PREROUTING 1 -i "$iface" -m mac --mac-source "$inc_mac" -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null || \
+        iptables -t mangle -I PREROUTING 1 -i "$iface" -m mac --mac-source "$inc_mac" -j zapret 2>/dev/null || true
+      done
+    done
+  else
+    for iface in br+ Bridge+; do
+      iptables -t mangle -I PREROUTING 1 -i "$iface" -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null || \
+      iptables -t mangle -I PREROUTING 1 -i "$iface" -j zapret 2>/dev/null || true
+    done
+  fi
 
   # Hook router-local outbound traffic (e.g., Mihomo DIRECT outbound connections) to Zapret
 __ZAPRET_OUTPUT_TCP_RULES__
@@ -802,20 +844,26 @@ remove_fw_rules() {
   fi
 
   # Bug 27 / AUD-38: RETURN-правила DNS-защиты через reverse --line-numbers (без eval)
-  for num in $(iptables -t nat -L PREROUTING -n --line-numbers 2>/dev/null | grep 'xkeen-route-zapret' | grep 'RETURN' | awk '{print $1}' | sort -rn); do
-    iptables -t nat -D PREROUTING "$num" 2>/dev/null || true
-  done
-  while iptables -t nat -D PREROUTING -i br+ -d 127.0.0.1 -j RETURN 2>/dev/null; do :; done
-  while iptables -t nat -D PREROUTING -i Bridge+ -d 127.0.0.1 -j RETURN 2>/dev/null; do :; done
-  for ex_ip in $EXCLUDED_IPS; do
-    [ -n "$ex_ip" ] || continue
-    case "$ex_ip" in -*|*[!0-9a-fA-F.:/]*) continue ;; esac
-    for iface in br+ Bridge+; do
-      while iptables -t nat -D PREROUTING -i "$iface" -s "$ex_ip" -p udp --dport 53 -j RETURN 2>/dev/null; do :; done
-      while iptables -t nat -D PREROUTING -i "$iface" -s "$ex_ip" -p tcp --dport 53 -j RETURN 2>/dev/null; do :; done
+  if iptables -t nat -S PREROUTING 2>/dev/null | grep -qE 'xkeen-route-zapret|__ZAPRET_DNS_PORT__'; then
+    for num in $(iptables -t nat -L PREROUTING -n --line-numbers 2>/dev/null | grep 'xkeen-route-zapret' | grep 'RETURN' | awk '{print $1}' | sort -rn); do
+      iptables -t nat -D PREROUTING "$num" 2>/dev/null || true
     done
-  done
-  if command -v ip6tables >/dev/null 2>&1; then
+    while iptables -t nat -D PREROUTING -i br+ -d 127.0.0.1 -j RETURN 2>/dev/null; do :; done
+    while iptables -t nat -D PREROUTING -i Bridge+ -d 127.0.0.1 -j RETURN 2>/dev/null; do :; done
+    for ex_ip in $EXCLUDED_IPS; do
+      [ -n "$ex_ip" ] || continue
+      case "$ex_ip" in -*|*[!0-9a-fA-F.:/]*) continue ;; esac
+      for iface in br+ Bridge+; do
+        while iptables -t nat -D PREROUTING -i "$iface" -s "$ex_ip" -p udp --dport 53 -j RETURN 2>/dev/null; do :; done
+        while iptables -t nat -D PREROUTING -i "$iface" -s "$ex_ip" -p tcp --dport 53 -j RETURN 2>/dev/null; do :; done
+      done
+    done
+    while iptables -t nat -D PREROUTING -i br+ -p udp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
+    while iptables -t nat -D PREROUTING -i br+ -p tcp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
+    while iptables -t nat -D PREROUTING -i Bridge+ -p udp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
+    while iptables -t nat -D PREROUTING -i Bridge+ -p tcp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
+  fi
+  if command -v ip6tables >/dev/null 2>&1 && ip6tables -t mangle -S zapret6 >/dev/null 2>&1; then
     for iface6 in br+ Bridge+ ra+; do
       while ip6tables -t mangle -D PREROUTING -i "$iface6" -j zapret6 2>/dev/null; do :; done
     done
@@ -823,32 +871,30 @@ remove_fw_rules() {
     ip6tables -t mangle -X zapret6 2>/dev/null || true
   fi
 
-  # Remove DNS redirects with our comment (Bug 31: only own rules)
-  while iptables -t nat -D PREROUTING -i br+ -p udp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
-  while iptables -t nat -D PREROUTING -i br+ -p tcp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
-  while iptables -t nat -D PREROUTING -i Bridge+ -p udp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
-  while iptables -t nat -D PREROUTING -i Bridge+ -p tcp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
-
 
   # Remove TCPMSS clamping rule (NET-02 / NET-04)
   while iptables -t mangle -D zapret -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-  while iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -m comment --comment "xkeen-route-zapret" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-  while iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-  while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment "xkeen-route-zapret" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-  while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+  if iptables -t mangle -S POSTROUTING 2>/dev/null | grep -qE 'xkeen-route-zapret|\bzapret\b|TCPMSS'; then
+    while iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -m comment --comment "xkeen-route-zapret" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    while iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    while iptables -t mangle -D POSTROUTING -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null; do :; done
+    while iptables -t mangle -D POSTROUTING -j zapret 2>/dev/null; do :; done
+  fi
+  if iptables -t mangle -S FORWARD 2>/dev/null | grep -qE 'xkeen-route-zapret|\bzapret\b|TCPMSS'; then
+    while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -m comment --comment "xkeen-route-zapret" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    while iptables -t mangle -D FORWARD -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null; do :; done
+    while iptables -t mangle -D FORWARD -j zapret 2>/dev/null; do :; done
+  fi
 
-  # Remove hooks from all possible chains (POSTROUTING, PREROUTING, FORWARD, OUTPUT)
-  while iptables -t mangle -D POSTROUTING -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D POSTROUTING -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D PREROUTING -i br+ -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D PREROUTING -i br+ -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D PREROUTING -i Bridge+ -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D PREROUTING -i Bridge+ -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D PREROUTING -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D FORWARD -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D FORWARD -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D OUTPUT -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null; do :; done
-  while iptables -t mangle -D OUTPUT -j zapret 2>/dev/null; do :; done
+  # Remove hooks from PREROUTING and OUTPUT
+  for num in $(iptables -t mangle -L PREROUTING -n --line-numbers 2>/dev/null | grep -E 'xkeen-route-zapret|\bzapret\b' | awk '{print $1}' | sort -rn); do
+    iptables -t mangle -D PREROUTING "$num" 2>/dev/null || true
+  done
+  if iptables -t mangle -S OUTPUT 2>/dev/null | grep -qE 'xkeen-route-zapret|\bzapret\b'; then
+    while iptables -t mangle -D OUTPUT -m comment --comment "xkeen-route-zapret" -j zapret 2>/dev/null; do :; done
+    while iptables -t mangle -D OUTPUT -j zapret 2>/dev/null; do :; done
+  fi
 
   # Flush and delete chain
   iptables -t mangle -F zapret 2>/dev/null

@@ -710,5 +710,10 @@ describe('Gaming Component', () => {
     expect(saveBody).not.toHaveProperty('ignored_game_conns')
     expect(saveBody).not.toHaveProperty('gaming_suspended')
     expect((saveBody as { gaming?: Record<string, unknown> })?.gaming).not.toHaveProperty('enabled')
+
+    const saveBar = container!.querySelector('[data-testid="gaming-save-bar"]') as HTMLElement | null
+    expect(saveBar).not.toBeNull()
+    expect(saveBar?.style.position).not.toBe('sticky')
+    expect(saveBar?.style.background).not.toContain('rgba(15, 23, 42')
   })
 })

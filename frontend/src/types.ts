@@ -125,6 +125,7 @@ export interface StatusInfo {
   failover: FailoverConfig
   refresh_interval_sec: number
   adblock_enabled?: boolean
+  match_direct_without_zapret?: boolean
 }
 
 export interface CanaryLastResult {
@@ -1014,6 +1015,20 @@ export interface CreateSwapRequest {
 // Глубокая системная диагностика (v1.9.13+)
 // ============================================================================
 
+export interface PolicySummary {
+  has_xkeen_policy: boolean
+  xkeen_policy_id?: string | null
+  xkeen_policy_name?: string | null
+  active_xkeen_count: number
+  active_default_count: number
+  total_active_count: number
+  current_device_in_default: boolean
+  current_device_mac?: string | null
+  current_device_name?: string | null
+  current_device_ip?: string | null
+  default_active_macs: string[]
+}
+
 export interface SystemDiagnostics {
   status: 'healthy' | 'degraded' | 'error'
   components: {
@@ -1059,6 +1074,8 @@ export interface SystemDiagnostics {
     uptime_seconds: number
   }
   timestamp: string
+  match_direct_without_zapret?: boolean
+  policy_summary?: PolicySummary | null
 }
 
 // ============================================================================

@@ -138,6 +138,18 @@ pub async fn fetch_bytes_bounded(
     allow_private: bool,
     headers: &[(&str, &str)],
 ) -> Result<Vec<u8>, String> {
+    fetch_bytes_bounded_with_proxy(url, max_bytes, timeout_secs, allow_private, headers, None).await
+}
+
+/// Скачать тело ответа в байтах с опциональным локальным HTTP-прокси (fallback при блокировках CDN).
+pub async fn fetch_bytes_bounded_with_proxy(
+    url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    allow_private: bool,
+    headers: &[(&str, &str)],
+    proxy_url: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let parsed = if allow_private {
         let u = reqwest::Url::parse(url.trim())
             .map_err(|e| format!("Некорректный URL: {e}"))?;
@@ -147,33 +159,62 @@ pub async fn fetch_bytes_bounded(
         u
     } else {
         let u = validate_public_url(url)?;
-        let host = u
-            .host_str()
-            .ok_or_else(|| "В URL отсутствует хост".to_string())?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let port = u.port_or_known_default().unwrap_or(80);
-        // Предварительная DNS-проверка перед подключением (защита от SSRF через публичный домен -> 127.0.0.1/RFC1918)
-        if host.parse::<IpAddr>().is_err() {
-            let addrs = tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map_err(|e| format!("Ошибка DNS-резолва: {e}"))?;
-            let mut count = 0usize;
-            for addr in addrs {
-                count += 1;
-                if is_disallowed_ip(addr.ip()) {
-                    return Err(format!("DNS вернул запрещённый IP-адрес: {}", addr.ip()));
+        if proxy_url.is_none() {
+            let host = u
+                .host_str()
+                .ok_or_else(|| "В URL отсутствует хост".to_string())?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            let port = u.port_or_known_default().unwrap_or(80);
+            // Предварительная DNS-проверка перед подключением (защита от SSRF через публичный домен -> 127.0.0.1/RFC1918)
+            if host.parse::<IpAddr>().is_err() {
+                let addrs = tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(|e| format!("Ошибка DNS-резолва: {e}"))?;
+                let mut count = 0usize;
+                for addr in addrs {
+                    count += 1;
+                    if is_disallowed_ip(addr.ip()) {
+                        return Err(format!("DNS вернул запрещённый IP-адрес: {}", addr.ip()));
+                    }
                 }
-            }
-            if count == 0 {
-                return Err("DNS не вернул ни одного IP-адреса".to_string());
+                if count == 0 {
+                    return Err("DNS не вернул ни одного IP-адреса".to_string());
+                }
             }
         }
         u
     };
 
-    let client = build_safe_client(timeout_secs, allow_private)?;
+    let client = if let Some(px) = proxy_url {
+        let proxy = reqwest::Proxy::all(px).map_err(|e| format!("Некорректный URL прокси: {e}"))?;
+        let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "Превышен лимит редиректов (максимум 5)",
+                ));
+            }
+            if !allow_private {
+                if let Err(msg) = validate_public_url(attempt.url().as_str()) {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    ));
+                }
+            }
+            attempt.follow()
+        });
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_secs.max(1)))
+            .redirect(policy)
+            .proxy(proxy)
+            .build()
+            .map_err(|e| format!("Ошибка инициализации HTTP-клиента с прокси: {e}"))?
+    } else {
+        build_safe_client(timeout_secs, allow_private)?
+    };
     let mut req = client.get(parsed);
     for (k, v) in headers {
         req = req.header(*k, *v);

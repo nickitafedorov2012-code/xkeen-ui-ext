@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost, apiPut, runWhitelistDetectorCheck, detectWhitelistServers, applyDetectedWhitelistServers } from '../api'
-import { pingClass, type AuthStatus, type FailoverEventInfo, type StatusInfo, type AghStatus, type AghDiagnostics, type SwapStatus, type DomainCheckResult, type ProviderInfo, type ServerInfo } from '../types'
+import { pingClass, type AuthStatus, type FailoverEventInfo, type PolicySummary, type StatusInfo, type AghStatus, type AghDiagnostics, type SwapStatus, type DomainCheckResult, type ProviderInfo, type ServerInfo } from '../types'
+import PolicyRoutingWarningBanner from './PolicyRoutingWarningBanner'
 import type { TabId } from '../utils/tabHash'
 import { formatQuotaBytes } from './Servers'
 import TrafficGraph from './TrafficGraph'
@@ -386,15 +387,17 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
 
   const [devicesCount, setDevicesCount] = useState<number | null>(null)
   const [devicesTotal, setDevicesTotal] = useState<number | null>(null)
+  const [policySummary, setPolicySummary] = useState<PolicySummary | null>(null)
 
   useEffect(() => {
     const loadDevices = () => {
-      apiGet<{ devices: any[] }>('devices')
+      apiGet<{ devices: any[]; policy_summary?: PolicySummary | null }>('devices')
         .then((d) => {
           if (d?.devices) {
             const online = d.devices.filter((dev) => dev.online || dev.is_current_device).length
             setDevicesCount(online)
             setDevicesTotal(d.devices.length)
+            setPolicySummary(d.policy_summary ?? null)
           }
         })
         .catch(() => {})
@@ -552,6 +555,12 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
         </div>
       )}
       {!liteMode && <SwapRecommendationBanner status={swapStatus} onSwitchTab={onSwitchTab} />}
+      <PolicyRoutingWarningBanner
+        policySummary={policySummary}
+        matchDirectWithoutZapret={status?.match_direct_without_zapret}
+        notify={notify}
+        onApplied={refresh}
+      />
 
       {/* График трафика в реальном времени */}
       <TrafficGraph notify={notify} />

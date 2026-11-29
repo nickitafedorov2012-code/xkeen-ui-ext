@@ -239,11 +239,16 @@ pub async fn acquire_netfilter_lock() -> NetfilterLockGuard {
 }
 
 /// Синхронный вариант захвата единого netfilter-лока (для sync-функций вроде `apply_adguard_iptables`).
-/// Не вызывать при уже удержанном `acquire_netfilter_lock().await` в той же задаче!
+/// Безопасен при случайном вызове из многопоточного Tokio runtime (`block_in_place`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn acquire_netfilter_lock_blocking() -> NetfilterLockGuard {
     let mutex = NETFILTER_ASYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let async_guard = mutex.blocking_lock();
+    let async_guard = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| mutex.blocking_lock())
+        }
+        _ => mutex.blocking_lock(),
+    };
 
     #[cfg(unix)]
     let lock_file = {
@@ -2078,6 +2083,10 @@ pub struct SystemDiagnostics {
     pub iptables: IptablesDiagnostics,
     pub storage: StorageDiagnostics,
     pub system_summary: SystemSummaryDiagnostics,
+    #[serde(default)]
+    pub match_direct_without_zapret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_summary: Option<crate::routing::PolicySummary>,
 }
 
 /// Быстрый парсер открытых слушающих портов из /proc/net/tcp и /proc/net/udp
@@ -2250,6 +2259,8 @@ mod diagnostics_tests {
                 cpu_total_percent: 2.5,
                 uptime_seconds: 86400,
             },
+            match_direct_without_zapret: false,
+            policy_summary: None,
         };
 
         let json = serde_json::to_string(&diag).expect("Serialization failed");
@@ -2290,6 +2301,20 @@ mod diagnostics_tests {
             let _g = acquire_netfilter_lock().await;
         }
         let _g2 = acquire_netfilter_lock().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_acquire_netfilter_lock_blocking_does_not_panic_in_tokio_runtime() {
+        // Регрессия (2026-11-30): вызов acquire_netfilter_lock_blocking внутри tokio-rt-worker
+        // при запуске AdGuard Home вызывал панику "Cannot block the current thread from within a runtime".
+        let g = acquire_netfilter_lock_blocking();
+        drop(g);
+        let res = tokio::task::spawn_blocking(|| {
+            let g2 = acquire_netfilter_lock_blocking();
+            drop(g2);
+        })
+        .await;
+        assert!(res.is_ok());
     }
 
     #[test]

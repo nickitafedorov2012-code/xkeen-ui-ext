@@ -8,8 +8,8 @@ use super::presets::{
     commit_zapret_config_with_routing, convert_lua_to_legacy_desync, detect_zapret_hardware,
     is_nfqws1_available, is_nfqws2_available, merge_zapret_features, normalize_engine_choice,
     persist_zapret_enabled_strict, reset_zapret_features, should_use_nfqws2,
-    sync_zapret_files, sync_zapret_files_with_config_path, validate_custom_args,
-    validate_zapret_conf, zapret_set_enabled_core, ZapretActionReq,
+    sync_zapret_conf_only, sync_zapret_files, sync_zapret_files_with_config_path,
+    validate_custom_args, validate_zapret_conf, zapret_set_enabled_core, ZapretActionReq,
 };
 use crate::api::{api_err, api_err_bad_request, api_ok, atomic_write_file};
 #[cfg(test)]
@@ -1499,54 +1499,156 @@ pub async fn sync_community_hostlist(
 
 // ==================== РАЗДЕЛЕНИЕ ПО УСТРОЙСТВАМ (PER-DEVICE ZAPRET) =============
 
-/// GET /api/devices/zapret — список исключенных из Zapret устройств
+/// GET /api/devices/zapret — состояние и списки устройств для Zapret (opt-in / legacy opt-out)
 pub async fn get_devices_zapret(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().await;
     api_ok(json!({
-        "excluded_devices": &cfg.zapret.excluded_devices
+        "excluded_devices": &cfg.zapret.excluded_devices,
+        "included_devices": &cfg.zapret.included_devices,
+        "device_mode": &cfg.zapret.device_mode,
+        "zapret_enabled": cfg.zapret.enabled,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct DeviceZapretBatchItem {
+    pub ip: Option<String>,
+    pub mac: Option<String>,
+    pub enabled: bool,
 }
 
 #[derive(Deserialize)]
 pub struct DeviceZapretToggleReq {
     pub ip: Option<String>,
     pub mac: Option<String>,
-    pub enabled: bool,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub devices: Option<Vec<DeviceZapretBatchItem>>,
 }
 
-/// POST /api/devices/zapret-toggle — переключение Zapret DPI для конкретного устройства
+static ZAPRET_FW_RELOAD_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ZAPRET_FW_RELOAD_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Single-flight коалесцирующий планировщик фонового `S51zapret reload-fw`:
+/// быстрая серия кликов по устройствам в UI склеивается в один reload-fw без блокировки HTTP-ответа,
+/// а double-checked цикл гарантирует применение финального `zapret.conf` при кликах во время перезагрузки.
+pub(crate) fn schedule_zapret_reload_fw_with_runner<F, Fut>(
+    debounce_ms: u64,
+    runner: F,
+) where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    ZAPRET_FW_RELOAD_PENDING.store(true, Ordering::Release);
+    if ZAPRET_FW_RELOAD_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    tokio::spawn(async move {
+        if debounce_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
+        }
+        loop {
+            while ZAPRET_FW_RELOAD_PENDING.swap(false, Ordering::AcqRel) {
+                runner().await;
+            }
+            ZAPRET_FW_RELOAD_RUNNING.store(false, Ordering::Release);
+            if !ZAPRET_FW_RELOAD_PENDING.load(Ordering::Acquire) {
+                break;
+            }
+            if ZAPRET_FW_RELOAD_RUNNING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+fn schedule_zapret_reload_fw(init_script: &'static str, debounce_ms: u64) {
+    schedule_zapret_reload_fw_with_runner(debounce_ms, move || async move {
+        if let Err(e) = tokio::process::Command::new(init_script)
+            .arg("reload-fw")
+            .output()
+            .await
+        {
+            crate::log_w!("[ZAPRET] Фоновый reload-fw не удался: {e}");
+        }
+    });
+}
+
+/// POST /api/devices/zapret-toggle — мгновенное переключение Zapret DPI для одного устройства или батча
 pub async fn toggle_device_zapret(
     State(state): State<AppState>,
     axum::extract::Json(body): axum::extract::Json<DeviceZapretToggleReq>,
 ) -> Response {
-    let target_ip = body.ip.as_deref().unwrap_or("").trim().to_string();
-    let target_mac = body.mac.as_deref().unwrap_or("").trim().to_uppercase();
+    let raw_items: Vec<DeviceZapretBatchItem> = match body.devices {
+        Some(list) if !list.is_empty() => list,
+        _ => vec![DeviceZapretBatchItem {
+            ip: body.ip,
+            mac: body.mac,
+            enabled: body.enabled.unwrap_or(true),
+        }],
+    };
 
-    if target_ip.is_empty() && target_mac.is_empty() {
-        return api_err("Не указан IP или MAC адрес устройства");
+    let mut normalized: Vec<(String, String, bool)> = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let target_ip = item.ip.as_deref().unwrap_or("").trim().to_string();
+        let target_mac = item.mac.as_deref().unwrap_or("").trim().to_uppercase();
+        if target_ip.is_empty() && target_mac.is_empty() {
+            return api_err("Не указан IP или MAC адрес устройства");
+        }
+        if !target_ip.is_empty() && !crate::config::is_valid_ip_or_cidr(&target_ip) {
+            return api_err("Некорректный IP-адрес устройства");
+        }
+        if !target_mac.is_empty() && !crate::config::is_valid_mac(&target_mac) {
+            return api_err("Некорректный MAC-адрес устройства");
+        }
+        normalized.push((target_ip, target_mac, item.enabled));
     }
-    if !target_ip.is_empty() && !crate::config::is_valid_ip_or_cidr(&target_ip) {
-        return api_err("Некорректный IP-адрес устройства");
-    }
-    if !target_mac.is_empty() && !crate::config::is_valid_mac(&target_mac) {
-        return api_err("Некорректный MAC-адрес устройства");
-    }
+
+    let first_ip = normalized[0].0.clone();
+    let first_mac = normalized[0].1.clone();
+    let first_enabled = normalized[0].2;
+    let applied_count = normalized.len();
 
     let cfg = match state
         .try_update_config(|cfg| {
-            if body.enabled {
-                // Включаем Zapret для устройства -> удаляем из excluded_devices
-                cfg.zapret.excluded_devices.retain(|d| {
-                    let d_clean = d.trim();
-                    !d_clean.eq_ignore_ascii_case(&target_ip) && !d_clean.eq_ignore_ascii_case(&target_mac)
-                });
-            } else {
-                // Выключаем Zapret для устройства -> добавляем в excluded_devices
-                if !target_ip.is_empty() && !cfg.zapret.excluded_devices.iter().any(|d| d.eq_ignore_ascii_case(&target_ip)) {
-                    cfg.zapret.excluded_devices.push(target_ip.clone());
-                }
-                if !target_mac.is_empty() && !cfg.zapret.excluded_devices.iter().any(|d| d.eq_ignore_ascii_case(&target_mac)) {
-                    cfg.zapret.excluded_devices.push(target_mac.clone());
+            let is_opt_in = cfg.zapret.device_mode.trim() == "selected";
+            for (target_ip, target_mac, enabled) in &normalized {
+                if *enabled {
+                    cfg.zapret.excluded_devices.retain(|d| {
+                        let d_clean = d.trim();
+                        !d_clean.eq_ignore_ascii_case(target_ip) && !d_clean.eq_ignore_ascii_case(target_mac)
+                    });
+                    if is_opt_in {
+                        if !target_ip.is_empty() && !cfg.zapret.included_devices.iter().any(|d| d.eq_ignore_ascii_case(target_ip)) {
+                            cfg.zapret.included_devices.push(target_ip.clone());
+                        }
+                        if !target_mac.is_empty() && !cfg.zapret.included_devices.iter().any(|d| d.eq_ignore_ascii_case(target_mac)) {
+                            cfg.zapret.included_devices.push(target_mac.clone());
+                        }
+                    }
+                } else if is_opt_in {
+                    cfg.zapret.included_devices.retain(|d| {
+                        let d_clean = d.trim();
+                        !d_clean.eq_ignore_ascii_case(target_ip) && !d_clean.eq_ignore_ascii_case(target_mac)
+                    });
+                } else {
+                    if !target_ip.is_empty() && !cfg.zapret.excluded_devices.iter().any(|d| d.eq_ignore_ascii_case(target_ip)) {
+                        cfg.zapret.excluded_devices.push(target_ip.clone());
+                    }
+                    if !target_mac.is_empty() && !cfg.zapret.excluded_devices.iter().any(|d| d.eq_ignore_ascii_case(target_mac)) {
+                        cfg.zapret.excluded_devices.push(target_mac.clone());
+                    }
                 }
             }
 
@@ -1565,27 +1667,43 @@ pub async fn toggle_device_zapret(
         Err(e) => return api_err(format!("Ошибка сохранения конфигурации: {e}")),
     };
 
-    let _ = sync_zapret_files(&cfg.zapret).await;
-
-    // Мгновенное обновление iptables правил через reload-fw без остановки nfqws
-    if cfg.zapret.enabled {
-        let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
-            .arg("reload-fw")
-            .output()
-            .await;
+    const INIT_SCRIPT: &str = "/opt/etc/init.d/S51zapret";
+    let init_exists = std::path::Path::new(INIT_SCRIPT).exists();
+    if !init_exists && (is_nfqws1_available() || is_nfqws2_available()) {
+        let _ = sync_zapret_files_with_config_path(&cfg.zapret, &state.config_path).await;
+    } else {
+        let _ = sync_zapret_conf_only(&cfg.zapret, cfg.adguard.enabled || cfg.adblock_enabled).await;
     }
+
+    // Коалесцированное асинхронное обновление iptables правил (ответ UI < 50 мс)
+    let fw_reload_queued = cfg.zapret.enabled && std::path::Path::new(INIT_SCRIPT).exists();
+    if fw_reload_queued {
+        schedule_zapret_reload_fw(INIT_SCRIPT, 150);
+    }
+
+    let message = if applied_count > 1 {
+        if first_enabled {
+            format!("Zapret активирован для устройств: {applied_count}")
+        } else {
+            format!("Zapret отключен для устройств: {applied_count}")
+        }
+    } else if first_enabled {
+        "Zapret активирован для устройства".to_string()
+    } else {
+        "Zapret отключен для устройства (трафик исключен из NFQUEUE)".to_string()
+    };
 
     api_ok(json!({
         "success": true,
-        "device_ip": target_ip,
-        "device_mac": target_mac,
-        "zapret_enabled": body.enabled,
+        "applied": applied_count,
+        "fw_reload_queued": fw_reload_queued,
+        "device_ip": first_ip,
+        "device_mac": first_mac,
+        "zapret_enabled": first_enabled,
+        "device_mode": &cfg.zapret.device_mode,
+        "included_devices": &cfg.zapret.included_devices,
         "excluded_devices": &cfg.zapret.excluded_devices,
-        "message": if body.enabled {
-            "Zapret активирован для устройства"
-        } else {
-            "Zapret отключен для устройства (трафик исключен из NFQUEUE)"
-        }
+        "message": message,
     }))
 }
 

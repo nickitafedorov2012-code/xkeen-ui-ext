@@ -3980,4 +3980,193 @@ rules:
         crate::mihomo::clear_proxies_cache_for_test();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn regression_validate_zapret_conf_accepts_device_mode_and_included_lists() {
+        let valid_conf = "\
+ZAPRET_ENGINE=\"v2\"
+NFQWS_ARGS=\"--daemon --qnum=200 --dpi-desync=fake\"
+DISCORD_VOICE_ENABLED=\"1\"
+BLOCK_QUIC=\"0\"
+SMART_TV_MODE=\"0\"
+DEVICE_MODE=\"selected\"
+INCLUDED_IPS=\"192.168.1.48 192.168.1.61\"
+INCLUDED_MACS=\"AA:BB:CC:DD:EE:01\"
+EXCLUDED_IPS=\"\"
+EXCLUDED_MACS=\"\"
+ADGUARD_ENABLED=\"1\"
+";
+        assert!(
+            crate::api::zapret::presets::validate_zapret_conf(valid_conf).is_ok(),
+            "validate_zapret_conf must accept DEVICE_MODE, INCLUDED_IPS, INCLUDED_MACS"
+        );
+        assert!(
+            crate::api::zapret::presets::validate_zapret_conf("DEVICE_MODE=\"invalid\"\n").is_err(),
+            "invalid DEVICE_MODE must be rejected"
+        );
+        assert!(
+            crate::api::zapret::presets::validate_zapret_conf("INCLUDED_IPS=\"$(id)\"\n").is_err(),
+            "command substitution in INCLUDED_IPS must be rejected"
+        );
+        assert!(
+            crate::api::zapret::presets::validate_zapret_conf("INCLUDED_MACS=\"not-a-mac\"\n").is_err(),
+            "invalid MAC in INCLUDED_MACS must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_toggle_device_zapret_fast_batch_and_coalesced_reload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("xkeen_zapret_fast_{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+        let conf_path = dir.join("zapret.conf");
+
+        let mut app_cfg = config::AppConfig::default();
+        app_cfg.mihomo.config_path = yaml_path.to_string_lossy().to_string();
+        std::fs::write(&yaml_path, "proxy-groups:\n  - name: PROXY\n    type: select\nrules:\n  - MATCH,PROXY\n").unwrap();
+        crate::config::save(&json_path, &app_cfg).await.unwrap();
+
+        let state = AppState {
+            config: Arc::new(tokio::sync::RwLock::new(Arc::new(app_cfg))),
+            config_path: Arc::new(json_path.clone()),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: Arc::new(crate::antigravity::AntigravityManager::new(Arc::new(
+                tokio::sync::RwLock::new(Arc::new(config::AppConfig::default())),
+            ))),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        // 1. Батч-переключение нескольких устройств одним запросом
+        let t0 = std::time::Instant::now();
+        let req = crate::api::zapret::diagnostics::DeviceZapretToggleReq {
+            ip: None,
+            mac: None,
+            enabled: None,
+            devices: Some(vec![
+                crate::api::zapret::diagnostics::DeviceZapretBatchItem {
+                    ip: Some("192.168.1.48".into()),
+                    mac: Some("aa:bb:cc:dd:ee:01".into()),
+                    enabled: true,
+                },
+                crate::api::zapret::diagnostics::DeviceZapretBatchItem {
+                    ip: Some("192.168.1.61".into()),
+                    mac: Some("aa:bb:cc:dd:ee:02".into()),
+                    enabled: true,
+                },
+            ]),
+        };
+        let resp = crate::api::toggle_device_zapret(axum::extract::State(state.clone()), axum::Json(req)).await;
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "toggle_device_zapret must finish in < 2s");
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["success"], true);
+        assert_eq!(v["data"]["applied"], 2);
+
+        let cfg_after = state.cfg_snapshot().await;
+        assert!(cfg_after.zapret.included_devices.contains(&"192.168.1.48".to_string()));
+        assert!(cfg_after.zapret.included_devices.contains(&"192.168.1.61".to_string()));
+
+        // 2. sync_zapret_conf_only_to_path пропускает повторную запись при неизменном содержимом
+        let wrote1 = crate::api::zapret::presets::sync_zapret_conf_only_to_path(&cfg_after.zapret, false, &conf_path)
+            .await
+            .unwrap();
+        let wrote2 = crate::api::zapret::presets::sync_zapret_conf_only_to_path(&cfg_after.zapret, false, &conf_path)
+            .await
+            .unwrap();
+        assert!(wrote1, "first write must write zapret.conf");
+        assert!(!wrote2, "unchanged zapret.conf write must be skipped");
+
+        // 3. Коалесцирующий планировщик склеивает быструю серию вызовов
+        let runs = Arc::new(AtomicUsize::new(0));
+        for _ in 0..5 {
+            let runs_cl = runs.clone();
+            crate::api::zapret::diagnostics::schedule_zapret_reload_fw_with_runner(40, move || {
+                let runs_cl = runs_cl.clone();
+                async move {
+                    runs_cl.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let total_runs = runs.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&total_runs), "5 rapid toggles must coalesce into 1-2 reloads, got {total_runs}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_init_default_routing_rules_endpoint_migrates_match_direct() {
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("xkeen_init_rules_{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+
+        let mut app_cfg = config::AppConfig::default();
+        app_cfg.mihomo.config_path = yaml_path.to_string_lossy().to_string();
+        app_cfg.mihomo.port = 1; // недоступен (commit_and_reload вернёт ошибку reload, проверим откат, или лучше поднимем мок)
+        std::fs::write(
+            &yaml_path,
+            "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        crate::config::save(&json_path, &app_cfg).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        app_cfg.mihomo.port = port;
+        crate::config::save(&json_path, &app_cfg).await.unwrap();
+
+        let state = AppState {
+            config: Arc::new(tokio::sync::RwLock::new(Arc::new(app_cfg))),
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: Arc::new(crate::antigravity::AntigravityManager::new(Arc::new(
+                tokio::sync::RwLock::new(Arc::new(config::AppConfig::default())),
+            ))),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let resp = crate::api::init_default_routing_rules(axum::extract::State(state)).await;
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["success"], true, "init_default_routing_rules must succeed: {v}");
+
+        let updated = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(updated.contains("- GEOIP,private,DIRECT,no-resolve"));
+        assert!(updated.contains("- GEOSITE,category-ru,DIRECT"));
+        assert!(updated.contains("- GEOIP,RU,DIRECT"));
+        assert!(updated.contains("- MATCH,PROXY"));
+        assert!(!updated.contains("- MATCH,DIRECT"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

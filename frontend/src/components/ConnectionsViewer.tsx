@@ -820,6 +820,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
               onClick={() => setGroupByApp((prev) => !prev)}
               title="Инспектор потоков: группировать по приложениям"
               data-testid="connections-group-apps-btn"
+              style={{ minWidth: 162, justifyContent: 'center' }}
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
                 <rect x="3" y="3" width="7" height="7" />

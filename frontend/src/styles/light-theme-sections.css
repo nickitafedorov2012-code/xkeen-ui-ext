@@ -765,6 +765,57 @@
   border-color: var(--separator-strong) !important;
 }
 
+[data-theme="light"] [data-testid="zapret-main-card"] {
+  background: var(--bg-surface) !important;
+  border-color: var(--separator) !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05) !important;
+}
+
+[data-theme="light"] [data-testid="zapret-analytics-card"] {
+  background: linear-gradient(135deg, rgba(0, 122, 255, 0.04) 0%, #ffffff 100%) !important;
+  border-color: rgba(0, 122, 255, 0.22) !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] [data-testid="zapret-analytics-card"] .zapret-analytics-tile {
+  background: var(--bg-grouped) !important;
+  border-color: var(--separator) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] [data-testid="zapret-analytics-card"] .zapret-analytics-tile-saved {
+  background: rgba(22, 163, 74, 0.08) !important;
+  border-color: rgba(22, 163, 74, 0.28) !important;
+}
+
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="#f1f5f9"],
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="rgb(241, 245, 249)"],
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="#cbd5e1"],
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="rgb(203, 213, 225)"] {
+  color: var(--text-primary) !important;
+}
+
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="#94a3b8"],
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="rgb(148, 163, 184)"] {
+  color: var(--text-secondary) !important;
+}
+
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="#86efac"],
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="rgb(134, 239, 172)"],
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="#4ade80"],
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="#22c55e"] {
+  color: #15803d !important;
+}
+
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="#38bdf8"] {
+  color: #0369a1 !important;
+}
+
+[data-theme="light"] [data-testid="zapret-analytics-card"] [style*="#a855f7"] {
+  color: #7e22ce !important;
+}
+
 /* ==========================================================================
    Multi-WAN, Settings & Whitelist Light Theme Contrast Fixes
    ========================================================================== */

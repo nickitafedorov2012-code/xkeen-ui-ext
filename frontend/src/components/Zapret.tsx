@@ -1154,6 +1154,7 @@ export default function Zapret({ notify }: ZapretProps) {
         resettingAnalytics={resettingAnalytics}
         busy={busy}
         isRunning={isRunning}
+        isInstalled={isInstalled}
         handleResetAnalytics={handleResetAnalytics}
       />
 

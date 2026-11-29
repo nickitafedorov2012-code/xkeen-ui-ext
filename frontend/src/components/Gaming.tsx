@@ -1079,20 +1079,19 @@ export default function Gaming({ notify }: GamingProps) {
         <XboxDns notify={notify} />
       </div>
 
-      {/* 8. Плавающая нижняя панель сохранения */}
+      {/* 8. Нижняя панель сохранения (без sticky-наезда и тёмного хардкода в светлой теме) */}
       <div
         className="card"
+        data-testid="gaming-save-bar"
         style={{
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 12,
           padding: '12px 18px',
-          background: 'rgba(15, 23, 42, 0.85)',
-          backdropFilter: 'blur(12px)',
-          border: '1px solid rgba(56, 189, 248, 0.25)',
-          position: 'sticky',
-          bottom: 12,
-          zIndex: 10,
+          background: 'var(--bg-elevated, var(--panel-2))',
+          border: '1px solid var(--border)',
           marginTop: 24,
         }}
       >

@@ -1376,6 +1376,7 @@ pub async fn import_node(
             }
         }
         updated_yaml = crate::routing::add_provider_to_proxy_groups(&updated_yaml, prov_name);
+        updated_yaml = crate::routing::ensure_default_routing_rules(&updated_yaml, tx.config());
         if let Ok((routed, _)) = crate::routing::apply_routing(&updated_yaml, tx.config()) {
             updated_yaml = routed;
         }
@@ -1410,7 +1411,7 @@ pub async fn import_node(
     };
 
     lines.insert(proxies_idx + 1, yaml.to_string());
-    let new_yaml = lines.join("\n");
+    let new_yaml = crate::routing::ensure_default_routing_rules(&lines.join("\n"), tx.config());
 
     if let Err(e) = tx.set_yaml(new_yaml) {
         return api_err(e);

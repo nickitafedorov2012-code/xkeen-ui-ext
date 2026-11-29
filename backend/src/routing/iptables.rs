@@ -121,6 +121,9 @@ pub fn apply_routing_with_filters_and_default_ips(
     filters: &mut std::collections::BTreeMap<String, String>,
     default_policy_ips: &[String],
 ) -> Result<(String, usize), String> {
+    if yaml.trim().is_empty() || !yaml.lines().any(|l| l.trim_end() == "rules:") {
+        return Err("В config.yaml отсутствует секция rules:".to_string());
+    }
     let mut current = sync_disabled_providers_in_yaml(yaml, &cfg.disabled_providers).unwrap_or_else(|_| yaml.to_string());
     current = ensure_active_providers_in_proxy_groups(&current, &cfg.disabled_providers);
     let global_whitelist_active = cfg.whitelist.enabled
@@ -481,6 +484,246 @@ pub fn sanitize_rule_targets(yaml: &str) -> (String, Vec<String>) {
 pub fn apply_routing(yaml: &str, cfg: &crate::config::AppConfig) -> Result<(String, usize), String> {
     let mut filters = cfg.provider_filters.clone();
     apply_routing_with_filters(yaml, cfg, &mut filters)
+}
+
+fn is_global_whitelist_active(cfg: &crate::config::AppConfig) -> bool {
+    cfg.whitelist.enabled && cfg.whitelist.enabled_by != crate::config::WhitelistEnabledBy::Devices
+}
+
+fn rules_section_bounds(lines: &[&str]) -> Option<(usize, usize)> {
+    let rules_pos = lines.iter().position(|l| l.trim_end() == "rules:" && !l.starts_with(' '))?;
+    let mut rules_end = lines.len();
+    for (idx, line) in lines.iter().enumerate().skip(rules_pos + 1) {
+        let t = line.trim();
+        if !line.starts_with(' ') && !t.is_empty() && !t.starts_with('#') {
+            rules_end = idx;
+            break;
+        }
+    }
+    Some((rules_pos, rules_end))
+}
+
+#[derive(Debug, Default)]
+struct BareRulesInspection {
+    has_rules_section: bool,
+    has_other_user_rules: bool,
+    has_private_geoip: bool,
+    has_category_ru: bool,
+    has_geoip_ru: bool,
+    match_direct_idx: Option<usize>,
+    last_match_idx: Option<usize>,
+    last_match_is_direct: bool,
+    rules_end: usize,
+}
+
+fn inspect_user_rules_in_section(yaml: &str) -> BareRulesInspection {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let Some((rules_pos, rules_end)) = rules_section_bounds(&lines) else {
+        return BareRulesInspection::default();
+    };
+
+    let mut info = BareRulesInspection {
+        has_rules_section: true,
+        rules_end,
+        ..Default::default()
+    };
+
+    let mut in_auto = false;
+    let mut in_wl_backup = false;
+
+    for (idx, line) in lines.iter().enumerate().take(rules_end).skip(rules_pos + 1) {
+        let t = line.trim();
+        if t == WL_BASE_RULES_BEGIN.trim() {
+            in_wl_backup = true;
+            continue;
+        }
+        if t == WL_BASE_RULES_END.trim() {
+            in_wl_backup = false;
+            continue;
+        }
+        if t.starts_with("# --- AUTO-") && t.ends_with("-BEGIN ---") {
+            in_auto = true;
+            continue;
+        }
+        if t.starts_with("# --- AUTO-") && t.ends_with("-END ---") {
+            in_auto = false;
+            continue;
+        }
+        if in_auto || in_wl_backup || t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if !t.starts_with("- ") {
+            continue;
+        }
+
+        let rule_body = t.strip_prefix("- ").unwrap_or("").trim();
+        let upper = rule_body.to_ascii_uppercase();
+
+        if upper.starts_with("GEOIP,PRIVATE,") || upper.starts_with("GEOIP,LAN,") {
+            info.has_private_geoip = true;
+            continue;
+        }
+        if upper.contains("CATEGORY-RU") {
+            info.has_category_ru = true;
+        }
+        if upper.starts_with("GEOIP,RU,") {
+            info.has_geoip_ru = true;
+        }
+        if upper.starts_with("MATCH,") {
+            info.last_match_idx = Some(idx);
+            let target = rule_body[6..].split(',').next().unwrap_or("").trim();
+            if target.eq_ignore_ascii_case("DIRECT") {
+                info.last_match_is_direct = true;
+                info.match_direct_idx = Some(idx);
+            } else {
+                info.last_match_is_direct = false;
+                info.has_other_user_rules = true;
+            }
+            continue;
+        }
+
+        info.has_other_user_rules = true;
+    }
+
+    info
+}
+
+fn find_valid_proxy_target(yaml: &str) -> Option<String> {
+    let target = find_proxy_target_group(yaml);
+    let groups = parse_existing_group_names(yaml);
+    if groups.iter().any(|g| g == &target) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+/// Проверяет, заканчивается ли секция `rules:` на `MATCH,DIRECT` при выключенных Zapret и общем БС.
+pub fn has_match_direct_catchall_without_zapret(yaml: &str, cfg: &crate::config::AppConfig) -> bool {
+    if cfg.zapret.enabled || is_global_whitelist_active(cfg) {
+        return false;
+    }
+    let info = inspect_user_rules_in_section(yaml);
+    info.has_rules_section && info.last_match_is_direct
+}
+
+/// Автоинициализация базовых правил маршрутизации без Zapret для чистого шаблона `config.yaml`
+/// (когда в `rules:` вне AUTO-блоков нет пользовательских правил, кроме `MATCH,DIRECT` / `GEOIP,private`).
+/// Пользовательские правила не перезатираются.
+pub fn ensure_default_routing_rules(yaml: &str, cfg: &crate::config::AppConfig) -> String {
+    if cfg.zapret.enabled || is_global_whitelist_active(cfg) {
+        return yaml.to_string();
+    }
+    let Some(proxy_target) = find_valid_proxy_target(yaml) else {
+        return yaml.to_string();
+    };
+    let info = inspect_user_rules_in_section(yaml);
+    if !info.has_rules_section || info.has_other_user_rules {
+        return yaml.to_string();
+    }
+
+    let is_crlf = yaml.contains("\r\n");
+    let eol = if is_crlf { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = yaml.lines().collect();
+
+    let mut replacement: Vec<String> = Vec::with_capacity(4);
+    if !info.has_private_geoip {
+        replacement.push("  - GEOIP,private,DIRECT,no-resolve".to_string());
+    }
+    replacement.push("  - GEOSITE,category-ru,DIRECT".to_string());
+    replacement.push("  - GEOIP,RU,DIRECT".to_string());
+    replacement.push(format!("  - MATCH,{proxy_target}"));
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + replacement.len());
+    if let Some(md_idx) = info.match_direct_idx {
+        for (i, line) in lines.iter().enumerate() {
+            if i == md_idx {
+                out.extend(replacement.iter().cloned());
+            } else {
+                out.push((*line).to_string());
+            }
+        }
+    } else {
+        for (i, line) in lines.iter().enumerate() {
+            if i == info.rules_end {
+                out.extend(replacement.iter().cloned());
+            }
+            out.push((*line).to_string());
+        }
+        if info.rules_end >= lines.len() {
+            out.extend(replacement);
+        }
+    }
+
+    let mut joined = out.join(eol);
+    if yaml.ends_with('\n') && !joined.ends_with('\n') && !joined.is_empty() {
+        joined.push_str(eol);
+    }
+    joined
+}
+
+/// Явное переключение финального catch-all `MATCH,DIRECT` в базовый режим без Zapret
+/// (добавляет недостающие правила `GEOIP,private`, `GEOSITE,category-ru`, `GEOIP,RU` перед `MATCH,<proxy_target>`),
+/// сохраняя существующие пользовательские правила выше.
+pub fn apply_default_routing_rules_force(yaml: &str) -> Result<String, String> {
+    let info = inspect_user_rules_in_section(yaml);
+    if !info.has_rules_section {
+        return Err("В config.yaml отсутствует секция rules:".to_string());
+    }
+    let proxy_target = find_valid_proxy_target(yaml)
+        .ok_or_else(|| "В config.yaml не найдена целевая прокси-группа (например PROXY)".to_string())?;
+
+    let is_crlf = yaml.contains("\r\n");
+    let eol = if is_crlf { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = yaml.lines().collect();
+
+    let mut prefix: Vec<String> = Vec::new();
+    if !info.has_private_geoip {
+        prefix.push("  - GEOIP,private,DIRECT,no-resolve".to_string());
+    }
+    if !info.has_category_ru {
+        prefix.push("  - GEOSITE,category-ru,DIRECT".to_string());
+    }
+    if !info.has_geoip_ru {
+        prefix.push("  - GEOIP,RU,DIRECT".to_string());
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + prefix.len() + 1);
+    if let Some(md_idx) = info.match_direct_idx {
+        for (i, line) in lines.iter().enumerate() {
+            if i == md_idx {
+                out.extend(prefix.iter().cloned());
+                out.push(format!("  - MATCH,{proxy_target}"));
+            } else {
+                out.push((*line).to_string());
+            }
+        }
+    } else if let Some(m_idx) = info.last_match_idx {
+        for (i, line) in lines.iter().enumerate() {
+            if i == m_idx {
+                out.extend(prefix.iter().cloned());
+            }
+            out.push((*line).to_string());
+        }
+    } else {
+        for (i, line) in lines.iter().enumerate() {
+            if i == info.rules_end {
+                out.extend(prefix.iter().cloned());
+                out.push(format!("  - MATCH,{proxy_target}"));
+            }
+            out.push((*line).to_string());
+        }
+        if info.rules_end >= lines.len() {
+            out.extend(prefix);
+            out.push(format!("  - MATCH,{proxy_target}"));
+        }
+    }
+
+    let mut joined = out.join(eol);
+    if yaml.ends_with('\n') && !joined.ends_with('\n') && !joined.is_empty() {
+        joined.push_str(eol);
+    }
+    Ok(joined)
 }
 
 /// Очистка устаревших ipset списков при смене режимов маршрутизации (BUG-19).

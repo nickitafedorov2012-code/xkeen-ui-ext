@@ -3,6 +3,7 @@ import { apiPost } from '../../api'
 import type { AppSettings, DnsEnhancedMode, StatusInfo } from '../../types'
 import NumberInput from '../NumberInput'
 import { HelpTip } from '../ui/HelpTip'
+import { ToggleSwitch } from '../ui/ToggleSwitch'
 import { isLiteEdition } from '../../utils/edition'
 
 export interface GeoInfo {
@@ -419,11 +420,15 @@ export function SystemSettingsCards({
                 <option value="error">error (только ошибки)</option>
               </select>
             </label>
-            <label className="row" style={{ justifyContent: 'flex-start', gap: 8, cursor: 'pointer' }}>
-              <input type="checkbox" checked={settings.logs?.log_requests ?? true}
-                onChange={(e) => patch((s) => (s.logs.log_requests = e.target.checked))} />
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
               <span>Логировать HTTP-запросы к панели</span>
-            </label>
+              <ToggleSwitch
+                checked={settings.logs?.log_requests ?? true}
+                onChange={(checked) => patch((s) => (s.logs.log_requests = checked))}
+                label="Логировать HTTP-запросы к панели"
+                size="sm"
+              />
+            </div>
             <label className="row"><span>Удалённый syslog (host:port, UDP)</span>
               <input className="input" placeholder="пусто = не отправлять, напр. 192.168.2.10:514"
                 value={settings.logs?.remote_syslog ?? ''}

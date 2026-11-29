@@ -1,6 +1,7 @@
 import React from 'react'
 import type { DpiTestResult, ZapretStatus } from '../../types'
 import { renderMicroSpinner } from './zapretHelpers'
+import { HelpTip } from '../ui/HelpTip'
 
 export interface ZapretMainCardProps {
   status: ZapretStatus | null
@@ -80,6 +81,7 @@ export function ZapretMainCard({
   return (
       <section
         className="card"
+        data-testid="zapret-main-card"
         style={{
           position: 'relative',
           overflow: 'hidden',
@@ -206,7 +208,10 @@ export function ZapretMainCard({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ fontSize: 16 }}>🎯</span>
             <div>
-              <div className="muted small">Очередь ядра</div>
+              <div className="muted small" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <span>Очередь ядра</span>
+                <HelpTip text="Очередь ядра Linux для модификации DPI-пакетов; Zapret 2.0 добавляет Lua-стратегии" label="Что такое NFQUEUE" />
+              </div>
               <div style={{ fontSize: 13, fontWeight: 600 }}>NFQUEUE #200</div>
             </div>
           </div>
@@ -234,7 +239,10 @@ export function ZapretMainCard({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ fontSize: 16 }}>⚡</span>
             <div>
-              <div className="muted small">Защита от сбоев</div>
+              <div className="muted small" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <span>Защита от сбоев</span>
+                <HelpTip text="Флаг --queue-bypass пропускает пакеты напрямую, если демон Zapret остановился, чтобы не падал интернет" label="О флаге --queue-bypass" />
+              </div>
               <div style={{ fontSize: 13, fontWeight: 600, color: '#38bdf8' }}>--queue-bypass (100% аптайм)</div>
             </div>
           </div>

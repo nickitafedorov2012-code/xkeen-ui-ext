@@ -178,6 +178,22 @@ html[data-theme="light"],
   color: #0f172a;
 }
 
+[data-theme="light"] .btn.danger,
+[data-theme="light"] .btn.btn-danger,
+[data-theme="light"] .btn-danger {
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #dc2626;
+}
+
+[data-theme="light"] .btn.danger:hover:not(:disabled),
+[data-theme="light"] .btn.btn-danger:hover:not(:disabled),
+[data-theme="light"] .btn-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: #dc2626;
+  color: #b91c1c;
+}
+
 [data-theme="light"] .tab {
   background: #ffffff;
   color: #64748b;

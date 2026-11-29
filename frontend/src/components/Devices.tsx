@@ -4,6 +4,7 @@ import DeviceRow from './DeviceRow'
 import DeviceRoutingModal from './DeviceRoutingModal'
 import DeviceScheduleModal from './DeviceScheduleModal'
 import PoliciesMap from './PoliciesMap'
+import PolicyRoutingWarningBanner, { computePolicySummary } from './PolicyRoutingWarningBanner'
 import { HelpTip } from './ui/HelpTip'
 import {
   type DeviceInfo,
@@ -11,6 +12,7 @@ import {
   type DeviceTraffic,
   type DeviceTrafficResponse,
   type PolicyInfo,
+  type PolicySummary,
   type RoutingAssignmentInfo,
   type ServerInfo,
   type WhitelistStatusResponse,
@@ -33,6 +35,7 @@ function fmtBytes(bytes: number): string {
 export default function Devices({ notify }: Props) {
   const [devices, setDevices] = useState<DeviceInfo[]>([])
   const [policies, setPolicies] = useState<PolicyInfo[]>([])
+  const [policySummaryFromApi, setPolicySummaryFromApi] = useState<PolicySummary | null>(null)
   const [servers, setServers] = useState<ServerInfo[]>([])
   const [routing, setRouting] = useState<RoutingAssignmentInfo[]>([])
   const [drMap, setDrMap] = useState<Record<string, DeviceRoutingEntry>>({})
@@ -45,6 +48,9 @@ export default function Devices({ notify }: Props) {
   const [offlineExpanded, setOfflineExpanded] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [excludedZapretDevices, setExcludedZapretDevices] = useState<Set<string>>(new Set())
+  const [includedZapretDevices, setIncludedZapretDevices] = useState<Set<string>>(new Set())
+  const [zapretDeviceMode, setZapretDeviceMode] = useState<'selected' | 'all_except_excluded'>('all_except_excluded')
+  const [zapretGlobalEnabled, setZapretGlobalEnabled] = useState(true)
   const zapretBusyKeysRef = useRef<Set<string>>(new Set())
   const [zapretBusyKeys, setZapretBusyKeys] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
@@ -115,12 +121,17 @@ export default function Devices({ notify }: Props) {
         gamingRes,
         whitelistRes,
       ] = await Promise.allSettled([
-        apiGet<{ devices: DeviceInfo[] }>('devices'),
+        apiGet<{ devices: DeviceInfo[]; policy_summary?: PolicySummary | null }>('devices'),
         apiGet<{ policies: PolicyInfo[] }>('policies'),
         apiGet<{ servers: ServerInfo[]; whitelist_providers?: string[] }>('servers'),
         apiGet<{ assignments: RoutingAssignmentInfo[] }>('routing'),
         apiGet<{ routing: Record<string, DeviceRoutingEntry>; device_failover_enabled: boolean }>('device-routing'),
-        apiGet<{ excluded_devices?: string[] }>('devices/zapret'),
+        apiGet<{
+          excluded_devices?: string[]
+          included_devices?: string[]
+          device_mode?: string
+          zapret_enabled?: boolean
+        }>('devices/zapret'),
         apiGet<{ is_active?: boolean; enabled?: boolean; config?: { enabled?: boolean; devices?: Array<{ mac: string; enabled: boolean }> } }>('gaming/status'),
         apiGet<WhitelistStatusResponse>('whitelist/status'),
       ])
@@ -135,12 +146,16 @@ export default function Devices({ notify }: Props) {
       const whitelistData = whitelistRes.status === 'fulfilled' ? whitelistRes.value : null
       setDevices(Array.isArray(d?.devices) ? d.devices : [])
       setPolicies(Array.isArray(p?.policies) ? p.policies : [])
+      setPolicySummaryFromApi((d as { policy_summary?: PolicySummary | null })?.policy_summary ?? null)
       setServers(Array.isArray(s?.servers) ? s.servers : [])
       setWhitelistProviders(Array.isArray((s as any)?.whitelist_providers) ? (s as any).whitelist_providers : [])
       setRouting(Array.isArray(r?.assignments) ? r.assignments : [])
       setDrMap(dr?.routing && typeof dr.routing === 'object' ? dr.routing : {})
       setDevFailover(Boolean(dr?.device_failover_enabled))
       setExcludedZapretDevices(new Set(Array.isArray(zDev?.excluded_devices) ? zDev.excluded_devices : []))
+      setIncludedZapretDevices(new Set(Array.isArray(zDev?.included_devices) ? zDev.included_devices : []))
+      setZapretDeviceMode(zDev?.device_mode === 'selected' ? 'selected' : 'all_except_excluded')
+      setZapretGlobalEnabled(typeof zDev?.zapret_enabled === 'boolean' ? zDev.zapret_enabled : true)
       if (gamingData) {
         const macs = new Set<string>()
         const isGamingActive = Boolean(gamingData.is_active ?? gamingData.config?.enabled ?? gamingData.enabled)
@@ -272,10 +287,10 @@ export default function Devices({ notify }: Props) {
 
   // Превью имён в аккордеоне офлайн-устройств
   const offlinePreview = useMemo(() => {
-    if (offlineDevices.length === 0) return 'No offline devices'
+    if (offlineDevices.length === 0) return 'Нет оффлайн устройств'
     const names = offlineDevices.map((d) => d.name)
     if (names.length <= 3) return names.join(', ')
-    return `${names.slice(0, 3).join(', ')} and ${names.length - 3} more...`
+    return `${names.slice(0, 3).join(', ')} и ещё ${names.length - 3}…`
   }, [offlineDevices])
 
   // Выбор всех устройств в текущем виде
@@ -462,35 +477,84 @@ export default function Devices({ notify }: Props) {
     }
   }
 
+  const handleBatchZapret = async (enabled: boolean) => {
+    const batchItems = [...selected]
+      .map((mac) => {
+        const d = devices.find((x) => x.mac === mac)
+        return {
+          ip: d?.ip || '',
+          mac,
+          enabled,
+        }
+      })
+      .filter((item) => Boolean(item.ip || item.mac))
+    if (batchItems.length === 0) return
+
+    setBusy(true)
+    try {
+      const res = await apiPost<{
+        included_devices?: string[]
+        excluded_devices?: string[]
+        device_mode?: string
+      }>('devices/zapret-toggle', { devices: batchItems })
+      if (Array.isArray(res?.included_devices)) {
+        setIncludedZapretDevices(new Set(res.included_devices))
+      }
+      if (Array.isArray(res?.excluded_devices)) {
+        setExcludedZapretDevices(new Set(res.excluded_devices))
+      }
+      if (res?.device_mode === 'selected' || res?.device_mode === 'all_except_excluded') {
+        setZapretDeviceMode(res.device_mode)
+      }
+      notify(
+        enabled
+          ? `Zapret включен для выбранных устройств (${batchItems.length})`
+          : `Zapret выключен для выбранных устройств (${batchItems.length})`,
+      )
+      setSelected(new Set())
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Ошибка массового переключения Zapret', true)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const hasDeviceInSet = (set: Set<string>, ip: string, mac: string) =>
+    (Boolean(ip) && set.has(ip)) ||
+    (Boolean(mac) && (set.has(mac.toUpperCase()) || set.has(mac.toLowerCase())))
+
+  const mutateDeviceSet = (prev: Set<string>, ip: string, mac: string, add: boolean) => {
+    const next = new Set(prev)
+    if (add) {
+      if (ip) next.add(ip)
+      if (mac) {
+        next.add(mac.toUpperCase())
+        next.add(mac.toLowerCase())
+      }
+    } else {
+      if (ip) next.delete(ip)
+      if (mac) {
+        next.delete(mac.toUpperCase())
+        next.delete(mac.toLowerCase())
+      }
+    }
+    return next
+  }
+
   const handleToggleZapret = async (ip: string, mac: string, enabled: boolean) => {
     const devKey = (mac || ip).toLowerCase()
     if (!devKey || zapretBusyKeysRef.current.has(devKey)) return
 
-    const wasExcluded =
-      (Boolean(ip) && excludedZapretDevices.has(ip)) ||
-      (Boolean(mac) &&
-        (excludedZapretDevices.has(mac.toUpperCase()) ||
-          excludedZapretDevices.has(mac.toLowerCase())))
+    const wasExcluded = hasDeviceInSet(excludedZapretDevices, ip, mac)
+    const wasIncluded = hasDeviceInSet(includedZapretDevices, ip, mac)
 
     zapretBusyKeysRef.current.add(devKey)
     setZapretBusyKeys((prev) => new Set(prev).add(devKey))
-    setExcludedZapretDevices((prev) => {
-      const next = new Set(prev)
-      if (enabled) {
-        if (ip) next.delete(ip)
-        if (mac) {
-          next.delete(mac.toUpperCase())
-          next.delete(mac.toLowerCase())
-        }
-      } else {
-        if (ip) next.add(ip)
-        if (mac) {
-          next.add(mac.toUpperCase())
-          next.add(mac.toLowerCase())
-        }
-      }
-      return next
-    })
+    if (zapretDeviceMode === 'selected') {
+      setIncludedZapretDevices((prev) => mutateDeviceSet(prev, ip, mac, enabled))
+    } else {
+      setExcludedZapretDevices((prev) => mutateDeviceSet(prev, ip, mac, !enabled))
+    }
 
     try {
       await apiPost('devices/zapret-toggle', { ip, mac, enabled })
@@ -500,23 +564,11 @@ export default function Devices({ notify }: Props) {
           : `Zapret выключен для ${ip || mac}`
       )
     } catch (e) {
-      setExcludedZapretDevices((prev) => {
-        const next = new Set(prev)
-        if (wasExcluded) {
-          if (ip) next.add(ip)
-          if (mac) {
-            next.add(mac.toUpperCase())
-            next.add(mac.toLowerCase())
-          }
-        } else {
-          if (ip) next.delete(ip)
-          if (mac) {
-            next.delete(mac.toUpperCase())
-            next.delete(mac.toLowerCase())
-          }
-        }
-        return next
-      })
+      if (zapretDeviceMode === 'selected') {
+        setIncludedZapretDevices((prev) => mutateDeviceSet(prev, ip, mac, wasIncluded))
+      } else {
+        setExcludedZapretDevices((prev) => mutateDeviceSet(prev, ip, mac, wasExcluded))
+      }
       notify(e instanceof Error ? e.message : 'Ошибка изменения Zapret для устройства', true)
     } finally {
       zapretBusyKeysRef.current.delete(devKey)
@@ -592,12 +644,11 @@ export default function Devices({ notify }: Props) {
   }
 
   const isDeviceZapretActive = (d: DeviceInfo) => {
-    const isExcluded =
-      (Boolean(d.ip) && excludedZapretDevices.has(d.ip)) ||
-      (Boolean(d.mac) &&
-        (excludedZapretDevices.has(d.mac.toUpperCase()) ||
-          excludedZapretDevices.has(d.mac.toLowerCase())))
-    return !isExcluded
+    if (!zapretGlobalEnabled) return false
+    if (zapretDeviceMode === 'selected') {
+      return hasDeviceInSet(includedZapretDevices, d.ip, d.mac)
+    }
+    return !hasDeviceInSet(excludedZapretDevices, d.ip, d.mac)
   }
 
   const sortIndicator = (col: SortColumn) => {
@@ -605,8 +656,19 @@ export default function Devices({ notify }: Props) {
     return sortAsc ? ' ↑' : ' ↓'
   }
 
+  const effectivePolicySummary = useMemo(
+    () => policySummaryFromApi ?? computePolicySummary(policies, devices),
+    [policySummaryFromApi, policies, devices],
+  )
+
   return (
     <section className="devices-card">
+      <PolicyRoutingWarningBanner
+        policySummary={effectivePolicySummary}
+        notify={notify}
+        onApplied={load}
+        compact
+      />
       <div className="devices-toolbar-wrap">
         <div className="devices-header-bar">
           <div className="devices-view-switcher" style={{ display: 'inline-flex', gap: 4, background: 'rgba(0,0,0,0.25)', padding: 3, borderRadius: 8 }}>
@@ -955,27 +1017,43 @@ export default function Devices({ notify }: Props) {
       {/* Плавающая нижняя панель действий при выборе устройств */}
       {selected.size > 0 && (
         <div className="floating-batch-bar">
-          <span className="floating-batch-text">{selected.size} selected</span>
+          <span className="floating-batch-text">Выбрано: {selected.size}</span>
           <button
             type="button"
             className="floating-batch-btn"
             onClick={() => setBatchPolicyOpen(true)}
           >
-            Change Policy
+            Сменить политику
           </button>
           <button
             type="button"
             className="floating-batch-btn"
             onClick={() => setBatchServerOpen(true)}
           >
-            Change Server
+            Сменить сервер
+          </button>
+          <button
+            type="button"
+            className="floating-batch-btn"
+            onClick={() => handleBatchZapret(true)}
+            data-testid="batch-zapret-on-btn"
+          >
+            Zapret ВКЛ
+          </button>
+          <button
+            type="button"
+            className="floating-batch-btn"
+            onClick={() => handleBatchZapret(false)}
+            data-testid="batch-zapret-off-btn"
+          >
+            Zapret ВЫКЛ
           </button>
           <button
             type="button"
             className="floating-batch-btn danger"
             onClick={handleBatchDelete}
           >
-            Delete
+            Удалить
           </button>
         </div>
       )}
@@ -984,7 +1062,7 @@ export default function Devices({ notify }: Props) {
       {batchPolicyOpen && (
         <div className="modal-overlay" onClick={() => setBatchPolicyOpen(false)}>
           <div className="modal sm" onClick={(e) => e.stopPropagation()}>
-            <h2>Change Policy ({selected.size} devices)</h2>
+            <h2>Сменить политику (выбрано: {selected.size})</h2>
             <div className="modal-list">
               {policies.map((p) => (
                 <button
@@ -998,7 +1076,7 @@ export default function Devices({ notify }: Props) {
               ))}
             </div>
             <div className="modal-actions">
-              <button className="btn" onClick={() => setBatchPolicyOpen(false)}>Cancel</button>
+              <button className="btn" onClick={() => setBatchPolicyOpen(false)}>Отмена</button>
             </div>
           </div>
         </div>
@@ -1008,7 +1086,7 @@ export default function Devices({ notify }: Props) {
       {batchServerOpen && (
         <div className="modal-overlay" onClick={() => setBatchServerOpen(false)}>
           <div className="modal sm" onClick={(e) => e.stopPropagation()}>
-            <h2>Change Server ({selected.size} devices)</h2>
+            <h2>Сменить сервер (выбрано: {selected.size})</h2>
             <div className="modal-list">
               <button
                 className="btn wide"
@@ -1024,12 +1102,12 @@ export default function Devices({ notify }: Props) {
                   style={{ textAlign: 'left', marginBottom: 4 }}
                   onClick={() => handleBatchServerApply(s.id)}
                 >
-                  {s.name} · {s.ping_ms > 0 ? `${s.ping_ms} ms` : '—'}
+                  {s.name} · {s.ping_ms > 0 ? `${s.ping_ms} мс` : '—'}
                 </button>
               ))}
             </div>
             <div className="modal-actions">
-              <button className="btn" onClick={() => setBatchServerOpen(false)}>Cancel</button>
+              <button className="btn" onClick={() => setBatchServerOpen(false)}>Отмена</button>
             </div>
           </div>
         </div>

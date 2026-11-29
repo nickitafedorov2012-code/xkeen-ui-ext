@@ -190,9 +190,12 @@ export default function AdGuard({ notify }: AdGuardProps) {
     setActionPending(true)
     try {
       if (action === 'start' && !isInstalled) {
-        notify('Запуск AdGuard Home: установка и подготовка службы...')
+        notify('Запуск AdGuard Home: установка и подготовка службы (может занять 1–2 минуты)...')
       }
-      const res = await apiPost<{ output: string }>('/adguard/service', { action })
+      const res =
+        action === 'start' && !isInstalled
+          ? await apiPost<{ output: string }>('/adguard/service', { action }, undefined, 240_000)
+          : await apiPost<{ output: string }>('/adguard/service', { action })
       notify(`Служба AdGuard Home: ${action} (${res.output || 'успешно'})`)
       await new Promise((r) => setTimeout(r, 2000))
       await loadData()
@@ -207,8 +210,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
   const handleInstallAdGuard = async () => {
     setActionPending(true)
     try {
-      notify('Скачивание AdGuard Home с официального CDN и установка на роутер (ожидайте 15-45 сек)...')
-      const res = await apiPost<{ output: string }>('/adguard/install')
+      notify('Скачивание AdGuard Home и установка на роутер (ожидайте 1–2 мин)...')
+      const res = await apiPost<{ output: string }>('/adguard/install', undefined, undefined, 240_000)
       notify(`Установка завершена: ${res.output || 'успешно'}`)
       await handleServiceAction('start')
     } catch (e: any) {
@@ -394,35 +397,6 @@ export default function AdGuard({ notify }: AdGuardProps) {
             <span className="muted">DNS порт: {status?.dns_port || 5354}</span>
           </span>
         </div>
-
-        <div className="dash-info-group">
-          <button
-            type="button"
-            className="dash-info-badge"
-            onClick={handleToggleProtection}
-            disabled={actionPending || loading}
-            data-testid="adguard-duplicated-btn"
-            title="Быстрое включение/отключение защиты AdGuard Home"
-            style={{
-              cursor: 'pointer',
-              background: status?.protection_enabled ? 'rgba(16, 185, 129, 0.15)' : 'rgba(255, 255, 255, 0.05)',
-              border: status?.protection_enabled ? '1px solid #10b981' : '1px solid var(--border)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-            }}
-          >
-            <span>🛡️ AdGuard:</span>
-            <b style={{ color: status?.protection_enabled ? '#10b981' : 'var(--text-secondary)' }}>
-              {loading && !status
-                ? 'Проверка... ⏳'
-                : status?.running && status?.protection_enabled
-                  ? (diagnostics && !diagnostics.iptables_redirect_active ? 'НЕТ IPTABLES ⚠️' : 'ВКЛ 🟢')
-                  : 'ВЫКЛ ⚪'}
-            </b>
-            {actionPending && <span style={{ fontSize: 11 }}>⏳</span>}
-          </button>
-        </div>
       </div>
 
       {/* 1. ГЛАВНЫЙ СТАТУСНЫЙ HERO-БАННЕР */}
@@ -500,31 +474,39 @@ export default function AdGuard({ notify }: AdGuardProps) {
                   boxShadow: status?.protection_enabled ? '0 0 6px #34d399' : 'none',
                 }}
               />
-              <b>{loading && !status ? 'Проверка…' : status?.protection_enabled ? 'Защита включена' : 'Защита отключена'}</b>
+              <b>
+                {loading && !status
+                  ? 'Проверка…'
+                  : status?.running && status?.protection_enabled
+                    ? (diagnostics && !diagnostics.iptables_redirect_active ? 'НЕТ IPTABLES ⚠️' : 'Защита включена')
+                    : 'Защита отключена'}
+              </b>
               {actionPending && <span style={{ fontSize: 12 }}>⏳</span>}
             </button>
 
-            {/* Ссылка в веб-панель AGH */}
-            {isInstalled && status?.running ? (
-              <a
-                href={nativePanelUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="btn btn-sm btn-secondary"
-                title="Открыть нативную веб-панель AdGuard Home в новой вкладке"
-              >
-                <span>Веб-панель AGH</span>
-                <span style={{ fontSize: 11, opacity: 0.8 }}>↗</span>
-              </a>
-            ) : (
-              <span
-                className="btn btn-sm btn-secondary disabled"
-                style={{ opacity: 0.5, cursor: 'not-allowed' }}
-                title="Веб-панель недоступна, пока AdGuard Home не установлен или не запущен"
-              >
-                <span>Веб-панель AGH</span>
-                <span style={{ fontSize: 11, opacity: 0.8 }}>↗</span>
-              </span>
+            {/* Ссылка в веб-панель AGH (скрыта, если пакет ещё не установлен) */}
+            {(isInstalled || status?.running) && (
+              status?.running ? (
+                <a
+                  href={nativePanelUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-sm btn-secondary"
+                  title="Открыть нативную веб-панель AdGuard Home в новой вкладке"
+                >
+                  <span>Веб-панель AGH</span>
+                  <span style={{ fontSize: 11, opacity: 0.8 }}>↗</span>
+                </a>
+              ) : (
+                <span
+                  className="btn btn-sm btn-secondary disabled"
+                  style={{ opacity: 0.5, cursor: 'not-allowed' }}
+                  title="Веб-панель недоступна, пока AdGuard Home не запущен"
+                >
+                  <span>Веб-панель AGH</span>
+                  <span style={{ fontSize: 11, opacity: 0.8 }}>↗</span>
+                </span>
+              )
             )}
 
             {/* Кнопка установки при отсутствии пакета */}

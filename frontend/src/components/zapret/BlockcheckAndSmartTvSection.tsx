@@ -1,5 +1,6 @@
 import type { BlockcheckResult, BlockcheckStrategy, ZapretFeatures } from '../../types'
 import { renderMicroSpinner } from './zapretHelpers'
+import { HelpTip } from '../ui/HelpTip'
 
 interface BlockcheckAndSmartTvSectionProps {
   busy: boolean
@@ -372,9 +373,10 @@ export function BlockcheckAndSmartTvSection({
                 </span>
                 <span
                   className="badge"
-                  style={{ background: 'rgba(168, 85, 247, 0.12)', color: '#c084fc', border: '1px solid rgba(168, 85, 247, 0.3)', fontSize: 10 }}
+                  style={{ background: 'rgba(168, 85, 247, 0.12)', color: '#c084fc', border: '1px solid rgba(168, 85, 247, 0.3)', fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 4 }}
                 >
                   UDP 443 DROP (QUIC)
+                  <HelpTip text="Блокирует HTTP/3 (UDP 443), переводя сайты на TCP, где работает обход Zapret" label="Что такое UDP 443 DROP" />
                 </span>
               </div>
               <div className="muted small" style={{ marginTop: 6, lineHeight: 1.45 }}>

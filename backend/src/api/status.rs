@@ -91,6 +91,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
     };
     let zapret_installed = std::path::Path::new("/opt/etc/init.d/S51zapret").exists()
         && (is_nfqws2_available() || is_nfqws1_available());
+    let zapret_pid_alive = zapret_installed && crate::zapret::find_our_zapret_pid().await.is_some();
     let service_stopped = crate::watchdog::is_service_stopped();
     let service_running = !service_stopped && mihomo_ver.is_some();
     let stack_memory = crate::system::get_stack_memory_info();
@@ -155,13 +156,17 @@ pub async fn status(State(state): State<AppState>) -> Response {
         "version": zapret_ver,
         "label": zapret_label,
         "installed": zapret_installed,
-        "running": cfg.zapret.enabled && !service_stopped,
+        "running": zapret_pid_alive,
         "v1_installed": is_nfqws1_available(),
         "v2_installed": is_nfqws2_available(),
         "update_available": cfg.zapret.update_available
             && cfg.zapret.latest_version.as_deref().is_some_and(|lat| crate::updater::is_newer(lat, &zapret_ver)),
         "latest_version": cfg.zapret.latest_version,
     });
+    let match_direct_without_zapret = std::fs::read_to_string(&cfg.mihomo.config_path)
+        .ok()
+        .map(|y| crate::routing::has_match_direct_catchall_without_zapret(&y, &cfg))
+        .unwrap_or(false);
     let gaming_json = json!({
         "enabled": cfg.gaming.enabled,
         "mode": cfg.gaming.mode,
@@ -198,6 +203,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
         "adblock_enabled": cfg.adblock_enabled,
         "zapret": zapret_json,
         "gaming": gaming_json,
+        "match_direct_without_zapret": match_direct_without_zapret,
     }))
     .into_response()
 }
@@ -283,7 +289,10 @@ pub async fn remove_swap() -> Response {
 // =====================================================================
 // 1. GET /api/system/diagnostics — глубокая системная диагностика
 // =====================================================================
-pub async fn get_system_diagnostics(State(state): State<AppState>) -> Response {
+pub async fn get_system_diagnostics(
+    State(state): State<AppState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+) -> Response {
     let cfg = state.config.read().await.clone();
 
     // Mihomo
@@ -302,7 +311,7 @@ pub async fn get_system_diagnostics(State(state): State<AppState>) -> Response {
     if z_v2 { z_bins.push("nfqws2".to_string()); }
     if std::path::Path::new("/opt/sbin/tpws").exists() { z_bins.push("tpws".to_string()); }
     let zapret_installed = std::path::Path::new("/opt/etc/init.d/S51zapret").exists() && (z_v1 || z_v2);
-    let zapret_running = cfg.zapret.enabled && !service_stopped;
+    let zapret_running = zapret_installed && crate::zapret::find_our_zapret_pid().await.is_some();
     let zapret_engine = if normalize_engine_choice(&cfg.zapret.engine) == "v1" {
         "v1"
     } else if z_v2 {
@@ -352,12 +361,42 @@ pub async fn get_system_diagnostics(State(state): State<AppState>) -> Response {
         Err(_) => 0,
     };
 
+    let match_direct_without_zapret = tokio::fs::read_to_string(&cfg.mihomo.config_path)
+        .await
+        .ok()
+        .map(|y| crate::routing::has_match_direct_catchall_without_zapret(&y, &cfg))
+        .unwrap_or(false);
+
+    let client_ip = peer
+        .map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip().to_string())
+        .unwrap_or_default();
+    let policy_summary = match tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        async {
+            let policies = rci::get_policies(&state.http, &cfg).await?;
+            let devices = rci::get_devices(&state.http, &cfg, &policies, &client_ip).await?;
+            Ok::<_, String>(crate::routing::summarize_xkeen_policy(&policies, &devices))
+        },
+    )
+    .await
+    {
+        Ok(Ok(summary)) => Some(summary),
+        _ => None,
+    };
+
+    let policy_needs_attention = policy_summary.as_ref().is_some_and(|s| {
+        s.has_xkeen_policy
+            && ((s.active_xkeen_count == 0 && s.active_default_count > 0) || s.current_device_in_default)
+    });
+
     let overall_status = if !storage_diag.opt_rw || agh_loop || (mihomo_installed && !mihomo_running && !service_stopped) {
         if !storage_diag.opt_rw || (mihomo_installed && !mihomo_running && !service_stopped) {
             "error"
         } else {
             "degraded"
         }
+    } else if match_direct_without_zapret || policy_needs_attention {
+        "degraded"
     } else {
         "healthy"
     };
@@ -398,6 +437,8 @@ pub async fn get_system_diagnostics(State(state): State<AppState>) -> Response {
             cpu_total_percent: 0.0,
             uptime_seconds: uptime_sec,
         },
+        match_direct_without_zapret,
+        policy_summary,
     };
 
     api_ok(serde_json::to_value(diag).unwrap_or_default()).into_response()

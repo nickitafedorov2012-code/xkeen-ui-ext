@@ -3659,3 +3659,66 @@ rules:
         assert!(out_inline.contains("    use: [osnovnaya] # xk-disabled-inline: [old_sub]\n"), "Inline disabled must convert cleanly:\n{out_inline}");
         assert!(!out_inline.contains("xk-empty-use-fallback"), "Must drop fallback for inline un-disable:\n{out_inline}");
     }
+
+    #[test]
+    fn regression_default_routing_rules_replaces_bare_match_direct_only_without_zapret_or_custom_rules() {
+        let bare_yaml = "\
+port: 7890
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  # --- AUTO-GOOGLE-AI-BEGIN ---
+  - DOMAIN-SUFFIX,chatgpt.com,PROXY
+  # --- AUTO-GOOGLE-AI-END ---
+  - MATCH,DIRECT
+";
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.zapret.enabled = false;
+
+        // 1. При выключенном Zapret и пустом наборе пользовательских правил чинит голый MATCH,DIRECT
+        assert!(has_match_direct_catchall_without_zapret(bare_yaml, &cfg));
+        let fixed = ensure_default_routing_rules(bare_yaml, &cfg);
+        assert!(fixed.contains("- GEOIP,private,DIRECT,no-resolve"), "must add private rule:\n{fixed}");
+        assert!(fixed.contains("- GEOSITE,category-ru,DIRECT"), "must add category-ru rule:\n{fixed}");
+        assert!(fixed.contains("- GEOIP,RU,DIRECT"), "must add GEOIP,RU rule:\n{fixed}");
+        assert!(fixed.contains("- MATCH,PROXY"), "must switch MATCH,DIRECT to MATCH,PROXY:\n{fixed}");
+        assert!(!fixed.contains("- MATCH,DIRECT"), "bare MATCH,DIRECT must be replaced:\n{fixed}");
+        assert!(fixed.contains("- DOMAIN-SUFFIX,chatgpt.com,PROXY"), "AUTO blocks must be preserved:\n{fixed}");
+        assert!(!has_match_direct_catchall_without_zapret(&fixed, &cfg));
+        // Идемпотентность
+        assert_eq!(fixed, ensure_default_routing_rules(&fixed, &cfg));
+
+        // 2. При включённом Zapret или глобальном БС не трогает MATCH,DIRECT
+        let mut zapret_on = cfg.clone();
+        zapret_on.zapret.enabled = true;
+        assert_eq!(ensure_default_routing_rules(bare_yaml, &zapret_on), bare_yaml);
+        assert!(!has_match_direct_catchall_without_zapret(bare_yaml, &zapret_on));
+
+        let mut wl_on = cfg.clone();
+        wl_on.whitelist.enabled = true;
+        assert_eq!(ensure_default_routing_rules(bare_yaml, &wl_on), bare_yaml);
+
+        // 3. При наличии пользовательского правила не перезатирает конфиг автоматически, но диагностирует
+        let custom_yaml = "\
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,my-custom.org,PROXY
+  - MATCH,DIRECT
+";
+        assert_eq!(ensure_default_routing_rules(custom_yaml, &cfg), custom_yaml);
+        assert!(has_match_direct_catchall_without_zapret(custom_yaml, &cfg));
+
+        // 4. Явное применение базового режима (apply_default_routing_rules_force) сохраняет custom_yaml и добавляет базу
+        let forced = apply_default_routing_rules_force(custom_yaml).expect("force apply must succeed");
+        assert!(forced.contains("- DOMAIN-SUFFIX,my-custom.org,PROXY"), "custom rule preserved:\n{forced}");
+        assert!(forced.contains("- GEOSITE,category-ru,DIRECT"), "category-ru added:\n{forced}");
+        assert!(forced.contains("- GEOIP,RU,DIRECT"), "GEOIP,RU added:\n{forced}");
+        assert!(forced.contains("- MATCH,PROXY"), "MATCH switched to PROXY:\n{forced}");
+    }

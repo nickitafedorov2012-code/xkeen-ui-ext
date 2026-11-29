@@ -941,8 +941,11 @@ export function FailoverSection({
       <div className="row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, background: 'rgba(255, 255, 255, 0.02)', padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
           <div>
-            <b style={{ display: 'block', fontSize: 13 }}>📡 Приоритет провайдеров подписок</b>
-            <span className="muted small">
+            <b style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 13 }}>
+              <span>📡 Приоритет провайдеров подписок</span>
+              <HelpTip text="Tier 1 — основные VPS-подписки с нормальной скоростью; Tier 2 — резервные серверы белых списков [БС], включаются при недоступности VPS" label="О Tier 1 и Tier 2" />
+            </b>
+            <span className="muted small" style={{ display: 'block' }}>
               Порядок переключения между поставщиками. Серверы Tier 1 (VPS) имеют преимущество над Tier 2 (белые списки).
             </span>
           </div>
@@ -1178,7 +1181,10 @@ export function FailoverSection({
             />
           </label>
           <label className="row" style={{ margin: 0, flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
-            <span style={{ fontSize: 12 }}>Гистерезис переключения (мс)</span>
+            <span style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              Гистерезис переключения (мс)
+              <HelpTip text="Минимальная разница пинга в Best-Ping, чтобы не прыгать между почти равными узлами" label="Что такое гистерезис" />
+            </span>
             <NumberInput
               min={10}
               max={200}

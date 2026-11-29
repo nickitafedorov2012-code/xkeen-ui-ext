@@ -298,7 +298,7 @@ describe('AdGuard Component — Dashboard, Query Log, Filtering & Rewrites', () 
       installBtn.click()
     })
 
-    expect(api.apiPost).toHaveBeenCalledWith('/adguard/install')
+    expect(api.apiPost).toHaveBeenCalledWith('/adguard/install', undefined, undefined, 240_000)
   })
   it('bug 133: saving integration settings sends only changed fields, never enabled/dns_port snapshot', async () => {
     await act(async () => {
@@ -394,9 +394,10 @@ describe('AdGuard Component — Dashboard, Query Log, Filtering & Rewrites', () 
       await Promise.resolve()
     })
 
-    const dupBtn = container?.querySelector('[data-testid="adguard-duplicated-btn"]')
-    expect(dupBtn?.textContent).not.toContain('ВКЛ 🟢')
-    expect(dupBtn?.textContent).toContain('НЕТ IPTABLES')
+    expect(container?.querySelector('[data-testid="adguard-duplicated-btn"]')).toBeNull()
+    const toggleBtn = container?.querySelector('[data-testid="adguard-protection-toggle"]')
+    expect(toggleBtn?.textContent).not.toContain('Защита включена')
+    expect(toggleBtn?.textContent).toContain('НЕТ IPTABLES')
 
     const diagTabBtn = Array.from(container?.querySelectorAll('button') || []).find((b) =>
       b.textContent?.includes('Диагностика и сеть')
@@ -432,7 +433,7 @@ describe('AdGuard Component — Dashboard, Query Log, Filtering & Rewrites', () 
     })
 
     expect(notifyMock).toHaveBeenCalledWith(expect.stringContaining('iptables failed'), true)
-    expect(container?.querySelector('[data-testid="adguard-duplicated-btn"]')?.textContent).not.toContain('ВКЛ 🟢')
+    expect(container?.querySelector('[data-testid="adguard-protection-toggle"]')?.textContent).not.toContain('Защита включена')
   })
 
   it('anti-regression (AUD-18): validates DNS port range 1..65535 before saving settings', async () => {
@@ -462,5 +463,34 @@ describe('AdGuard Component — Dashboard, Query Log, Filtering & Rewrites', () 
 
     expect(notifyMock).toHaveBeenCalledWith('DNS порт должен быть в диапазоне от 1 до 65535', true)
     expect(api.apiPost).not.toHaveBeenCalledWith('/adguard/config', expect.anything())
+  })
+
+  it('hides duplicate toggle button and hides dead Веб-панель AGH link when uninstalled', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path.includes('/adguard/status')) {
+        return Promise.resolve({ running: false, protection_enabled: false })
+      }
+      if (path.includes('/adguard/health')) return Promise.resolve({ ok: true })
+      if (path.includes('/adguard/overview')) return Promise.resolve(mockOverview)
+      if (path.includes('/adguard/config')) return Promise.resolve(mockConfig)
+      if (path.includes('/adguard/diagnostics')) {
+        return Promise.resolve({
+          ...mockDiagnostics,
+          detected_service_path: '',
+          detected_config_path: '',
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.render(<AdGuard notify={notifyMock} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(container?.querySelector('[data-testid="adguard-duplicated-btn"]')).toBeNull()
+    expect(container?.textContent).not.toContain('Веб-панель AGH')
+    expect(container?.querySelector('[data-testid="adguard-install-btn"]')).not.toBeNull()
   })
 })

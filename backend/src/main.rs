@@ -705,7 +705,7 @@ async fn main() {
             let active_port = adguard::detect_adguard_dns_port().unwrap_or(if agh_status.dns_port > 0 { agh_status.dns_port } else { cfg.adguard.dns_port });
             let listener_ok = adguard::test_agh_dns_listener(&cfg.adguard.host, active_port).await;
             if listener_ok {
-                let _ = adguard::apply_adguard_iptables(active_port);
+                let _ = adguard::apply_adguard_iptables_async(active_port).await;
                 log_i!("[STARTUP] ✓ AdGuard Home DNS redirection to port {} applied", active_port);
                 if cfg.gaming.enabled && cfg.gaming.mode == config::GamingMode::Compatibility
                     || cfg.whitelist.enabled
@@ -1289,7 +1289,8 @@ pub fn weekly_scan_inputs(cfg: &config::AppConfig) -> Vec<String> {
 /// Пересобирает управляемые блоки config.yaml по текущей конфигурации и правилам панели.
 /// Возвращает `Ok(Some(new_yaml))`, если итоговый YAML отличается от текущего, иначе `Ok(None)`.
 pub fn reconcile_startup_yaml(current_yaml: &str, cfg: &config::AppConfig) -> Result<Option<String>, String> {
-    let (new_yaml, _) = crate::routing::apply_routing(current_yaml, cfg)?;
+    let with_defaults = crate::routing::ensure_default_routing_rules(current_yaml, cfg);
+    let (new_yaml, _) = crate::routing::apply_routing(&with_defaults, cfg)?;
     if new_yaml == current_yaml {
         Ok(None)
     } else {

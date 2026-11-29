@@ -686,6 +686,21 @@ pub async fn verify_zapret_failsafe(
 
 /// Симметричная сериализация zapret.conf (Z-07, баг 35: единый сериализатор с параметром config_path)
 pub fn serialize_zapret_conf(cfg: &crate::config::ZapretConfig, config_path: &std::path::Path) -> String {
+    let cfg_adguard = config_path
+        .exists()
+        .then(|| {
+            let c = crate::config::load(config_path);
+            c.adguard.enabled || c.adblock_enabled
+        })
+        .unwrap_or(false);
+    serialize_zapret_conf_with_adguard(cfg, cfg_adguard)
+}
+
+/// Быстрая сериализация zapret.conf без повторного чтения `config.json` с диска.
+pub fn serialize_zapret_conf_with_adguard(
+    cfg: &crate::config::ZapretConfig,
+    adguard_cfg_enabled: bool,
+) -> String {
     let use_v2 = crate::api::should_use_nfqws2(cfg);
     let engine_str = if use_v2 { "v2" } else { "v1" };
 
@@ -729,29 +744,47 @@ pub fn serialize_zapret_conf(cfg: &crate::config::ZapretConfig, config_path: &st
         .collect::<Vec<_>>()
         .join(" ");
 
+    let device_mode_str = if cfg.device_mode.trim() == "selected" {
+        "selected"
+    } else {
+        "all_except_excluded"
+    };
+
+    let included_ips_str = cfg
+        .included_devices
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| crate::config::is_valid_ip_or_cidr(d))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let included_macs_str = cfg
+        .included_devices
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| crate::config::is_valid_mac(d))
+        .collect::<Vec<_>>()
+        .join(" ");
+
     let block_quic_str = if cfg.smart_tv_mode { "1" } else { "0" };
     let smart_tv_str = if cfg.smart_tv_mode { "1" } else { "0" };
-    let cfg_adguard = config_path
-        .exists()
-        .then(|| {
-            let c = crate::config::load(config_path);
-            c.adguard.enabled || c.adblock_enabled
-        })
-        .unwrap_or(false);
     let adguard_enabled = crate::api::zapret_conf_adguard_flag(
-        cfg_adguard,
+        adguard_cfg_enabled,
         crate::system::is_process_running("AdGuardHome"),
         std::path::Path::new("/opt/etc/init.d/S99adguardhome").exists(),
     );
     let adguard_str = if adguard_enabled { "1" } else { "0" };
 
     format!(
-        "ZAPRET_ENGINE=\"{}\"\nNFQWS_ARGS=\"{}\"\nDISCORD_VOICE_ENABLED=\"{}\"\nBLOCK_QUIC=\"{}\"\nSMART_TV_MODE=\"{}\"\nEXCLUDED_IPS=\"{}\"\nEXCLUDED_MACS=\"{}\"\nADGUARD_ENABLED=\"{}\"\n",
+        "ZAPRET_ENGINE=\"{}\"\nNFQWS_ARGS=\"{}\"\nDISCORD_VOICE_ENABLED=\"{}\"\nBLOCK_QUIC=\"{}\"\nSMART_TV_MODE=\"{}\"\nDEVICE_MODE=\"{}\"\nINCLUDED_IPS=\"{}\"\nINCLUDED_MACS=\"{}\"\nEXCLUDED_IPS=\"{}\"\nEXCLUDED_MACS=\"{}\"\nADGUARD_ENABLED=\"{}\"\n",
         engine_str,
         sanitized_args.trim(),
         if voice_enabled { "1" } else { "0" },
         block_quic_str,
         smart_tv_str,
+        device_mode_str,
+        included_ips_str.trim(),
+        included_macs_str.trim(),
         excluded_ips_str.trim(),
         excluded_macs_str.trim(),
         adguard_str
@@ -769,6 +802,10 @@ pub fn parse_zapret_conf(
     let mut excluded_macs = Vec::new();
     let mut seen_excluded_ips = false;
     let mut seen_excluded_macs = false;
+    let mut included_ips = Vec::new();
+    let mut included_macs = Vec::new();
+    let mut seen_included_ips = false;
+    let mut seen_included_macs = false;
     let mut seen_smart_tv = false;
     let mut seen_block_quic = false;
     let mut smart_tv_val = false;
@@ -801,6 +838,29 @@ pub fn parse_zapret_conf(
                 "BLOCK_QUIC" => {
                     seen_block_quic = true;
                     block_quic_val = clean_val == "1";
+                }
+                "DEVICE_MODE" => {
+                    cfg.device_mode = if clean_val == "selected" {
+                        "selected".to_string()
+                    } else {
+                        "all_except_excluded".to_string()
+                    };
+                }
+                "INCLUDED_IPS" => {
+                    seen_included_ips = true;
+                    for ip in clean_val.split_whitespace() {
+                        if !ip.is_empty() {
+                            included_ips.push(ip.to_string());
+                        }
+                    }
+                }
+                "INCLUDED_MACS" => {
+                    seen_included_macs = true;
+                    for mac in clean_val.split_whitespace() {
+                        if !mac.is_empty() {
+                            included_macs.push(mac.to_string());
+                        }
+                    }
                 }
                 "EXCLUDED_IPS" => {
                     seen_excluded_ips = true;
@@ -835,6 +895,11 @@ pub fn parse_zapret_conf(
         let mut combined_exclusions = excluded_ips;
         combined_exclusions.extend(excluded_macs);
         cfg.excluded_devices = combined_exclusions;
+    }
+    if seen_included_ips || seen_included_macs {
+        let mut combined_inclusions = included_ips;
+        combined_inclusions.extend(included_macs);
+        cfg.included_devices = combined_inclusions;
     }
 
     if let Some(raw_args) = parsed_nfqws_args {
@@ -888,8 +953,18 @@ mod tests {
 
         let serialized = serialize_zapret_conf(&cfg, std::path::Path::new("/opt/etc/xkeen-route/config.json"));
         assert!(serialized.contains("SMART_TV_MODE=\"0\""));
+        assert!(serialized.contains("DEVICE_MODE=\"selected\""));
         assert!(serialized.contains("EXCLUDED_IPS=\"192.168.1.50\""));
         assert!(serialized.contains("EXCLUDED_MACS=\"00:11:22:33:44:55\""));
+
+        let mut cfg_inc = crate::config::ZapretConfig::default();
+        cfg_inc.included_devices = vec!["192.168.1.77".to_string(), "AA:BB:CC:DD:EE:FF".to_string()];
+        let ser_inc = serialize_zapret_conf(&cfg_inc, std::path::Path::new("/opt/etc/xkeen-route/config.json"));
+        assert!(ser_inc.contains("INCLUDED_IPS=\"192.168.1.77\""));
+        assert!(ser_inc.contains("INCLUDED_MACS=\"AA:BB:CC:DD:EE:FF\""));
+        let parsed_inc = parse_zapret_conf(&ser_inc, &crate::config::ZapretConfig::default());
+        assert_eq!(parsed_inc.device_mode, "selected");
+        assert_eq!(parsed_inc.included_devices.len(), 2);
 
         let parsed = parse_zapret_conf(&serialized, &crate::config::ZapretConfig::default());
         assert_eq!(parsed.engine, "v2");
