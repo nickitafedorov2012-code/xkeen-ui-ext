@@ -483,7 +483,8 @@ async fn write_ndm_hooks(port: u16) {
 
 pub(crate) fn format_ndm_hook_script(port: u16) -> String {
     format!(
-        "#!/bin/sh\nexec 9>/tmp/xkeen-netfilter.lock\nflock -w 10 9 || exit 0\n(curl -fsS --max-time 5 -X POST -H 'Origin: http://127.0.0.1:{port}' http://127.0.0.1:{port}/api/multiwan/reconcile >/dev/null 2>&1 || true) &\n"
+        "#!/bin/sh\n{}\n(curl -fsS --max-time 5 -X POST -H 'Origin: http://127.0.0.1:{port}' http://127.0.0.1:{port}/api/multiwan/reconcile >/dev/null 2>&1 || true) &\n",
+        crate::system::NDM_NETFILTER_LOCK_SNIPPET
     )
 }
 

@@ -572,7 +572,10 @@ pub async fn sync_gaming_full_tunnel(cfg: &config::GamingConfig, redir_port: u16
             if let Some(parent) = hook_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let mut hook_content = String::from("#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\nexec 9>/tmp/xkeen-netfilter.lock\nflock -w 10 9 || exit 0\n");
+            let mut hook_content = format!(
+                "#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n{}\n",
+                crate::system::NDM_NETFILTER_LOCK_SNIPPET
+            );
             hook_content.push_str(&cleanup_cmd);
             hook_content.push('\n');
             for cmd in &setup_cmds {
@@ -910,7 +913,10 @@ pub async fn sync_whitelist_full_tunnel(cfg: &config::AppConfig, redir_port: u16
             if let Some(parent) = hook_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let mut hook_content = String::from("#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\nexec 9>/tmp/xkeen-netfilter.lock\nflock -w 10 9 || exit 0\n");
+            let mut hook_content = format!(
+                "#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n{}\n",
+                crate::system::NDM_NETFILTER_LOCK_SNIPPET
+            );
             hook_content.push_str(&cleanup_cmd);
             hook_content.push('\n');
             for cmd in &setup_cmds {

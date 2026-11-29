@@ -525,7 +525,10 @@ fn test_aud15_aud31_ipset_swap_flock_and_positive_lan_match() {
     assert!(joined.iter().any(|c| c == "destroy mw_single_tmp"));
 
     let hook = crate::multiwan::routing::format_ndm_hook_script(1001);
+    assert!(hook.contains("command -v flock"), "NDM hook must guard flock with command -v: {hook}");
     assert!(hook.contains("flock -w 10"), "NDM hook must use flock -w 10: {hook}");
+    assert!(hook.contains("mkdir \"$_nf_lockd\""), "NDM hook must have POSIX mkdir fallback: {hook}");
+    assert!(hook.contains("trap 'rmdir /tmp/xkeen-netfilter.lock.d"), "NDM hook must clean up mkdir lock on EXIT: {hook}");
 
     let (_wans, lan_cidrs) = assemble_discovered_wans(
         None,

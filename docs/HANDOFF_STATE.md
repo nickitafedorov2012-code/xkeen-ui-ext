@@ -265,5 +265,5 @@
   - Закрыты все 46 пунктов аудита (`AUD-01`..`AUD-46`): DTLS-пиннинг и запрет тихого даунгрейда, лимиты распаковки маршрутов, STUN/TURN hardening, защита сессий и cookie, фильтрация опасных аргументов DPI и YAML/shell-инъекций, блокировка обходов IPv6 и `flock`/mutex-синхронизация netfilter, проверка SHA-256 обновлений/архивов, защита от затирания секретов масками и честная индикация состояния в UI.
   - Восстановлены и объединены все тесты в `AdGuard.test.tsx`, `ConnectionsViewer.test.tsx`, `nodeParser.test.ts`; устранены ошибки кросс-сборки ARM64 (`main.rs`, `system.rs`, `adguard/service.rs`, `api/zapret/diagnostics.rs`, `free_sub/mod.rs`, `vkturn/health.rs`).
   - Локальные тесты: `frontend` (`vitest` 51/51 файлов, 405/405 + `vite build`), `csqttr/rust-client` (412/412), `csqttr/ios-core` (`cargo check`), `backend` default (935/935, 0 warnings) и `--features lite` (935/935, 0 warnings), `sh -n setup.sh` и проверка pinned SHA в workflows — 100% зелёные.
-- `[DONE]` **Бета-релиз `v1.17.2-beta.2` и кросс-сборка ARM64 (`xkeen-route` + `csqtt-client`)**.
-- `[NEXT]` **Живые боевые тесты на `192.168.1.1` (ожидаются учётные данные SSH и статус Entware)**.
+- `[DONE]` **Бета-релиз `v1.17.2-beta.3` и фикс совместимости NDM-хуков (`flock` POSIX fallback) для KeeneticOS**.
+- `[IN_PROGRESS]` **Кросс-сборка ARM64 `v1.17.2-beta.3` и живые боевые тесты на `192.168.1.1`**.

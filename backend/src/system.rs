@@ -150,6 +150,27 @@ const _: () = {
 
 static NETFILTER_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
+/// POSIX-совместимый фрагмент блокировки для NDM netfilter-хуков:
+/// использует `flock -w 10`, а при отсутствии бинарника `flock` (KeeneticOS) — `mkdir /tmp/xkeen-netfilter.lock.d`.
+pub const NDM_NETFILTER_LOCK_SNIPPET: &str = "\
+if command -v flock >/dev/null 2>&1; then
+  exec 9>/tmp/xkeen-netfilter.lock
+  flock -w 10 9 || exit 0
+else
+  _nf_lockd=\"/tmp/xkeen-netfilter.lock.d\"
+  _nf_i=0
+  while ! mkdir \"$_nf_lockd\" 2>/dev/null; do
+    _nf_i=$((_nf_i + 1))
+    if [ \"$_nf_i\" -ge 50 ]; then
+      rmdir \"$_nf_lockd\" 2>/dev/null || true
+      mkdir \"$_nf_lockd\" 2>/dev/null || exit 0
+      break
+    fi
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+  trap 'rmdir /tmp/xkeen-netfilter.lock.d 2>/dev/null || true' EXIT
+fi";
+
 /// Гард межпроцессной (`flock` на `/tmp/xkeen-netfilter.lock`) и внутрипроцессной (`tokio::sync::Mutex`)
 /// блокировки изменений netfilter (`iptables` / `ip6tables` / `ipset` / `ip rule`).
 pub struct NetfilterLockGuard {

@@ -72,8 +72,7 @@ pub fn build_adguard_ndm_hook_content(dns_port: u16) -> String {
     let ip6t = if crate::system::iptables_wait_arg().is_some() { "ip6tables -w" } else { "ip6tables" };
     format!(
         "#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n\
-        exec 9>/tmp/xkeen-netfilter.lock\n\
-        flock -w 10 9 || exit 0\n\
+        {nf_lock}\n\
         {ipt} -t nat -N {chain} 2>/dev/null || true\n\
         {ipt} -t nat -F {chain}\n\
         {ipt} -t nat -A {chain} -d 127.0.0.1 -j RETURN\n\
@@ -94,6 +93,7 @@ pub fn build_adguard_ndm_hook_content(dns_port: u16) -> String {
         {ipt} -t filter -C INPUT -i lo -p udp --dport {port} -j ACCEPT 2>/dev/null || {ipt} -t filter -I INPUT 1 -i lo -p udp --dport {port} -j ACCEPT\n\
         {ipt} -t filter -C INPUT -i lo -p tcp --dport {port} -j ACCEPT 2>/dev/null || {ipt} -t filter -I INPUT 1 -i lo -p tcp --dport {port} -j ACCEPT\n\
         {sync_script}\n",
+        nf_lock = crate::system::NDM_NETFILTER_LOCK_SNIPPET,
         ipt = ipt,
         ip6t = ip6t,
         chain = AGH_IPTABLES_CHAIN,
@@ -325,7 +325,10 @@ mod tests {
     #[test]
     fn test_aud15_aud16_aud38_adguard_hook_and_sync_script() {
         let hook = build_adguard_ndm_hook_content(5353);
-        assert!(hook.contains("flock -w 10"), "NDM hook must use flock -w 10");
+        assert!(hook.contains("command -v flock"), "NDM hook must guard flock with command -v");
+        assert!(hook.contains("flock -w 10"), "NDM hook must use flock -w 10 when available");
+        assert!(hook.contains("mkdir \"$_nf_lockd\""), "NDM hook must have POSIX mkdir fallback");
+        assert!(hook.contains("trap 'rmdir /tmp/xkeen-netfilter.lock.d"), "NDM hook must clean up mkdir lock on EXIT");
         assert!(hook.contains("ip6tables"), "NDM hook must guard IPv6 DNS port 53");
         assert!(hook.contains("INPUT -i \"$iface\" -p udp --dport 53 -j DROP"));
         assert!(hook.contains("FORWARD -i \"$iface\" -p udp --dport 53 -j DROP"));
