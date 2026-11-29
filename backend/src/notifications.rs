@@ -153,8 +153,9 @@ pub async fn send_telegram_with_proxy(
                 }
             }
             Err(e) => {
-                log_w!("[NOTIF] Сбой отправки через {}: {}", name, e);
-                err_details.push(format!("{}: {}", name, e));
+                let err_clean = e.without_url();
+                log_w!("[NOTIF] Сбой отправки через {}: {}", name, err_clean);
+                err_details.push(format!("{}: {}", name, err_clean));
             }
         }
     }
@@ -314,7 +315,7 @@ pub async fn send_webhook(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("Ошибка отправки Webhook: {}", e))?;
+        .map_err(|e| format!("Ошибка отправки Webhook: {}", e.without_url()))?;
 
     if res.status().is_success() {
         Ok(())

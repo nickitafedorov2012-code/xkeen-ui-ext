@@ -31,6 +31,23 @@ impl Default for RciConfig {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ServerConfig {
+    /// Разрешить привязку веб-панели ко всем интерфейсам (0.0.0.0) вместо только LAN-моста + 127.0.0.1.
+    pub bind_all: bool,
+}
+
+/// Разрешённые loopback-хосты для проксирования к Mihomo API (защита от SSRF).
+pub fn is_allowed_mihomo_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct MihomoConfig {
@@ -534,6 +551,9 @@ pub struct AppConfig {
     /// Настройки Multi-WAN балансировки и бесшовного хотсвапа нескольких каналов/модемов.
     #[serde(default)]
     pub multiwan: MultiWanConfig,
+    /// Настройки привязки HTTP-сервера веб-панели.
+    #[serde(default)]
+    pub server: ServerConfig,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -599,10 +619,73 @@ pub struct VkTurnConfig {
     pub vk_user_name: Option<String>,
     /// Результат последней проверки личного токена через VK API.
     pub vk_token_verified: bool,
+    /// Режим авторизации ядра VK: "vkcalls" | "legacy" | "auto_js".
+    #[serde(default = "default_vk_auth_mode")]
+    pub vk_auth_mode: String,
+    /// Режим SRTP: "auto" | "dtls-srtp" | "wrap-srtp".
+    #[serde(default = "default_srtp_mode")]
+    pub srtp_mode: String,
+    /// Режим обфускации: "audio" | "unified".
+    #[serde(default = "default_obfs_mode")]
+    pub obfs_mode: String,
+    /// TLS-отпечаток браузера для VK API: "firefox" | "chrome" | "safari" | "edge" | "opera".
+    #[serde(default = "default_vk_fingerprint")]
+    pub fingerprint: String,
+    /// Встроенный Gooby для TURN TCP/TLS.
+    #[serde(default)]
+    pub gooby_enabled: bool,
+    /// Стратегия Gooby: "current" | "gentle" | "extended".
+    #[serde(default = "default_gooby_strategy")]
+    pub gooby_strategy: String,
+    /// Идентификатор подсети TURN из реестра (пусто — автовыбор от VK).
+    #[serde(default)]
+    pub turn_subnet: String,
+    /// Пользовательские TURN IP через запятую (переопределяют подсеть при наличии).
+    #[serde(default)]
+    pub custom_turn_ips: String,
+    /// Монотонная эпоха подключений для сессий csqtt.
+    #[serde(default)]
+    pub generation_id: u64,
+    /// Режим хэширования VK-звонков: "auto" | "legacy" | "modern".
+    #[serde(default = "default_vk_hash_mode")]
+    pub vk_hash_mode: String,
+    /// Список client_id для VK OAuth/Web-API (пусто — встроенный DEFAULT_CLIENT_IDS).
+    #[serde(default)]
+    pub client_ids: Vec<String>,
+    /// Закреплённый SHA-256 отпечаток сертификата сервера csqtt (hex).
+    #[serde(default)]
+    pub server_cert_fingerprint: String,
+    /// JS bootstrap/cookies для режима auto_js. СЕКРЕТ.
+    #[serde(default)]
+    pub vk_js_bootstrap: String,
+}
+
+fn default_vk_hash_mode() -> String {
+    "auto".to_string()
 }
 
 fn default_turn_transport() -> String {
     "auto".to_string()
+}
+
+fn default_vk_auth_mode() -> String {
+    "vkcalls".to_string()
+}
+
+fn default_srtp_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_obfs_mode() -> String {
+    "audio".to_string()
+}
+
+fn default_vk_fingerprint() -> String {
+    "firefox".to_string()
+}
+
+fn default_gooby_strategy() -> String {
+    "current".to_string()
 }
 
 impl Default for VkTurnConfig {
@@ -620,6 +703,19 @@ impl Default for VkTurnConfig {
             vk_user_id: None,
             vk_user_name: None,
             vk_token_verified: false,
+            vk_auth_mode: default_vk_auth_mode(),
+            srtp_mode: default_srtp_mode(),
+            obfs_mode: default_obfs_mode(),
+            fingerprint: default_vk_fingerprint(),
+            gooby_enabled: false,
+            gooby_strategy: default_gooby_strategy(),
+            turn_subnet: String::new(),
+            custom_turn_ips: String::new(),
+            generation_id: 0,
+            vk_hash_mode: default_vk_hash_mode(),
+            client_ids: Vec::new(),
+            server_cert_fingerprint: String::new(),
+            vk_js_bootstrap: String::new(),
         }
     }
 }
@@ -1427,13 +1523,10 @@ impl Default for AppConfig {
             whitelist_providers: Vec::new(),
             whitelist: WhitelistConfig::default(),
             mobile_provider_urls: std::collections::HashMap::new(),
-            mobile_provider_hwids: {
-                let mut m = std::collections::HashMap::new();
-                m.insert("geodema2".to_string(), "keenetic-router-229".to_string());
-                m
-            },
+            mobile_provider_hwids: std::collections::HashMap::new(),
             vkturn: VkTurnConfig::default(),
             multiwan: MultiWanConfig::default(),
+            server: ServerConfig::default(),
         }
     }
 }
@@ -1654,9 +1747,21 @@ fn write_file_synced(path: &Path, content: &str) -> std::io::Result<()> {
         std::process::id()
     ));
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
     }
     std::fs::rename(&tmp, path)
 }
@@ -1770,10 +1875,21 @@ pub async fn save(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     // иначе при потере питания на роутере оставался пустой config.json.
     let write_res: Result<(), String> = async {
         use tokio::io::AsyncWriteExt;
-        let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).await.map_err(|e| e.to_string())?;
         f.write_all(serialized.as_bytes()).await.map_err(|e| e.to_string())?;
         f.flush().await.map_err(|e| e.to_string())?;
         f.sync_all().await.map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
+        }
         Ok(())
     }
     .await;
@@ -2179,7 +2295,8 @@ mod tests {
         // оставался пустой config.json.
         let src = include_str!("config.rs");
         let start = src.find("pub async fn save(").expect("save");
-        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        let end = src[start..].find("\n}\n").or_else(|| src[start..].find("\r\n}\r\n")).unwrap();
+        let body = &src[start..start + end];
         assert!(body.contains("sync_all"), "данные файла должны быть сброшены на диск до rename");
         assert!(!body.contains("tokio::fs::write(&tmp"), "без записи без fsync");
     }
@@ -2314,5 +2431,24 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn aud_04_05_08_39_config_defaults_and_validators() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.server.bind_all, "server.bind_all must default to false");
+        assert!(cfg.mobile_provider_hwids.is_empty(), "AUD-39: no hardcoded geodema2 HWID");
+        assert_eq!(cfg.vkturn.vk_hash_mode, "auto");
+        assert!(cfg.vkturn.client_ids.is_empty());
+        assert!(cfg.vkturn.server_cert_fingerprint.is_empty());
+        assert!(cfg.vkturn.vk_js_bootstrap.is_empty());
+
+        assert!(is_allowed_mihomo_host("127.0.0.1"));
+        assert!(is_allowed_mihomo_host("localhost"));
+        assert!(is_allowed_mihomo_host("::1"));
+        assert!(is_allowed_mihomo_host("[::1]"));
+        assert!(!is_allowed_mihomo_host("192.168.1.1"));
+        assert!(!is_allowed_mihomo_host("0.0.0.0"));
+        assert!(!is_allowed_mihomo_host("evil.example.com"));
     }
 }

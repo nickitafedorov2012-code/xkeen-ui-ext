@@ -48,12 +48,23 @@ pub fn current_unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn quarantine_path_for(config_path: &std::path::Path, flash_safe: bool) -> std::path::PathBuf {
+    if flash_safe {
+        let dir = crate::system::runtime_tmp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("quarantine.json")
+    } else {
+        let dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        dir.join("quarantine.json")
+    }
+}
+
 pub fn quarantine_path(config_path: &std::path::Path) -> std::path::PathBuf {
-    let dir = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    dir.join("quarantine.json")
+    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    quarantine_path_for(config_path, flash_safe)
 }
 
 pub fn init_quarantine_path(config_path: &std::path::Path) {

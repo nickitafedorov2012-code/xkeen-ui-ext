@@ -1238,5 +1238,31 @@ describe('regression_vkturn_25_frontend — UI/UX редизайн и испра
     })
     expect(container?.textContent).toContain('Предупреждение о безопасности аккаунта VK')
   })
+
+  it('shows core update banner when core_update_required is true and triggers installCore', async () => {
+    vi.spyOn(api, 'getVkTurnStatus')
+      .mockResolvedValueOnce({
+        ...connectedOAuth,
+        core_version: 'legacy',
+        core_update_required: true,
+      })
+      .mockResolvedValue({
+        ...connectedOAuth,
+        core_update_required: false,
+        install: { running: false, downloaded: 100, total: 100 },
+      })
+    const actionSpy = vi.spyOn(api, 'vkTurnAction').mockResolvedValue({ success: true })
+    await remount()
+
+    const btn = container?.querySelector('[data-testid="vkturn-core-update-btn"]') as HTMLButtonElement
+    expect(btn).not.toBeNull()
+    expect(container?.querySelector('[data-testid="vkturn-core-update-banner"]')?.textContent).toContain(
+      'Требуется обновление ядра csqtt',
+    )
+    await act(async () => {
+      btn.click()
+    })
+    expect(actionSpy).toHaveBeenCalledWith('install_core')
+  })
 })
 

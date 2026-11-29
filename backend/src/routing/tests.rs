@@ -989,11 +989,11 @@ rules:
 
     #[test]
     fn test_format_src_ip_cidr_no_duplicate_suffix() {
-        assert_eq!(format_src_ip_cidr("192.168.1.1"), "192.168.1.1/32");
-        assert_eq!(format_src_ip_cidr("192.168.1.1/32"), "192.168.1.1/32");
-        assert_eq!(format_src_ip_cidr("10.0.0.0/24"), "10.0.0.0/24");
-        assert_eq!(format_src_ip_cidr("2001:db8::1"), "2001:db8::1/128");
-        assert_eq!(format_src_ip_cidr("2001:db8::1/128"), "2001:db8::1/128");
+        assert_eq!(format_src_ip_cidr("192.168.1.1").as_deref(), Some("192.168.1.1/32"));
+        assert_eq!(format_src_ip_cidr("192.168.1.1/32").as_deref(), Some("192.168.1.1/32"));
+        assert_eq!(format_src_ip_cidr("10.0.0.0/24").as_deref(), Some("10.0.0.0/24"));
+        assert_eq!(format_src_ip_cidr("2001:db8::1").as_deref(), Some("2001:db8::1/128"));
+        assert_eq!(format_src_ip_cidr("2001:db8::1/128").as_deref(), Some("2001:db8::1/128"));
         assert_eq!(rule_line("192.168.1.1/32", "DEV_GROUP"), "  - SRC-IP-CIDR,192.168.1.1/32,DEV_GROUP");
     }
 
@@ -1204,9 +1204,9 @@ rules:
         assert_eq!(decoded, Some("192.168.10.0/24".to_string()));
 
         // Formatting
-        assert_eq!(format_src_ip_cidr("192.168.10.0/24"), "192.168.10.0/24");
-        assert_eq!(format_src_ip_cidr("10.0.0.0/8"), "10.0.0.0/8");
-        assert_eq!(format_src_ip_cidr("2001:db8::/64"), "2001:db8::/64");
+        assert_eq!(format_src_ip_cidr("192.168.10.0/24").as_deref(), Some("192.168.10.0/24"));
+        assert_eq!(format_src_ip_cidr("10.0.0.0/8").as_deref(), Some("10.0.0.0/8"));
+        assert_eq!(format_src_ip_cidr("2001:db8::/64").as_deref(), Some("2001:db8::/64"));
     }
 
     #[test]
@@ -3546,4 +3546,27 @@ rules:
         assert!(out.contains("      - free_vpn\n"), "Must append free_vpn to existing use: block:\n{out}");
         let out2 = add_provider_to_proxy_groups(&out, "sub1");
         assert_eq!(out, out2, "Must recognize sub1 despite inline comment:\n{out2}");
+    }
+
+    #[test]
+    fn regression_flash_safe_mihomo_profile_disables_fakeip_store_and_sets_warning() {
+        let raw = "\
+mixed-port: 7892
+log-level: info
+profile:
+  store-selected: true
+  store-fake-ip: true
+rules:
+  - MATCH,DIRECT
+";
+        let out = ensure_flash_safe_mihomo_profile(raw);
+        assert!(out.contains("log-level: warning"), "log-level must be warning:\n{out}");
+        assert!(out.contains("store-fake-ip: false"), "store-fake-ip must be false:\n{out}");
+        assert!(!out.contains("store-fake-ip: true"), "store-fake-ip: true must be replaced:\n{out}");
+
+        let no_profile = "mixed-port: 7892\nrules:\n  - MATCH,DIRECT\n";
+        let out2 = ensure_flash_safe_mihomo_profile(no_profile);
+        assert!(out2.contains("log-level: warning"));
+        assert!(out2.contains("profile:\n"));
+        assert!(out2.contains("store-fake-ip: false"));
     }

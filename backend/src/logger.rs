@@ -5,13 +5,24 @@
 //! дублируется UDP-пакетом в формате RFC 3164 (facility local0, priority по уровню).
 
 use std::collections::VecDeque;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 use serde::{Deserialize, Serialize};
 
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_BYTES_FLASH_SAFE: u64 = 512 * 1024;
 pub const RING_BUFFER_CAP: usize = 200;
+
+/// Возвращает путь к файлу лога: в `flash_safe_mode` пишет в `/tmp/xkeen-route/xkeen-route.log` (RAM).
+pub fn resolve_log_path(config_path: &Path, flash_safe: bool) -> PathBuf {
+    if flash_safe {
+        crate::system::runtime_tmp_dir().join("xkeen-route.log")
+    } else {
+        let dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+        dir.join("xkeen-route.log")
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogEntry {
@@ -61,6 +72,7 @@ pub fn set_level(level: &str) {
 struct SyslogTarget {
     socket: UdpSocket,
     dest: String,
+    addr: SocketAddr,
     host: String,
 }
 
@@ -75,13 +87,123 @@ fn build_syslog_target(remote_syslog: &str) -> Option<SyslogTarget> {
         if host.is_empty() || port == 0 {
             return None;
         }
+        let dest = format!("{host}:{port}");
+        let addr = dest.to_socket_addrs().ok()?.next()?;
         let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
         Some(SyslogTarget {
-            dest: format!("{host}:{port}"),
+            dest,
+            addr,
             host: host.to_string(),
             socket,
         })
     })
+}
+
+fn redact_token_after_prefix(input: &str, prefix: &str, replacement: &str, case_insensitive: bool, stop_at_amp_quote: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let hay_lower = if case_insensitive { Some(input.to_ascii_lowercase()) } else { None };
+    let pat_lower = if case_insensitive { prefix.to_ascii_lowercase() } else { prefix.to_string() };
+    let mut offset = 0usize;
+
+    while let Some(rel) = match &hay_lower {
+        Some(hl) => hl[offset..].find(&pat_lower),
+        None => rest.find(&pat_lower),
+    } {
+        let abs = offset + rel;
+        out.push_str(&input[offset..abs]);
+        out.push_str(replacement);
+        let after = abs + prefix.len();
+        let mut end = after;
+        for (idx, ch) in input[after..].char_indices() {
+            if ch.is_whitespace() || (stop_at_amp_quote && (ch == '"' || ch == '\'' || ch == '&' || ch == '/')) {
+                end = after + idx;
+                break;
+            }
+            end = after + idx + ch.len_utf8();
+        }
+        offset = end;
+        rest = &input[offset..];
+    }
+    out.push_str(&input[offset..]);
+    out
+}
+
+fn redact_telegram_bot_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"bot") {
+            let mut j = i + 3;
+            let digits_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start && j < bytes.len() && bytes[j] == b':' {
+                let tok_start = j + 1;
+                let mut k = tok_start;
+                while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'-') {
+                    k += 1;
+                }
+                if k > tok_start {
+                    out.push_str("bot***");
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_vless_uuid(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut offset = 0usize;
+    while let Some(rel) = input[offset..].find("vless://") {
+        let abs = offset + rel;
+        out.push_str(&input[offset..abs]);
+        let after = abs + "vless://".len();
+        if let Some(at_rel) = input[after..].find('@') {
+            let seg = &input[after..after + at_rel];
+            if !seg.chars().any(|c| c.is_whitespace()) {
+                out.push_str("vless://***@");
+                offset = after + at_rel + 1;
+                continue;
+            }
+        }
+        out.push_str("vless://");
+        offset = after;
+    }
+    out.push_str(&input[offset..]);
+    out
+}
+
+/// Маскирует секреты (токены, пароли, ссылки звонков, UUID, webhook URL) перед записью в лог.
+pub fn redact_sensitive(msg: &str) -> String {
+    let mut out = redact_telegram_bot_tokens(msg);
+    out = redact_vless_uuid(&out);
+    for (pat, rep, ci, stop_slash) in [
+        ("vk1.a.", "vk1.a.***", false, true),
+        ("vk.com/call/join/", "vk.com/call/join/***", false, true),
+        ("access_token=", "access_token=***", true, true),
+        ("password=", "password=***", true, true),
+        ("CSQTT_PASSWORD=", "CSQTT_PASSWORD=***", false, false),
+        ("CSQTT_PASSWORD:", "CSQTT_PASSWORD=***", false, false),
+        ("session_key=", "session_key=***", true, true),
+        ("session_key:", "session_key=***", true, true),
+        ("https://discord.com/api/webhooks/", "https://discord.com/api/webhooks/***", false, false),
+        ("https://discordapp.com/api/webhooks/", "https://discord.com/api/webhooks/***", false, false),
+        ("https://hooks.slack.com/services/", "https://hooks.slack.com/services/***", false, false),
+        ("webhook_url=https://", "webhook_url=https://***", true, false),
+        ("webhook_url=http://", "webhook_url=http://***", true, false),
+    ] {
+        out = redact_token_after_prefix(&out, pat, rep, ci, stop_slash);
+    }
+    out
 }
 
 /// Горячее переключение адреса удалённого syslog без перезапуска демона.
@@ -93,12 +215,19 @@ pub fn reconfigure_syslog(remote_syslog: &str) {
 }
 
 pub fn init(config_path: &Path, remote_syslog: &str) {
-    let dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    let path = dir.join("xkeen-route.log");
+    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    let path = resolve_log_path(config_path, flash_safe);
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
+    if flash_safe {
+        let legacy_dir = config_path.parent().unwrap_or_else(|| Path::new("/opt/etc/xkeen-route"));
+        let _ = std::fs::remove_file(legacy_dir.join("xkeen-route.log"));
+        let _ = std::fs::remove_file(legacy_dir.join("xkeen-route.log.old"));
+    }
     let _ = LOG_PATH.set(path.clone());
+
+    let max_bytes = if flash_safe { MAX_BYTES_FLASH_SAFE } else { MAX_BYTES };
 
     // Неблокирующая очередь для записи логов в отдельном потоке
     let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
@@ -112,7 +241,7 @@ pub fn init(config_path: &Path, remote_syslog: &str) {
             while let Ok(line) = rx.recv() {
                 count = count.saturating_add(1);
                 if count % 16 == 1 {
-                    rotate_if_needed(&log_path_clone);
+                    rotate_if_needed(&log_path_clone, max_bytes);
                 }
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path_clone) {
                     let _ = f.write_all(line.as_bytes());
@@ -128,8 +257,9 @@ pub fn log(level: &str, msg: &str) {
     if level_num(level) < MIN_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    let safe_msg = redact_sensitive(msg);
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    let line = format!("{ts} [{level:<5}] {msg}");
+    let line = format!("{ts} [{level:<5}] {safe_msg}");
 
     // Запись в in-memory кольцевой буфер (до 200 последних записей)
     if let Ok(mut rb) = ring_buffer().lock() {
@@ -139,7 +269,7 @@ pub fn log(level: &str, msg: &str) {
         rb.push_back(LogEntry {
             timestamp: ts.to_string(),
             level: level.to_string(),
-            message: msg.to_string(),
+            message: safe_msg.clone(),
         });
     }
 
@@ -165,18 +295,18 @@ pub fn log(level: &str, msg: &str) {
                 _ => 134,       // local0.info
             };
             let packet = format!(
-                "<{pr}>{} {host} xkeen-route: {msg}",
+                "<{pr}>{} {host} xkeen-route: {safe_msg}",
                 chrono::Local::now().format("%b %d %H:%M:%S"),
                 host = t.host
             );
-            let _ = t.socket.send_to(packet.as_bytes(), &t.dest);
+            let _ = t.socket.send_to(packet.as_bytes(), t.addr);
         }
     }
 }
 
-fn rotate_if_needed(path: &Path) {
+fn rotate_if_needed(path: &Path, max_bytes: u64) {
     if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > MAX_BYTES {
+        if meta.len() > max_bytes {
             let old = path.with_extension("log.old");
             let _ = std::fs::remove_file(&old);
             let _ = std::fs::rename(path, &old);
@@ -412,5 +542,26 @@ mod tests {
             let g = syslog_store().read().unwrap();
             assert!(g.is_none(), "empty address must disable remote_syslog");
         }
+    }
+
+    #[test]
+    fn test_redact_sensitive_masks_all_secret_types() {
+        let raw = "err https://api.telegram.org/bot123456:AAH_xyz123/getUpdates \
+            token=vk1.a.secretToken999 link=https://vk.com/call/join/AbCdEf123 \
+            access_token=tok_abc&password=MyPass!1 CSQTT_PASSWORD=supersecret \
+            session_key=s3ss10n vless://550e8400-e29b-41d4-a716-446655440000@1.2.3.4:443 \
+            https://discord.com/api/webhooks/12345/abcdef \
+            https://hooks.slack.com/services/T00/B00/XXX";
+        let red = redact_sensitive(raw);
+        assert!(!red.contains("AAH_xyz123"), "tg token leaked: {red}");
+        assert!(!red.contains("secretToken999"), "vk1.a leaked: {red}");
+        assert!(!red.contains("AbCdEf123"), "vk call link leaked: {red}");
+        assert!(!red.contains("tok_abc"), "access_token leaked: {red}");
+        assert!(!red.contains("MyPass!1"), "password leaked: {red}");
+        assert!(!red.contains("supersecret"), "CSQTT_PASSWORD leaked: {red}");
+        assert!(!red.contains("s3ss10n"), "session_key leaked: {red}");
+        assert!(!red.contains("550e8400-e29b-41d4-a716-446655440000"), "vless uuid leaked: {red}");
+        assert!(!red.contains("12345/abcdef"), "discord webhook leaked: {red}");
+        assert!(!red.contains("T00/B00/XXX"), "slack webhook leaked: {red}");
     }
 }

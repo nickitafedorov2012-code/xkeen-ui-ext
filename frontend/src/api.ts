@@ -108,6 +108,7 @@ async function apiFetch<T>(path: string, options: RequestInit & { timeoutMs?: nu
     }, options.timeoutMs ?? 30000)
     try {
       const res = await fetch(`/api/${cleanPath}`, {
+        credentials: 'same-origin',
         ...options,
         headers,
         signal: controller.signal,

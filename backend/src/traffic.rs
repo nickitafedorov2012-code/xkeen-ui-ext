@@ -760,10 +760,10 @@ async fn run_mihomo_stream(state: AppState) {
 }
 
 /// Определение шлюзовых WAN-интерфейсов из /proc/net/route
-fn get_wan_interfaces() -> Vec<String> {
+async fn get_wan_interfaces() -> Vec<String> {
     let mut ifaces = Vec::new();
     #[cfg(target_os = "linux")]
-    if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
+    if let Ok(content) = tokio::fs::read_to_string("/proc/net/route").await {
         for line in content.lines().skip(1) {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 2 && parts[1] == "00000000" {
@@ -782,16 +782,15 @@ fn get_wan_interfaces() -> Vec<String> {
 
 /// Чтение счетчиков байт WAN-интерфейсов из /proc/net/dev
 #[cfg(not(target_os = "linux"))]
-fn read_wan_bytes(_wan_ifaces: &[String]) -> (u64, u64) {
+async fn read_wan_bytes(_wan_ifaces: &[String]) -> (u64, u64) {
     (0, 0)
 }
 
 #[cfg(target_os = "linux")]
-fn read_wan_bytes(wan_ifaces: &[String]) -> (u64, u64) {
+async fn read_wan_bytes(wan_ifaces: &[String]) -> (u64, u64) {
     let mut rx = 0u64;
     let mut tx = 0u64;
-    #[cfg(target_os = "linux")]
-    if let Ok(content) = std::fs::read_to_string("/proc/net/dev") {
+    if let Ok(content) = tokio::fs::read_to_string("/proc/net/dev").await {
         for line in content.lines().skip(2) {
             if let Some((iface_part, stats_part)) = line.split_once(':') {
                 let name = iface_part.trim();
@@ -814,9 +813,9 @@ fn read_wan_bytes(wan_ifaces: &[String]) -> (u64, u64) {
 
 /// Подсчет реальной скорости прямого трафика роутера (аппаратные байты iptables XKEEN_DIRECT либо fallback WAN - PROXY)
 async fn run_wan_polling() {
-    let mut last_ifaces = get_wan_interfaces();
+    let mut last_ifaces = get_wan_interfaces().await;
     let mut last_ifaces_update = Instant::now();
-    let (mut prev_rx, mut prev_tx) = read_wan_bytes(&last_ifaces);
+    let (mut prev_rx, mut prev_tx) = read_wan_bytes(&last_ifaces).await;
     let mut prev_time = Instant::now();
 
     let mut prev_direct_rx = 0u64;
@@ -833,18 +832,18 @@ async fn run_wan_polling() {
 
         // Периодическое обновление списка WAN интерфейсов (на случай переключения резервного канала)
         if now.duration_since(last_ifaces_update) > Duration::from_secs(15) {
-            let new_ifaces = get_wan_interfaces();
+            let new_ifaces = get_wan_interfaces().await;
             if new_ifaces != last_ifaces {
                 last_ifaces = new_ifaces;
                 // Сбрасываем счётчики, чтобы не было ложного всплеска при смене набора интерфейсов
-                let (cur_rx, cur_tx) = read_wan_bytes(&last_ifaces);
+                let (cur_rx, cur_tx) = read_wan_bytes(&last_ifaces).await;
                 prev_rx = cur_rx;
                 prev_tx = cur_tx;
             }
             last_ifaces_update = now;
         }
 
-        let (rx, tx) = read_wan_bytes(&last_ifaces);
+        let (rx, tx) = read_wan_bytes(&last_ifaces).await;
         let dt = now.duration_since(prev_time).as_secs_f64().max(0.1);
 
         let wan_rx_speed = if rx >= prev_rx { ((rx - prev_rx) as f64 / dt) as u64 } else { 0 };
@@ -866,7 +865,11 @@ async fn run_wan_polling() {
         let total_proxy_up = p_up + wl_up;
 
         // Точный аппаратный учёт через ядро Linux iptables (цепочка XKEEN_DIRECT)
-        let (d_down, d_up, is_hw) = if let Some((cur_dir_rx, cur_dir_tx)) = crate::direct_traffic::read_direct_bytes() {
+        let direct_sample = tokio::task::spawn_blocking(crate::direct_traffic::read_direct_bytes)
+            .await
+            .ok()
+            .flatten();
+        let (d_down, d_up, is_hw) = if let Some((cur_dir_rx, cur_dir_tx)) = direct_sample {
             if !direct_initialized {
                 prev_direct_rx = cur_dir_rx;
                 prev_direct_tx = cur_dir_tx;
@@ -931,24 +934,33 @@ async fn run_periodic_stats_saver() {
         let cur_wl = TOTAL_WHITELIST_BYTES.load(Ordering::Relaxed);
 
         if cur_direct != last_direct || cur_proxy != last_proxy || cur_wl != last_wl {
-            save_stats_to_disk();
+            let _ = tokio::task::spawn_blocking(save_stats_to_disk).await;
             last_direct = cur_direct;
             last_proxy = cur_proxy;
             last_wl = cur_wl;
         }
     }
-    save_stats_to_disk();
+    let _ = tokio::task::spawn_blocking(save_stats_to_disk).await;
+}
+
+pub fn resolve_stats_path(config_path: &std::path::Path, flash_safe: bool) -> std::path::PathBuf {
+    if flash_safe {
+        let dir = crate::system::runtime_tmp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("traffic_stats.json")
+    } else {
+        config_path
+            .parent()
+            .unwrap_or(std::path::Path::new("/opt/etc/xkeen-route"))
+            .join("traffic_stats.json")
+    }
 }
 
 pub fn spawn(state: AppState) {
-    let stats_path = state
-        .config_path
-        .parent()
-        .unwrap_or(std::path::Path::new("/opt/etc/xkeen-route"))
-        .join("traffic_stats.json");
+    let stats_path = resolve_stats_path(&state.config_path, crate::system::is_flash_safe_mode());
     set_stats_file(stats_path);
 
-    crate::direct_traffic::init_direct_iptables();
+    tokio::task::spawn_blocking(crate::direct_traffic::init_direct_iptables);
 
     tokio::spawn(run_mihomo_stream(state.clone()));
     tokio::spawn(run_connections_accounting(state.clone()));

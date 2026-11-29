@@ -95,9 +95,14 @@ async fn run_bot_loop(state: AppState) {
     let mut offset: i64 = 0;
     let mut commands_registered = false;
 
+    let stop = crate::shutdown::global();
     log_i!("[BOT] Демон Telegram-бота инициализирован");
 
     loop {
+        if stop.is_cancelled() {
+            log_i!("[BOT] Остановка Telegram-бота по сигналу shutdown");
+            break;
+        }
         let (token, target_chat_id, enabled, proxy_url) = {
             let cfg = state.config.read().await;
             (
@@ -110,15 +115,19 @@ async fn run_bot_loop(state: AppState) {
 
         if !enabled || token.is_empty() || target_chat_id.is_empty() {
             // Бот не настроен или выключен в настройках — ждём перед повторной проверкой
-            sleep(Duration::from_secs(10)).await;
-            continue;
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = sleep(Duration::from_secs(10)) => continue,
+            }
         }
 
         let http = match get_bot_client(&proxy_url).await {
             Some(c) => c,
             None => {
-                sleep(Duration::from_secs(5)).await;
-                continue;
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = sleep(Duration::from_secs(5)) => continue,
+                }
             }
         };
 
@@ -136,11 +145,13 @@ async fn run_bot_loop(state: AppState) {
             token, offset
         );
 
-        let res = http
-            .get(&updates_url)
-            .header("User-Agent", "xkeen-route")
-            .send()
-            .await;
+        let res = tokio::select! {
+            _ = stop.cancelled() => break,
+            r = http
+                .get(&updates_url)
+                .header("User-Agent", "xkeen-route")
+                .send() => r,
+        };
 
         match res {
             Ok(resp) => {
@@ -159,17 +170,24 @@ async fn run_bot_loop(state: AppState) {
                     }
                 } else {
                     let st = resp.status();
-                    if st == reqwest::StatusCode::UNAUTHORIZED {
+                    let wait = if st == reqwest::StatusCode::UNAUTHORIZED {
                         log_w!("[BOT] Неверный токен бота (401 Unauthorized)");
-                        sleep(Duration::from_secs(30)).await;
+                        30
                     } else {
-                        sleep(Duration::from_secs(5)).await;
+                        5
+                    };
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = sleep(Duration::from_secs(wait)) => {}
                     }
                 }
             }
             Err(e) => {
-                log_w!("[BOT] Ошибка соединения с Telegram API: {}. Повтор...", e);
-                sleep(Duration::from_secs(4)).await;
+                log_w!("[BOT] Ошибка соединения с Telegram API: {}. Повтор...", e.without_url());
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = sleep(Duration::from_secs(4)) => {}
+                }
             }
         }
     }
@@ -203,7 +221,7 @@ async fn register_commands(http: &reqwest::Client, token: &str) -> Result<(), St
         .json(&commands)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
 
     if res.status().is_success() {
         Ok(())
@@ -1486,7 +1504,7 @@ async fn send_msg(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
 
     if res.status().is_success() {
         Ok(())
@@ -1521,7 +1539,7 @@ async fn edit_msg(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
 
     if res.status().is_success() {
         Ok(())
@@ -1564,7 +1582,7 @@ async fn send_doc(
     let part = reqwest::multipart::Part::bytes(data)
         .file_name(filename.to_string())
         .mime_str("application/json")
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
 
     let form = reqwest::multipart::Form::new()
         .text("chat_id", chat_id.to_string())
@@ -1578,7 +1596,7 @@ async fn send_doc(
         .multipart(form)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
 
     if res.status().is_success() {
         Ok(())

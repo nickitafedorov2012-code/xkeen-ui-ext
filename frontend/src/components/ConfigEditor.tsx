@@ -218,11 +218,30 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
     }
   }
 
+  const curFile = Array.isArray(files) ? files.find((f) => f.id === selectedFile) : null
+  const isReadOnlyFile = selectedFile === 'crontab' || selectedFile === 'xkeen_conf'
+
   // Сохранение файла
   const handleSave = async () => {
+    if (isReadOnlyFile) {
+      notify('Этот файл доступен только для чтения', true)
+      return
+    }
     // UI-01: Запретить сохранение файла, если последняя загрузка завершилась ошибкой или файл не совпадает
     if (loading || !!loadError || loadedFileIdRef.current !== selectedFile) {
       notify('Невозможно сохранить файл: загрузка файла не завершилась успешно', true)
+      return
+    }
+    if (curFile?.syntax === 'json' || filePath.endsWith('.json')) {
+      try {
+        JSON.parse(content)
+      } catch (e: any) {
+        notify('Ошибка JSON: ' + (e?.message || 'некорректный синтаксис'), true)
+        return
+      }
+    }
+    if (content.includes('"******"') && !originalContent.includes('"******"')) {
+      notify('Нельзя перезаписывать секреты значением-маской "******"', true)
       return
     }
     setSaving(true)
@@ -248,7 +267,6 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
     }
   }
 
-  const curFile = Array.isArray(files) ? files.find((f) => f.id === selectedFile) : null
   const isDirty = content !== originalContent
   useDirtyGuard('config-editor', isOpen && isDirty)
   const linesCount = content ? content.split('\n').length : 1
@@ -381,6 +399,11 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
                 {curFile.syntax.toUpperCase()}
               </span>
             )}
+            {isReadOnlyFile && (
+              <span className="badge" data-testid="config-readonly-badge" style={{ fontSize: 10, background: 'rgba(245, 158, 11, 0.14)', color: '#f59e0b', borderColor: 'rgba(245, 158, 11, 0.35)' }}>
+                Только чтение
+              </span>
+            )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
             {isDirty && <span className="editor-badge-dirty">● Не сохранено</span>}
@@ -413,7 +436,10 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
                 ref={textareaRef}
                 className="editor-textarea"
                 value={content}
-                onChange={(e) => setContent(e.target.value)}
+                readOnly={isReadOnlyFile}
+                onChange={(e) => {
+                  if (!isReadOnlyFile) setContent(e.target.value)
+                }}
                 onScroll={handleScroll}
                 onKeyDown={handleKeyDown}
                 spellCheck={false}
@@ -440,7 +466,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
             <button
               type="button"
               className="btn btn-primary"
-              disabled={saving || !isDirty || loading || !!loadError || loadedFileIdRef.current !== selectedFile}
+              disabled={saving || isReadOnlyFile || !isDirty || loading || !!loadError || loadedFileIdRef.current !== selectedFile || (curFile?.syntax === 'json' && !!syntaxError)}
               onClick={handleSave}
             >
               {saving ? '⏳ Сохранение…' : '💾 Сохранить файл (Ctrl+S)'}

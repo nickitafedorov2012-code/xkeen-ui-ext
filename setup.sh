@@ -1,16 +1,16 @@
 #!/bin/sh
 # XKeen Route — установочный скрипт для Entware (Keenetic/Netcraze)
 # Рекомендуемый способ установки (с проверкой):
-#   curl -fLs -o setup.sh https://raw.githubusercontent.com/nickitafedorov2012-code/xkeen-ui-ext/main/setup.sh
+#   curl -fsSL --proto '=https' -o setup.sh https://raw.githubusercontent.com/nickitafedorov2012-code/xkeen-ui-ext/main/setup.sh
 #   sh setup.sh
 # Бета:      sh setup.sh beta
 # Удаление:  sh setup.sh uninstall            (конфиги сохраняются)
 # Удаление полностью (с конфигами):
 #            sh setup.sh uninstall purge
 
-GREEN=$'\033[32m'
-RED=$'\033[31m'
-NC=$'\033[0m'
+GREEN=$(printf '\033[32m')
+RED=$(printf '\033[31m')
+NC=$(printf '\033[0m')
 
 BIN="/opt/sbin/xkeen-route"
 CONF_DIR="/opt/etc/xkeen-route"
@@ -19,10 +19,12 @@ INIT="/opt/etc/init.d/S99xkeen-route"
 REPO="nickitafedorov2012-code/xkeen-ui-ext"
 
 BETA=false
+LITE="${LITE:-false}"
 ACTION="install"
 UNINSTALL_MODE=""
 case "$1" in
   beta) BETA=true ;;
+  lite) LITE=true ;;
   uninstall)
     ACTION="uninstall"
     [ "$2" = "purge" ] && UNINSTALL_MODE="purge"
@@ -45,26 +47,27 @@ download_url() {
   # Через API: первый browser_download_url в списке релизов = самый свежий.
   # (прямой /releases/latest/download ненадёжен: «latest» может не иметь ассета)
   # busybox grep не умеет -m1 — берём head -1.
-  local candidates
+  du_candidates=""
   case "$ARCH" in
-    mipsel|mips32le) candidates="mipsel mips32le" ;;
-    mips|mips32)     candidates="mips mips32" ;;
-    armv7-v7a|armv7) candidates="armv7-v7a armv7" ;;
-    *)               candidates="$ARCH" ;;
+    mipsel|mips32le) du_candidates="mipsel mips32le" ;;
+    mips|mips32)     du_candidates="mips mips32" ;;
+    armv7-v7a|armv7) du_candidates="armv7-v7a armv7" ;;
+    *)               du_candidates="$ARCH" ;;
   esac
 
-  local api_url="https://api.github.com/repos/$REPO/releases/latest"
-  [ "$BETA" = "true" ] && api_url="https://api.github.com/repos/$REPO/releases"
-  local releases_json
-  releases_json=$(curl -s "$api_url")
-  if [ -z "$releases_json" ] || echo "$releases_json" | grep -q '"message": "Not Found"'; then
-    releases_json=$(curl -s "https://api.github.com/repos/$REPO/releases")
+  du_prefix="xkeen-route-"
+  [ "$LITE" = "true" ] && du_prefix="xkeen-route-lite-"
+
+  du_api_url="https://api.github.com/repos/$REPO/releases/latest"
+  [ "$BETA" = "true" ] && du_api_url="https://api.github.com/repos/$REPO/releases"
+  du_releases_json=$(curl -fsSL --proto '=https' --max-time 15 "$du_api_url" 2>/dev/null)
+  if [ -z "$du_releases_json" ] || echo "$du_releases_json" | grep -q '"message": "Not Found"'; then
+    du_releases_json=$(curl -fsSL --proto '=https' --max-time 15 "https://api.github.com/repos/$REPO/releases" 2>/dev/null)
   fi
-  for cand in $candidates; do
-    local url
-    url=$(echo "$releases_json" | grep '"browser_download_url".*xkeen-route-'"$cand"'"' | head -1 | cut -d '"' -f4)
-    if [ -n "$url" ]; then
-      echo "$url"
+  for cand in $du_candidates; do
+    du_url=$(echo "$du_releases_json" | grep '"browser_download_url".*'"${du_prefix}${cand}"'"' | head -1 | cut -d '"' -f4)
+    if [ -n "$du_url" ]; then
+      echo "$du_url"
       return 0
     fi
   done
@@ -77,6 +80,19 @@ do_install() {
   DOWNLOAD_URL=$(download_url)
   [ -z "$DOWNLOAD_URL" ] && { msg "${RED} ❌ Не удалось определить ссылку загрузки${NC}"; return 1; }
 
+  # Валидация URL загрузки (AUD-29): только официальный HTTPS-релиз репозитория без управляющих символов
+  case "$DOWNLOAD_URL" in
+    "https://github.com/${REPO}/releases/download/"*) ;;
+    *)
+      msg "${RED} ❌ Недоверенный или некорректный URL загрузки: $DOWNLOAD_URL${NC}"
+      return 1
+      ;;
+  esac
+  if ! printf '%s\n' "$DOWNLOAD_URL" | grep -qE '^[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$'; then
+    msg "${RED} ❌ URL загрузки содержит недопустимые символы${NC}"
+    return 1
+  fi
+
   msg "${GREEN}⬇️ Загрузка бинарника...${NC}"
   # Проверяем наличие CA-сертификатов в Entware
   if [ ! -f /opt/etc/ssl/certs/ca-certificates.crt ] && which opkg >/dev/null 2>&1; then
@@ -84,28 +100,20 @@ do_install() {
     opkg install ca-bundle ca-certificates >/dev/null 2>&1
   fi
 
-  # Прямая ссылка + доверенные HTTPS-зеркала
+  # Прямая загрузка только по HTTPS с github.com (без недоверенных прокси-зеркал)
   OK=0
-  for P in "" "https://ghproxy.net/" "https://ghfast.top/"; do
-    if [ -z "$P" ]; then
-      msg "${NC}   пробую github.com (до 20 сек)...${NC}"
-      T=20
-    else
-      msg "${NC}   пробую зеркало ${P} (до 60 сек)...${NC}"
-      T=60
-    fi
-    curl -Ls --max-time "$T" --connect-timeout 10 "${P}${DOWNLOAD_URL}" -o "$BIN.tmp" </dev/null
+  msg "${NC}   загрузка с github.com (до 60 сек)...${NC}"
+  rm -f "$BIN.tmp" "$BIN.tmp.sha256"
+  if curl -fsSL --proto '=https' --max-time 60 --connect-timeout 10 "$DOWNLOAD_URL" -o "$BIN.tmp" </dev/null; then
     if [ -f "$BIN.tmp" ] && [ "$(wc -c < "$BIN.tmp")" -gt 1000000 ]; then
       OK=1
-      break
     fi
-    msg "${RED}   не удалось, пробую следующий источник...${NC}"
-  done
+  fi
 
   if [ "$OK" = 1 ]; then
-    # Обязательная проверка SHA-256 контрольной суммы (AUDIT-084)
+    # Обязательная проверка SHA-256 контрольной суммы (AUDIT-084 / AUD-29)
     SHA_URL="${DOWNLOAD_URL}.sha256"
-    curl -fsSL --max-time 15 "${SHA_URL}" -o "$BIN.tmp.sha256" 2>/dev/null
+    curl -fsSL --proto '=https' --max-time 15 "${SHA_URL}" -o "$BIN.tmp.sha256" 2>/dev/null
     if [ ! -s "$BIN.tmp.sha256" ] || ! which sha256sum >/dev/null 2>&1; then
       msg "${RED} ❌ Не удалось получить контрольную сумму SHA-256 или отсутствует sha256sum${NC}"
       rm -f "$BIN.tmp" "$BIN.tmp.sha256"
@@ -135,7 +143,7 @@ do_install() {
       rm -f "$BIN.tmp"
       return 1
     fi
-    chmod +x "$BIN.tmp" && mv "$BIN.tmp" "$BIN"
+    chmod +x "$BIN.tmp" && mv -f "$BIN.tmp" "$BIN"
   else
     msg "${RED} ❌ Не удалось загрузить бинарник${NC}"
     rm -f "$BIN.tmp"
@@ -199,9 +207,9 @@ get_status() {
 }
 
 show_menu() {
-  CLEAR=$'\033[2J'
-  HOME_C=$'\033[H'
-  printf "${CLEAR}${HOME_C}"
+  CLEAR=$(printf '\033[2J')
+  HOME_C=$(printf '\033[H')
+  printf "%s%s" "${CLEAR}" "${HOME_C}"
   cat <<'EOF'
   __  __ __                       __  __ ____
  | |/ / / //_/___   ___   ____      / / / //  _/
@@ -209,7 +217,7 @@ show_menu() {
  /   | / /| |/  __//  __// / / /   / /_/ /_/ /
 /_/|_|/_/ |_|\___/ \___//_/ /_/    \____//___/
 EOF
-  printf "\n$(get_status)\n"
+  printf "\n%s\n" "$(get_status)"
   printf "Архитектура: %s\n" "$(get_arch)"
   printf "\nДобро пожаловать! Выберите действие:\n"
   printf "  1. Установить/переустановить\n"

@@ -17,6 +17,30 @@ struct Supervisor {
 struct ClientLogTasks(Vec<tokio::task::JoinHandle<()>>);
 
 impl ClientLogTasks {
+    /// Дожидается EOF stdout/stderr (до `timeout`), чтобы не потерять финальный `FATAL_AUTH`/`FATAL_PROTOCOL`,
+    /// и только затем прерывает оставшиеся задачи.
+    async fn drain_or_stop(&mut self, timeout: Duration) {
+        let tasks: Vec<_> = self.0.drain(..).collect();
+        if tasks.is_empty() {
+            return;
+        }
+        let mut handles = Vec::with_capacity(tasks.len());
+        let deadline = tokio::time::Instant::now() + timeout;
+        for mut task in tasks {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                task.abort();
+                let _ = task.await;
+            } else if tokio::time::timeout(rem, &mut task).await.is_err() {
+                task.abort();
+                handles.push(task);
+            }
+        }
+        for task in handles {
+            let _ = task.await;
+        }
+    }
+
     async fn stop(&mut self) {
         for task in &self.0 { task.abort(); }
         for task in self.0.drain(..) { let _ = task.await; }
@@ -89,6 +113,10 @@ pub struct VkTurnManager {
     stdin_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
     /// Актуальная строка `--wan-marks` для передачи при старте/перезапуске клиента.
     wan_marks_spec: Mutex<String>,
+    /// Был ли текущий процесс csqtt-client запущен с флагом `--wan-marks`.
+    started_with_wan_marks: std::sync::atomic::AtomicBool,
+    /// Кэш проверки SHA-256 бинарника ядра: ((размер, mtime_secs), совпал_ли_хеш).
+    core_sha256_cache: std::sync::Mutex<Option<((u64, u64), bool)>>,
 }
 
 /// Состояние фоновой установки ядра для статуса VK-туннеля.
@@ -188,6 +216,8 @@ impl VkTurnManager {
             install: Arc::new(std::sync::Mutex::new(CoreInstall::default())),
             stdin_tx: Mutex::new(None),
             wan_marks_spec: Mutex::new(String::new()),
+            started_with_wan_marks: std::sync::atomic::AtomicBool::new(false),
+            core_sha256_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -195,6 +225,65 @@ impl VkTurnManager {
         *self.wan_marks_spec.lock().await = spec.to_string();
         if let Some(tx) = self.stdin_tx.lock().await.as_ref() {
             let _ = tx.send(format!("WAN_MARKS|{spec}\n"));
+        }
+    }
+
+    pub async fn needs_wan_marks_restart(&self) -> bool {
+        self.stdin_tx.lock().await.is_some()
+            && !self
+                .started_with_wan_marks
+                .load(std::sync::atomic::Ordering::SeqCst)
+            && !self.install_state().running
+    }
+
+    pub async fn sync_wan_marks(&self, spec: &str, state: &crate::AppState) {
+        *self.wan_marks_spec.lock().await = spec.to_string();
+        let is_running = self.stdin_tx.lock().await.is_some();
+        if spec.is_empty() {
+            if let Some(tx) = self.stdin_tx.lock().await.as_ref() {
+                let _ = tx.send("WAN_MARKS|\n".to_string());
+            }
+            return;
+        }
+        if !is_running {
+            return;
+        }
+        if self
+            .started_with_wan_marks
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(tx) = self.stdin_tx.lock().await.as_ref() {
+                let _ = tx.send(format!("WAN_MARKS|{spec}\n"));
+            }
+            return;
+        }
+
+        if self.core_update_required() {
+            crate::log_w!("[VK-туннель] Ядро csqtt устарело (нет поддержки Multi-WAN) — запускаем автообновление");
+            if self.begin_install() {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let result = install_core(&st).await;
+                    match &result {
+                        Ok(msg) => crate::log_i!("[VK-туннель] {msg}"),
+                        Err(e) => crate::log_w!("[VK-туннель] Автообновление ядра не удалось: {e}"),
+                    }
+                    if result.is_ok() {
+                        let cfg = st.config.read().await.vkturn.clone();
+                        if cfg.enabled {
+                            st.vkturn.restart(cfg, st.clone()).await;
+                        }
+                    }
+                    st.vkturn.finish_install(&result);
+                });
+            }
+            return;
+        }
+
+        crate::log_i!("[VK-туннель] Однократный перезапуск csqtt-client для активации --wan-marks");
+        let cfg = state.config.read().await.vkturn.clone();
+        if cfg.enabled {
+            state.vkturn.restart(cfg, state.clone()).await;
         }
     }
 
@@ -230,7 +319,126 @@ impl VkTurnManager {
     }
 
     pub fn core_installed() -> bool {
-        std::path::Path::new(CORE_PATH).exists()
+        let p = std::path::Path::new(CORE_PATH);
+        if !p.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            return std::fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false);
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    pub fn expected_core_sha256() -> Option<&'static str> {
+        let asset = core_asset_for_arch(std::env::consts::ARCH)?;
+        CORE_SHA256
+            .iter()
+            .find(|(a, _)| *a == asset)
+            .map(|(_, h)| *h)
+    }
+
+    pub fn verify_core_file_sha256(path: &std::path::Path, expected_hex: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => return false,
+            }
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        actual == expected_hex.trim().to_ascii_lowercase()
+    }
+
+    pub fn invalidate_core_hash_cache(&self) {
+        if let Ok(mut g) = self.core_sha256_cache.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn core_sha256_matches_expected(&self) -> bool {
+        if !self.core_path.is_file() {
+            return false;
+        }
+        let meta = match std::fs::metadata(&self.core_path) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = (meta.len(), mtime_secs);
+        if let Ok(g) = self.core_sha256_cache.lock() {
+            if let Some((cached_key, cached_ok)) = *g {
+                if cached_key == key {
+                    return cached_ok;
+                }
+            }
+        }
+        let ok = match Self::expected_core_sha256() {
+            Some(expected) => Self::verify_core_file_sha256(&self.core_path, expected),
+            None => true,
+        };
+        if let Ok(mut g) = self.core_sha256_cache.lock() {
+            *g = Some((key, ok));
+        }
+        ok
+    }
+
+    pub async fn core_sha256_matches_expected_async(&self) -> bool {
+        let Ok(meta) = tokio::fs::metadata(&self.core_path).await else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = (meta.len(), mtime_secs);
+        if let Ok(g) = self.core_sha256_cache.lock() {
+            if let Some((cached_key, cached_ok)) = *g {
+                if cached_key == key {
+                    return cached_ok;
+                }
+            }
+        }
+        let Some(expected) = Self::expected_core_sha256() else {
+            if let Ok(mut g) = self.core_sha256_cache.lock() {
+                *g = Some((key, true));
+            }
+            return true;
+        };
+        let path = self.core_path.clone();
+        let ok = tokio::task::spawn_blocking(move || Self::verify_core_file_sha256(&path, expected))
+            .await
+            .unwrap_or(false);
+        if let Ok(mut g) = self.core_sha256_cache.lock() {
+            *g = Some((key, ok));
+        }
+        ok
+    }
+
+    pub fn core_update_required(&self) -> bool {
+        Self::core_installed() && !self.core_sha256_matches_expected()
     }
 
     /// Идемпотентно: останавливает текущий процесс и запускает надзор с новым конфигом.
@@ -280,14 +488,18 @@ impl VkTurnManager {
             let rt = self.rt.read().await;
             if rt.tun_configured { rt.tunnel_ip } else { None }
         };
-        if owned_ip.is_some() { let _ = run_sh_checked(&tun_teardown_script_for_ip(owned_ip)).await; }
-        let _ = tokio::fs::remove_file(PID_FILE).await;
+        {
+            let _nf_lock = crate::system::acquire_netfilter_lock().await;
+            let _ = run_sh_checked(&tun_teardown_script_for_ip(owned_ip)).await;
+        }
+        let _ = tokio::fs::remove_file(pid_file()).await;
         let mut rt = self.rt.write().await;
         rt.pid = None;
         rt.connected_streams = 0;
         rt.tunnel_ip = None;
         rt.tun_attached = false;
         rt.tun_configured = false;
+        rt.turn_ips.clear();
         rt.phase = VkTurnPhase::Disabled;
     }
 
@@ -295,7 +507,9 @@ impl VkTurnManager {
         let mut backoff = Duration::from_secs(5);
         let mut last_notice: Option<VkTurnPhase> = None;
         let mut active_transport: &'static str = if cfg.turn_transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
-        let _ = tokio::fs::create_dir_all(WORK_DIR).await;
+        let wd = work_dir();
+        let pf = pid_file();
+        let _ = tokio::fs::create_dir_all(&wd).await;
 
         // TUN живёт, пока жив надзор: перезапуски клиента получают тот же интерфейс.
         let tun = loop {
@@ -312,6 +526,7 @@ impl VkTurnManager {
         };
         let tun = Arc::new(tun);
         let mut auto_call_ids: Vec<String> = Vec::new();
+        let mut last_call_recovery: Option<Instant> = None;
 
         loop {
             if *stop_rx.borrow() {
@@ -327,21 +542,24 @@ impl VkTurnManager {
                 auto_call_ids.clear();
             }
 
-            // Получаем хеши звонков: автоматически через calls.start (как в focsq) или из конфига
+            // Получаем хеши звонков: автоматически через calls.start (с VkRequestPacer) или из конфига
             let hashes = if let Some(tok) = selected_vk_token(&cfg) {
                 if !tok.trim().is_empty() {
-                    let needed = call_count_for_workers(effective_workers(&cfg));
+                    let workers = effective_workers_for_transport(&cfg, active_transport);
+                    let needed = call_count_for_workers(workers);
+                    let mut pacer = VkRequestPacer::new(AUTO_CALL_PACER_MS);
                     let mut created_ids = Vec::new();
                     let mut created_hashes = Vec::new();
                     let mut last_err = None;
 
-                    for i in 0..needed {
-                        if i > 0 {
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                        }
+                    for _ in 0..needed {
+                        pacer.wait().await;
                         match start_vk_call(&state.http, tok).await {
                             Ok((cid, h)) => {
-                                crate::log_i!("[VK-туннель] Авто-звонок {cid} (хеш: {h}) успешно создан через API calls.start");
+                                crate::log_i!(
+                                    "[VK-туннель] Авто-звонок {cid} (хеш: {}) успешно создан через API calls.start",
+                                    mask_call_hash(&h)
+                                );
                                 created_ids.push(cid);
                                 created_hashes.push(h);
                             }
@@ -384,23 +602,28 @@ impl VkTurnManager {
             let run_generation = self.begin_run().await;
             let uds_name = new_tun_uds_name();
             let mut transport_switched = false;
+            let mut fatal_stop = false;
             let mut cmd = tokio::process::Command::new(&self.core_path);
             let mut args = build_client_args_for_uds_with_transport(&cfg, &hashes, &uds_name, active_transport);
             let wan_spec = self.wan_marks_spec.lock().await.clone();
-            if !wan_spec.is_empty() {
+            let use_wan_marks = !wan_spec.is_empty() && self.core_sha256_matches_expected_async().await;
+            self.started_with_wan_marks
+                .store(use_wan_marks, std::sync::atomic::Ordering::SeqCst);
+            if use_wan_marks {
                 args.push("--wan-marks".into());
                 args.push(wan_spec);
             }
+            let session_salt = crate::auth::random_hex(16);
             cmd.args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            for (k, v) in client_env(&cfg) {
+            for (k, v) in client_env_with_hashes(&cfg, &hashes, &session_salt) {
                 cmd.env(k, v);
             }
-            if std::path::Path::new(WORK_DIR).is_dir() {
-                cmd.current_dir(WORK_DIR);
+            if wd.is_dir() {
+                cmd.current_dir(&wd);
             }
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
@@ -415,7 +638,10 @@ impl VkTurnManager {
             };
             let pid = child.id();
             if let Some(p) = pid {
-                let _ = tokio::fs::write(PID_FILE, p.to_string()).await;
+                if let Some(parent) = pf.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                let _ = tokio::fs::write(&pf, p.to_string()).await;
             }
             {
                 let mut rt = self.rt.write().await;
@@ -429,6 +655,11 @@ impl VkTurnManager {
                 rt.dtls_ok_workers.clear();
                 rt.dtls_fallback_workers.clear();
                 rt.started_at = Some(Instant::now());
+                rt.last_progress_at = None;
+                rt.startup_progress = None;
+                rt.network_suspect = false;
+                rt.fatal_protocol = false;
+                rt.worker_recovery.reset();
                 rt.zero_streams_since = Some(Instant::now());
                 rt.getconf_silent = 0;
             }
@@ -443,17 +674,32 @@ impl VkTurnManager {
             // stdout (события, CAPTCHA_SOLVE) и stderr (лог) → разбор; действия — в канал надзора.
             let (eff_tx, mut eff_rx) = mpsc::unbounded_channel::<LineEffect>();
             let mut log_tasks = ClientLogTasks(Vec::new());
-            for stream in [
-                child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-                child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                log_tasks.0.push(self.spawn_log_reader(stream, eff_tx.clone()));
+            if let Some(stderr) = child.stderr.take() {
+                log_tasks.0.push(self.spawn_log_reader(Box::new(stderr), eff_tx.clone(), StreamSource::Stderr));
+            }
+            if let Some(stdout) = child.stdout.take() {
+                log_tasks.0.push(self.spawn_log_reader(Box::new(stdout), eff_tx.clone(), StreamSource::Stdout));
             }
             drop(eff_tx);
             let mut stdin = child.stdin.take();
+            if let Some(si) = stdin.as_mut() {
+                let raw_boot = cfg.vk_js_bootstrap.trim();
+                if !raw_boot.is_empty() {
+                    let line = if raw_boot.starts_with("VK_JS_BOOTSTRAP:") {
+                        format!("{raw_boot}\n")
+                    } else {
+                        format!("VK_JS_BOOTSTRAP:{raw_boot}\n")
+                    };
+                    let _ = si.write_all(line.as_bytes()).await;
+                    let _ = si.flush().await;
+                } else if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "auto_js" {
+                    if let Some(tok) = selected_vk_token(&cfg) {
+                        let line = format_vk_bootstrap_line(tok, cfg.vk_user_id.unwrap_or(0));
+                        let _ = si.write_all(line.as_bytes()).await;
+                        let _ = si.flush().await;
+                    }
+                }
+            }
             let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<String>();
             *self.stdin_tx.lock().await = Some(ctrl_tx);
             let mut fd_handoff: Option<FdHandoff> = None;
@@ -504,35 +750,75 @@ impl VkTurnManager {
                             }
                         }
                         LineEffect::TunConfig { ip, dns } => {
-                            if let Err(error) = apply_tun_config_for_transport(&self.rt, ip, dns, active_transport, |script| async move { run_sh_checked(&script).await }).await {
+                            let apply_res = {
+                                let _nf_lock = crate::system::acquire_netfilter_lock().await;
+                                apply_tun_config_for_transport(&self.rt, ip, dns, active_transport, |script| async move { run_sh_checked(&script).await }).await
+                            };
+                            if let Err(error) = apply_res {
                                 self.set_error(VkTurnPhase::Crashed, error).await;
-                                let _ = child.kill().await;
+                                graceful_stop_child(&mut child, &mut stdin).await;
                                 break "не удалось настроить интерфейс или маршруты туннеля".to_string();
                             }
                             handoff_recovery.configured = true;
                             if self.drive_handoff(&tun, run_generation, &uds_name, &mut fd_handoff, &mut handoff_recovery).await {
-                                let _ = child.kill().await;
+                                graceful_stop_child(&mut child, &mut stdin).await;
                                 break "не удалось передать TUN после нескольких попыток".to_string();
                             }
+                        }
+                        LineEffect::FatalStop => {
+                            fatal_stop = true;
+                            graceful_stop_child(&mut child, &mut stdin).await;
+                            break "критическая ошибка авторизации или протокола".to_string();
+                        }
+                        LineEffect::NetworkProbe => {
+                            let reachable = VkNetworkProbePolicy::probe_vk_reachability(&state.http).await;
+                            if let Some(si) = stdin.as_mut() {
+                                let cmd_str = if reachable { b"RESUME\n".as_slice() } else { b"PAUSE\n".as_slice() };
+                                let _ = si.write_all(cmd_str).await;
+                                let _ = si.flush().await;
+                            }
+                        }
+                        LineEffect::CallUnavailable { .. } => {
+                            let cooldown_ok = last_call_recovery
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(CALL_RECOVERY_COOLDOWN_SECS));
+                            if cooldown_ok && selected_vk_token(&cfg).is_some() {
+                                last_call_recovery = Some(Instant::now());
+                                graceful_stop_child(&mut child, &mut stdin).await;
+                                break "звонок ВК недоступен — пересоздаю звонки".to_string();
+                            }
+                        }
+                        LineEffect::ServerRestart => {
+                            graceful_stop_child(&mut child, &mut stdin).await;
+                            break "сервер запросил перезапуск сессии".to_string();
                         }
                         LineEffect::None => {}
                     },
                     _ = handoff_tick.tick() => {
                         if self.drive_handoff(&tun, run_generation, &uds_name, &mut fd_handoff, &mut handoff_recovery).await {
-                            let _ = child.kill().await;
+                            graceful_stop_child(&mut child, &mut stdin).await;
                             break "не удалось передать TUN после нескольких попыток".to_string();
                         }
                     }
                     _ = tick.tick() => {
                         ticks = ticks.wrapping_add(1);
-                        let rt = self.rt.read().await;
-                        let turn_now = rt.turn_ips.clone();
-                        let is_connected = rt.phase == VkTurnPhase::Connected && rt.tun_attached;
-                        let dtls_ok = rt.dtls_ok_streams;
-                        let dtls_fallback = rt.dtls_fallback_streams;
-                        let stalled = rt.connected_streams == 0
-                            && rt.zero_streams_since.map(|t| t.elapsed() > stall_limit(rt.phase)).unwrap_or(false);
-                        drop(rt);
+                        let (turn_now, is_connected, dtls_ok, dtls_fallback, stalled, startup_stalled, recovery_action) = {
+                            let mut rt = self.rt.write().await;
+                            let turn_now = rt.turn_ips.clone();
+                            let is_connected = rt.phase == VkTurnPhase::Connected && rt.tun_attached;
+                            let dtls_ok = rt.dtls_ok_streams;
+                            let dtls_fallback = rt.dtls_fallback_streams;
+                            let stalled = rt.connected_streams == 0
+                                && rt.zero_streams_since.map(|t| t.elapsed() > stall_limit(rt.phase)).unwrap_or(false);
+                            let startup_stalled = rt.connected_streams == 0
+                                && started.elapsed() > Duration::from_secs(STARTUP_DIAGNOSTIC_SECS)
+                                && rt.last_progress_at.is_none()
+                                && !is_sticky(rt.phase)
+                                && ticks % 3 == 0;
+                            let active_now = rt.connected_streams;
+                            let target_now = rt.target_workers;
+                            let recovery_action = rt.worker_recovery.observe(active_now, target_now, Instant::now());
+                            (turn_now, is_connected, dtls_ok, dtls_fallback, stalled, startup_stalled, recovery_action)
+                        };
 
                         // раз в минуту (или при новых адресах TURN) восстанавливаем исключения
                         if ticks % 6 == 0 || turn_now != exempted_turn {
@@ -560,14 +846,14 @@ impl VkTurnManager {
                                             );
                                             active_transport = "tcp";
                                             transport_switched = true;
-                                            let _ = child.kill().await;
+                                            graceful_stop_child(&mut child, &mut stdin).await;
                                             break "UDP заблокирован (Blackhole) — переход на TCP-транспорт".to_string();
                                         }
                                         crate::log_w!(
                                             "[VK-туннель] Blackhole Detector: TX delta {} байт, RX delta 0 байт за 60 сек — сессия сброшена, мягкий перезапуск",
                                             tx_delta
                                         );
-                                        let _ = child.kill().await;
+                                        graceful_stop_child(&mut child, &mut stdin).await;
                                         break "сессия TURN заблокирована (нет входящих пакетов при активном TX)".to_string();
                                     }
                                 } else {
@@ -586,12 +872,28 @@ impl VkTurnManager {
                             );
                             active_transport = "tcp";
                             transport_switched = true;
-                            let _ = child.kill().await;
+                            graceful_stop_child(&mut child, &mut stdin).await;
                             break "массовый сбой DTLS на UDP — автоматический переход на TCP".to_string();
                         }
 
+                        match recovery_action {
+                            RecoveryAction::WarnPartialDegradation => {
+                                crate::log_w!("[VK-туннель] Частичная деградация потоков (>90 с) — наблюдаю");
+                            }
+                            RecoveryAction::RestartDegraded => {
+                                crate::log_w!("[VK-туннель] Деградация потоков (>120 с) — мягкий перезапуск");
+                                graceful_stop_child(&mut child, &mut stdin).await;
+                                break "частичная деградация потоков".to_string();
+                            }
+                            RecoveryAction::None => {}
+                        }
+
+                        if startup_stalled {
+                            crate::log_w!("[VK-туннель] Нет прогресса запуска за {} с", STARTUP_DIAGNOSTIC_SECS);
+                        }
+
                         if stalled {
-                            let _ = child.kill().await;
+                            graceful_stop_child(&mut child, &mut stdin).await;
                             break "нет ни одного соединения дольше допустимого".to_string();
                         }
                     }
@@ -599,8 +901,14 @@ impl VkTurnManager {
             };
 
             *self.stdin_tx.lock().await = None;
+            // Сначала дожидаемся EOF stdout/stderr (до 1 с), чтобы не потерять финальный FATAL_AUTH/FATAL_PROTOCOL.
+            log_tasks.drain_or_stop(Duration::from_secs(1)).await;
+            while let Ok(eff) = eff_rx.try_recv() {
+                if eff == LineEffect::FatalStop {
+                    fatal_stop = true;
+                }
+            }
             eff_rx.close();
-            log_tasks.stop().await;
             self.begin_run().await;
             if let Some(handoff) = fd_handoff.take() { handoff.stop().await; }
 
@@ -608,11 +916,12 @@ impl VkTurnManager {
                 let rt = self.rt.read().await;
                 if rt.tun_configured { rt.tunnel_ip } else { None }
             };
-            if owned_ip.is_some() {
+            {
+                let _nf_lock = crate::system::acquire_netfilter_lock().await;
                 let _ = run_sh_checked(&tun_teardown_script_for_ip(owned_ip)).await;
             }
 
-            let phase = {
+            let (phase, is_fatal_protocol) = {
                 let mut rt = self.rt.write().await;
                 rt.restarts += 1;
                 rt.pid = None;
@@ -620,9 +929,14 @@ impl VkTurnManager {
                 rt.tun_attached = false;
                 rt.tun_configured = false;
                 rt.tunnel_ip = None;
-                rt.phase
+                (rt.phase, rt.fatal_protocol)
             };
             crate::log_w!("[VK-туннель] Перезапуск: {exit_reason}, состояние {phase:?}");
+
+            if fatal_stop || is_fatal_protocol || phase == VkTurnPhase::AuthFailed {
+                crate::log_w!("[VK-туннель] Неустранимая ошибка ({phase:?}) — остановка без цикла повторных попыток");
+                break;
+            }
 
             if transport_switched {
                 backoff = Duration::from_secs(5);
@@ -652,6 +966,7 @@ impl VkTurnManager {
         self: &Arc<Self>,
         stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
         eff_tx: mpsc::UnboundedSender<LineEffect>,
+        source: StreamSource,
     ) -> tokio::task::JoinHandle<()> {
         let me = self.clone();
         tokio::spawn(async move {
@@ -659,7 +974,7 @@ impl VkTurnManager {
             while let Ok(Some(line)) = lines.next_line().await {
                 let mut rt = me.rt.write().await;
                 if eff_tx.is_closed() { break; }
-                let eff = apply_log_line(&mut *rt, &line, Instant::now());
+                let eff = apply_log_line_with_source(&mut *rt, &line, Instant::now(), source);
                 drop(rt);
                 if eff != LineEffect::None { let _ = eff_tx.send(eff); }
             }
@@ -745,6 +1060,19 @@ impl VkTurnManager {
     }
 }
 
+async fn graceful_stop_child(
+    child: &mut tokio::process::Child,
+    stdin: &mut Option<tokio::process::ChildStdin>,
+) {
+    if let Some(mut si) = stdin.take() {
+        let _ = si.write_all(b"STOP\n").await;
+        let _ = si.flush().await;
+    }
+    if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+}
+
 async fn sleep_or_stop(stop_rx: &mut watch::Receiver<bool>, d: Duration) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(d) => !*stop_rx.borrow(),
@@ -757,14 +1085,15 @@ async fn kill_stale_from_pidfile() {
     {
         let _ = tokio::process::Command::new("killall").arg("csqtt-client").status().await;
     }
-    let Ok(s) = tokio::fs::read_to_string(PID_FILE).await else { return };
+    let pf = pid_file();
+    let Ok(s) = tokio::fs::read_to_string(&pf).await else { return };
     let Ok(pid) = s.trim().parse::<u32>() else { return };
     if let Ok(cmd) = tokio::fs::read(format!("/proc/{pid}/cmdline")).await {
         if String::from_utf8_lossy(&cmd).contains("csqtt-client") {
             let _ = tokio::process::Command::new("kill").arg("-9").arg(pid.to_string()).status().await;
         }
     }
-    let _ = tokio::fs::remove_file(PID_FILE).await;
+    let _ = tokio::fs::remove_file(&pf).await;
 }
 
 pub fn spawn_vkturn_notification_task<F>(timeout: Duration, fut: F) -> tokio::task::JoinHandle<bool>
@@ -831,8 +1160,18 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
         .find(|(a, _)| *a == asset)
         .map(|(_, h)| *h)
         .ok_or("Для этой архитектуры нет проверенного хеша ядра")?;
+    let flash_safe = crate::system::is_flash_safe_mode();
     let url = format!("{CORE_RELEASES}/{CORE_TAG}/{asset}");
-    let tmp = format!("{CORE_PATH}.tmp");
+    let staging_dir = if flash_safe {
+        std::path::PathBuf::from(WORK_DIR).join("staging")
+    } else {
+        std::path::Path::new(CORE_PATH)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("/opt/sbin"))
+            .join(".vkturn-staging")
+    };
+    let tmp_path = staging_dir.join(format!("csqtt-client.{}.tmp", crate::auth::random_hex(6)));
+    let tmp = tmp_path.to_string_lossy().to_string();
 
     let cfg = state.config.read().await.clone();
     let proxy_url = cfg.mihomo_proxy_url();
@@ -857,9 +1196,40 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
-    if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
+    let tmp_write = tmp_path.clone();
+    let dir_write = staging_dir.clone();
+    let bytes_clone = bytes.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Write;
+        std::fs::create_dir_all(&dir_write)
+            .map_err(|e| format!("Ошибка создания каталога staging: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir_write, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&tmp_write)
+            .map_err(|e| format!("Ошибка создания временного файла: {e}"))?;
+        file.write_all(&bytes_clone)
+            .map_err(|e| format!("Ошибка записи временного файла: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Ошибка sync_all временного файла: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Ошибка задачи записи staging: {e}"))?;
+
+    if let Err(e) = write_res {
         let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("Ошибка записи временного файла: {e}"));
+        return Err(e);
     }
 
     if let Err(e) = crate::updater::validate_elf_header(&bytes, elf_target_for_arch(arch)) {
@@ -878,12 +1248,14 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
 
         // Пробный запуск без пароля: клиент сразу выходит с ошибкой «нужен пароль». Важно лишь,
         // что процесс запустился на этом процессоре (не убит сигналом).
+        let mut smoke_cmd = tokio::process::Command::new(&tmp);
+        smoke_cmd
+            .env_remove("CSQTT_PASSWORD")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
         let test_run = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::process::Command::new(&tmp)
-                .env_remove("CSQTT_PASSWORD")
-                .stdin(Stdio::null())
-                .output(),
+            smoke_cmd.output(),
         )
         .await;
 
@@ -905,13 +1277,34 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
         }
     }
 
-    if let Err(e) = tokio::fs::rename(&tmp, CORE_PATH).await {
+    if flash_safe {
+        state.vkturn.stop().await;
+        kill_stale_from_pidfile().await;
+        let dest_tmp = format!("{CORE_PATH}.new");
+        if let Err(e) = tokio::fs::copy(&tmp, &dest_tmp).await {
+            let _ = tokio::fs::remove_file(&dest_tmp).await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(format!("Ошибка копирования бинарника в {dest_tmp}: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&dest_tmp, std::fs::Permissions::from_mode(0o755)).await;
+        }
+        if let Err(e) = tokio::fs::rename(&dest_tmp, CORE_PATH).await {
+            let _ = tokio::fs::remove_file(&dest_tmp).await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(format!("Ошибка атомарной замены бинарника {CORE_PATH}: {e}"));
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
+    } else if let Err(e) = tokio::fs::rename(&tmp, CORE_PATH).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("Ошибка перемещения бинарника в {CORE_PATH}: {e}"));
     }
     // Ядро прошлой версии панели больше не используется.
     let _ = tokio::fs::remove_file(LEGACY_CORE_PATH).await;
     let _ = tokio::fs::remove_dir_all("/opt/var/lib/wdtt").await;
+    state.vkturn.invalidate_core_hash_cache();
 
     Ok(format!("Ядро VK-туннеля csqtt ({asset}) успешно установлено"))
 }

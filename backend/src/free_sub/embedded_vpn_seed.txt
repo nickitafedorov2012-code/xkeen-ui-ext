@@ -1,9 +1,5 @@
 vless://92a188aa-2e86-4557-bd30-b2079a70f824@uuyjnfbv.localip.ir:2087?security=tls&alpn=h2%2Chttp%2F1.1%2Ch3&encryption=none&insecure=0&headerType=none&fp=chrome&type=tcp&allowInsecure=0&sni=uuyjnfbv.localip.ir#%F0%9F%87%B5%F0%9F%87%BE%F0%9D%99%8F%F0%9D%99%9A%F0%9D%99%A1%F0%9D%99%9A%F0%9D%99%9C%F0%9D%99%A7%F0%9D%99%96%F0%9D%99%A2%E2%AB%B8%40%F0%9D%99%AB%F0%9D%9F%AE%F0%9D%99%A7%F0%9D%99%96%F0%9D%99%AE%F0%9D%99%89%F0%9D%99%82_%F0%9D%99%88%F0%9D%99%96%F0%9D%99%A9%F0%9D%99%A8%F0%9D%99%AA%F0%9D%99%A7%F0%9D%99%9E
 vless://d65cc14c-f53f-4fe2-b262-97856601319c@45.144.112.55:443?encryption=none&flow=xtls-rprx-vision&fp=&pbk=e2RLf57Li_-MDZGE9ss1BWPgP54mqRb5PfXhW2jcVVg&security=reality&sid=c39cc7310a&sni=yahoo.com&type=tcp#%F0%9F%8E%8395@oneclickvpnkeys
-vless://--DIGiV2RAY---@185.146.173.59:80?path=/Digiv2ray-&security=none&encryption=none&host=digi--v2raycncfs.RadioTeHran.oRG.&type=ws#MTN
-vless://--DIGiV2RAY---@discord.gg:80?path=/Digiv2ray-&security=none&encryption=none&host=ædígí.RadioTeHran.oRG.&type=ws#MCI
-vless://-DIGiV2RAY@185.146.173.59:80?path=/Digiv2ray-&security=none&encryption=none&host=digi--v2raycncfs.RadioTeHran.oRG.&type=ws#MTN
-vless://-DIGiV2RAY@discord.gg:80?path=/Digiv2ray-&security=none&encryption=none&host=ædígí.RadioTeHran.oRG.&type=ws#MCI
 vless://0001f119-4d6d-42ae-b2f0-d07ed4694381@144.31.179.156:2053?security=reality&encryption=none&pbk=f3Ooz7Yxw4QqQNxddxYG0zOewK8zullgKVTBZxR1a0Y&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=www.samsung.com&sid=cc981b746a300649#@vmesskhodam
 vless://00144519-7e0d-476b-8d28-435576af9262@167.17.69.171:443?encryption=none&flow=xtls-rprx-vision&fp=chrome&pbk=ALT8hIGeZEhi0sQFbXP_ntBg8Xo-v7i0YCLrqTnBxRk&security=reality&sid=0990d22f&sni=www.cloudflare.com&type=tcp#🇺🇸 Join+Telegram:@Farah_VPN 🇺🇸
 vless://0017cf2d-5aab-4ac2-9442-ba75d74eb0f2@ipfast.kingmna.com:443?encryption=none&security=tls&sni=cdn.akamai.steamstatic.com&alpn=h2&insecure=0&allowInsecure=0&pcs=CD6E838B9BFE31CAB8B3D5C858B0D6223FE84ECE236C1FDB281BE93C302E1E6E&type=ws&host=pumkin.global.ssl.fastly.net.&path=/#🇺🇸US-🚀@VPNine1
@@ -12,13 +8,10 @@ vless://0050dd81-65fb-439c-abf6-c4c609205c44@104.21.18.141:443?path=/vl/uS3nCneD
 hysteria2://dongtaiwang.com@2001:bc8:32d7:17b::11:22000?insecure=1&alpn=h3&sni=www.microsoft.com#https%3A//alvin9999.com%20%231
 vless://0050dd81-65fb-439c-abf6-c4c609205c44@172.67.182.80:443?path=/vl/e0BN8sjMhlKHJo6UNGRwuI3kOb1I?ed#Telegram---PLANB_NET---PLANB_NET---PLANB_NET---PLANB_NET?ed&security=tls&alpn=http/1.1&encryption=none&insecure=0&host=f2au50vwmige9oftda.netizo14.workers.dev&fp=chrome&type=ws&allowInsecure=0&sni=F2aU50vwmIGE9oFtda.netIZO14.WOrkErs.Dev#@prrofile_purple | 𝗙𝗮𝗦𝗧 💚
 hysteria2://dongtaiwang.com@2001:bc8:32d7:17b::13:22000?insecure=1&alpn=h3&sni=www.microsoft.com#https%3A//alvin9999.com%20%232
-vless://0058c215-ab1e-400c-a403-b5b2fda7e846@pishdad.org:8080?path=/&security=none&encryption=none&host=tr-cd.sublink-vip2.com&type=ws#@VpnCostumer+|+بیا+تو+وصل+باش+💙
 hysteria2://04920673-035c-410d-94e4-5b1469d3fb6f@171.22.183.158:42848?insecure=1&sni=171.22.183.158#%F0%9F%87%B3%F0%9F%87%B1%2023%40exclavevpn
-vless://0058c215-ab1e-400c-a403-b5b2fda7e846@pishdad.org:8080?path=/&security=none&encryption=none&host=tr-cd.sublink-vip2.com&type=ws#TEL;Father_vpn
 hysteria2://57beeeb0-03fc-4fc9-94da-7604488a7134@154.40.49.216:40055?sni=psstatic.cdn.bcebos.com&obfs=salamander&obfs-password=re61ep4ancwplwh8#%20%F0%9F%87%BA%F0%9F%87%B8%2023%40exclavevpn
 vless://0075be7a-1f52-407b-81c1-7a0cb109e814@www.speedtest.net:2087?mode=stream-one&path=/Nothing1&security=tls&alpn=h2&encryption=none&insecure=0&host=smart-hetzner-ed5b25.mehmapixeo44.com&fp=chrome&type=http&allowInsecure=0&sni=smart-hetzner-ed5b25.mehmapixeo44.com#@V2rayNPVTConfig
 hysteria2://gG1JyjbJgDmEMvdTgcD9wVOS@35.221.91.82:443?sni=www.microsoft.com#%20%F0%9F%87%AF%F0%9F%87%B5%2020%40exclavevpn
-vless://007a5c24-cdbe-4adc-a79f-ca2768fef8bb@edge.aiteamplus.ir:10007?security=none&encryption=none&headerType=http&type=tcp#@KAFING_2
 hysteria2://qQe1z5kU8kN6SlKnDt9Ru3Qp@54.213.89.22:443?insecure=1&sni=vk.com#%F0%9F%87%BA%F0%9F%87%B8139909%20%7C%20%E2%9A%A1%EF%B8%8FTelegram%20%3D%20t.me/S...
 vless://0083a0f5-4418-44c2-a9ec-6dce0c26fb94@5.104.74.26:8443?security=reality&encryption=none&pbk=48j01Jsa4o8zfmCGEFoVjn-YeALM80-DSG_-nAZUBDM&headerType=none&fp=chrome&type=tcp&sni=uk-room07.filesnap.tech&sid=dbef98744832b751&insecure=0&flow=xtls-rprx-vision#[🇵🇱]t.me/v2ray_configs_pools
 hysteria2://247802ca-0fbb-428a-b807-91a6e571b5c7@166.0.28.140:443?sni=static-de.snobmenu.xyz&obfs=salamander&obfs-password=S4iBMpc3aIzLC1c-6fE6rU15ZzXyfjr0ciGdh0A3alI#%F0%9F%94%B033%40oneclickvpnkeys
@@ -26,9 +19,7 @@ vless://00947839-40de-4e3f-a6e5-0570c16b4bce@140.225.209.152:2083?path=/vless-ws
 hysteria2://549766c3-fa5f-471e-8031-ffc1f8d5064f@212.34.137.105:443?insecure=1&alpn=h3&sni=shorts.blog-forme.ru#%40OutlineReleasedKey
 vless://00c82fcb-2c67-465d-8432-6743a1593efa@162.159.249.92:443?path=/?TELEGRAM--MARAMBASHI--MARAMBASHI--MARAMBASHI--MARAMBASHI?ed=2560&security=tls&alpn=http/1.1&encryption=none&insecure=0&host=dd-xx.pages.dev&fp=chrome&type=ws&allowInsecure=0&sni=DD-xx.PAGES.DEV#@VPsave
 hysteria2://549766c3-fa5f-471e-8031-ffc1f8d5064f@212.34.137.105:443?insecure=0&sni=shorts.blog-forme.ru#%40OutlineReleasedKey%20%232
-vless://00f1cd55-049c-492c-b15b-df360d8bcde3@51.75.118.18:20113?path=/vless-ws&security=none&encryption=none&type=ws#Tel-@AZARBAYJAB1🍶 2
 hysteria2://57beeeb0-03fc-4fc9-94da-7604488a7134@22egdg.mateflora.com:40055?insecure=1&sni=psstatic.cdn.bcebos.com&obfs=salamander&obfs-password=6fltjteoyab7fjf1#%F0%9F%93%9766%40oneclickvpnkeys
-vless://00f4ebcf-6bae-4eb2-9064-2a272e4d4875@cdn.melodyshopone2.ir:8080?path=/&security=none&encryption=none&host=cdn.melodyshopone2.ir&type=ws#@configforVPN
 hysteria2://57beeeb0-03fc-4fc9-94da-7604488a7134@a3dee.supertoolify.com:4430?insecure=1&sni=psstatic.cdn.bcebos.com&obfs=salamander&obfs-password=off3io88xwyc76g8#%40VPsave
 vless://010be6fa-ab5f-404a-9edf-ab2db1f09f0c@185.221.213.22:443?path=/assets/sync-6d2f4a&security=tls&alpn=http/1.1&encryption=none&insecure=0&host=Frfast11.onlineai.pro&fp=chrome&type=ws&allowInsecure=0&sni=Frfast11.onlineai.pro#@v2ray313 کانالمون 🐦
 hysteria2://57beeeb0-03fc-4fc9-94da-7604488a7134@dg3rb.ianai.it.com:443?insecure=1&alpn=h3&sni=dg3rb.ianai.it.com&obfs=salamander&obfs-password=e3ymhs6gbzptjysj#%40VPsave%20%231
@@ -36,7 +27,6 @@ vless://010be6fa-ab5f-404a-9edf-ab2db1f09f0c@82.152.132.74:443?path=/assets/sync
 hysteria2://57beeeb0-03fc-4fc9-94da-7604488a7134@dg3rb.ianai.it.com:443?insecure=1&sni=dg3rb.ianai.it.com&obfs=salamander&obfs-password=e3ymhs6gbzptjysj#%40VPsave%20%232
 vless://011d2d7b-621c-4640-ac85-4bbe626d8db0@185.227.137.69:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=www.digiturunc.com&fp=chrome&pbk=D0XU_vaxhJewIPzWLbXIVHfoq68Jcu48HUp9I4r30xU&sid=d211e464747fdf2c#🇹🇷 @UpsetVPN
 hysteria2://5ictxgawam84vgrp@109.70.74.213:2098?insecure=0&sni=109.70.74.213&obfs=salamander&obfs-password=7922smqtd5qm70fu#Telegram%20%20%E2%9A%9C%EF%B8%8FJoin%20-%3E%20%40tik7net_v...
-vless://01451834-cbc3-4891-b34c-9c35aae6ea99@216.24.57.1:2095?path=/&security=none&encryption=none&host=Wr-MtRzB2.mAnIyAdG7sHaRd.iR&type=httpupgrade#@VPsave
 hysteria2://5s7qa8f78hznlw8g@3.120.145.15:41018?insecure=0&sni=quotes.ali-khamenei.world&obfs=salamander&obfs-password=v0qq015d7c8zgzu7#%40B2Hub
 vless://01451834-cbc3-4891-b34c-9c35aae6ea99@ipfast.kingmna.com:443?pcs=CD6E838B9BFE31CAB8B3D5C858B0D6223FE84ECE236C1FDB281BE93C302E1E6E&path=/&security=tls&alpn=h2&encryption=none&insecure=0&host=cheezburger.global.ssl.fastly.net.&type=ws&allowInsecure=0&sni=cdn.akamai.steamstatic.com#@VPsave
 hysteria2://6aab8efdf13945829ae3699c342be406@31.76.80.69:443?insecure=0&sni=fiproxy1.lockdwn.com&obfs=salamander&obfs-password=uw9b2qq5rx#Telegram%3A%40v2rayng3
@@ -44,7 +34,6 @@ vless://01451834-cbc3-4891-b34c-9c35aae6ea99@pix.gilangard.ir:8443?mode=auto&pat
 hysteria2://7e68e32f-8015-4f37-9082-70e8b0b58043@18.143.176.12:443?insecure=1&sni=www.bing.com#%F0%9F%87%B8%F0%9F%87%AC214601%20%7C%20%E2%9A%A1%EF%B8%8FTelegram%20%3D%20t.me/v...
 vless://01479a99-4222-6bec-8093-47353b3991b9@inetchnl-production-48d6.up.railway.app:443?sni=inetchnl-production-48d6.up.railway.app&alpn=h2,http/1.1&fp=chrome&security=tls#@V2rayNPVTConfig
 hysteria2://865e271f7c97b549b024255c9d02cebe9cc0c2c070a82b1e11bb11b9cd88dd01@217.60.33.215:443?insecure=1&sni=streambox.wwwinternetvideo.click#%40V2rayNPVTConfig
-vless://01581ecf-eccd-4bee-a352-5fb94454418f@13.140.91.65:4380?security=none&encryption=none&headerType=none&type=tcp#YFZ 455 @Outline_Vpn
 hysteria2://KevinZakarian@179.61.132.96:8443?insecure=1&sni=179.61.132.96&obfs=salamander&obfs-password=KevinZakarian#%F0%9F%A9%B5%2B%40Azarakhsh_Proxy%2B%F0%9F%A9%B7
 vless://01868cd8-7316-45c2-bc72-62e847e41b81@goold.zovip2.ir:443?vcn=goold.zovip2.ir&path=/api/v3/pulse&security=tls&alpn=http/1.1&encryption=none&insecure=0&host=goold.zovip2.ir&fp=chrome&type=ws&allowInsecure=0&sni=goold.zovip2.ir#🇩🇪@Azaranv2ray
 hysteria2://Telegram--CONFIG7X--CONFIG7X--CONFIG7X--CONFIG7X--CONFIG7X--CONFIG7X--CONFIG7X--CONFIG7X-@ir.config7x.site:26503?insecure=0&sni=hy.config7x.site#%40v2ray313%20%DA%A9%D8%A7%D9%86%D8%A7%D9%84%D9%85%D9%88%D9%86%20%F0%9F%98%80
@@ -64,7 +53,6 @@ vless://01a21e01-6098-4c3b-a6fd-1a04d64d0c7f@cdn6.goonars.com:443?security=reali
 hysteria2://VPNJey@[2a0f:5707:aaf1:11a6::1]:5707?insecure=1&sni=de2.jey.cc.cd&obfs=salamander&obfs-password=Telegram@vpnjey#Telegram%40vpnjey%20%236
 vless://01ada9fb-fa2f-45da-a0d0-bce80cdf433b@207.56.137.51:443?security=reality&encryption=none&pbk=WNifT0qNHWrUsvC6cuvej0rzZe6qPijopbmJyRADOF0&host=JOIN_BEDE_TELEGRAM@leviconfigs&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&sid=f713561d#@leviconfigs🪐-27
 hysteria2://VpNJEy@179.61.138.145:36264?insecure=1&sni=de2.jey.cc.cd&obfs=salamander&obfs-password=Telegram@vpnjey#Telegram%40vpnjey%20%237
-vless://01ce1507-0197-4261-9b91-1baab455dd7f@b---u----l.cd2-ger1.ir:2087?encryption=none&security=none&type=tcp&headerType=http&host=/#configprxy
 hysteria2://VpNJEy@[2a0f:5707:aaf1:11a6::1]:5707?insecure=1&sni=de2.jey.cc.cd&obfs=salamander&obfs-password=Telegram@vpnjey#Telegram%40vpnjey%20%238
 vless://01d31e8f-5eb5-4f2f-bceb-addb87f107a3@mabix.dgtr.net:443?security=reality&encryption=none&pbk=hvgEwCWp__pO1IzyQfvz-whyQhBbj760XxZ6SxD9qDg&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=speedtest.net&sid=b101b6832ecf3eca#@v2ray_configs_pools | 14
 hysteria2://a35c508f-4d5d-4531-842e-6e9d43c762c0@179.254.191.251:4444?insecure=1&sni=bl1.nexfile.net#%40OutlineReleasedKey%20%234
@@ -110,7 +98,6 @@ vless://0280c276-641b-49af-b699-4931c30ac137@104.18.138.67:443?mode=auto&path=/a
 vless://e3a1c7f2-9b4d-4e8a-a6c5-1f2d3b4a5e6f@13.211.155.89:443?sni=www.microsoft.com&type=ws&path=/7b9977b2af9da85fa86adc065c362efefp=chrome&security=tls#%F0%9F%87%A6%F0%9F%87%BA%20%E6%BE%B3%E5%A4%A7%E5%88%A9%E4%BA%9A%20%7C%20AUS%20%231
 vless://0280c276-641b-49af-b699-4931c30ac137@188.114.98.0:443?encryption=none&security=tls&type=xhttp&host=norway.xn—nlqaa425dbaab446bbabd698meae.online&path=/api&mode=auto&sni=norway.xn—nlqaa425dbaab446bbabd698meae.online&alpn=h2&fp=unsafe&cs=TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA:TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256:TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256&fm={"tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "lengths": ["0", "104", "1"], "delays": ["0"], "maxSplit": "0"}},{"type": "fragment", "settings": {"packets": "1-1", "lengths": ["114", "1"], "delays": ["1"], "maxSplit": "11"}}]}&extra={"mode":"auto"}&pcs=c826d82c6503682e8aec94ef5169a97f588a35cb667c096aedd9ba01a54df9f0#@V2ray_confiig
 vless://b6e5dc56-836f-48c1-9163-b0b0b43b647d@178.172.227.228:14430?type=ws&host=178.172.227.228&path=/vless#%F0%9F%87%A7%F0%9F%87%BE%5Bwww.v2nodes.com%5D%20vless-BY-1...
-vless://02c05088-fcb4-4366-b8d3-98d68c7bdb98@37.221.110.245:2085?encryption=none&security=none&type=grpc&mode=gun&authority=&serviceName=vless#@configprxy
 vless://1af36694-b548-4b18-89a0-bc076eab4ed7@178.172.227.124:10443?#%F0%9F%87%A7%F0%9F%87%BE%5Bwww.v2nodes.com%5D%20vless-BY-1...%20%231
 vless://02e2d68f-9982-4467-ad47-00cbeeae30e6@185.238.191.171:443?encryption=none&flow=xtls-rprx-vision&fp=&pbk=bg_o5_i-5MSy-t3CB3iyqIeI8Uqyy_wTP2kheJCXngg&security=reality&sid=f7d0420b8ab26060&sni=de-cdn.ru&type=tcp#🇩🇪139844 | ⚡️Telegram = t.me/SOSkeyNET
 vless://0fc0ded7-32b3-4e36-a623-6e7670225247@45.133.73.167:443?sni=zmxoo.de5.net&type=ws&host=zmxoo.de5.net&path=/html/order/torrentfp=chrome&security=tls#%F0%9F%87%AD%F0%9F%87%B0%5Bwww.v2nodes.com%5D%20vless-HK
@@ -124,7 +111,6 @@ vless://03033cd9-817d-486d-bb3b-37d92b8346f0@147.135.213.72:20049?path=/vless-ws
 vless://39303679-4e68-4233-8def-8f4f9e48d611@103.201.130.126:443?sni=tt-9nz.pages.dev&type=ws&host=tt-9nz.pages.dev&path=/item/favouritesfp=chrome&security=tls#%F0%9F%87%AF%F0%9F%87%B5%5Bwww.v2nodes.com%5D%20vless-JP
 vless://032c5a4d-0e1b-4077-89ad-129386180d2c@zibanabz.jonsonvip.ir:3939?encryption=none&flow=xtls-rprx-vision&security=reality&sni=ai.android&fp=chrome&pbk=dnnN66V_xqEbGoG5P8E_Zqk3TaZt2lM4SI9N7Ana7FA&sid=d9a2600fdecd7be2&spx=/16504cba99195d6&type=tcp&headerType=none&path=/@zibanabz#🇩🇪03 | ⚡Telegram = t.me/ex_proxies
 vless://9be9e1e4-d1fc-4423-b22d-cd07a4381acb@83.228.193.229:443?sni=cj1-e06.pages.dev&type=ws&host=cj1-e06.pages.dev&path=/?ed=2560fp=randomsecurity=tls#%F0%9F%87%A8%F0%9F%87%AD%5Bwww.v2nodes.com%5D%20vless-CH-1...
-vless://03633612-cb32-46cc-8f93-7103d1511ade@www.speedtest.net:2095?path=/?ed=2048&security=none&encryption=none&host=mahxmc.mahxraytm.com&type=httpupgrade#🩵+@Azarakhsh_Proxy+🩷
 vless://d8b42cd5-b149-4356-9e61-444444444444@87.82.59.60:837?#%F0%9F%87%A9%F0%9F%87%AA%5Bwww.v2nodes.com%5D%20vless-DE-1...%20%232
 vless://03707fb7-0990-440f-88f6-b0e0f7242a38@104.16.80.73:443?path=/?TELEGRAM-leviconfigs?ed=512&security=tls&encryption=none&insecure=0&type=ws&allowInsecure=0&sni=de-new.ariyuz.org#@leviconfigs🪐-15
 vless://4201786b-d99b-4147-a5f0-20d47acddb81@150.251.143.253:443?sni=4935e4t.de25.h1clayd.click&flow=xtls-rprx-vision&fp=chrome&security=tls#%F0%9F%87%A9%F0%9F%87%AA%5Bwww.v2nodes.com%5D%20vless-DE-1...%20%238

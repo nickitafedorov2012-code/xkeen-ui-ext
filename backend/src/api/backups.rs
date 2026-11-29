@@ -23,6 +23,62 @@ fn valid_backup_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn is_valid_provider_backup_name(prov_file: &str) -> bool {
+    let Some(stem) = prov_file.strip_suffix(".yaml") else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.starts_with('.')
+        && !prov_file.contains('/')
+        && !prov_file.contains('\\')
+        && !prov_file.contains("..")
+}
+
+async fn is_symlink_path(path: &std::path::Path) -> bool {
+    tokio::fs::symlink_metadata(path)
+        .await
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+async fn read_regular_file_string(path: &std::path::Path) -> Result<String, String> {
+    if is_symlink_path(path).await {
+        return Err(format!("Символические ссылки запрещены: {}", path.display()));
+    }
+    tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| format!("Ошибка чтения {}: {e}", path.display()))
+}
+
+async fn set_private_dir_mode(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+async fn write_private_backup_file(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).await?;
+    f.write_all(content).await?;
+    f.sync_all().await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
+    }
+    Ok(())
+}
+
 /// GET /api/backups — список бэкапов.
 pub async fn list_backups(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().await.clone();
@@ -182,7 +238,7 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
     }
 
     // 1. Предварительное чтение и валидация файлов бэкапа ДО каких-либо изменений на диске
-    let new_yaml_content = match tokio::fs::read_to_string(&src_yaml).await {
+    let new_yaml_content = match read_regular_file_string(&src_yaml).await {
         Ok(s) if !s.trim().is_empty() => s,
         Ok(_) => return api_err("Файл config.yaml в бэкапе пуст"),
         Err(e) => return api_err(format!("Не удалось прочитать config.yaml из бэкапа: {e}")),
@@ -191,7 +247,7 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
         return api_err(format!("Синтаксическая ошибка в config.yaml бэкапа: {e}"));
     }
 
-    let new_json_content = match tokio::fs::read_to_string(&src_json).await {
+    let new_json_content = match read_regular_file_string(&src_json).await {
         Ok(s) => s,
         Err(e) => return api_err(format!("Не удалось прочитать config.json из бэкапа: {e}")),
     };
@@ -200,11 +256,13 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
         Err(e) => return api_err(format!("Файл config.json в бэкапе поврежден: {e}")),
     };
 
-    // BK-04: Сохранение локальных путей хоста и auth панели при переносе бэкапа (AUDIT-015)
+    // BK-04: Сохранение локальных путей хоста, auth и восстановление "******" секретов (AUDIT-015, AUD-28)
     new_cfg.system = cfg.system.clone();
     new_cfg.mihomo.config_path = cfg.mihomo.config_path.clone();
     new_cfg.adguard.config_path = cfg.adguard.config_path.clone();
-    new_cfg.auth = cfg.auth.clone();
+    if let Err(e) = crate::transaction::validate_and_sanitize_config(&cfg, &mut new_cfg) {
+        return api_err(format!("Ошибка валидации конфигурации бэкапа: {e}"));
+    }
 
     // 2. Старт транзакции через ConfigTx с блокировками и снапшотами (BK-04, BK-05)
     let mut tx = match crate::transaction::ConfigTx::begin(&state).await {
@@ -220,10 +278,13 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
     // Дополнительные файлы (R05: не скрываем ошибки чтения/подготовки)
     let src_zapret = dir.join("zapret.conf");
     if src_zapret.is_file() {
-        let z_content = match tokio::fs::read_to_string(&src_zapret).await {
+        let z_content = match read_regular_file_string(&src_zapret).await {
             Ok(c) => c,
             Err(e) => return api_err(format!("Ошибка чтения zapret.conf из бэкапа: {e}")),
         };
+        if let Err(e) = crate::api::zapret::presets::validate_zapret_conf(&z_content) {
+            return api_err(format!("Небезопасный zapret.conf в бэкапе: {e}"));
+        }
         let z_candidates = [
             std::path::PathBuf::from("/opt/zapret/config/zapret.conf"),
             std::path::PathBuf::from("/opt/etc/zapret/zapret.conf"),
@@ -361,7 +422,7 @@ pub async fn delete_backup(State(state): State<AppState>, Json(req): Json<Backup
 
 // ==================== ЭКСПОРТ И ИМПОРТ БЭКАПОВ В БРАУЗЕРЕ =============
 
-/// Маскирует секретные поля config.json перед экспортом/чтением (AUDIT-015).
+/// Маскирует секретные поля config.json перед экспортом/чтением (AUDIT-015, AUD-28).
 pub fn redact_route_config_json(raw: &str) -> String {
     let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return raw.to_string();
@@ -372,25 +433,55 @@ pub fn redact_route_config_json(raw: &str) -> String {
         auth.insert("session_secret".to_string(), json!(""));
     }
     if let Some(rci) = val.get_mut("rci").and_then(|v| v.as_object_mut()) {
-        if rci.get("password").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
-            rci.insert("password".to_string(), json!("******"));
+        for k in ["password", "token"] {
+            if rci.get(k).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                rci.insert(k.to_string(), json!("******"));
+            }
         }
     }
     if let Some(notif) = val.get_mut("notifications").and_then(|v| v.as_object_mut()) {
-        if notif.get("telegram_bot_token").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
-            notif.insert("telegram_bot_token".to_string(), json!("******"));
+        for k in ["telegram_bot_token", "webhook_url"] {
+            if notif.get(k).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                notif.insert(k.to_string(), json!("******"));
+            }
+        }
+    }
+    if let Some(ag) = val.get_mut("adguard").and_then(|v| v.as_object_mut()) {
+        if ag.get("password").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+            ag.insert("password".to_string(), json!("******"));
+        }
+    }
+    if let Some(anti) = val.get_mut("antigravity").and_then(|v| v.as_object_mut()) {
+        if anti.get("own_proxy").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+            anti.insert("own_proxy".to_string(), json!("******"));
         }
     }
     if let Some(vk) = val.get_mut("vkturn").and_then(|v| v.as_object_mut()) {
-        for k in ["vk_token", "profile_token", "password"] {
+        for k in ["vk_token", "profile_token", "password", "vk_js_bootstrap"] {
             if vk.get(k).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
                 vk.insert(k.to_string(), json!("******"));
+            }
+        }
+        if let Some(links) = vk.get_mut("links").and_then(|v| v.as_array_mut()) {
+            for item in links.iter_mut() {
+                if item.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    *item = json!("******");
+                }
             }
         }
     }
     if let Some(mh) = val.get_mut("mihomo").and_then(|v| v.as_object_mut()) {
         if mh.get("secret").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
             mh.insert("secret".to_string(), json!("******"));
+        }
+    }
+    for map_key in ["mobile_provider_urls", "mobile_provider_hwids"] {
+        if let Some(obj) = val.get_mut(map_key).and_then(|v| v.as_object_mut()) {
+            for (_, v) in obj.iter_mut() {
+                if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    *v = json!("******");
+                }
+            }
         }
     }
     serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.to_string())
@@ -502,7 +593,7 @@ pub async fn import_backup(
             return api_err(format!("Обнаружена попытка path traversal в имени файла бэкапа: '{key}'"));
         }
         if let Some(prov_file) = key.strip_prefix("providers/") {
-            if prov_file.is_empty() || prov_file.contains('/') || !prov_file.ends_with(".yaml") {
+            if !is_valid_provider_backup_name(prov_file) {
                 return api_err(format!("Недопустимое имя файла провайдера в бэкапе: '{key}'"));
             }
             continue;
@@ -537,6 +628,11 @@ pub async fn import_backup(
     }
     if let Err(e) = serde_json::from_str::<config::AppConfig>(json_str) {
         return api_err(format!("Поврежденный JSON в config.json импортируемого бэкапа: {e}"));
+    }
+    if let Some(zapret_str) = files.get("zapret.conf").and_then(|z| z.as_str()) {
+        if let Err(e) = crate::api::zapret::presets::validate_zapret_conf(zapret_str) {
+            return api_err(format!("Небезопасный zapret.conf в импортируемом бэкапе: {e}"));
+        }
     }
 
     // 3. Формирование и валидация имени (BK-02, BK-03: всегда префикс xr-, защита от path traversal)
@@ -585,32 +681,33 @@ pub async fn import_backup(
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         return api_err(format!("Ошибка создания временного каталога бэкапа: {e}"));
     }
+    set_private_dir_mode(&tmp_dir).await;
 
-    // Запись файлов в staging каталог
-    if let Err(e) = tokio::fs::write(tmp_dir.join("config.yaml"), yaml_str).await {
+    // Запись файлов в staging каталог (0o600 на Unix)
+    if let Err(e) = write_private_backup_file(&tmp_dir.join("config.yaml"), yaml_str.as_bytes()).await {
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         return api_err(format!("Ошибка записи config.yaml: {e}"));
     }
-    if let Err(e) = tokio::fs::write(tmp_dir.join("config.json"), json_str).await {
+    if let Err(e) = write_private_backup_file(&tmp_dir.join("config.json"), json_str.as_bytes()).await {
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         return api_err(format!("Ошибка записи config.json: {e}"));
     }
 
     // Опциональные файлы
     if let Some(zapret_str) = files.get("zapret.conf").and_then(|z| z.as_str()) {
-        let _ = tokio::fs::write(tmp_dir.join("zapret.conf"), zapret_str).await;
+        let _ = write_private_backup_file(&tmp_dir.join("zapret.conf"), zapret_str.as_bytes()).await;
     }
     if let Some(hosts_str) = files.get("zapret-hosts.txt").and_then(|h| h.as_str()) {
-        let _ = tokio::fs::write(tmp_dir.join("zapret-hosts.txt"), hosts_str).await;
+        let _ = write_private_backup_file(&tmp_dir.join("zapret-hosts.txt"), hosts_str.as_bytes()).await;
     }
     if let Some(ov_str) = files.get("ru_exclude_override.lst").and_then(|o| o.as_str()) {
-        if let Err(e) = tokio::fs::write(tmp_dir.join("ru_exclude_override.lst"), ov_str).await {
+        if let Err(e) = write_private_backup_file(&tmp_dir.join("ru_exclude_override.lst"), ov_str.as_bytes()).await {
             let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
             return api_err(format!("Ошибка записи ru_exclude_override.lst: {e}"));
         }
     }
     if let Some(agh_str) = files.get("AdGuardHome.yaml").and_then(|a| a.as_str()) {
-        if let Err(e) = tokio::fs::write(tmp_dir.join("AdGuardHome.yaml"), agh_str).await {
+        if let Err(e) = write_private_backup_file(&tmp_dir.join("AdGuardHome.yaml"), agh_str.as_bytes()).await {
             let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
             return api_err(format!("Ошибка записи AdGuardHome.yaml: {e}"));
         }
@@ -623,7 +720,8 @@ pub async fn import_backup(
                     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
                     return api_err(format!("Ошибка создания каталога providers: {e}"));
                 }
-                if let Err(e) = tokio::fs::write(dst_dir.join(prov_file), content).await {
+                set_private_dir_mode(&dst_dir).await;
+                if let Err(e) = write_private_backup_file(&dst_dir.join(prov_file), content.as_bytes()).await {
                     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
                     return api_err(format!("Ошибка записи {key}: {e}"));
                 }
@@ -639,6 +737,235 @@ pub async fn import_backup(
 
     log_i!("Импортирован бэкап '{}' в {}", safe_name, dir.display());
     api_ok(json!({ "imported": safe_name }))
+}
+
+/// GET /api/backups/export-direct — прямой экспорт текущего состояния конфигов в браузер (без записи в /opt/backups).
+pub async fn export_backup_direct(State(state): State<AppState>) -> ApiResult<Response> {
+    let cfg = state.config.read().await.clone();
+    let mihomo_yaml = tokio::fs::read_to_string(&cfg.mihomo.config_path)
+        .await
+        .map_err(|e| AppError::internal(format!("Ошибка чтения {}: {e}", cfg.mihomo.config_path)))?;
+    let route_json_raw = tokio::fs::read_to_string(state.config_path.as_path())
+        .await
+        .map_err(|e| AppError::internal(format!("Ошибка чтения {}: {e}", state.config_path.display())))?;
+    let route_json = redact_route_config_json(&route_json_raw);
+
+    let mut files_map = serde_json::Map::new();
+    files_map.insert("config.yaml".to_string(), json!(mihomo_yaml));
+    files_map.insert("config.json".to_string(), json!(route_json));
+
+    for zp in ["/opt/zapret/config/zapret.conf", "/opt/etc/zapret/zapret.conf"] {
+        if let Ok(z) = tokio::fs::read_to_string(zp).await {
+            files_map.insert("zapret.conf".to_string(), json!(z));
+            break;
+        }
+    }
+    for hp in ["/opt/etc/zapret/zapret-hosts.txt", "/opt/zapret/config/zapret-hosts.txt"] {
+        if let Ok(h) = tokio::fs::read_to_string(hp).await {
+            files_map.insert("zapret-hosts.txt".to_string(), json!(h));
+            break;
+        }
+    }
+    if let Ok(ov) = tokio::fs::read_to_string(crate::override_sync::OVERRIDE_FILE).await {
+        files_map.insert("ru_exclude_override.lst".to_string(), json!(ov));
+    }
+    for ap in [
+        cfg.adguard.config_path.as_str(),
+        "/opt/etc/AdGuardHome.yaml",
+        "/opt/etc/AdGuardHome/AdGuardHome.yaml",
+    ] {
+        if let Ok(agh) = tokio::fs::read_to_string(ap).await {
+            files_map.insert("AdGuardHome.yaml".to_string(), json!(redact_adguard_yaml(&agh)));
+            break;
+        }
+    }
+    let prov_dir = std::path::Path::new(&cfg.mihomo.config_path)
+        .parent()
+        .map(|p| p.join("providers"))
+        .unwrap_or_else(|| std::path::PathBuf::from("providers"));
+    if prov_dir.is_dir() {
+        if let Ok(mut rd) = tokio::fs::read_dir(&prov_dir).await {
+            while let Ok(Some(ent)) = rd.next_entry().await {
+                let p = ent.path();
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if p.is_file() && fname.ends_with(".yaml") && !fname.starts_with("__free_sub_probe") {
+                    if let Ok(content) = tokio::fs::read_to_string(&p).await {
+                        files_map.insert(format!("providers/{fname}"), json!(content));
+                    }
+                }
+            }
+        }
+    }
+
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let name = format!("xr-lite-{ts}");
+    let backup_bundle = json!({
+        "version": "1.0",
+        "name": name,
+        "exported_at": chrono::Local::now().to_rfc3339(),
+        "files": files_map
+    });
+    let payload = serde_json::to_string_pretty(&backup_bundle)
+        .map_err(|e| AppError::internal(format!("Ошибка сериализации бэкапа: {e}")))?;
+
+    Ok((
+        [
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Content-Disposition", &format!("attachment; filename=\"{name}.xkbak\"")),
+            ("Cache-Control", "no-cache, no-store, must-revalidate"),
+        ],
+        payload,
+    )
+        .into_response())
+}
+
+/// POST /api/backups/restore-direct — прямое восстановление из загруженного в браузер `.xkbak` без сохранения на `/opt/backups`.
+pub async fn restore_backup_direct(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let files = match body.get("files").and_then(|f| f.as_object()) {
+        Some(f) => f,
+        None => return api_err("Некорректный формат архива бэкапа: отсутствует секция files"),
+    };
+
+    for key in files.keys() {
+        if key.contains("..") || key.contains('\\') {
+            return api_err(format!("Обнаружена попытка path traversal в имени файла бэкапа: '{key}'"));
+        }
+        if let Some(prov_file) = key.strip_prefix("providers/") {
+            if !is_valid_provider_backup_name(prov_file) {
+                return api_err(format!("Недопустимое имя файла провайдера в бэкапе: '{key}'"));
+            }
+            continue;
+        }
+        if key.contains('/') {
+            return api_err(format!("Обнаружена попытка path traversal в имени файла бэкапа: '{key}'"));
+        }
+        match key.as_str() {
+            "config.yaml"
+            | "config.json"
+            | "zapret.conf"
+            | "zapret-hosts.txt"
+            | "ru_exclude_override.lst"
+            | "AdGuardHome.yaml" => {}
+            _ => return api_err(format!("Недопустимый файл в архиве бэкапа: '{key}'")),
+        }
+    }
+
+    let yaml_str = match files.get("config.yaml").and_then(|y| y.as_str()) {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => return api_err("В бэкапе отсутствует или пуст обязательный файл config.yaml"),
+    };
+    let json_str = match files.get("config.json").and_then(|j| j.as_str()) {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => return api_err("В бэкапе отсутствует или пуст обязательный файл config.json"),
+    };
+
+    if let Err(e) = crate::transaction::validate_yaml_syntax(&yaml_str) {
+        return api_err(format!("Синтаксическая ошибка в config.yaml бэкапа: {e}"));
+    }
+    let mut new_cfg: config::AppConfig = match serde_json::from_str(json_str) {
+        Ok(c) => c,
+        Err(e) => return api_err(format!("Поврежденный JSON в config.json бэкапа: {e}")),
+    };
+
+    let cur_cfg = state.config.read().await.clone();
+    new_cfg.system = cur_cfg.system.clone();
+    new_cfg.mihomo.config_path = cur_cfg.mihomo.config_path.clone();
+    new_cfg.adguard.config_path = cur_cfg.adguard.config_path.clone();
+    if let Err(e) = crate::transaction::validate_and_sanitize_config(&cur_cfg, &mut new_cfg) {
+        return api_err(format!("Ошибка валидации конфигурации бэкапа: {e}"));
+    }
+
+    if let Some(zapret_str) = files.get("zapret.conf").and_then(|z| z.as_str()) {
+        if let Err(e) = crate::api::zapret::presets::validate_zapret_conf(zapret_str) {
+            return api_err(format!("Небезопасный zapret.conf в бэкапе: {e}"));
+        }
+    }
+
+    let mut tx = match crate::transaction::ConfigTx::begin(&state).await {
+        Ok(tx) => tx,
+        Err(e) => return api_err(format!("Ошибка начала транзакции восстановления: {e}")),
+    };
+    if let Err(e) = tx.set_yaml(yaml_str) {
+        return api_err(format!("Ошибка подготовки config.yaml: {e}"));
+    }
+    tx.stage_json(new_cfg);
+
+    if let Some(zapret_str) = files.get("zapret.conf").and_then(|z| z.as_str()) {
+        let z_candidates = [
+            std::path::PathBuf::from("/opt/zapret/config/zapret.conf"),
+            std::path::PathBuf::from("/opt/etc/zapret/zapret.conf"),
+        ];
+        for z_path in &z_candidates {
+            if z_path.parent().map(|p| p.exists()).unwrap_or(false) {
+                if let Err(e) = tx.set_extra_file(z_path.as_path(), zapret_str.to_string(), false).await {
+                    return api_err(format!("Ошибка подготовки zapret.conf: {e}"));
+                }
+                break;
+            }
+        }
+    }
+    if let Some(hosts_str) = files.get("zapret-hosts.txt").and_then(|h| h.as_str()) {
+        let h_candidates = [
+            std::path::PathBuf::from("/opt/etc/zapret/zapret-hosts.txt"),
+            std::path::PathBuf::from("/opt/zapret/config/zapret-hosts.txt"),
+        ];
+        for h_path in &h_candidates {
+            if h_path.parent().map(|p| p.exists()).unwrap_or(false) {
+                if let Err(e) = tx.set_extra_file(h_path.as_path(), hosts_str.to_string(), false).await {
+                    return api_err(format!("Ошибка подготовки zapret-hosts.txt: {e}"));
+                }
+                break;
+            }
+        }
+    }
+    if let Some(agh_str) = files.get("AdGuardHome.yaml").and_then(|a| a.as_str()) {
+        let agh_path = std::path::Path::new(&cur_cfg.adguard.config_path);
+        if agh_path.parent().map(|p| p.exists()).unwrap_or(false) {
+            if let Err(e) = tx.set_extra_file(agh_path, agh_str.to_string(), true).await {
+                return api_err(format!("Ошибка подготовки AdGuardHome.yaml: {e}"));
+            }
+        }
+    }
+
+    if let Some(ov_str) = files.get("ru_exclude_override.lst").and_then(|o| o.as_str()) {
+        let ov_path = std::path::Path::new(crate::override_sync::OVERRIDE_FILE);
+        if ov_path.parent().map(|p| p.exists()).unwrap_or(false) {
+            if let Err(e) = tx.set_extra_file(ov_path, ov_str.to_string(), false).await {
+                return api_err(format!("Ошибка подготовки ru_exclude_override.lst: {e}"));
+            }
+        }
+    }
+
+    let dst_prov_dir = std::path::Path::new(&cur_cfg.mihomo.config_path)
+        .parent()
+        .map(|p| p.join("providers"))
+        .unwrap_or_else(|| std::path::PathBuf::from("providers"));
+    for (key, val) in files {
+        if let Some(prov_file) = key.strip_prefix("providers/") {
+            if let Some(content) = val.as_str() {
+                if let Err(e) = tokio::fs::create_dir_all(&dst_prov_dir).await {
+                    return api_err(format!("Ошибка создания каталога providers: {e}"));
+                }
+                if let Err(e) = tx.set_extra_file(&dst_prov_dir.join(prov_file), content.to_string(), true).await {
+                    return api_err(format!("Ошибка подготовки провайдера {prov_file}: {e}"));
+                }
+            }
+        }
+    }
+
+    let commit_res = tx.commit_and_reload().await;
+    drop(tx);
+    match commit_res {
+        Ok(_) => {
+            crate::vkturn::sync_vkturn_after_restore(&state).await;
+            log_i!("Конфигурация восстановлена напрямую из файла бэкапа");
+            api_ok(json!({ "restored": "direct" }))
+        }
+        Err(e) => api_err(format!("Ошибка применения бэкапа: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -683,6 +1010,89 @@ mod backup_regression_tests {
 
         // R06: restore_backup сохраняет локальный adguard.config_path
         assert!(src[restore_start..].contains("adguard.config_path = current_adguard_config_path"));
+    }
+
+    #[tokio::test]
+    async fn regression_direct_backup_export_and_restore_without_disk_dir() {
+        use axum::body::to_bytes;
+        use axum::extract::State;
+        use axum::response::IntoResponse;
+        use axum::Json;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("xkeen-direct-bak-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+        let backup_dir = dir.join("backups_must_not_exist");
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.system.backup_dir = backup_dir.display().to_string();
+        cfg.rci.password = "super_secret_rci".to_string();
+
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        std::fs::write(&yaml_path, "mixed-port: 7892\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+        let config_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cfg)));
+        let state = crate::AppState {
+            config: config_arc.clone(),
+            config_path: std::sync::Arc::new(cfg_path),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(config_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let resp = super::export_backup_direct(State(state.clone())).await.unwrap().into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let bundle: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let json_str = bundle["files"]["config.json"].as_str().unwrap();
+        assert!(!json_str.contains("super_secret_rci"));
+        assert!(bundle["files"]["config.yaml"].as_str().unwrap().contains("mixed-port: 7892"));
+        assert!(!backup_dir.exists(), "export_backup_direct must not create backup_dir");
+
+        let bad_resp = super::restore_backup_direct(
+            State(state),
+            Json(json!({ "files": { "../evil": "bad" } })),
+        )
+        .await;
+        let bad_bytes = to_bytes(bad_resp.into_body(), 64 * 1024).await.unwrap();
+        let bad_json: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+        assert_eq!(bad_json["success"], false);
+        assert!(!backup_dir.exists(), "restore_backup_direct must not create backup_dir");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aud_07_28_backups_redaction_and_provider_validation() {
+        assert!(!super::is_valid_provider_backup_name(".yaml"));
+        assert!(!super::is_valid_provider_backup_name(".hidden.yaml"));
+        assert!(!super::is_valid_provider_backup_name("../evil.yaml"));
+        assert!(super::is_valid_provider_backup_name("my_sub.yaml"));
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.rci.token = "rci_tkn".into();
+        cfg.adguard.password = Some("agh_pw".into());
+        cfg.notifications.webhook_url = "https://discord.com/api/webhooks/1/2".into();
+        cfg.antigravity.own_proxy = "http://user:pass@1.2.3.4:8080".into();
+        cfg.vkturn.links = vec!["https://vk.com/call/join/secret".into()];
+        cfg.vkturn.vk_js_bootstrap = "js_secret".into();
+        cfg.mobile_provider_urls.insert("m1".into(), "https://sub/url".into());
+        cfg.mobile_provider_hwids.insert("m1".into(), "hwid_secret".into());
+
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let red = super::redact_route_config_json(&raw);
+        for leak in ["rci_tkn", "agh_pw", "discord.com", "user:pass", "join/secret", "js_secret", "sub/url", "hwid_secret"] {
+            assert!(!red.contains(leak), "redact_route_config_json leaked {leak}: {red}");
+        }
     }
 }
 

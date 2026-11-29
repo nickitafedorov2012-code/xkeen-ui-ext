@@ -19,13 +19,13 @@ use crate::{
         discovery::{WanKind, detect_gateway_collision, discover_wans},
         health::{
             ChannelHealthEntry, WanChannelState, WeightedChannelInput, compute_effective_weights,
-            parse_proc_net_dev, probe_wan_canary,
+            parse_proc_net_dev, probe_wan_canary, should_commit_auto_weights,
         },
         routing::{
             ActiveWanRoute, DEFAULT_MANAGEMENT_PORTS, RoutingPlan, apply_routing_plan,
             build_routing_plan_full, flush_conntrack_for_dropped_wan, inspect_routing_integrity,
-            mark_hex, probe_ipset_available, probe_xt_statistic, repair_routing_in_place,
-            teardown_routing,
+            mark_hex, probe_ecmp_nexthop_supported, probe_ipset_available, probe_xt_statistic,
+            repair_routing_in_place, teardown_routing,
         },
     },
     AppState,
@@ -100,6 +100,22 @@ pub struct CpuAutoScaleGuard {
     pub current_workers: Option<usize>,
     pub high_cpu_since: Option<Instant>,
     pub last_step_at: Option<Instant>,
+}
+
+/// Ограничивает число потоков авто-масштабирования (AUD-25):
+/// - для TCP-транспорта не превышает `TCP_AUTO_WORKERS_CAP` (10);
+/// - с учётом числа VK-ссылок не превышает `links * WORKERS_PER_GROUP` (10 на группу).
+pub fn clamp_auto_workers_for_vkturn(desired: usize, vk_cfg: &crate::config::VkTurnConfig) -> usize {
+    let mut out = desired.max(1);
+    let link_count = vk_cfg.links.iter().filter(|l| !l.trim().is_empty()).count();
+    if link_count > 0 {
+        let group_cap = link_count.saturating_mul(crate::vkturn::WORKERS_PER_GROUP as usize);
+        out = out.min(group_cap);
+    }
+    if vk_cfg.turn_transport.eq_ignore_ascii_case("tcp") {
+        out = out.min(crate::vkturn::TCP_AUTO_WORKERS_CAP as usize);
+    }
+    out
 }
 
 impl CpuAutoScaleGuard {
@@ -178,6 +194,9 @@ struct SupervisorRuntime {
     dns_cache: HashMap<String, (Instant, Vec<String>)>,
     xt_statistic_ok: Option<bool>,
     ipset_ok: Option<bool>,
+    ecmp_ok: Option<bool>,
+    committed_auto_weights: Vec<(String, u8)>,
+    last_auto_weight_commit: Option<Instant>,
     #[allow(dead_code)]
     prev_cpu: Option<(u64, u64)>,
 }
@@ -328,8 +347,12 @@ impl MultiWanManager {
             if rt.ipset_ok.is_none() && mw_cfg.enabled {
                 rt.ipset_ok = Some(probe_ipset_available().await);
             }
+            if rt.ecmp_ok.is_none() && mw_cfg.enabled {
+                rt.ecmp_ok = Some(probe_ecmp_nexthop_supported().await);
+            }
             let use_statistic = rt.xt_statistic_ok.unwrap_or(true);
             let use_ipset = rt.ipset_ok.unwrap_or(true);
+            let ecmp_supported = rt.ecmp_ok.unwrap_or(true);
 
             let mut snapshots = Vec::with_capacity(discovered.len());
             for wan in &discovered {
@@ -364,7 +387,43 @@ impl MultiWanManager {
                 })
                 .collect();
 
-            let computed = compute_effective_weights(&inputs, mw_cfg.mode);
+            let mut computed = compute_effective_weights(&inputs, mw_cfg.mode);
+
+            if mw_cfg.enabled && mw_cfg.mode == MultiWanWeightMode::Auto {
+                let candidate: Vec<(String, u8)> = discovered
+                    .iter()
+                    .zip(computed.iter())
+                    .filter(|(_, comp)| comp.effective_weight > 0)
+                    .map(|(wan, comp)| (wan.rci_id.clone(), comp.effective_weight))
+                    .collect();
+                let elapsed = rt
+                    .last_auto_weight_commit
+                    .map(|t| now.saturating_duration_since(t))
+                    .unwrap_or(Duration::from_secs(3600));
+                if should_commit_auto_weights(
+                    &rt.committed_auto_weights,
+                    &candidate,
+                    elapsed,
+                    10,
+                    Duration::from_secs(30),
+                ) {
+                    rt.committed_auto_weights = candidate;
+                    rt.last_auto_weight_commit = Some(now);
+                } else if !rt.committed_auto_weights.is_empty() {
+                    for (wan, comp) in discovered.iter().zip(computed.iter_mut()) {
+                        if let Some((_, committed_w)) = rt
+                            .committed_auto_weights
+                            .iter()
+                            .find(|(id, _)| id == &wan.rci_id)
+                        {
+                            comp.effective_weight = *committed_w;
+                        }
+                    }
+                }
+            } else {
+                rt.committed_auto_weights.clear();
+                rt.last_auto_weight_commit = None;
+            }
 
             let mut channels_status = Vec::with_capacity(discovered.len());
             let mut active_routes = Vec::new();
@@ -439,15 +498,18 @@ impl MultiWanManager {
             }
 
             let plan = if mw_cfg.enabled {
-                Some(build_routing_plan_full(
-                    active_routes.clone(),
-                    lan_cidrs,
-                    single_ip_targets,
-                    proxy_server_targets,
-                    use_statistic,
-                    use_ipset,
-                    mgmt_ports,
-                ))
+                Some(
+                    build_routing_plan_full(
+                        active_routes.clone(),
+                        lan_cidrs,
+                        single_ip_targets,
+                        proxy_server_targets,
+                        use_statistic,
+                        use_ipset,
+                        mgmt_ports,
+                    )
+                    .with_ecmp_supported(ecmp_supported),
+                )
             } else {
                 None
             };
@@ -497,19 +559,26 @@ impl MultiWanManager {
             }
         }
 
-        // Без перезапуска csq0: шлём WAN_MARKS| только при изменении
-        if wan_marks_spec != prev_spec {
+        // Без перезапуска csq0 (если --wan-marks уже активен): шлём WAN_MARKS| только при изменении;
+        // если csqtt-client был запущен без --wan-marks — безопасно синхронизируем/перезапустим 1 раз.
+        if wan_marks_spec != prev_spec
+            || (!wan_marks_spec.is_empty() && state.vkturn.needs_wan_marks_restart().await)
+        {
             self.runtime.lock().await.last_wan_marks_spec = wan_marks_spec.clone();
-            state.vkturn.send_wan_marks(&wan_marks_spec).await;
+            state.vkturn.sync_wan_marks(&wan_marks_spec, state).await;
         }
 
         // Плавное авто-масштабирование потоков csqtt-client (гистерезис >90% >30с)
         if mw_cfg.enabled && cfg.vkturn.enabled && cfg.vkturn.streams == 0 {
             let cpu_pct = self.sample_cpu_percent().await;
             let active_len = active_routes.len();
-            let fallback_workers = crate::vkturn::effective_workers(&cfg.vkturn) as usize;
+            let fallback_workers = crate::vkturn::effective_workers_for_transport(
+                &cfg.vkturn,
+                &cfg.vkturn.turn_transport,
+            ) as usize;
             let mut rt = self.runtime.lock().await;
-            let desired_workers = rt.cpu_guard.evaluate(active_len, cpu_pct, fallback_workers, now);
+            let raw_desired = rt.cpu_guard.evaluate(active_len, cpu_pct, fallback_workers, now);
+            let desired_workers = clamp_auto_workers_for_vkturn(raw_desired, &cfg.vkturn);
             if rt.last_auto_workers != Some(desired_workers) {
                 rt.last_auto_workers = Some(desired_workers);
                 drop(rt);

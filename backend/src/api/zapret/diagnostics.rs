@@ -43,174 +43,38 @@ pub async fn zapret_action(
     // 0.05 1-клик обновление до Zapret 2 (nfqws2 + Lua библиотеки в /opt/zapret2) с сохранением резервной копии v1
     if act == "upgrade_zapret2" {
         let hw = detect_zapret_hardware(&state).await;
+        let requested = body.version.as_deref().unwrap_or("").trim();
+        let target_ver = if !requested.is_empty() {
+            match validate_semver_tag(requested) {
+                Ok(v) => v,
+                Err(e) => return api_err_bad_request(e),
+            }
+        } else {
+            let cfg = state.cfg_snapshot().await;
+            let lat = cfg.zapret.latest_version.as_deref().unwrap_or("").trim();
+            if !lat.is_empty() && lat != "v1.0.5.2" {
+                match validate_semver_tag(lat) {
+                    Ok(v) => v,
+                    Err(e) => return api_err_bad_request(e),
+                }
+            } else {
+                "v1.0.6".to_string()
+            }
+        };
+
         // Z-02: останавливаем службу ДО замены бинарника — иначе mv из /tmp (cross-device
         // copy+unlink) получает ETXTBSY от запущенного nfqws2, апгрейд проходит «фантомно»:
         // version.txt уже новой версии, а бинарник на диске — старый.
-        let zap_enabled_before_upgrade = state.config.read().await.zapret.enabled;
+        let zap_enabled_before_upgrade = state.cfg_snapshot().await.zapret.enabled;
         if zap_enabled_before_upgrade {
             let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
                 .arg("stop")
                 .output()
                 .await;
         }
-        let target_ver = {
-            let requested = body.version.as_deref().unwrap_or("").trim();
-            if !requested.is_empty() {
-                if requested.starts_with('v') { requested.to_string() } else { format!("v{requested}") }
-            } else {
-                let cfg = state.config.read().await;
-                let lat = cfg.zapret.latest_version.as_deref().unwrap_or("").trim();
-                if !lat.is_empty() && lat != "v1.0.5.2" {
-                    if lat.starts_with('v') { lat.to_string() } else { format!("v{lat}") }
-                } else {
-                    "v1.0.6".to_string()
-                }
-            }
-        };
-        let target_ver_no_v = target_ver.trim_start_matches('v').to_string();
 
-        let upgrade_cmd = r#"
-            PROXY="${MIHOMO_PROXY:-http://127.0.0.1:7890}"
-            TARGET_VER="${TARGET_VER:-v1.0.6}"
-            TARGET_VER_NO_V="${TARGET_VER_NO_V:-${TARGET_VER#v}}"
-            ARCH=$(uname -m)
-            case "$ARCH" in
-              aarch64|arm64) TARGET_ARCH="linux-arm64"; Z2_ARCH="arm64" ;;
-              armv7*|armv8*|arm*) TARGET_ARCH="linux-arm"; Z2_ARCH="arm" ;;
-              mips*)
-                if [ "$(hexdump -s 5 -n 1 -e '"%02x"' /bin/sh 2>/dev/null)" = "02" ] || \
-                   [ "$(od -t x1 -j 5 -N 1 /bin/sh 2>/dev/null | awk 'NR==1{print $2}')" = "02" ] || \
-                   [ "$(echo -n I | hexdump -o 2>/dev/null | awk '{ print substr($2,6,1); exit }')" = "0" ]; then
-                  TARGET_ARCH="linux-mips32r2-msb"; Z2_ARCH="mips"
-                else
-                  TARGET_ARCH="linux-mips32r2-lsb"; Z2_ARCH="mipsel"
-                fi
-                ;;
-              x86_64) TARGET_ARCH="linux-x86_64"; Z2_ARCH="x86_64" ;;
-              *) TARGET_ARCH="linux-arm64"; Z2_ARCH="arm64" ;;
-            esac
-
-            echo "[1/4] Архитектура целевой системы: $TARGET_ARCH ($ARCH, Z2_ARCH=$Z2_ARCH)"
-
-            mkdir -p /opt/zapret2 /opt/zapret2/lua /opt/zapret2/binaries /opt/etc/init.d /opt/etc/zapret /opt/sbin /opt/zapret /opt/zapret/nfq
-
-            # Сохраняем резервную копию конфигурации и бинарника v1 для безопасного переключения
-            if [ -f /opt/etc/zapret/zapret.conf ] && ! grep -q "lua-desync" /opt/etc/zapret/zapret.conf 2>/dev/null; then
-              cp -f /opt/etc/zapret/zapret.conf /opt/etc/zapret/zapret.v1.conf.bak 2>/dev/null || true
-              echo "Создана резервная копия конфигурации: /opt/etc/zapret/zapret.v1.conf.bak"
-            fi
-            for v1bin in /opt/zapret/nfq/nfqws /opt/sbin/nfqws /opt/bin/nfqws /opt/usr/bin/nfqws; do
-              if [ -x "$v1bin" ] && [ ! -f /opt/zapret/nfqws.bak ]; then
-                cp -f "$v1bin" /opt/zapret/nfqws.bak 2>/dev/null || true
-                chmod +x /opt/zapret/nfqws.bak 2>/dev/null || true
-                echo "Создана резервная копия исполняемого файла v1: /opt/zapret/nfqws.bak"
-                break
-              fi
-            done
-
-            STAGE_DIR=$(mktemp -d /tmp/z2_stage.XXXXXX)
-            echo "[2/4] Загрузка дистрибутива Zapret 2 ($TARGET_VER) в $STAGE_DIR..."
-            for url in \
-              "https://github.com/bol-van/zapret2/releases/download/$TARGET_VER/zapret2-$TARGET_VER.tar.gz" \
-              "https://github.com/bol-van/zapret2/releases/latest/download/zapret2-$TARGET_VER.tar.gz" \
-              "https://github.com/bol-van/zapret2/releases/download/$TARGET_VER/zapret2-$TARGET_VER_NO_V.tar.gz" \
-              "https://github.com/bol-van/zapret2/archive/refs/tags/$TARGET_VER.tar.gz"; do
-              if curl -fsSL --connect-timeout 10 -m 60 -x "$PROXY" "$url" -o "$STAGE_DIR/z2.tar.gz" 2>/dev/null || \
-                 curl -fsSL --connect-timeout 10 -m 60 "$url" -o "$STAGE_DIR/z2.tar.gz" 2>/dev/null; then
-                if [ -s "$STAGE_DIR/z2.tar.gz" ] && [ $(wc -c < "$STAGE_DIR/z2.tar.gz" 2>/dev/null || echo 0) -gt 10000 ]; then
-                  echo "Архив успешно загружен с: $url"
-                  break
-                fi
-              fi
-              rm -f "$STAGE_DIR/z2.tar.gz"
-            done
-
-            echo "[3/4] Распаковка архива и копирование бинарных файлов nfqws2 и Lua модулей..."
-            if [ -f "$STAGE_DIR/z2.tar.gz" ]; then
-              tar -xzf "$STAGE_DIR/z2.tar.gz" -C "$STAGE_DIR" 2>/dev/null || true
-              rm -f "$STAGE_DIR/z2.tar.gz"
-              Z2_DIR=$(find "$STAGE_DIR" -maxdepth 1 -type d \( -name "zapret2*" -o -name "zapret-v*" \) | head -n 1)
-              if [ -n "$Z2_DIR" ]; then
-                echo "Распакован каталог сборки: $Z2_DIR"
-                if [ -d "$Z2_DIR/binaries" ]; then
-                  cp -rf "$Z2_DIR/binaries/"* /opt/zapret2/binaries/ 2>/dev/null || true
-                fi
-                NEW_BIN=""
-                if [ -n "$Z2_ARCH" ] && [ -f "$Z2_DIR/binaries/$Z2_ARCH/nfqws2" ]; then
-                  NEW_BIN="$Z2_DIR/binaries/$Z2_ARCH/nfqws2"
-                elif [ -f "$Z2_DIR/binaries/$TARGET_ARCH/nfqws2" ]; then
-                  NEW_BIN="$Z2_DIR/binaries/$TARGET_ARCH/nfqws2"
-                elif [ -f "$Z2_DIR/nfqws2" ]; then
-                  NEW_BIN="$Z2_DIR/nfqws2"
-                fi
-                if [ -n "$NEW_BIN" ] && [ -f "$NEW_BIN" ]; then
-                  MAGIC=$(hexdump -n 4 -e '4/1 "%02x"' "$NEW_BIN" 2>/dev/null || od -An -tx1 -N4 "$NEW_BIN" 2>/dev/null | tr -d ' \r\n')
-                  if [ "$MAGIC" != "7f454c46" ]; then
-                    echo "ERROR: Invalid ELF header in $NEW_BIN (expected 7f 45 4c 46, got $MAGIC)" >&2
-                    rm -rf "$STAGE_DIR"
-                    exit 1
-                  fi
-                  # Z-02: верификация реальной замены бинарника (защита от молчаливого ETXTBSY)
-                  EXPECTED_SIZE=$(wc -c < "$NEW_BIN" 2>/dev/null || echo 0)
-                  kill $(pidof nfqws2 2>/dev/null) 2>/dev/null || true
-                  sleep 1
-                  if mv -f "$NEW_BIN" /opt/zapret2/nfqws2 2>/dev/null; then
-                    chmod +x /opt/zapret2/nfqws2 2>/dev/null || true
-                    INSTALLED_SIZE=$(wc -c < /opt/zapret2/nfqws2 2>/dev/null || echo 0)
-                    if [ "$EXPECTED_SIZE" != "$INSTALLED_SIZE" ]; then
-                      echo "ERROR: nfqws2 size mismatch after install (expected $EXPECTED_SIZE, got $INSTALLED_SIZE)" >&2
-                      rm -rf "$STAGE_DIR"
-                      exit 1
-                    fi
-                    echo "Скопирован nfqws2"
-                  else
-                    echo "ERROR: не удалось заменить /opt/zapret2/nfqws2 (binary busy?)" >&2
-                    rm -rf "$STAGE_DIR"
-                    exit 1
-                  fi
-                fi
-                if [ -d "$Z2_DIR/files/lua" ]; then
-                  cp -rf "$Z2_DIR/files/lua/"* /opt/zapret2/lua/ 2>/dev/null || true
-                  echo "Скопированы Lua библиотеки из files/lua в /opt/zapret2/lua"
-                fi
-                if [ -d "$Z2_DIR/lua" ]; then
-                  cp -rf "$Z2_DIR/lua/"* /opt/zapret2/lua/ 2>/dev/null || true
-                  echo "Скопированы Lua библиотеки из lua в /opt/zapret2/lua"
-                fi
-              fi
-            fi
-            rm -rf "$STAGE_DIR" 2>/dev/null || true
-
-            # Если ключевые Lua скрипты отсутствуют или повреждены, загружаем их напрямую из официального репозитория
-            for lf in zapret-lib.lua zapret-antidpi.lua zapret-auto.lua; do
-              if [ ! -s "/opt/zapret2/lua/$lf" ] || [ $(wc -c < "/opt/zapret2/lua/$lf" 2>/dev/null || echo 0) -lt 80 ] || grep -q "404: Not Found" "/opt/zapret2/lua/$lf" 2>/dev/null; then
-                rm -f "/opt/zapret2/lua/$lf"
-                (curl -fsSL -x "$PROXY" "https://raw.githubusercontent.com/bol-van/zapret2/master/lua/$lf" -o "/opt/zapret2/lua/$lf" || \
-                 curl -fsSL "https://raw.githubusercontent.com/bol-van/zapret2/master/lua/$lf" -o "/opt/zapret2/lua/$lf") 2>/dev/null || true
-                if [ $(wc -c < "/opt/zapret2/lua/$lf" 2>/dev/null || echo 0) -lt 80 ] || grep -q "404: Not Found" "/opt/zapret2/lua/$lf" 2>/dev/null; then
-                  rm -f "/opt/zapret2/lua/$lf"
-                fi
-              fi
-            done
-
-            echo "[4/4] Настройка прав доступа, симлинков и инициализация /opt/zapret2..."
-            [ -f /opt/zapret2/nfqws2 ] && chmod +x /opt/zapret2/nfqws2 && ln -sf /opt/zapret2/nfqws2 /opt/sbin/nfqws2
-            chmod 644 /opt/zapret2/lua/*.lua 2>/dev/null || true
-            echo "$TARGET_VER" > /opt/zapret2/version.txt
-            echo "Установка Zapret 2.0 ($TARGET_VER) успешно завершена."
-        "#;
-
-        match tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(upgrade_cmd)
-            .env("MIHOMO_PROXY", &proxy_url)
-            .env("TARGET_VER", &target_ver)
-            .env("TARGET_VER_NO_V", &target_ver_no_v)
-            .output()
-            .await
-        {
-            Ok(out) => {
-                let output_str = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        match run_zapret2_upgrade(&target_ver).await {
+            Ok(output_str) => {
                 if !is_nfqws2_available() {
                     return api_err(format!(
                         "Не удалось установить Zapret 2.0: исполняемый файл nfqws2 или Lua-библиотеки не найдены в /opt/zapret2. Проверьте подключение к сети. Текущая конфигурация v1 сохранена без изменений.\nЛог:\n{}",
@@ -1551,8 +1415,8 @@ pub async fn do_sync_community_hostlist(
     state: &AppState,
     url_override: Option<String>,
 ) -> Result<(usize, String), String> {
-    let (target_url, auto_update, proxy_url) = {
-        let cfg = state.config.read().await;
+    let (target_url, auto_update) = {
+        let cfg = state.cfg_snapshot().await;
         let u = url_override
             .as_deref()
             .map(|s| s.trim())
@@ -1564,38 +1428,16 @@ pub async fn do_sync_community_hostlist(
         } else {
             u.trim().to_string()
         };
-        (final_url, cfg.zapret.community_hostlist_auto_update, cfg.mihomo_proxy_url())
+        (final_url, cfg.zapret.community_hostlist_auto_update)
     };
 
-    // SEC-10: Валидация URL от SSRF во внутреннюю сеть роутера (только https и безопасные хосты)
+    // SEC-10 / AUD-10: Валидация URL и скачивание через единый SSRF-safe bounded клиент
     if !target_url.starts_with("https://") {
         return Err("Разрешены только https:// URL для загрузки community hostlist".to_string());
     }
-    crate::notifications::validate_webhook_url(&target_url)?;
-
-    let client = state.http.clone();
-    let resp = match client.get(&target_url).timeout(std::time::Duration::from_secs(15)).send().await {
-        Ok(r) if r.status().is_success() => Ok(r),
-        first_res => {
-            // Если прямой запрос заблокирован TSPU или упал по таймауту, пробуем через прокси Mihomo
-            if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-                if let Ok(proxy_client) = reqwest::Client::builder().proxy(proxy).timeout(std::time::Duration::from_secs(30)).build() {
-                    proxy_client.get(&target_url).send().await
-                } else {
-                    first_res
-                }
-            } else {
-                first_res
-            }
-        }
-    };
-
-    let resp = resp.map_err(|e| format!("Ошибка скачивания community hostlist: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Сервер вернул ошибку при скачивании списка: HTTP {}", resp.status()));
-    }
-
-    let text = resp.text().await.map_err(|e| format!("Ошибка чтения списка: {e}"))?;
+    let text = crate::safe_http::fetch_text_bounded(&target_url, 10 * 1024 * 1024, 20, false, &[])
+        .await
+        .map_err(|e| format!("Ошибка скачивания community hostlist: {e}"))?;
 
     let mut valid_domains: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -1745,8 +1587,440 @@ pub async fn toggle_device_zapret(
     }))
 }
 
+/// Строгая валидация semver-тега версии Zapret 2 (AUD-02).
+pub fn validate_semver_tag(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let re = regex_lite::Regex::new(r"^v?[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.]+)?$")
+        .map_err(|e| format!("Regex error: {e}"))?;
+    if !re.is_match(trimmed) {
+        return Err(format!(
+            "Некорректный формат версии '{trimmed}': ожидается vX.Y[.Z[.W]][-tag]"
+        ));
+    }
+    if trimmed.starts_with('v') {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("v{trimmed}"))
+    }
+}
+
+/// Проверка SHA-256 архива по манифесту контрольных сумм (fail-closed, AUD-02).
+pub fn verify_sha256_manifest(
+    archive_bytes: &[u8],
+    expected_filename: &str,
+    manifest_text: &str,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let actual_hex = hex::encode(Sha256::digest(archive_bytes));
+    let mut matched_hash: Option<String> = None;
+    let trimmed = manifest_text.trim();
+    if trimmed.is_empty() {
+        return Err("Пустой манифест SHA-256".to_string());
+    }
+
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 1 && parts[0].len() == 64 && parts[0].chars().all(|c| c.is_ascii_hexdigit()) {
+            matched_hash = Some(parts[0].to_ascii_lowercase());
+            break;
+        }
+        if parts.len() >= 2 && parts[0].len() == 64 && parts[0].chars().all(|c| c.is_ascii_hexdigit()) {
+            let fname = parts[1].trim_start_matches('*').rsplit('/').next().unwrap_or(parts[1]);
+            if fname == expected_filename || expected_filename.is_empty() {
+                matched_hash = Some(parts[0].to_ascii_lowercase());
+                break;
+            }
+        }
+    }
+
+    let expected_hex = matched_hash.ok_or_else(|| {
+        format!("В манифесте SHA-256 не найдена запись для '{expected_filename}'")
+    })?;
+    if actual_hex != expected_hex {
+        return Err(format!(
+            "Несовпадение SHA-256 для '{expected_filename}': ожидалось {expected_hex}, получено {actual_hex}"
+        ));
+    }
+    Ok(actual_hex)
+}
+
+/// Проверка относительного пути записи tar-архива на Tar Slip (AUD-02).
+pub fn validate_tar_entry_path(raw_path: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_path.trim_end_matches('\0').trim();
+    if trimmed.is_empty() {
+        return Err("Пустой путь в tar-архиве".to_string());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.contains('\0') {
+        return Err(format!("Запрещённый абсолютный или NUL путь в tar: {trimmed}"));
+    }
+    if trimmed.as_bytes().get(1) == Some(&b':') {
+        return Err(format!("Запрещённый путь с буквой диска в tar: {trimmed}"));
+    }
+    let mut clean = std::path::PathBuf::new();
+    for comp in std::path::Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.contains('\\') || s == ".." {
+                    return Err(format!("Запрещённый компонент пути в tar: {trimmed}"));
+                }
+                clean.push(part);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("Обнаружен Tar Slip путь: {trimmed}"));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("Пустой нормализованный путь в tar: {trimmed}"));
+    }
+    Ok(clean)
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
+    let s = std::str::from_utf8(field)
+        .unwrap_or("")
+        .trim_end_matches('\0')
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|e| format!("Некорректное восьмеричное поле tar '{s}': {e}"))
+}
+
+/// Безопасная распаковка `.tar.gz` в приватный каталог без вызова shell `tar` (AUD-02).
+/// Отклоняет `..`, абсолютные пути, симлинки (`2`), хардлинки (`1`), спецфайлы и бомбы распаковки.
+pub fn safe_extract_targz_to_dir(
+    archive_bytes: &[u8],
+    dest_dir: &std::path::Path,
+) -> Result<usize, String> {
+    use std::io::Read;
+
+    const MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 4096;
+
+    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
+    let mut reader = gz.take(MAX_DECOMPRESSED_BYTES + 1);
+    let mut total_read = 0u64;
+    let mut extracted_files = 0usize;
+    let mut long_name: Option<String> = None;
+
+    for _entry_idx in 0..MAX_ENTRIES {
+        let mut header = [0u8; 512];
+        match reader.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("Ошибка чтения tar заголовка: {e}")),
+        }
+        total_read += 512;
+        if total_read > MAX_DECOMPRESSED_BYTES {
+            return Err("Превышен лимит распакованного размера tar.gz".to_string());
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let typeflag = header[156];
+        let size = parse_tar_octal(&header[124..136])?;
+        if size > MAX_DECOMPRESSED_BYTES {
+            return Err(format!("Файл в tar слишком велик: {size} байт"));
+        }
+
+        let mut data = vec![0u8; size as usize];
+        if size > 0 {
+            reader
+                .read_exact(&mut data)
+                .map_err(|e| format!("Ошибка чтения данных файла tar: {e}"))?;
+            total_read += size;
+            if total_read > MAX_DECOMPRESSED_BYTES {
+                return Err("Превышен лимит распакованного размера tar.gz".to_string());
+            }
+            let pad = (512 - (size % 512)) % 512;
+            if pad > 0 {
+                let mut pad_buf = [0u8; 512];
+                reader
+                    .read_exact(&mut pad_buf[..pad as usize])
+                    .map_err(|e| format!("Ошибка чтения выравнивания tar: {e}"))?;
+                total_read += pad;
+            }
+        }
+
+        // GNU tar LongName ('L')
+        if typeflag == b'L' {
+            let s = String::from_utf8_lossy(&data).trim_end_matches('\0').to_string();
+            long_name = Some(s);
+            continue;
+        }
+        // PAX extended header ('x' / 'g') — пропускаем метаданные
+        if typeflag == b'x' || typeflag == b'g' {
+            continue;
+        }
+
+        // Отклоняем симлинки, хардлинки и спецфайлы
+        if matches!(typeflag, b'1' | b'2' | b'3' | b'4' | b'6') {
+            return Err(format!(
+                "Запрещённый тип записи tar (typeflag={}): симлинки/хардлинки/устройства запрещены",
+                typeflag as char
+            ));
+        }
+
+        let raw_name = if let Some(ln) = long_name.take() {
+            ln
+        } else {
+            let name_part = std::str::from_utf8(&header[0..100])
+                .unwrap_or("")
+                .split('\0')
+                .next()
+                .unwrap_or("");
+            let prefix_part = std::str::from_utf8(&header[345..500])
+                .unwrap_or("")
+                .split('\0')
+                .next()
+                .unwrap_or("");
+            if prefix_part.is_empty() {
+                name_part.to_string()
+            } else {
+                format!("{prefix_part}/{name_part}")
+            }
+        };
+
+        let rel_path = validate_tar_entry_path(&raw_name)?;
+        let target_path = dest_dir.join(&rel_path);
+
+        if typeflag == b'5' {
+            std::fs::create_dir_all(&target_path)
+                .map_err(|e| format!("Ошибка создания каталога {}: {e}", target_path.display()))?;
+        } else if typeflag == b'0' || typeflag == 0 {
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Ошибка создания родительского каталога: {e}"))?;
+            }
+            std::fs::write(&target_path, &data)
+                .map_err(|e| format!("Ошибка записи файла {}: {e}", target_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if rel_path.file_name().and_then(|n| n.to_str()) == Some("nfqws2") {
+                    0o755
+                } else {
+                    0o644
+                };
+                let _ = std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(mode));
+            }
+            extracted_files += 1;
+        }
+    }
+
+    Ok(extracted_files)
+}
+
+async fn run_zapret2_upgrade(target_ver: &str) -> Result<String, String> {
+    let mut logs = Vec::new();
+    let (target_arch, z2_arch) = match std::env::consts::ARCH {
+        "aarch64" => ("linux-arm64", "arm64"),
+        "arm" => ("linux-arm", "arm"),
+        "x86_64" => ("linux-x86_64", "x86_64"),
+        "mips" | "mips64" => ("linux-mips32r2-msb", "mips"),
+        _ => ("linux-arm64", "arm64"),
+    };
+    logs.push(format!("[1/4] Архитектура целевой системы: {target_arch} (Z2_ARCH={z2_arch})"));
+
+    for dir in [
+        "/opt/zapret2",
+        "/opt/zapret2/lua",
+        "/opt/zapret2/binaries",
+        "/opt/etc/init.d",
+        "/opt/etc/zapret",
+        "/opt/sbin",
+        "/opt/zapret",
+        "/opt/zapret/nfq",
+    ] {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+
+    if let Ok(conf) = tokio::fs::read_to_string("/opt/etc/zapret/zapret.conf").await {
+        if !conf.contains("lua-desync") {
+            let _ = tokio::fs::write("/opt/etc/zapret/zapret.v1.conf.bak", conf).await;
+            logs.push("Создана резервная копия конфигурации: /opt/etc/zapret/zapret.v1.conf.bak".to_string());
+        }
+    }
+
+    let runtime_base = crate::system::private_runtime_dir();
+    let stage_dir = runtime_base.join(format!(
+        "z2_stage_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&stage_dir)
+            .map_err(|e| format!("Не удалось создать приватный каталог {stage_dir:?}: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    tokio::fs::create_dir_all(&stage_dir)
+        .await
+        .map_err(|e| format!("Не удалось создать staging-каталог: {e}"))?;
+
+    let urls = build_zapret2_download_urls(target_ver);
+    logs.push(format!("[2/4] Загрузка Zapret 2 ({target_ver}) через safe_http..."));
+
+    let mut downloaded: Option<(String, Vec<u8>)> = None;
+    for url in &urls {
+        if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded(url, 64 * 1024 * 1024, 60, false, &[]).await {
+            if bytes.len() > 10_000 {
+                downloaded = Some((url.clone(), bytes));
+                break;
+            }
+        }
+    }
+
+    let (archive_url, archive_bytes) = match downloaded {
+        Some(v) => v,
+        None => {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            return Err("Не удалось скачать архив Zapret 2 ни по одному официальному URL".to_string());
+        }
+    };
+    logs.push(format!("Архив загружен ({} байт) с {archive_url}", archive_bytes.len()));
+
+    // Fail-closed SHA-256 verification before extracting
+    let asset_name = archive_url.rsplit('/').next().unwrap_or("");
+    let checksum_urls = [
+        format!("{archive_url}.sha256"),
+        format!("https://github.com/bol-van/zapret2/releases/download/{target_ver}/sha256sums.txt"),
+        format!("https://github.com/bol-van/zapret2/releases/download/{target_ver}/SHA256SUMS"),
+    ];
+    let mut sha_verified = false;
+    let mut sha_err = String::new();
+    for c_url in &checksum_urls {
+        if let Ok(manifest) = crate::safe_http::fetch_text_bounded(c_url, 512 * 1024, 15, false, &[]).await {
+            match verify_sha256_manifest(&archive_bytes, asset_name, &manifest) {
+                Ok(digest) => {
+                    logs.push(format!("SHA-256 архива подтверждён: {digest}"));
+                    sha_verified = true;
+                    break;
+                }
+                Err(e) => {
+                    sha_err = e;
+                    break;
+                }
+            }
+        }
+    }
+    if !sha_verified {
+        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        return Err(if sha_err.is_empty() {
+            "SHA-256 проверка Zapret 2 обязательна (fail-closed): манифест контрольных сумм недоступен".to_string()
+        } else {
+            sha_err
+        });
+    }
+
+    logs.push("[3/4] Безопасная распаковка архива...".to_string());
+    let stage_clone = stage_dir.clone();
+    let extract_res = tokio::task::spawn_blocking(move || safe_extract_targz_to_dir(&archive_bytes, &stage_clone))
+        .await
+        .map_err(|e| format!("Ошибка задачи распаковки: {e}"))?;
+    if let Err(e) = extract_res {
+        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        return Err(e);
+    }
+
+    // Locate extracted root directory and nfqws2 binary
+    let mut z2_root = stage_dir.clone();
+    if let Ok(mut rd) = tokio::fs::read_dir(&stage_dir).await {
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if ent.path().is_dir() && (name.starts_with("zapret2") || name.starts_with("zapret-v")) {
+                z2_root = ent.path();
+                break;
+            }
+        }
+    }
+
+    let candidate_bins = [
+        z2_root.join("binaries").join(z2_arch).join("nfqws2"),
+        z2_root.join("binaries").join(target_arch).join("nfqws2"),
+        z2_root.join("nfqws2"),
+    ];
+    let new_bin = candidate_bins
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "Исполняемый файл nfqws2 не найден в распакованном архиве".to_string());
+    let new_bin = match new_bin {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            return Err(e);
+        }
+    };
+
+    let bin_bytes = tokio::fs::read(&new_bin)
+        .await
+        .map_err(|e| format!("Не удалось прочитать {new_bin:?}: {e}"))?;
+    if bin_bytes.len() < 4 || bin_bytes[..4] != [0x7f, b'E', b'L', b'F'] {
+        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        return Err("Некорректный ELF-заголовок бинарника nfqws2".to_string());
+    }
+
+    let tmp_install = std::path::Path::new("/opt/zapret2/nfqws2.new");
+    tokio::fs::write(tmp_install, &bin_bytes)
+        .await
+        .map_err(|e| format!("Ошибка записи /opt/zapret2/nfqws2.new: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(tmp_install, std::fs::Permissions::from_mode(0o755));
+    }
+    tokio::fs::rename(tmp_install, "/opt/zapret2/nfqws2")
+        .await
+        .map_err(|e| format!("Не удалось установить /opt/zapret2/nfqws2: {e}"))?;
+    logs.push("Установлен /opt/zapret2/nfqws2".to_string());
+
+    for lua_dir in [z2_root.join("files").join("lua"), z2_root.join("lua")] {
+        if lua_dir.is_dir() {
+            if let Ok(mut rd) = tokio::fs::read_dir(&lua_dir).await {
+                while let Ok(Some(ent)) = rd.next_entry().await {
+                    if ent.path().is_file() {
+                        let dst = std::path::Path::new("/opt/zapret2/lua").join(ent.file_name());
+                        let _ = tokio::fs::copy(ent.path(), dst).await;
+                    }
+                }
+            }
+        }
+    }
+
+    for lf in ["zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"] {
+        let dst = std::path::Path::new("/opt/zapret2/lua").join(lf);
+        let needs_dl = tokio::fs::metadata(&dst).await.map(|m| m.len() < 80).unwrap_or(true);
+        if needs_dl {
+            let lua_url = format!("https://raw.githubusercontent.com/bol-van/zapret2/master/lua/{lf}");
+            if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded(&lua_url, 2 * 1024 * 1024, 20, false, &[]).await {
+                if bytes.len() >= 80 {
+                    let _ = tokio::fs::write(&dst, &bytes).await;
+                }
+            }
+        }
+    }
+
+    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+    logs.push(format!("[4/4] Установка Zapret 2.0 ({target_ver}) завершена."));
+    Ok(logs.join("\n"))
+}
+
 /// Генерация динамического списка URL для скачивания архива релиза Zapret 2
-#[cfg(test)]
 pub fn build_zapret2_download_urls(target_version: &str) -> Vec<String> {
     let raw = target_version.trim();
     let effective = if raw.is_empty() { "v1.0.6" } else { raw };
@@ -1841,5 +2115,92 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         reset_zapret_analytics_counters_for_test();
+    }
+
+    fn make_tar_header(name: &str, size: usize, typeflag: u8) -> [u8; 512] {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(100);
+        hdr[..nlen].copy_from_slice(&nb[..nlen]);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let sz_str = format!("{:011o}\0", size);
+        hdr[124..136].copy_from_slice(sz_str.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let csum_str = format!("{:06o}\0 ", csum);
+        hdr[148..156].copy_from_slice(csum_str.as_bytes());
+        hdr
+    }
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn test_aud02_validate_semver_tag() {
+        assert_eq!(validate_semver_tag("1.0.6").unwrap(), "v1.0.6");
+        assert_eq!(validate_semver_tag("v1.0.6").unwrap(), "v1.0.6");
+        assert_eq!(validate_semver_tag("v1.2.3.4-rc.1").unwrap(), "v1.2.3.4-rc.1");
+        assert!(validate_semver_tag("").is_err());
+        assert!(validate_semver_tag("v1.0.6; rm -rf /").is_err());
+        assert!(validate_semver_tag("../v1.0.6").is_err());
+        assert!(validate_semver_tag("v1.0.6$(id)").is_err());
+    }
+
+    #[test]
+    fn test_aud02_verify_sha256_manifest_fail_closed() {
+        use sha2::{Digest, Sha256};
+        let payload = b"zapret2-archive-bytes";
+        let digest = hex::encode(Sha256::digest(payload));
+        let manifest = format!("{digest}  zapret2-v1.0.6.tar.gz\n");
+        assert!(verify_sha256_manifest(payload, "zapret2-v1.0.6.tar.gz", &manifest).is_ok());
+        assert!(verify_sha256_manifest(payload, "other.tar.gz", &manifest).is_err());
+        assert!(verify_sha256_manifest(b"tampered", "zapret2-v1.0.6.tar.gz", &manifest).is_err());
+        assert!(verify_sha256_manifest(payload, "zapret2-v1.0.6.tar.gz", "").is_err());
+    }
+
+    #[test]
+    fn test_aud02_safe_extract_targz_rejects_tar_slip_and_links() {
+        let dir = std::env::temp_dir().join(format!("xkeen_tar_slip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (bad_name, typeflag) in [
+            ("../escape", b'0'),
+            ("/etc/passwd", b'0'),
+            ("zapret2/lua/link", b'2'),
+            ("zapret2/lua/hard", b'1'),
+        ] {
+            let mut tar_raw = Vec::new();
+            tar_raw.extend_from_slice(&make_tar_header(bad_name, 0, typeflag));
+            tar_raw.extend_from_slice(&[0u8; 1024]);
+            let gz = gzip_bytes(&tar_raw);
+            assert!(
+                safe_extract_targz_to_dir(&gz, &dir).is_err(),
+                "expected error for {bad_name} (typeflag={})",
+                typeflag as char
+            );
+        }
+
+        // Valid regular file
+        let mut ok_tar = Vec::new();
+        let body = b"hello-lua";
+        ok_tar.extend_from_slice(&make_tar_header("zapret2/lua/test.lua", body.len(), b'0'));
+        ok_tar.extend_from_slice(body);
+        ok_tar.resize(ok_tar.len() + (512 - body.len()), 0);
+        ok_tar.extend_from_slice(&[0u8; 1024]);
+        let ok_gz = gzip_bytes(&ok_tar);
+        assert_eq!(safe_extract_targz_to_dir(&ok_gz, &dir).unwrap(), 1);
+        assert_eq!(std::fs::read(dir.join("zapret2/lua/test.lua")).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,7 @@ import { useState, type ChangeEvent, type RefObject } from 'react'
 import { apiPost } from '../../api'
 import type { AppSettings, DnsEnhancedMode, StatusInfo } from '../../types'
 import NumberInput from '../NumberInput'
+import { isLiteEdition } from '../../utils/edition'
 
 export interface GeoInfo {
   geoip: { size: number; updated_at: string }
@@ -65,6 +66,7 @@ export function SystemSettingsCards({
 }: SystemSettingsCardsProps) {
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetBusy, setResetBusy] = useState(false)
+  const liteMode = isLiteEdition(status)
 
   const handleResetSettings = async () => {
     setResetBusy(true)
@@ -295,14 +297,31 @@ export function SystemSettingsCards({
 
           {/* БЭКАПЫ */}
           <section className="card">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, flexWrap: 'wrap', gap: 8 }}>
               <h2 style={{ margin: 0 }}>💾 Бэкапы (.xkbak)</h2>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button className="btn sm primary" onClick={createBackup} disabled={backupBusy}>
-                  {backupBusy ? 'Создание…' : '＋ Создать бэкап'}
-                </button>
-                <button className="btn sm" onClick={() => backupFileRef.current?.click()} disabled={backupBusy} title="Загрузить архив бэкапа с компьютера">
-                  📤 Загрузить архив
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {liteMode ? (
+                  <a
+                    className="btn sm primary"
+                    href="/api/backups/export-direct"
+                    download
+                    data-testid="lite-backup-download-btn"
+                    title="Скачать полный снимок конфигурации в файл на компьютер (без записи на внутреннюю память роутера)"
+                  >
+                    ⬇ Скачать бэкап (.xkbak)
+                  </a>
+                ) : (
+                  <button className="btn sm primary" onClick={createBackup} disabled={backupBusy}>
+                    {backupBusy ? 'Создание…' : '＋ Создать бэкап'}
+                  </button>
+                )}
+                <button
+                  className="btn sm"
+                  onClick={() => backupFileRef.current?.click()}
+                  disabled={backupBusy}
+                  title={liteMode ? 'Восстановить конфигурацию напрямую из файла .xkbak' : 'Загрузить архив бэкапа с компьютера'}
+                >
+                  {liteMode ? '📤 Восстановить из файла' : '📤 Загрузить архив'}
                 </button>
                 {!confirmReset ? (
                   <button
@@ -343,24 +362,32 @@ export function SystemSettingsCards({
                 />
               </div>
             </div>
-            <p className="muted small">Снимок config.yaml (Mihomo) + config.json (панель). Каталог: {backupDir || '…'}</p>
-            <div className="modal-list" style={{ marginTop: 10 }}>
-              {backups.length === 0 && <p className="muted small">Бэкапов пока нет.</p>}
-              {backups.map((b) => (
-                <div key={b} className="check-row" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span className="server-name" style={{ flex: 1 }}>{b}</span>
-                  <button className="btn sm" disabled={backupBusy} onClick={() => restoreBackup(b)}>Восстановить</button>
-                  <a className="btn sm ghost" href={`/api/backups/export/${encodeURIComponent(b)}`} download title="Скачать архив бэкапа (.xkbak)">
-                    ⬇ .xkbak
-                  </a>
-                  <button className="btn sm ghost" disabled={backupBusy} onClick={() => deleteBackup(b)}>✕</button>
+            {liteMode ? (
+              <p className="muted small">
+                В Lite-версии бэкапы не сохраняются во внутреннюю память роутера, а скачиваются и восстанавливаются напрямую через браузер.
+              </p>
+            ) : (
+              <>
+                <p className="muted small">Снимок config.yaml (Mihomo) + config.json (панель). Каталог: {backupDir || '…'}</p>
+                <div className="modal-list" style={{ marginTop: 10 }}>
+                  {backups.length === 0 && <p className="muted small">Бэкапов пока нет.</p>}
+                  {backups.map((b) => (
+                    <div key={b} className="check-row" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <span className="server-name" style={{ flex: 1 }}>{b}</span>
+                      <button className="btn sm" disabled={backupBusy} onClick={() => restoreBackup(b)}>Восстановить</button>
+                      <a className="btn sm ghost" href={`/api/backups/export/${encodeURIComponent(b)}`} download title="Скачать архив бэкапа (.xkbak)">
+                        ⬇ .xkbak
+                      </a>
+                      <button className="btn sm ghost" disabled={backupBusy} onClick={() => deleteBackup(b)}>✕</button>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-            <label className="row" style={{ marginTop: 10 }}><span>Каталог бэкапов</span>
-              <input className="input" value={settings.system?.backup_dir ?? ''}
-                onChange={(e) => patch((s) => (s.system.backup_dir = e.target.value))} />
-            </label>
+                <label className="row" style={{ marginTop: 10 }}><span>Каталог бэкапов</span>
+                  <input className="input" value={settings.system?.backup_dir ?? ''}
+                    onChange={(e) => patch((s) => (s.system.backup_dir = e.target.value))} />
+                </label>
+              </>
+            )}
           </section>
 
           {/* ПАНЕЛЬ */}

@@ -92,6 +92,12 @@ pub fn scan_allowed(flags: ScanGuardFlags) -> Result<(), SkipReason> {
 
 /// Одна итерация проверки. Возвращает текст решения (для ручного прогона).
 pub async fn run_check(state: &AppState) -> Result<String, String> {
+    let cfg = state.config.read().await.clone();
+
+    // F-04: ручной прогон ждёт завершения фоновой итерации (и наоборот)
+    // Канонический порядок блокировок: config_lock -> CHECK_IN_PROGRESS -> speedtest_lock
+    let _check_guard = CHECK_IN_PROGRESS.lock().await;
+
     // DIAG-01 / F-07 / Баг 104: единая проверка через scan_allowed
     let speedtest_res = state.speedtest_lock.try_lock();
     if let Err(reason) = scan_allowed(ScanGuardFlags {
@@ -109,9 +115,6 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         return Ok(SkipReason::SpeedtestRunning.message("Failover"));
     };
 
-    // F-04: ручной прогон ждёт завершения фоновой итерации (и наоборот)
-    let _check_guard = CHECK_IN_PROGRESS.lock().await;
-
     // FO-SWT-01: замена слепого 30-секундного кулдауна на 5-секундную задержку стабилизации сокетов
     {
         let last = LAST_SWITCH.lock().await;
@@ -121,8 +124,6 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
             }
         }
     }
-
-    let cfg = state.config.read().await.clone();
 
     // WAN Down Detection: если физический линк провайдера лежит, не трогаем Failover
     if !is_wan_online(&state.http, &cfg).await {
@@ -1065,6 +1066,15 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
 /// пинг текущего; отвалился или пинг > порога → переключение на следующий
 /// живой из цепочки; автовозврат на основной, когда восстановился.
 pub async fn run_device_check(state: &AppState) -> Result<String, String> {
+    let cfg = state.config.read().await.clone();
+    if cfg.device_routing.is_empty() {
+        return Ok("Нет устройств с резервными цепочками".to_string());
+    }
+
+    // F-04: сериализация с run_check (общий CHECK_IN_PROGRESS)
+    // Канонический порядок блокировок: config_lock -> CHECK_IN_PROGRESS -> speedtest_lock
+    let _check_guard = CHECK_IN_PROGRESS.lock().await;
+
     // DIAG-01 / F-07 / Баг 104: единая проверка через scan_allowed
     let speedtest_res = state.speedtest_lock.try_lock();
     if let Err(reason) = scan_allowed(ScanGuardFlags {
@@ -1081,14 +1091,6 @@ pub async fn run_device_check(state: &AppState) -> Result<String, String> {
     let Ok(_speedtest_guard) = speedtest_res else {
         return Ok(SkipReason::SpeedtestRunning.message("Per-device failover"));
     };
-
-    // F-04: сериализация с run_check (общий CHECK_IN_PROGRESS)
-    let _check_guard = CHECK_IN_PROGRESS.lock().await;
-
-    let cfg = state.config.read().await.clone();
-    if cfg.device_routing.is_empty() {
-        return Ok("Нет устройств с резервными цепочками".to_string());
-    }
     let proxies = mihomo::get_proxies(&state.http, &cfg).await?;
     let rules = match mihomo::m_get(&state.http, &cfg, "/rules").await {
         Ok(r) => r,

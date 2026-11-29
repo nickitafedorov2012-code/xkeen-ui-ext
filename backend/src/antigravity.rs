@@ -589,14 +589,24 @@ impl AntigravityManager {
         if let Some(old) = prev_ip {
             let old_str = old.to_string();
             let old_rule = format!("{old}/32");
-            while run_cmd("ip", &["rule", "del", "to", &old_rule, "table", "main", "priority", "90"]).await.is_ok() {}
+            let _ = run_bounded_cleanup(MAX_IP_RULE_DEL_ATTEMPTS, || async {
+                run_cmd("ip", &["rule", "del", "to", &old_rule, "table", "main", "priority", "90"])
+                    .await
+                    .is_ok()
+            })
+            .await;
             let _ = run_cmd("ipset", &["del", "user_exclude", &old_str]).await;
         }
 
         // 2. Дедуплицированное удаление старых правил ip rule для нового IP перед добавлением (BUG-01)
         let ip_rule = format!("{ip}/32");
         let ip_str = ip.to_string();
-        while run_cmd("ip", &["rule", "del", "to", &ip_rule, "table", "main", "priority", "90"]).await.is_ok() {}
+        let _ = run_bounded_cleanup(MAX_IP_RULE_DEL_ATTEMPTS, || async {
+            run_cmd("ip", &["rule", "del", "to", &ip_rule, "table", "main", "priority", "90"])
+                .await
+                .is_ok()
+        })
+        .await;
 
         // 3. Исключение подменного IP из перехвата Mihomo (ipset user_exclude)
         let _ = run_cmd("ipset", &["create", "user_exclude", "hash:ip", "-exist"]).await;
@@ -630,7 +640,12 @@ impl AntigravityManager {
         if let Some(ip) = active_ip {
             let ip_rule = format!("{ip}/32");
             let ip_str = ip.to_string();
-            while run_cmd("ip", &["rule", "del", "to", &ip_rule, "table", "main", "priority", "90"]).await.is_ok() {}
+            let _ = run_bounded_cleanup(MAX_IP_RULE_DEL_ATTEMPTS, || async {
+                run_cmd("ip", &["rule", "del", "to", &ip_rule, "table", "main", "priority", "90"])
+                    .await
+                    .is_ok()
+            })
+            .await;
             let _ = run_cmd("ipset", &["del", "user_exclude", &ip_str]).await;
         }
 
@@ -762,18 +777,14 @@ impl AntigravityManager {
 
     /// Получение текущего снимка статуса
     pub async fn get_status(&self) -> AntigravityStatus {
-        let (enabled, proxy_port, targets, own_proxy, mode) = {
-            let c = self.config.read().await;
-            (
-                c.antigravity.enabled,
-                c.antigravity.proxy_port,
-                c.antigravity.targets.clone(),
-                c.antigravity.own_proxy.clone(),
-                c.antigravity.mode.clone(),
-            )
-        };
+        let cfg_snapshot = self.config.read().await.clone();
+        let enabled = cfg_snapshot.antigravity.enabled;
+        let proxy_port = cfg_snapshot.antigravity.proxy_port;
+        let targets = cfg_snapshot.antigravity.targets.clone();
+        let own_proxy = mask_proxy_credentials(&cfg_snapshot.antigravity.own_proxy);
+        let mode = cfg_snapshot.antigravity.mode.clone();
 
-        let router_ip = crate::rci::get_router_lan_ip(&self.http, &*self.config.read().await).await;
+        let router_ip = crate::rci::get_router_lan_ip(&self.http, &cfg_snapshot).await;
         let st = self.state.read().await;
         AntigravityStatus {
             enabled,
@@ -1629,4 +1640,77 @@ mod tests {
         assert_eq!(tail, b"TAIL");
         cli.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn regression_aud32_bounded_ip_rule_cleanup() {
+        let count = super::run_bounded_cleanup(super::MAX_IP_RULE_DEL_ATTEMPTS, || async { true }).await;
+        assert_eq!(count, 64, "cleanup loop must stop at 64 iterations even if op always succeeds");
+
+        let mut n = 0usize;
+        let early = super::run_bounded_cleanup(64, || {
+            n += 1;
+            let keep = n < 3;
+            async move { keep }
+        })
+        .await;
+        assert_eq!(early, 3);
+    }
+
+    #[test]
+    fn regression_aud33_own_proxy_credentials_masked() {
+        assert_eq!(
+            super::mask_proxy_credentials("http://alice:supersecret@1.2.3.4:8080"),
+            "http://***:***@1.2.3.4:8080/"
+        );
+        assert_eq!(
+            super::mask_proxy_credentials("socks5://user:pass@10.0.0.1:1080/"),
+            "socks5://***:***@10.0.0.1:1080/"
+        );
+        assert_eq!(
+            super::mask_proxy_credentials("http://1.2.3.4:8080"),
+            "http://1.2.3.4:8080/"
+        );
+    }
+}
+
+/// Максимальное число итераций очистки `ip rule del` (защита от бесконечного цикла, AUD-32).
+pub const MAX_IP_RULE_DEL_ATTEMPTS: usize = 64;
+
+/// Выполняет повторяющуюся очистку не более `max_iters` раз (защита от бесконечного цикла, AUD-32).
+pub async fn run_bounded_cleanup<F, Fut>(max_iters: usize, mut op: F) -> usize
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut attempts = 0;
+    for _ in 0..max_iters {
+        attempts += 1;
+        if !op().await {
+            break;
+        }
+    }
+    attempts
+}
+
+/// Маскировка логина/пароля в URL прокси для безопасной отдачи в `GET /api/antigravity/status` (AUD-33).
+pub fn mask_proxy_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+        }
+        return parsed.to_string();
+    }
+    if let (Some(scheme_end), Some(at_pos)) = (trimmed.find("://"), trimmed.rfind('@')) {
+        if at_pos > scheme_end + 3 {
+            return format!("{}***:***@{}", &trimmed[..scheme_end + 3], &trimmed[at_pos + 1..]);
+        }
+    }
+    trimmed.to_string()
 }

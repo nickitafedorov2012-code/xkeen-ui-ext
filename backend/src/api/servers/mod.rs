@@ -505,6 +505,15 @@ pub(crate) async fn execute_ping_servers(
     cfg: &config::AppConfig,
     req: PingReq,
 ) -> Result<std::collections::BTreeMap<String, i64>, String> {
+    let custom_url = match req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => {
+            if !crate::safe_http::is_allowed_probe_url(u) {
+                return Err("Недопустимый URL для проверки задержки".to_string());
+            }
+            Some(u.to_string())
+        }
+        None => None,
+    };
     let _manual_ping_guard = mihomo::begin_manual_ping();
     let ids: Vec<String> = if let Some(id) = req.server_id {
         if id.trim().is_empty() {
@@ -536,7 +545,7 @@ pub(crate) async fn execute_ping_servers(
             .map(|s| s.id)
             .collect()
     };
-    Ok(mihomo::ping_all_url(http, cfg, &ids, 2500, req.url.as_deref()).await)
+    Ok(mihomo::ping_all_url(http, cfg, &ids, 2500, custom_url.as_deref()).await)
 }
 
 /// POST /api/servers/ping — один сервер или все (параллельно).
@@ -1340,6 +1349,10 @@ mod tests {
         assert!(args.iter().any(|a| a == "-f"), "curl must fail on HTTP errors (-f)");
         assert!(args.iter().any(|a| a == "-L"), "curl must follow redirects (-L)");
         assert!(args.iter().any(|a| a == "--max-redirs"), "curl must cap redirects");
+        assert!(args.windows(2).any(|w| w == ["--proto", "=http,https"]), "curl must restrict protocols");
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=http,https"]), "curl must restrict redirect protocols");
+        assert!(args.windows(2).any(|w| w == ["--max-filesize", "5242880"]), "curl must cap max-filesize to 5 MiB");
+        assert!(args.windows(2).any(|w| w == ["--max-time", "30"]), "curl must set max-time 30s");
         assert!(args.windows(2).any(|w| w == ["-K", "-"]), "curl must read config from stdin (-K -)");
         let joined = args.join(" ");
         assert!(!joined.contains("x-hwid"), "x-hwid must not appear in argv");
@@ -1576,5 +1589,54 @@ mod tests {
         assert_eq!(canary_hits.load(Ordering::SeqCst), 0, "must make 0 network requests for Canary Probe");
         assert_eq!(group_delay_hits.load(Ordering::SeqCst), 0, "must make 0 /group/.../delay requests for pools");
         assert_eq!(ok_hits.load(Ordering::SeqCst), 1, "leaf node-ok must be pinged once");
+    }
+
+    #[tokio::test]
+    async fn regression_aud10_ping_servers_rejects_arbitrary_url_and_safe_http_blocks_ssrf() {
+        let cfg = crate::config::AppConfig::default();
+        for bad_url in [
+            "http://127.0.0.1/admin",
+            "http://192.168.1.1/rci/",
+            "https://evil.example.com/generate_204",
+            "file:///etc/passwd",
+        ] {
+            let req = PingReq {
+                url: Some(bad_url.to_string()),
+                ..Default::default()
+            };
+            let err = execute_ping_servers(&reqwest::Client::new(), &cfg, req)
+                .await
+                .expect_err("arbitrary ping url must be rejected");
+            assert!(err.contains("Недопустимый URL"), "unexpected error for {bad_url}: {err}");
+        }
+
+        // safe_http rejects private IP and file://
+        assert!(crate::safe_http::fetch_text_bounded("http://127.0.0.1:1001/", 1024, 2, false, &[]).await.is_err());
+        assert!(crate::safe_http::fetch_text_bounded("file:///etc/passwd", 1024, 2, false, &[]).await.is_err());
+
+        // safe_http rejects redirect to 127.0.0.1 when allow_private=false
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route(
+                "/redir",
+                axum::routing::get(|| async { axum::response::Redirect::temporary("http://127.0.0.1/secret") }),
+            )
+            .route(
+                "/big",
+                axum::routing::get(|| async { "A".repeat(4096) }),
+            );
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let redir_url = format!("http://127.0.0.1:{port}/redir");
+        assert!(crate::safe_http::fetch_text_bounded(&redir_url, 1024, 2, false, &[]).await.is_err());
+
+        // safe_http rejects oversized body even when allow_private=true
+        let big_url = format!("http://127.0.0.1:{port}/big");
+        let err = crate::safe_http::fetch_text_bounded(&big_url, 1024, 2, true, &[])
+            .await
+            .expect_err("oversized body must be rejected");
+        assert!(err.contains("лимит") || err.contains("1024"), "unexpected error: {err}");
+        srv.abort();
     }
 }

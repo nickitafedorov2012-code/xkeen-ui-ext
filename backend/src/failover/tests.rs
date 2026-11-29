@@ -1391,13 +1391,41 @@ fn test_failover_strict_chain_does_not_leak_to_external_servers() {
 
 #[tokio::test]
 async fn test_anti_regression_hwid_persistence_in_app_config() {
-    let cfg = crate::config::AppConfig::default();
-    assert_eq!(cfg.mobile_provider_hwids.get("geodema2").map(|s| s.as_str()), Some("keenetic-router-229"));
+    let mut cfg = crate::config::AppConfig::default();
+    assert!(
+        cfg.mobile_provider_hwids.is_empty(),
+        "AppConfig::default() must not contain hardcoded HWIDs (AUD-39)"
+    );
+    cfg.mobile_provider_hwids
+        .insert("test_sub".to_string(), "test-hwid-123".to_string());
 
     // JSON serialization/deserialization roundtrip maintains mobile_provider_hwids
     let json_str = serde_json::to_string(&cfg).expect("serialize");
     let restored: crate::config::AppConfig = serde_json::from_str(&json_str).expect("deserialize");
-    assert_eq!(restored.mobile_provider_hwids.get("geodema2").map(|s| s.as_str()), Some("keenetic-router-229"));
+    assert_eq!(
+        restored.mobile_provider_hwids.get("test_sub").map(|s| s.as_str()),
+        Some("test-hwid-123")
+    );
+}
+
+#[test]
+fn regression_aud17_utf8_safe_slice_handles_multibyte_boundary_at_1500() {
+    use super::probe::utf8_safe_slice;
+    // 1499 ASCII bytes + 2-byte Cyrillic 'Я' (bytes 1499..1501)
+    let mut s_cyr = "a".repeat(1499);
+    s_cyr.push('Я');
+    s_cyr.push_str("tail");
+    let sliced = utf8_safe_slice(&s_cyr, 0, 1500);
+    assert_eq!(sliced.len(), 1499);
+    assert!(std::str::from_utf8(sliced.as_bytes()).is_ok());
+
+    // 1498 ASCII bytes + 4-byte emoji '🚀' (bytes 1498..1502)
+    let mut s_emoji = "b".repeat(1498);
+    s_emoji.push('🚀');
+    s_emoji.push_str("end");
+    let sliced_emoji = utf8_safe_slice(&s_emoji, 0, 1500);
+    assert_eq!(sliced_emoji.len(), 1498);
+    assert!(std::str::from_utf8(sliced_emoji.as_bytes()).is_ok());
 }
 
 #[test]

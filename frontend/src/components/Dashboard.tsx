@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost, apiPut, runWhitelistDetectorCheck, detectWhitelistServers, applyDetectedWhitelistServers } from '../api'
-import { pingClass, type FailoverEventInfo, type StatusInfo, type AghStatus, type SwapStatus, type DomainCheckResult, type ProviderInfo, type ServerInfo } from '../types'
+import { pingClass, type AuthStatus, type FailoverEventInfo, type StatusInfo, type AghStatus, type AghDiagnostics, type SwapStatus, type DomainCheckResult, type ProviderInfo, type ServerInfo } from '../types'
 import { formatQuotaBytes } from './Servers'
 import TrafficGraph from './TrafficGraph'
 import { MultiWanWidget } from './MultiWanWidget'
+import { isLiteEdition } from '../utils/edition'
 
 interface Props {
   status: StatusInfo | null
@@ -124,6 +125,7 @@ function formatBytesRu(bytes: number): string {
 }
 
 export default function Dashboard({ status, notify, refresh, onSwitchTab }: Props) {
+  const liteMode = isLiteEdition(status)
   const [events, setEvents] = useState<FailoverEventInfo[]>([])
   const [checking, setChecking] = useState(false)
   const [togglingFailover, setTogglingFailover] = useState(false)
@@ -215,15 +217,38 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
 
   const [adblockEnabled, setAdblockEnabled] = useState<boolean>(() => !!status?.adblock_enabled)
   const [adguardStatus, setAdguardStatus] = useState<AghStatus | null>(null)
+  const [adguardIptablesActive, setAdguardIptablesActive] = useState<boolean>(true)
   const [adguardToggling, setAdguardToggling] = useState(false)
+  const [authSetupRecommended, setAuthSetupRecommended] = useState(false)
+  const [authBannerDismissed, setAuthBannerDismissed] = useState(false)
+
+  useEffect(() => {
+    const loadAuthStatus = async () => {
+      try {
+        const res = await apiGet<AuthStatus>('auth/status')
+        setAuthSetupRecommended(Boolean(res?.setup_recommended && !res?.enabled))
+      } catch {
+        /* ignore */
+      }
+    }
+    loadAuthStatus()
+    window.addEventListener('xr:auth-status-changed', loadAuthStatus)
+    return () => window.removeEventListener('xr:auth-status-changed', loadAuthStatus)
+  }, [])
 
   const loadAdguardStatus = useCallback(async () => {
     try {
-      const res = await apiGet<AghStatus>('/adguard/status')
+      const [res, diag] = await Promise.all([
+        apiGet<AghStatus>('/adguard/status').catch(() => null),
+        apiGet<AghDiagnostics>('/adguard/diagnostics').catch(() => null),
+      ])
+      if (diag && typeof diag.iptables_redirect_active === 'boolean') {
+        setAdguardIptablesActive(diag.iptables_redirect_active)
+      }
       if (res) {
         setAdguardStatus(res)
         if (res.running) {
-          setAdblockEnabled(res.protection_enabled)
+          setAdblockEnabled(res.protection_enabled && (diag ? diag.iptables_redirect_active : true))
         }
       }
     } catch {
@@ -232,10 +257,11 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   }, [])
 
   useEffect(() => {
+    if (liteMode) return
     loadAdguardStatus()
     const timer = setInterval(loadAdguardStatus, 8000)
     return () => clearInterval(timer)
-  }, [loadAdguardStatus])
+  }, [loadAdguardStatus, liteMode])
 
   // Слушаем синхронизацию с вкладки AdGuard
   useEffect(() => {
@@ -253,10 +279,11 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   const [swapStatus, setSwapStatus] = useState<SwapStatus | null>(null)
 
   useEffect(() => {
+    if (liteMode) return
     apiGet<SwapStatus>('system/swap/status')
       .then(setSwapStatus)
       .catch((err) => console.warn('Не удалось получить статус Swap:', err))
-  }, [])
+  }, [liteMode])
 
   useEffect(() => {
     if (status?.adblock_enabled !== undefined) {
@@ -264,7 +291,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     }
   }, [status?.adblock_enabled])
 
-  const isAghActive = adguardStatus?.running ? adguardStatus.protection_enabled : adblockEnabled
+  const isAghActive = (adguardStatus?.running ? adguardStatus.protection_enabled : adblockEnabled) && adguardIptablesActive
 
   const handleToggleAdblock = async () => {
     if (adguardToggling) return
@@ -272,8 +299,18 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     setAdguardToggling(true)
     try {
       // AUDIT-069: единый вызов adblock/toggle (синхронизирует AdGuard protection, iptables 53->5353/5354 и Mihomo)
-      const adblockRes = await apiPost<{ enabled: boolean }>('adblock/toggle', { enabled: nextState })
+      const adblockRes = await apiPost<{ enabled: boolean; iptables_active?: boolean }>('adblock/toggle', { enabled: nextState })
       const effectiveState = adblockRes?.enabled !== undefined ? adblockRes.enabled : nextState
+      const iptActive = adblockRes?.iptables_active !== undefined ? adblockRes.iptables_active : effectiveState
+      setAdguardIptablesActive(iptActive)
+
+      if (nextState && (!effectiveState || !iptActive)) {
+        setAdblockEnabled(false)
+        setAdguardStatus((prev) => (prev ? { ...prev, protection_enabled: false } : null))
+        notify('Не удалось активировать перехват DNS (iptables 53 -> 5353)', true)
+        return
+      }
+
       setAdblockEnabled(effectiveState)
       setAdguardStatus((prev) => (prev ? { ...prev, protection_enabled: effectiveState } : null))
 
@@ -425,31 +462,68 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
           </span>
         </div>
 
-        <div className="dash-info-group">
-          <button
-            type="button"
-            className="dash-info-badge"
-            onClick={handleToggleAdblock}
-            disabled={adguardToggling}
-            data-testid="dashboard-adguard-btn"
-            title="Быстрое включение/отключение защиты AdGuard Home (синхронизировано с вкладкой AdGuard)"
-            style={{
-              cursor: 'pointer',
-              background: isAghActive ? 'rgba(16, 185, 129, 0.15)' : 'rgba(255, 255, 255, 0.05)',
-              border: isAghActive ? '1px solid #10b981' : '1px solid var(--border)',
-            }}
-          >
-            <span>🛡️ AdGuard:</span>
-            <b style={{ color: isAghActive ? '#10b981' : 'var(--text-secondary)' }}>
-              {isAghActive ? 'ВКЛ 🟢' : 'ВЫКЛ ⚪'}
-            </b>
-            {adguardToggling && <span style={{ fontSize: 11 }}>⏳</span>}
-          </button>
-        </div>
+        {!liteMode && (
+          <div className="dash-info-group">
+            <button
+              type="button"
+              className="dash-info-badge"
+              onClick={handleToggleAdblock}
+              disabled={adguardToggling}
+              data-testid="dashboard-adguard-btn"
+              title="Быстрое включение/отключение защиты AdGuard Home (синхронизировано с вкладкой AdGuard)"
+              style={{
+                cursor: 'pointer',
+                background: isAghActive ? 'rgba(16, 185, 129, 0.15)' : 'rgba(255, 255, 255, 0.05)',
+                border: isAghActive ? '1px solid #10b981' : '1px solid var(--border)',
+              }}
+            >
+              <span>🛡️ AdGuard:</span>
+              <b style={{ color: isAghActive ? '#10b981' : 'var(--text-secondary)' }}>
+                {isAghActive ? 'ВКЛ 🟢' : 'ВЫКЛ ⚪'}
+              </b>
+              {adguardToggling && <span style={{ fontSize: 11 }}>⏳</span>}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Умный баннер рекомендации Swap при нехватке ОЗУ */}
-      <SwapRecommendationBanner status={swapStatus} onSwitchTab={onSwitchTab} />
+      {authSetupRecommended && !authBannerDismissed && (
+        <div
+          className="notice-banner"
+          data-testid="auth-setup-callout"
+          style={{
+            background: 'rgba(56, 189, 248, 0.1)',
+            border: '1px solid rgba(56, 189, 248, 0.4)',
+            padding: 12,
+            borderRadius: 8,
+            marginBottom: 16,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div>
+            <b style={{ color: '#38bdf8' }}>🔐 Рекомендуется задать пароль для веб-панели</b>
+            <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+              Защитите доступ к настройкам роутера в разделе «Настройки → Безопасность».
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {onSwitchTab && (
+              <button type="button" className="btn btn-primary sm" onClick={() => onSwitchTab('settings')}>
+                Задать пароль
+              </button>
+            )}
+            <button type="button" className="btn ghost sm" onClick={() => setAuthBannerDismissed(true)}>
+              Позже
+            </button>
+          </div>
+        </div>
+      )}
+      {!liteMode && <SwapRecommendationBanner status={swapStatus} onSwitchTab={onSwitchTab} />}
 
       {/* График трафика в реальном времени */}
       <TrafficGraph notify={notify} />
@@ -1217,7 +1291,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <h2 style={{ margin: 0, fontSize: 16 }}>🔍 Быстрая проверка домена («Почему не открывается?»)</h2>
           </div>
-          <span className="muted small">AdGuard Home & Маршруты</span>
+          <span className="muted small">{liteMode ? 'Маршруты Mihomo' : 'AdGuard Home & Маршруты'}</span>
         </div>
 
         <form onSubmit={handleCheckDomain} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -1255,8 +1329,8 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                   <span style={{ fontSize: 18 }}>{domainResult.is_blocked ? '🛡️' : '🟢'}</span>
                   <b style={{ fontSize: 14, color: domainResult.is_blocked ? '#f87171' : '#4ade80' }}>
                     {domainResult.is_blocked
-                      ? `Заблокирован AdGuard Home`
-                      : `Домен доступен (не блокируется AdGuard)`}
+                      ? (liteMode ? 'Заблокирован правилом фильтрации' : 'Заблокирован AdGuard Home')
+                      : (liteMode ? 'Домен доступен (не блокируется фильтрами)' : 'Домен доступен (не блокируется AdGuard)')}
                   </b>
                   <span className="mono" style={{ fontSize: 13, background: 'rgba(255,255,255,0.06)', padding: '2px 6px', borderRadius: 4 }}>
                     {domainResult.domain}

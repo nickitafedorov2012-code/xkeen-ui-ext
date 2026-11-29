@@ -62,7 +62,17 @@ pub fn sync_atomic_write_or_remove(path: &Path, content: Option<&str>) -> std::i
             let tmp_path = PathBuf::from(format!("{}.{}.{}.tmp", path.display(), std::process::id(), nonce));
             {
                 use std::io::Write;
-                let mut f = std::fs::File::create(&tmp_path)?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name == "config.json" || name.starts_with("config.json.") || name == "AdGuardHome.yaml" || name.ends_with(".bak") {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                }
+                let mut f = opts.open(&tmp_path)?;
                 f.write_all(data.as_bytes())?;
                 f.sync_all()?;
             }
@@ -70,6 +80,7 @@ pub fn sync_atomic_write_or_remove(path: &Path, content: Option<&str>) -> std::i
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(e);
             }
+            crate::api::sync_parent_dir(path);
             Ok(())
         }
         None => match std::fs::remove_file(path) {
@@ -78,6 +89,112 @@ pub fn sync_atomic_write_or_remove(path: &Path, content: Option<&str>) -> std::i
             Err(e) => Err(e),
         },
     }
+}
+
+/// Проверка маски секрета (`"******"`, `"vk1.a.***"`, `"[REDACTED]"` или `""` когда `allow_empty_mask = true`).
+pub fn is_secret_mask(s: &str, allow_empty_mask: bool) -> bool {
+    let trimmed = s.trim();
+    if allow_empty_mask && trimmed.is_empty() {
+        return true;
+    }
+    matches!(trimmed, "******" | "vk1.a.***" | "[REDACTED]")
+}
+
+/// Валидация системных путей (`xkeen_init`, `xkeen_route_init`, `zapret_init`, `xkeen_route_bin`, `mihomo_bin`).
+pub fn validate_system_paths(s: &config::SystemConfig) -> Result<(), String> {
+    for (name, path) in [
+        ("xkeen_init", &s.xkeen_init),
+        ("xkeen_route_init", &s.xkeen_route_init),
+        ("zapret_init", &s.zapret_init),
+    ] {
+        if !path.is_empty() && !crate::config::is_valid_init_script_path(path) {
+            return Err(format!("Недопустимый путь к init-скрипту {name}: '{path}'"));
+        }
+    }
+    if !s.xkeen_route_bin.is_empty() && !crate::config::is_valid_xkeen_bin_path(&s.xkeen_route_bin) {
+        return Err(format!(
+            "Недопустимый путь к исполняемому файлу xkeen_route_bin: '{}'",
+            s.xkeen_route_bin
+        ));
+    }
+    if !s.mihomo_bin.is_empty() && !crate::config::is_valid_init_script_path(&s.mihomo_bin) {
+        return Err(format!(
+            "Недопустимый путь к исполняемому файлу mihomo_bin: '{}'",
+            s.mihomo_bin
+        ));
+    }
+    Ok(())
+}
+
+/// Централизованная защита конфигурации (AUD-06):
+/// 1. Не позволяет перезаписать `auth` через `ConfigTx` / редактор конфига.
+/// 2. Восстанавливает замаскированные секреты (`"******"`) из `current`.
+/// 3. Валидирует системные пути (`validate_system_paths`).
+pub fn validate_and_sanitize_config(
+    current: &config::AppConfig,
+    new_cfg: &mut config::AppConfig,
+) -> Result<(), String> {
+    new_cfg.auth = current.auth.clone();
+
+    if is_secret_mask(&new_cfg.notifications.telegram_bot_token, false) {
+        new_cfg.notifications.telegram_bot_token = current.notifications.telegram_bot_token.clone();
+    }
+    if is_secret_mask(&new_cfg.notifications.webhook_url, false) {
+        new_cfg.notifications.webhook_url = current.notifications.webhook_url.clone();
+    }
+    if is_secret_mask(&new_cfg.rci.password, false) {
+        new_cfg.rci.password = current.rci.password.clone();
+    }
+    if is_secret_mask(&new_cfg.rci.token, false) {
+        new_cfg.rci.token = current.rci.token.clone();
+    }
+    if is_secret_mask(&new_cfg.mihomo.secret, false) {
+        new_cfg.mihomo.secret = current.mihomo.secret.clone();
+    }
+    if let Some(ref pw) = new_cfg.adguard.password {
+        if is_secret_mask(pw, true) {
+            new_cfg.adguard.password = current.adguard.password.clone();
+        }
+    }
+    if is_secret_mask(&new_cfg.vkturn.password, false) {
+        new_cfg.vkturn.password = current.vkturn.password.clone();
+    }
+    if let Some(ref tok) = new_cfg.vkturn.vk_token {
+        if is_secret_mask(tok, false) {
+            new_cfg.vkturn.vk_token = current.vkturn.vk_token.clone();
+        }
+    }
+    if let Some(ref tok) = new_cfg.vkturn.profile_token {
+        if is_secret_mask(tok, false) {
+            new_cfg.vkturn.profile_token = current.vkturn.profile_token.clone();
+        }
+    }
+    if is_secret_mask(&new_cfg.vkturn.vk_js_bootstrap, false) {
+        new_cfg.vkturn.vk_js_bootstrap = current.vkturn.vk_js_bootstrap.clone();
+    }
+    if new_cfg.vkturn.links.iter().any(|l| is_secret_mask(l, false)) {
+        new_cfg.vkturn.links = current.vkturn.links.clone();
+    }
+    if is_secret_mask(&new_cfg.antigravity.own_proxy, false) {
+        new_cfg.antigravity.own_proxy = current.antigravity.own_proxy.clone();
+    }
+    for (k, v) in new_cfg.mobile_provider_urls.iter_mut() {
+        if is_secret_mask(v, false) {
+            if let Some(orig) = current.mobile_provider_urls.get(k) {
+                *v = orig.clone();
+            }
+        }
+    }
+    for (k, v) in new_cfg.mobile_provider_hwids.iter_mut() {
+        if is_secret_mask(v, false) {
+            if let Some(orig) = current.mobile_provider_hwids.get(k) {
+                *v = orig.clone();
+            }
+        }
+    }
+
+    validate_system_paths(&new_cfg.system)?;
+    Ok(())
 }
 
 /// Легковесная валидация синтаксиса YAML (табуляции, кавычки, баланс скобок, UTF-8 safe).
@@ -351,11 +468,14 @@ impl ConfigTx {
         self.staged_json = true;
     }
 
-    /// Установить сырой JSON config.json с распарсенной структурой (для веб-редактора)
-    pub fn stage_raw_json(&mut self, content: impl Into<String>, parsed: config::AppConfig) {
-        self.staged_raw_json = Some(content.into());
+    /// Установить сырой JSON config.json с распарсенной структурой (для веб-редактора).
+    /// AUD-06: всегда сохраняет `auth`, восстанавливает `"******"` секреты и валидирует системные пути.
+    pub fn stage_raw_json(&mut self, _content: impl Into<String>, mut parsed: config::AppConfig) -> Result<(), String> {
+        validate_and_sanitize_config(&self.initial_config, &mut parsed)?;
+        self.staged_raw_json = None;
         self.current_config = parsed;
         self.staged_json = true;
+        Ok(())
     }
 
     /// Чтение текущего содержимого config.yaml (из staged, из снимка или с диска)
@@ -542,8 +662,9 @@ impl ConfigTx {
             self.files_applied = true;
         }
 
-        // 5. Атомарная запись config.json
+        // 5. Атомарная запись config.json (AUD-06: централизованная защита auth, секретов и system paths)
         if self.staged_json {
+            validate_and_sanitize_config(&self.initial_config, &mut self.current_config)?;
             let res = if let Some(ref raw_json) = self.staged_raw_json {
                 crate::api::atomic_write_file(&self.json_path, raw_json).await
             } else {

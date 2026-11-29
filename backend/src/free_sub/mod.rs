@@ -29,7 +29,8 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use crate::config::AppConfig;
 use crate::routing::FREE_SUB_PROBE_PROVIDER_ID;
 use crate::subscription_parser::{
-    is_forbidden_ip, node_dedup_key, parse_subscription_nodes_bounded, proxies_to_mihomo_yaml,
+    is_forbidden_ip, node_dedup_key, parse_free_subscription_nodes_bounded,
+    parse_subscription_nodes_bounded, proxies_to_mihomo_yaml, sanitize_free_proxy_value,
     sanitize_proxy_value,
 };
 use crate::transaction::ConfigTx;
@@ -495,11 +496,22 @@ where
     Ok(res)
 }
 
+pub fn cache_file_path_for(config_path: &Path, flash_safe: bool) -> PathBuf {
+    if flash_safe {
+        let dir = crate::system::runtime_tmp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("free_sub_cache.json")
+    } else {
+        config_path
+            .parent()
+            .map(|p| p.join("free_sub_cache.json"))
+            .unwrap_or_else(|| PathBuf::from("free_sub_cache.json"))
+    }
+}
+
 pub fn cache_file_path(config_path: &Path) -> PathBuf {
-    config_path
-        .parent()
-        .map(|p| p.join("free_sub_cache.json"))
-        .unwrap_or_else(|| PathBuf::from("free_sub_cache.json"))
+    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    cache_file_path_for(config_path, flash_safe)
 }
 
 pub async fn load_disk_cache(path: &Path) -> FreeSubCache {
@@ -521,6 +533,7 @@ pub fn is_yandex_disk_public_url(url: &str) -> bool {
         || lower.starts_with("https://yadi.sk/")
 }
 
+#[allow(dead_code)]
 fn trim_partial_utf8_lines(buf: &[u8]) -> Option<Vec<u8>> {
     if buf.len() < 16 * 1024 || buf.starts_with(b"PK\x03\x04") {
         return None;
@@ -532,102 +545,80 @@ fn trim_partial_utf8_lines(buf: &[u8]) -> Option<Vec<u8>> {
     Some(buf[..=last_nl].to_vec())
 }
 
+/// Строгая проверка URL скачивания, возвращаемого Yandex Disk API (`https://` + доверенный домен Яндекса).
+pub fn validate_yandex_disk_download_href(href: &str) -> Result<String, String> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return Err("В ответе Yandex Disk API пустой href".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Некорректный href от Yandex Disk API: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!("Запрещённая схема в href Yandex Disk: {}", parsed.scheme()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Запрещены учётные данные в href Yandex Disk".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Отсутствует хост в href Yandex Disk".to_string())?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let allowed = host == "downloader.disk.yandex.ru"
+        || (host.ends_with(".storage.yandex.net") && host.len() > ".storage.yandex.net".len());
+    if !allowed {
+        return Err(format!("Недоверенный хост в href Yandex Disk: {host}"));
+    }
+    Ok(parsed.to_string())
+}
+
 async fn fetch_bounded_bytes(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     url: &str,
     max_bytes: usize,
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let mut resp = tokio::time::timeout_at(
-        deadline,
-        client
-            .get(url)
-            .header("User-Agent", "v2rayNG/1.8.23")
-            .send(),
-    )
-    .await
-    .map_err(|_| format!("HTTP {url}: timeout"))?
-    .map_err(|e| format!("HTTP {url}: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} для {url}", resp.status()));
-    }
     let is_docx = url.to_ascii_lowercase().contains(".docx")
         || is_yandex_disk_public_url(url);
-    if is_docx {
-        if let Some(cl) = resp.content_length() {
-            if cl > max_bytes as u64 {
-                return Err(format!("Превышен лимит размера ответа ({cl} > {max_bytes} байт)"));
-            }
-        }
-    }
-
     let cap = if is_docx { max_bytes } else { max_bytes.min(512 * 1024) };
-    let mut buf = Vec::with_capacity(std::cmp::min(cap, 65536));
-    loop {
-        match tokio::time::timeout_at(deadline, resp.chunk()).await {
-            Ok(Ok(Some(chunk))) => {
-                if buf.len().saturating_add(chunk.len()) > cap {
-                    let take = cap.saturating_sub(buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if !is_docx {
-                        if let Some(prefix) = trim_partial_utf8_lines(&buf) {
-                            return Ok(prefix);
-                        }
-                    }
-                    return Err(format!("Превышен лимит размера ответа (> {cap} байт)"));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok(Ok(None)) => return Ok(buf),
-            Ok(Err(e)) => {
-                if !is_docx {
-                    if let Some(prefix) = trim_partial_utf8_lines(&buf) {
-                        return Ok(prefix);
-                    }
-                }
-                return Err(format!("Chunk {url}: {e}"));
-            }
-            Err(_) => {
-                if !is_docx {
-                    if let Some(prefix) = trim_partial_utf8_lines(&buf) {
-                        return Ok(prefix);
-                    }
-                }
-                return Err(format!("HTTP {url}: timeout"));
-            }
-        }
-    }
+    crate::safe_http::fetch_bytes_bounded(
+        url,
+        cap,
+        timeout_secs,
+        false,
+        &[("User-Agent", "v2rayNG/1.8.23")],
+    )
+    .await
 }
 
 async fn resolve_yandex_disk_download_url(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     public_url: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    let resp = client
-        .get("https://cloud-api.yandex.net/v1/disk/public/resources/download")
-        .query(&[("public_key", public_url.trim())])
-        .header("User-Agent", "v2rayNG/1.8.23")
-        .timeout(Duration::from_secs(timeout_secs))
-        .send()
-        .await
-        .map_err(|e| format!("Yandex Disk API: {e}"))?;
+    let api_url = reqwest::Url::parse_with_params(
+        "https://cloud-api.yandex.net/v1/disk/public/resources/download",
+        &[("public_key", public_url.trim())],
+    )
+    .map_err(|e| format!("Yandex Disk URL: {e}"))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("Yandex Disk API HTTP {}", resp.status()));
-    }
-    let val: Value = resp
-        .json()
-        .await
+    let body = crate::safe_http::fetch_text_bounded(
+        api_url.as_str(),
+        64 * 1024,
+        timeout_secs,
+        false,
+        &[("User-Agent", "v2rayNG/1.8.23")],
+    )
+    .await
+    .map_err(|e| format!("Yandex Disk API: {e}"))?;
+
+    let val: Value = serde_json::from_str(&body)
         .map_err(|e| format!("Yandex Disk JSON: {e}"))?;
-    val.get("href")
+    let href = val
+        .get("href")
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "В ответе Yandex Disk API отсутствует href".to_string())
+        .ok_or_else(|| "В ответе Yandex Disk API отсутствует href".to_string())?;
+    validate_yandex_disk_download_href(href)
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
@@ -1195,17 +1186,65 @@ fn providers_dir(cfg: &AppConfig) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/opt/etc/mihomo/providers"))
 }
 
+pub fn probe_provider_runtime_path(cfg: &AppConfig, flash_safe: bool) -> PathBuf {
+    if flash_safe {
+        crate::system::runtime_tmp_dir()
+            .join("providers")
+            .join(format!("{FREE_SUB_PROBE_PROVIDER_ID}.yaml"))
+    } else {
+        providers_dir(cfg).join(format!("{FREE_SUB_PROBE_PROVIDER_ID}.yaml"))
+    }
+}
+
+async fn ensure_probe_symlink_or_file(cfg: &AppConfig, initial_yaml: &str) {
+    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    let probe_link = providers_dir(cfg).join(format!("{FREE_SUB_PROBE_PROVIDER_ID}.yaml"));
+    if let Some(parent) = probe_link.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if !flash_safe {
+        if !probe_link.exists() {
+            let _ = tokio::fs::write(&probe_link, initial_yaml).await;
+        }
+        return;
+    }
+
+    let runtime_path = probe_provider_runtime_path(cfg, true);
+    if let Some(parent) = runtime_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    if !runtime_path.exists() {
+        let _ = tokio::fs::write(&runtime_path, initial_yaml).await;
+    }
+
+    #[cfg(unix)]
+    {
+        let already_linked = tokio::fs::symlink_metadata(&probe_link)
+            .await
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+            && tokio::fs::read_link(&probe_link)
+                .await
+                .ok()
+                .is_some_and(|t| t == runtime_path);
+        if !already_linked {
+            let _ = tokio::fs::remove_file(&probe_link).await;
+            let _ = tokio::fs::symlink(&runtime_path, &probe_link).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !probe_link.exists() {
+            let _ = tokio::fs::write(&probe_link, initial_yaml).await;
+        }
+    }
+}
+
 /// Убеждается, что служебный провайдер `__free_sub_probe` зарегистрирован в `config.yaml` (вне рабочих групп).
 async fn ensure_service_probe_provider(state: &AppState) -> Result<(), String> {
     let cfg = state.config.read().await.clone();
-    let probe_path = providers_dir(&cfg).join(format!("{FREE_SUB_PROBE_PROVIDER_ID}.yaml"));
-    if let Some(parent) = probe_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    if !probe_path.exists() {
-        let placeholder = "proxies:\n  - name: \"__probe_placeholder\"\n    type: direct\n";
-        let _ = tokio::fs::write(&probe_path, placeholder).await;
-    }
+    let placeholder = "proxies:\n  - name: \"__probe_placeholder\"\n    type: direct\n";
+    ensure_probe_symlink_or_file(&cfg, placeholder).await;
 
     let yaml = tokio::fs::read_to_string(&cfg.mihomo.config_path).await.unwrap_or_default();
     if crate::routing::parse_provider_names(&yaml)
@@ -1383,7 +1422,9 @@ async fn run_l7_batch_probe(
         Ok(y) => y,
         Err(_) => return Vec::new(),
     };
-    let probe_path = providers_dir(&cfg).join(format!("{FREE_SUB_PROBE_PROVIDER_ID}.yaml"));
+    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    ensure_probe_symlink_or_file(&cfg, &yaml).await;
+    let probe_path = probe_provider_runtime_path(&cfg, flash_safe);
     if crate::api::servers::subscriptions::write_mobile_provider_yaml_atomic(&probe_path, &yaml)
         .await
         .is_err()
@@ -2434,7 +2475,7 @@ async fn fetch_sources_or_cache_with(
                     }
                     if let Ok(text) = body_res {
                         let (nodes, rejected) =
-                            parse_subscription_nodes_bounded(&text, MAX_PARSED_NODES_PER_SOURCE);
+                            parse_free_subscription_nodes_bounded(&text, MAX_PARSED_NODES_PER_SOURCE);
                         if !nodes.is_empty() {
                             return Some((src_idx, src.label.to_string(), nodes, rejected.len()));
                         }
@@ -2460,7 +2501,15 @@ async fn fetch_sources_or_cache_with(
                 total_collected = total_collected.saturating_add(nodes.len());
                 per_source.push((src_idx, label, nodes));
                 if !wait_all && total_collected >= 20 && grace_deadline.is_none() {
-                    grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+                    let grace_ms = if crate::system::is_flash_safe_mode()
+                        && mode == FreeSubMode::Whitelist
+                        && src_idx == 0
+                    {
+                        1000
+                    } else {
+                        2500
+                    };
+                    grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(grace_ms));
                 }
                 if total_collected >= MAX_PARSED_NODES {
                     break;
@@ -2487,7 +2536,7 @@ async fn fetch_sources_or_cache_with(
     // 3) Локальный резервный seed-кэш на диске
     let mc = cache.mode_ref(mode);
     if !mc.seed_nodes.is_empty() {
-        let sanitized: Vec<Value> = mc.seed_nodes.iter().filter_map(sanitize_proxy_value).collect();
+        let sanitized: Vec<Value> = mc.seed_nodes.iter().filter_map(sanitize_free_proxy_value).collect();
         if !sanitized.is_empty() {
             return (sanitized, Some("Локальный seed-кэш".to_string()), rejected_invalid);
         }
@@ -2498,7 +2547,7 @@ async fn fetch_sources_or_cache_with(
         FreeSubMode::Vpn => EMBEDDED_VPN_SEED,
         FreeSubMode::Whitelist => EMBEDDED_WHITELIST_SEED,
     };
-    let (embedded_nodes, embedded_rejected) = parse_subscription_nodes_bounded(embedded_raw, MAX_PARSED_NODES);
+    let (embedded_nodes, embedded_rejected) = parse_free_subscription_nodes_bounded(embedded_raw, MAX_PARSED_NODES);
     rejected_invalid += embedded_rejected.len();
     if !embedded_nodes.is_empty() {
         return (embedded_nodes, Some("Вшитый стартовый список".to_string()), rejected_invalid);
@@ -2723,7 +2772,7 @@ async fn run_free_sub_job_inner(
             !is_node_blacklisted(cache.mode_ref(mode), &w.proxy, n, now_ts)
         })
         .take(4)
-        .filter_map(|w| sanitize_proxy_value(&w.proxy))
+        .filter_map(|w| sanitize_free_proxy_value(&w.proxy))
         .collect();
 
     let mut fast_verified: Vec<(Value, mihomo::L7ProbeMetrics)> = Vec::new();
@@ -3194,7 +3243,7 @@ async fn run_free_sub_job_inner(
             .mode_ref(mode)
             .working_nodes
             .iter()
-            .filter_map(|w| sanitize_proxy_value(&w.proxy))
+            .filter_map(|w| sanitize_free_proxy_value(&w.proxy))
             .take(8)
             .collect();
         let amnesty_ts = chrono::Utc::now().timestamp();
@@ -4489,6 +4538,10 @@ pub async fn reset_free_sub_runtime_and_cache(state: &AppState) {
     let cp = cache_file_path(&state.config_path);
     let _cg = FREE_SUB_CACHE_LOCK.lock().await;
     let _ = tokio::fs::remove_file(&cp).await;
+    let tmp_cp = crate::system::runtime_tmp_dir().join("free_sub_cache.json");
+    if tmp_cp != cp {
+        let _ = tokio::fs::remove_file(&tmp_cp).await;
+    }
 }
 
 /// Разрешает имя реального листового узла для виртуального пула бесплатной подписки (`free_wl`/`free_vpn`).
@@ -7347,5 +7400,67 @@ proxies:
         // Ручное переключение на узел очищает пометку
         clear_watchdog_dead_node(FreeSubMode::Whitelist, dead_name);
         assert!(!is_watchdog_dead_node(FreeSubMode::Whitelist, dead_name));
+    }
+
+    #[test]
+    fn regression_aud30_yandex_href_ssrf_and_free_sub_security_and_seeds() {
+        // 1. Yandex Disk href allowlist
+        assert!(validate_yandex_disk_download_href("https://downloader.disk.yandex.ru/disk/abc?foo=1").is_ok());
+        assert!(validate_yandex_disk_download_href("https://s123vla.storage.yandex.net/rdisk/xyz").is_ok());
+        for bad in [
+            "http://downloader.disk.yandex.ru/disk/abc",
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://evil.example.com/payload.txt",
+            "https://storage.yandex.net/bare",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_yandex_disk_download_href(bad).is_err(),
+                "expected Yandex href rejection for {bad}"
+            );
+        }
+
+        // 2. Free subscription parser strips allowInsecure=1 and rejects security=none VLESS
+        let raw = concat!(
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=none#UnencryptedVless\n",
+            "vless://22222222-2222-2222-2222-222222222222@5.6.7.8:443?security=tls&sni=example.com&allowInsecure=1#TlsWithInsecure\n",
+            "vless://33333333-3333-3333-3333-333333333333@9.10.11.12:443?security=reality&sni=ya.ru&pbk=PUB1#RealityOk\n",
+        );
+        let (nodes, rejected) = parse_free_subscription_nodes_bounded(raw, 50);
+        assert_eq!(nodes.len(), 2, "only encrypted nodes must remain");
+        assert!(!rejected.is_empty(), "unencrypted security=none VLESS must be rejected");
+        for n in &nodes {
+            assert!(n.get("skip-cert-verify").is_none(), "skip-cert-verify must be stripped for free sources: {n}");
+        }
+
+        // 3. Embedded seeds: zero lines with two '://' and zero security=none in VPN seed
+        for (idx, line) in EMBEDDED_WHITELIST_SEED.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            assert!(
+                trimmed.matches("://").count() <= 1,
+                "EMBEDDED_WHITELIST_SEED line {} has glued URIs: {trimmed}",
+                idx + 1
+            );
+        }
+        for (idx, line) in EMBEDDED_VPN_SEED.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            assert!(
+                trimmed.matches("://").count() <= 1,
+                "EMBEDDED_VPN_SEED line {} has glued URIs: {trimmed}",
+                idx + 1
+            );
+            assert!(
+                !trimmed.contains("security=none"),
+                "EMBEDDED_VPN_SEED line {} contains unencrypted security=none: {trimmed}",
+                idx + 1
+            );
+        }
     }
 }

@@ -33,18 +33,24 @@ pub fn reinsert_rules_commands(rules: &[&str], to_port: u16) -> Vec<String> {
 pub fn build_sync_tunnel_dns_ports_script(from_ports: &str, to_port: u16) -> String {
     let ipt = crate::system::iptables_cmd_str();
     format!(
-        "for chain in XKEEN_GAMING XKEEN_BS; do \\\n\
+        "set -f; \\\n\
+        for chain in XKEEN_GAMING XKEEN_BS; do \\\n\
+            saved_rules=$({ipt} -t nat -S $chain 2>/dev/null | grep -E 'to-ports ({from_ports})'); \\\n\
+            for num in $({ipt} -t nat -L $chain -n --line-numbers 2>/dev/null | grep -E 'redir ports ({from_ports})' | awk '{{print $1}}' | sort -rn); do \\\n\
+                {ipt} -t nat -D $chain \"$num\" 2>/dev/null || true; \\\n\
+            done; \\\n\
             pos=1; \\\n\
-            {ipt} -t nat -S $chain 2>/dev/null | grep -E 'to-ports ({from_ports})' | while read -r line; do \\\n\
-                del_cmd=$(echo \"$line\" | sed 's/^-A/-D/'); \\\n\
+            printf '%s\\n' \"$saved_rules\" | while IFS= read -r line; do \\\n\
+                [ -n \"$line\" ] || continue; \\\n\
+                proto=$(printf '%s' \"$line\" | sed -nE 's/.*-p (udp|tcp).*/\\1/p'); \\\n\
+                src=$(printf '%s' \"$line\" | sed -nE 's/.*-s ([^ ]+).*/\\1/p'); \\\n\
+                [ -n \"$proto\" ] || proto=\"udp\"; \\\n\
                 if [ \"$pos\" -eq 1 ]; then \\\n\
-                    add_cmd=$(echo \"$line\" | sed -E 's/--to-ports [0-9]+/--to-ports {to_port}/' | sed \"s/^-A $chain/-I $chain 1/\"); \\\n\
+                    if [ -n \"$src\" ]; then {ipt} -t nat -I $chain 1 -s \"$src\" -p \"$proto\" --dport 53 -j REDIRECT --to-ports {to_port} 2>/dev/null || true; else {ipt} -t nat -I $chain 1 -p \"$proto\" --dport 53 -j REDIRECT --to-ports {to_port} 2>/dev/null || true; fi; \\\n\
                 else \\\n\
-                    add_cmd=$(echo \"$line\" | sed -E 's/--to-ports [0-9]+/--to-ports {to_port}/' | sed \"s/^-A $chain/-I $chain $pos/\"); \\\n\
+                    if [ -n \"$src\" ]; then {ipt} -t nat -I $chain \"$pos\" -s \"$src\" -p \"$proto\" --dport 53 -j REDIRECT --to-ports {to_port} 2>/dev/null || true; else {ipt} -t nat -I $chain \"$pos\" -p \"$proto\" --dport 53 -j REDIRECT --to-ports {to_port} 2>/dev/null || true; fi; \\\n\
                 fi; \\\n\
                 pos=$((pos + 1)); \\\n\
-                {ipt} -t nat $del_cmd 2>/dev/null || true; \\\n\
-                {ipt} -t nat $add_cmd 2>/dev/null || true; \\\n\
             done; \\\n\
         done; \\\n\
         for hook in /opt/etc/ndm/netfilter.d/060-xkeen-gaming.sh /opt/etc/ndm/netfilter.d/061-xkeen-bs.sh; do \\\n\
@@ -63,8 +69,11 @@ pub fn build_adguard_ndm_hook_content(dns_port: u16) -> String {
     let mihomo_port = crate::routing::mihomo_dns_port_from_path(&crate::config::MihomoConfig::default().config_path);
     let sync_script = build_sync_tunnel_dns_ports_script(&format!("{mihomo_port}|5353|5354"), dns_port);
     let ipt = crate::system::iptables_cmd_str();
+    let ip6t = if crate::system::iptables_wait_arg().is_some() { "ip6tables -w" } else { "ip6tables" };
     format!(
         "#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n\
+        exec 9>/tmp/xkeen-netfilter.lock\n\
+        flock -w 10 9 || exit 0\n\
         {ipt} -t nat -N {chain} 2>/dev/null || true\n\
         {ipt} -t nat -F {chain}\n\
         {ipt} -t nat -A {chain} -d 127.0.0.1 -j RETURN\n\
@@ -75,11 +84,18 @@ pub fn build_adguard_ndm_hook_content(dns_port: u16) -> String {
             {ipt} -t nat -C PREROUTING -i \"$iface\" -p tcp --dport 53 -j {chain} 2>/dev/null || {ipt} -t nat -I PREROUTING 1 -i \"$iface\" -p tcp --dport 53 -j {chain}\n\
             {ipt} -t filter -C INPUT -i \"$iface\" -p udp --dport {port} -j ACCEPT 2>/dev/null || {ipt} -t filter -I INPUT 1 -i \"$iface\" -p udp --dport {port} -j ACCEPT\n\
             {ipt} -t filter -C INPUT -i \"$iface\" -p tcp --dport {port} -j ACCEPT 2>/dev/null || {ipt} -t filter -I INPUT 1 -i \"$iface\" -p tcp --dport {port} -j ACCEPT\n\
+            if command -v ip6tables >/dev/null 2>&1; then\n\
+                {ip6t} -t filter -C INPUT -i \"$iface\" -p udp --dport 53 -j DROP 2>/dev/null || {ip6t} -t filter -I INPUT 1 -i \"$iface\" -p udp --dport 53 -j DROP 2>/dev/null || true\n\
+                {ip6t} -t filter -C INPUT -i \"$iface\" -p tcp --dport 53 -j DROP 2>/dev/null || {ip6t} -t filter -I INPUT 1 -i \"$iface\" -p tcp --dport 53 -j DROP 2>/dev/null || true\n\
+                {ip6t} -t filter -C FORWARD -i \"$iface\" -p udp --dport 53 -j DROP 2>/dev/null || {ip6t} -t filter -I FORWARD 1 -i \"$iface\" -p udp --dport 53 -j DROP 2>/dev/null || true\n\
+                {ip6t} -t filter -C FORWARD -i \"$iface\" -p tcp --dport 53 -j DROP 2>/dev/null || {ip6t} -t filter -I FORWARD 1 -i \"$iface\" -p tcp --dport 53 -j DROP 2>/dev/null || true\n\
+            fi\n\
         done\n\
         {ipt} -t filter -C INPUT -i lo -p udp --dport {port} -j ACCEPT 2>/dev/null || {ipt} -t filter -I INPUT 1 -i lo -p udp --dport {port} -j ACCEPT\n\
         {ipt} -t filter -C INPUT -i lo -p tcp --dport {port} -j ACCEPT 2>/dev/null || {ipt} -t filter -I INPUT 1 -i lo -p tcp --dport {port} -j ACCEPT\n\
         {sync_script}\n",
         ipt = ipt,
+        ip6t = ip6t,
         chain = AGH_IPTABLES_CHAIN,
         port = port_str,
         sync_script = sync_script
@@ -90,6 +106,7 @@ pub fn build_adguard_ndm_hook_content(dns_port: u16) -> String {
 pub fn apply_adguard_iptables(dns_port: u16) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        let _nf_lock = crate::system::acquire_netfilter_lock_blocking();
         // 1. Создаем цепочку XKEEN_ADGUARD, если она не создана, и очищаем ее
         if !crate::system::run_iptables_ok(&["-t", "nat", "-N", AGH_IPTABLES_CHAIN]) {
             // Цепочка могла уже существовать — проверяем через -F ниже
@@ -121,6 +138,17 @@ pub fn apply_adguard_iptables(dns_port: u16) -> Result<(), String> {
             for proto in &["udp", "tcp"] {
                 if !crate::system::run_iptables_ok(&["-t", "filter", "-C", "INPUT", "-i", iface, "-p", proto, "--dport", &port_str, "-j", "ACCEPT"]) {
                     crate::system::run_iptables(&["-t", "filter", "-I", "INPUT", "1", "-i", iface, "-p", proto, "--dport", &port_str, "-j", "ACCEPT"])?;
+                }
+            }
+        }
+
+        // 5.1 AUD-16: закрываем утечку IPv6 DNS (port 53 INPUT/FORWARD на br+, Bridge+, ra+) в обход AdGuard Home
+        for iface in AGH_LAN_INTERFACES {
+            for chain in &["INPUT", "FORWARD"] {
+                for proto in &["udp", "tcp"] {
+                    if !crate::system::run_ip6tables_ok(&["-t", "filter", "-C", chain, "-i", iface, "-p", proto, "--dport", "53", "-j", "DROP"]) {
+                        let _ = crate::system::run_ip6tables_ok(&["-t", "filter", "-I", chain, "1", "-i", iface, "-p", proto, "--dport", "53", "-j", "DROP"]);
+                    }
                 }
             }
         }
@@ -178,6 +206,7 @@ pub fn remove_adguard_iptables_for_mihomo_config(mihomo_config_path: &str) -> Re
 pub fn remove_adguard_iptables_with_restore_port(restore_port: Option<u16>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        let _nf_lock = crate::system::acquire_netfilter_lock_blocking();
         let port = detect_adguard_dns_port().unwrap_or(DEFAULT_ADGUARD_DNS_FALLBACK_PORT);
         let port_str = port.to_string();
 
@@ -230,12 +259,20 @@ pub fn remove_adguard_iptables_with_restore_port(restore_port: Option<u16>) -> R
             .arg(&restore_cmd)
             .output();
 
-        let _ = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "nat", "-F", AGH_IPTABLES_CHAIN])
-            .output();
-        let _ = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "nat", "-X", AGH_IPTABLES_CHAIN])
-            .output();
+        let _ = crate::system::run_iptables_ok(&["-t", "nat", "-F", AGH_IPTABLES_CHAIN]);
+        let _ = crate::system::run_iptables_ok(&["-t", "nat", "-X", AGH_IPTABLES_CHAIN]);
+
+        for iface in AGH_LAN_INTERFACES {
+            for chain in &["INPUT", "FORWARD"] {
+                for proto in &["udp", "tcp"] {
+                    for _ in 0..20 {
+                        if !crate::system::run_ip6tables_ok(&["-t", "filter", "-D", chain, "-i", iface, "-p", proto, "--dport", "53", "-j", "DROP"]) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         let hook_path = std::path::Path::new("/opt/etc/ndm/netfilter.d/040-adguard.sh");
         let _ = std::fs::remove_file(hook_path);
@@ -253,9 +290,7 @@ pub fn remove_adguard_iptables_with_restore_port(restore_port: Option<u16>) -> R
 pub fn is_adguard_iptables_active(dns_port: u16) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let prerouting_out = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "nat", "-S", "PREROUTING"])
-            .output();
+        let prerouting_out = crate::system::run_iptables(&["-t", "nat", "-S", "PREROUTING"]);
         let jump_active = prerouting_out
             .ok()
             .map(|o| {
@@ -268,9 +303,7 @@ pub fn is_adguard_iptables_active(dns_port: u16) -> bool {
             return false;
         }
 
-        let chain_out = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "nat", "-S", AGH_IPTABLES_CHAIN])
-            .output();
+        let chain_out = crate::system::run_iptables(&["-t", "nat", "-S", AGH_IPTABLES_CHAIN]);
         let rules = chain_out
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -282,5 +315,21 @@ pub fn is_adguard_iptables_active(dns_port: u16) -> bool {
     {
         let _ = dns_port;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aud15_aud16_aud38_adguard_hook_and_sync_script() {
+        let hook = build_adguard_ndm_hook_content(5353);
+        assert!(hook.contains("flock -w 10"), "NDM hook must use flock -w 10");
+        assert!(hook.contains("ip6tables"), "NDM hook must guard IPv6 DNS port 53");
+        assert!(hook.contains("INPUT -i \"$iface\" -p udp --dport 53 -j DROP"));
+        assert!(hook.contains("FORWARD -i \"$iface\" -p udp --dport 53 -j DROP"));
+        assert!(!hook.contains("eval "), "NDM hook must not use eval");
+        assert!(!hook.contains("$del_cmd"), "NDM hook must not use unquoted $del_cmd");
     }
 }

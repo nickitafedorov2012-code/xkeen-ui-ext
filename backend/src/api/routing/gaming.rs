@@ -359,6 +359,8 @@ iptables -t nat -X XKEEN_GAMING -w 2>/dev/null || true; \
 while iptables -t mangle -D PREROUTING -j XKEEN_GAMING -w 2>/dev/null; do :; done; \
 iptables -t mangle -F XKEEN_GAMING -w 2>/dev/null || true; \
 iptables -t mangle -X XKEEN_GAMING -w 2>/dev/null || true; \
+while ip6tables -D INPUT -p udp --dport 53 -j XKEEN_GAMING -w 2>/dev/null; do :; done; \
+while ip6tables -D INPUT -p tcp --dport 53 -j XKEEN_GAMING -w 2>/dev/null; do :; done; \
 while ip6tables -D FORWARD -j XKEEN_GAMING -w 2>/dev/null; do :; done; \
 ip6tables -F XKEEN_GAMING -w 2>/dev/null || true; \
 ip6tables -X XKEEN_GAMING -w 2>/dev/null || true; \
@@ -400,6 +402,8 @@ ip -6 route flush table 115 2>/dev/null || true".to_string();
             setup_cmds.push("iptables -t mangle -I PREROUTING 1 -j XKEEN_GAMING -w".to_string());
             setup_cmds.push("ip6tables -N XKEEN_GAMING -w 2>/dev/null || true".to_string());
             setup_cmds.push("ip6tables -I FORWARD 1 -j XKEEN_GAMING -w 2>/dev/null || true".to_string());
+            setup_cmds.push("ip6tables -I INPUT 1 -p udp --dport 53 -j XKEEN_GAMING -w 2>/dev/null || true".to_string());
+            setup_cmds.push("ip6tables -I INPUT 1 -p tcp --dport 53 -j XKEEN_GAMING -w 2>/dev/null || true".to_string());
             // Баг 20: подменные IP Antigravity в user_exclude не должны перехватываться XKEEN_GAMING
             setup_cmds.push("ipset create user_exclude hash:ip -exist 2>/dev/null || true".to_string());
             setup_cmds.push("iptables -t nat -A XKEEN_GAMING -m set --match-set user_exclude dst -j RETURN -w".to_string());
@@ -518,6 +522,7 @@ ip -6 route flush table 115 2>/dev/null || true".to_string();
 pub async fn sync_gaming_full_tunnel(cfg: &config::GamingConfig, redir_port: u16, tproxy_port: u16, dns_port: u16) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        let _nf_lock = crate::system::acquire_netfilter_lock().await;
         let (cleanup_cmd, setup_cmds, conntrack_cmds) = build_gaming_full_tunnel_commands(cfg, redir_port, tproxy_port, dns_port);
         let script = format!("{}\n{}", cleanup_cmd, setup_cmds.join("\n"));
         let out = tokio::process::Command::new("sh")
@@ -567,7 +572,7 @@ pub async fn sync_gaming_full_tunnel(cfg: &config::GamingConfig, redir_port: u16
             if let Some(parent) = hook_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let mut hook_content = String::from("#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n");
+            let mut hook_content = String::from("#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\nexec 9>/tmp/xkeen-netfilter.lock\nflock -w 10 9 || exit 0\n");
             hook_content.push_str(&cleanup_cmd);
             hook_content.push('\n');
             for cmd in &setup_cmds {
@@ -630,14 +635,21 @@ while iptables -w -t filter -D INPUT -m mark --mark 0x115/0x115 -p udp -j ACCEPT
 while iptables -w -t filter -D FORWARD -j XKEEN_BS_FWD 2>/dev/null; do :; done; \
 iptables -w -t filter -F XKEEN_BS_FWD 2>/dev/null || true; \
 iptables -w -t filter -X XKEEN_BS_FWD 2>/dev/null || true; \
-while iptables -t nat -D PREROUTING -j XKEEN_BS -w 2>/dev/null; do :; done; \
-iptables -t nat -F XKEEN_BS -w 2>/dev/null || true; \
-iptables -t nat -X XKEEN_BS -w 2>/dev/null || true; \
-while iptables -t mangle -D PREROUTING -j XKEEN_BS -w 2>/dev/null; do :; done; \
-iptables -t mangle -F XKEEN_BS -w 2>/dev/null || true; \
-iptables -t mangle -X XKEEN_BS -w 2>/dev/null || true; \
-while ip6tables -w -D FORWARD -i br+ -j XKEEN_BS6 2>/dev/null; do :; done; \
-while ip6tables -w -D FORWARD -i Bridge+ -j XKEEN_BS6 2>/dev/null; do :; done; \
+while iptables -w -t nat -D PREROUTING -j XKEEN_BS 2>/dev/null; do :; done; \
+for iface in br+ Bridge+ ra+; do while iptables -w -t nat -D PREROUTING -i \"$iface\" -j XKEEN_BS 2>/dev/null; do :; done; done; \
+iptables -w -t nat -F XKEEN_BS 2>/dev/null || true; \
+iptables -w -t nat -X XKEEN_BS 2>/dev/null || true; \
+while iptables -w -t mangle -D PREROUTING -j XKEEN_BS 2>/dev/null; do :; done; \
+for iface in br+ Bridge+ ra+; do while iptables -w -t mangle -D PREROUTING -i \"$iface\" -j XKEEN_BS 2>/dev/null; do :; done; done; \
+iptables -w -t mangle -F XKEEN_BS 2>/dev/null || true; \
+iptables -w -t mangle -X XKEEN_BS 2>/dev/null || true; \
+for iface in br+ Bridge+ ra+; do while ip6tables -w -D FORWARD -i \"$iface\" -j XKEEN_BS6 2>/dev/null; do :; done; done; \
+for iface in br+ Bridge+ ra+; do \
+  while ip6tables -w -D INPUT -i \"$iface\" -p udp --dport 53 -j XKEEN_BS6_DNS 2>/dev/null; do :; done; \
+  while ip6tables -w -D INPUT -i \"$iface\" -p tcp --dport 53 -j XKEEN_BS6_DNS 2>/dev/null; do :; done; \
+done; \
+ip6tables -w -F XKEEN_BS6_DNS 2>/dev/null || true; \
+ip6tables -w -X XKEEN_BS6_DNS 2>/dev/null || true; \
 ip6tables -w -F XKEEN_BS6 2>/dev/null || true; \
 ip6tables -w -X XKEEN_BS6 2>/dev/null || true".to_string();
 
@@ -658,16 +670,21 @@ ip6tables -w -X XKEEN_BS6 2>/dev/null || true".to_string();
     setup_cmds.push("ip route replace local default dev lo table 115 2>/dev/null || ip route add local 0.0.0.0/0 dev lo table 115 2>/dev/null || true".to_string());
     setup_cmds.push("while ip rule del fwmark 0x115 lookup 115 2>/dev/null; do :; done; while ip rule del fwmark 0x115/0x115 lookup 115 2>/dev/null; do :; done; ip rule add fwmark 0x115 lookup 115 priority 5 2>/dev/null || ip rule add fwmark 0x115/0x115 lookup 115 priority 5 2>/dev/null || ip rule add fwmark 0x115 lookup 115 2>/dev/null || true".to_string());
 
-    // Изолированные цепочки XKEEN_BS
+    // Изолированные цепочки XKEEN_BS (PREROUTING ограничен LAN-интерфейсами br+, Bridge+, ra+)
     setup_cmds.push(tproxy_kernel_modules_load_script());
     setup_cmds.push("iptables -t nat -N XKEEN_BS -w 2>/dev/null || true".to_string());
-    setup_cmds.push("iptables -t nat -I PREROUTING 1 -j XKEEN_BS -w".to_string());
     setup_cmds.push("iptables -t mangle -N XKEEN_BS -w 2>/dev/null || true".to_string());
-    setup_cmds.push("iptables -t mangle -I PREROUTING 1 -j XKEEN_BS -w".to_string());
+    setup_cmds.push("for iface in br+ Bridge+ ra+; do iptables -w -t nat -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; iptables -w -t mangle -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; done".to_string());
+    // AUD-15: сохраняем вызов XKEEN_VKTURN на 1-й позиции XKEEN_BS без перезаписи самой цепочки XKEEN_VKTURN
+    setup_cmds.push("iptables -w -t nat -nL XKEEN_VKTURN >/dev/null 2>&1 && iptables -w -t nat -I XKEEN_BS 1 -j XKEEN_VKTURN || true".to_string());
+    setup_cmds.push("iptables -w -t mangle -nL XKEEN_VKTURN >/dev/null 2>&1 && iptables -w -t mangle -I XKEEN_BS 1 -j XKEEN_VKTURN || true".to_string());
     setup_cmds.push(format!("iptables -t nat -A XKEEN_BS -i {} -j RETURN -w", crate::vkturn::TUN_IFACE));
     setup_cmds.push(format!("iptables -t mangle -A XKEEN_BS -i {} -j RETURN -w", crate::vkturn::TUN_IFACE));
     setup_cmds.push(format!("iptables -t nat -A XKEEN_BS -m mark --mark {} -j RETURN -w", crate::vkturn::ROUTE_TABLE));
     setup_cmds.push(format!("iptables -t mangle -A XKEEN_BS -m mark --mark {} -j RETURN -w", crate::vkturn::ROUTE_TABLE));
+    // AUD-31: не перехватывать loopback-назначение 127.0.0.1 до DNS REDIRECT
+    setup_cmds.push("iptables -t nat -A XKEEN_BS -d 127.0.0.1 -j RETURN -w".to_string());
+    setup_cmds.push("iptables -t mangle -A XKEEN_BS -d 127.0.0.1 -j RETURN -w".to_string());
     // Баг 20: подменные IP Antigravity в user_exclude не должны перехватываться XKEEN_BS
     setup_cmds.push("ipset create user_exclude hash:ip -exist 2>/dev/null || true".to_string());
     setup_cmds.push("iptables -t nat -A XKEEN_BS -m set --match-set user_exclude dst -j RETURN -w".to_string());
@@ -772,10 +789,12 @@ ip6tables -w -X XKEEN_BS6 2>/dev/null || true".to_string();
         ));
     }
 
-    // Баг 41: IPv6 не проходит через Mihomo и обходил БС. Пересылаемый из LAN внешний IPv6 отклоняется
-    // (локальный, ULA и multicast — нет), клиенты по Happy Eyeballs уходят на IPv4, который идёт через БС.
+    // Баг 41 / AUD-16: IPv6 не проходит через Mihomo и обходил БС. Пересылаемый из LAN внешний IPv6
+    // и IPv6 INPUT DNS (порт 53) отклоняются, с учётом режима Devices (только выбранные MAC) и ra+.
     setup_cmds.push("ip6tables -w -N XKEEN_BS6 2>/dev/null || true".to_string());
     setup_cmds.push("ip6tables -w -F XKEEN_BS6 2>/dev/null || true".to_string());
+    setup_cmds.push("ip6tables -w -N XKEEN_BS6_DNS 2>/dev/null || true".to_string());
+    setup_cmds.push("ip6tables -w -F XKEEN_BS6_DNS 2>/dev/null || true".to_string());
     for v6_local in ["fe80::/10", "fc00::/7", "ff00::/8", "::1/128"] {
         setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6 -d {v6_local} -j RETURN"));
     }
@@ -783,20 +802,39 @@ ip6tables -w -X XKEEN_BS6 2>/dev/null || true".to_string();
         let mac = ex.trim();
         if config::is_valid_mac(mac) {
             setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6 -m mac --mac-source {mac} -j RETURN"));
+            setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6_DNS -m mac --mac-source {mac} -j RETURN"));
         }
     }
-    for dev in &cfg.whitelist.devices {
-        if !dev.enabled {
-            let mac = dev.mac.trim();
-            if config::is_valid_mac(mac) {
-                setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6 -m mac --mac-source {mac} -j RETURN"));
+    if is_devices_only {
+        for dev in &cfg.whitelist.devices {
+            if dev.enabled {
+                let mac = dev.mac.trim();
+                if config::is_valid_mac(mac) {
+                    setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6 -m mac --mac-source {mac} -p tcp -j REJECT --reject-with tcp-reset"));
+                    setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6 -m mac --mac-source {mac} -j REJECT"));
+                    setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6_DNS -m mac --mac-source {mac} -j DROP"));
+                }
             }
         }
+    } else {
+        for dev in &cfg.whitelist.devices {
+            if !dev.enabled {
+                let mac = dev.mac.trim();
+                if config::is_valid_mac(mac) {
+                    setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6 -m mac --mac-source {mac} -j RETURN"));
+                    setup_cmds.push(format!("ip6tables -w -A XKEEN_BS6_DNS -m mac --mac-source {mac} -j RETURN"));
+                }
+            }
+        }
+        setup_cmds.push("ip6tables -w -A XKEEN_BS6 -p tcp -j REJECT --reject-with tcp-reset".to_string());
+        setup_cmds.push("ip6tables -w -A XKEEN_BS6 -j REJECT".to_string());
+        setup_cmds.push("ip6tables -w -A XKEEN_BS6_DNS -j DROP".to_string());
     }
-    setup_cmds.push("ip6tables -w -A XKEEN_BS6 -p tcp -j REJECT --reject-with tcp-reset".to_string());
-    setup_cmds.push("ip6tables -w -A XKEEN_BS6 -j REJECT".to_string());
-    setup_cmds.push("ip6tables -w -I FORWARD 1 -i br+ -j XKEEN_BS6".to_string());
-    setup_cmds.push("ip6tables -w -I FORWARD 1 -i Bridge+ -j XKEEN_BS6 2>/dev/null || true".to_string());
+    for iface in ["br+", "Bridge+", "ra+"] {
+        setup_cmds.push(format!("ip6tables -w -I FORWARD 1 -i {iface} -j XKEEN_BS6 2>/dev/null || true"));
+        setup_cmds.push(format!("ip6tables -w -I INPUT 1 -i {iface} -p udp --dport 53 -j XKEEN_BS6_DNS 2>/dev/null || true"));
+        setup_cmds.push(format!("ip6tables -w -I INPUT 1 -i {iface} -p tcp --dport 53 -j XKEEN_BS6_DNS 2>/dev/null || true"));
+    }
 
     (cleanup_cmd, setup_cmds)
 }
@@ -811,6 +849,7 @@ pub fn resolve_excluded_whitelist_ips_pub(cfg: &config::AppConfig) -> Vec<String
 pub async fn sync_whitelist_full_tunnel(cfg: &config::AppConfig, redir_port: u16, tproxy_port: u16, dns_port: u16) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        let _nf_lock = crate::system::acquire_netfilter_lock().await;
         let (cleanup_cmd, setup_cmds) = build_whitelist_full_tunnel_commands(cfg, redir_port, tproxy_port, dns_port);
         let script = format!("{}\n{}", cleanup_cmd, setup_cmds.join("\n"));
         let out = tokio::process::Command::new("sh")
@@ -832,6 +871,38 @@ pub async fn sync_whitelist_full_tunnel(cfg: &config::AppConfig, redir_port: u16
             }
         }
 
+        // AUD-31: выборочный сброс conntrack-сессий при включении XKEEN_BS + согласование порядка с 040-adguard.sh
+        if cfg.whitelist.enabled {
+            let mut ct_cmds = Vec::new();
+            if cfg.whitelist.enabled_by == config::WhitelistEnabledBy::Devices {
+                for dev in &cfg.whitelist.devices {
+                    if dev.enabled {
+                        let ip_clean = dev.ip.split('/').next().unwrap_or(&dev.ip).trim();
+                        if let Ok(v4) = ip_clean.parse::<std::net::Ipv4Addr>() {
+                            ct_cmds.push(format!("conntrack -D -s {v4} 2>/dev/null || true"));
+                        }
+                    }
+                }
+            } else {
+                ct_cmds.push("conntrack -D -p udp --dport 53 2>/dev/null || true".to_string());
+                ct_cmds.push("conntrack -D -p udp --dport 443 2>/dev/null || true".to_string());
+            }
+            if !ct_cmds.is_empty() {
+                let _ = tokio::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(ct_cmds.join("; "))
+                    .output()
+                    .await;
+            }
+            if std::path::Path::new("/opt/etc/ndm/netfilter.d/040-adguard.sh").exists() {
+                let _ = tokio::process::Command::new("sh")
+                    .arg("-c")
+                    .arg("table=nat /opt/etc/ndm/netfilter.d/040-adguard.sh 2>/dev/null || true")
+                    .output()
+                    .await;
+            }
+        }
+
         // NDM-хук: восстановление правил после перезагрузки фаервола KeeneticOS
         let hook_path = std::path::Path::new("/opt/etc/ndm/netfilter.d/061-xkeen-bs.sh");
         let active = cfg.whitelist.enabled;
@@ -839,7 +910,7 @@ pub async fn sync_whitelist_full_tunnel(cfg: &config::AppConfig, redir_port: u16
             if let Some(parent) = hook_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let mut hook_content = String::from("#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n");
+            let mut hook_content = String::from("#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\nexec 9>/tmp/xkeen-netfilter.lock\nflock -w 10 9 || exit 0\n");
             hook_content.push_str(&cleanup_cmd);
             hook_content.push('\n');
             for cmd in &setup_cmds {
@@ -1575,6 +1646,44 @@ mod tests {
             wl_clean.contains("XKEEN_BS_FWD"),
             "whitelist cleanup must remove XKEEN_BS_FWD"
         );
+    }
+
+    #[test]
+    fn test_aud15_aud16_aud31_bs_and_gaming_ipv6_and_scoping() {
+        let mut cfg = config::AppConfig::default();
+        cfg.whitelist.enabled = true;
+        cfg.whitelist.enabled_by = config::WhitelistEnabledBy::Devices;
+        cfg.whitelist.devices = vec![config::WhitelistDevice {
+            name: Some("Phone".into()),
+            mac: "aa:bb:cc:dd:ee:01".into(),
+            ip: "192.168.1.50".into(),
+            enabled: true,
+            server: None,
+        }];
+        let (_clean, setup) = build_whitelist_full_tunnel_commands(&cfg, 10809, 10808, 5353);
+        let joined = setup.join("\n");
+        assert!(joined.contains("XKEEN_VKTURN"), "must preserve XKEEN_VKTURN jump");
+        assert!(joined.contains("-d 127.0.0.1 -j RETURN"), "must bypass 127.0.0.1 before DNS REDIRECT");
+        assert!(joined.contains("-i \"$iface\" -j XKEEN_BS"), "PREROUTING must scope to br+/Bridge+/ra+");
+        assert!(joined.contains("ra+"), "IPv6 BS6 must include ra+");
+        assert!(joined.contains("XKEEN_BS6_DNS"), "IPv6 BS6 must block INPUT DNS 53");
+        assert!(joined.contains("-m mac --mac-source aa:bb:cc:dd:ee:01 -j REJECT"), "Devices mode must scope IPv6 REJECT to enabled MAC");
+
+        let mut gcfg = config::GamingConfig::default();
+        gcfg.enabled = true;
+        gcfg.mode = config::GamingMode::Compatibility;
+        gcfg.devices = vec![config::GamingDevice {
+            name: "PS5".into(),
+            mac: "aa:bb:cc:dd:ee:02".into(),
+            ip: "192.168.1.60".into(),
+            ipv6: vec![],
+            enabled: true,
+            server: None,
+        }];
+        let (_gclean, gsetup, _) = build_gaming_full_tunnel_commands(&gcfg, 10809, 10808, 5353);
+        let gjoined = gsetup.join("\n");
+        assert!(gjoined.contains("ip6tables -I INPUT 1 -p udp --dport 53 -j XKEEN_GAMING"));
+        assert!(gjoined.contains("ip6tables -I INPUT 1 -p tcp --dport 53 -j XKEEN_GAMING"));
     }
 
     #[test]

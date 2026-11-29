@@ -5,6 +5,330 @@ use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
+/// Признак сборки `XKeen Route Lite` (Cargo feature `lite`).
+pub const fn is_lite_edition() -> bool {
+    cfg!(feature = "lite")
+}
+
+/// Имя редакции для `/api/status` и UI.
+pub fn edition_name() -> &'static str {
+    if is_lite_edition() {
+        "lite"
+    } else {
+        "full"
+    }
+}
+
+/// Разбирает содержимое `/proc/mounts` и определяет, находится ли `target_path`
+/// на внутренней NAND-памяти (`ubifs`, `jffs2`, `yaffs`, `yaffs2`).
+pub fn parse_proc_mounts_is_internal_flash(mounts: &str, target_path: &str) -> bool {
+    let norm_target = target_path.trim_end_matches('/');
+    let norm_target = if norm_target.is_empty() { "/" } else { norm_target };
+    let mut best_len = 0usize;
+    let mut best_fs: Option<&str> = None;
+
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_dev) = parts.next() else { continue };
+        let Some(mp_raw) = parts.next() else { continue };
+        let Some(fs_type) = parts.next() else { continue };
+
+        let mp = mp_raw.trim_end_matches('/');
+        let mp = if mp.is_empty() { "/" } else { mp };
+
+        let matches = if mp == "/" {
+            true
+        } else {
+            norm_target == mp
+                || norm_target
+                    .strip_prefix(mp)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+
+        if matches && mp.len() >= best_len {
+            best_len = mp.len();
+            best_fs = Some(fs_type);
+        }
+    }
+
+    best_fs.is_some_and(|fs| {
+        let f = fs.to_ascii_lowercase();
+        matches!(f.as_str(), "ubifs" | "jffs2" | "yaffs" | "yaffs2")
+    })
+}
+
+/// Определяет по `/proc/mounts`, смонтирован ли `/opt` (или `/storage`) на внутренней NAND-памяти.
+pub fn is_internal_flash_storage() -> bool {
+    static FLASH_STORAGE: OnceLock<bool> = OnceLock::new();
+    *FLASH_STORAGE.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+                if parse_proc_mounts_is_internal_flash(&mounts, "/opt") {
+                    return true;
+                }
+                if let Ok(canon) = std::fs::canonicalize("/opt") {
+                    let s = canon.to_string_lossy();
+                    if parse_proc_mounts_is_internal_flash(&mounts, &s) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    })
+}
+
+/// Режим бережного отношения к NAND-памяти: включён всегда в `lite` или при размещении `/opt` на `ubifs`/`jffs2`.
+pub fn is_flash_safe_mode() -> bool {
+    is_lite_edition() || is_internal_flash_storage()
+}
+
+/// Каталог в RAM (`tmpfs`) для временных runtime-файлов в режиме `flash_safe_mode`.
+pub fn runtime_tmp_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::PathBuf::from("/tmp/xkeen-route")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::temp_dir().join("xkeen-route")
+    }
+}
+
+// ── Contract B: единая разметка fwmark, межпроцессный netfilter lock и private runtime dir ──
+
+/// Битовая маска fwmark для Multi-WAN (верхний полубайт, биты 28..31).
+pub const FWMARK_MULTIWAN_MASK: u32 = 0xf000_0000;
+/// Битовая маска fwmark, зарезервированная KeeneticOS.
+pub const FWMARK_KEENETIC_MASK: u32 = 0x0fff_fa00;
+/// Бит fwmark для Zapret (`nfqws` / `tpws`).
+pub const FWMARK_ZAPRET: u32 = 0x0000_0400;
+/// Legacy fwmark XKeen TPROXY/REDIRECT.
+pub const FWMARK_XKEEN_LEGACY: u32 = 0x0000_0111;
+/// Актуальный fwmark TPROXY Mihomo.
+pub const FWMARK_TPROXY: u32 = 0x0000_0115;
+/// Таблица маршрутизации и fwmark для VK-туннеля (`vkturn` / `csq0`).
+pub const VKTURN_TABLE: u32 = 222;
+
+/// Канонический реестр fwmark и таблиц маршрутизации (AUD-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FwmarkRegistry {
+    pub multiwan_mark_mask: u32,
+    pub keenetic_mark_mask: u32,
+    pub zapret_fwmark: u32,
+    pub xkeen_mark: u32,
+    pub tproxy_mark: u32,
+    pub vkturn_table: u32,
+}
+
+pub const FWMARK_REGISTRY: FwmarkRegistry = FwmarkRegistry {
+    multiwan_mark_mask: FWMARK_MULTIWAN_MASK,
+    keenetic_mark_mask: FWMARK_KEENETIC_MASK,
+    zapret_fwmark: FWMARK_ZAPRET,
+    xkeen_mark: FWMARK_XKEEN_LEGACY,
+    tproxy_mark: FWMARK_TPROXY,
+    vkturn_table: VKTURN_TABLE,
+};
+
+const _: () = {
+    assert!(FWMARK_MULTIWAN_MASK & FWMARK_KEENETIC_MASK == 0);
+    assert!(FWMARK_MULTIWAN_MASK & FWMARK_ZAPRET == 0);
+    assert!(FWMARK_MULTIWAN_MASK & FWMARK_XKEEN_LEGACY == 0);
+    assert!(FWMARK_MULTIWAN_MASK & FWMARK_TPROXY == 0);
+    assert!(FWMARK_KEENETIC_MASK & FWMARK_ZAPRET == 0);
+    assert!(FWMARK_KEENETIC_MASK & FWMARK_XKEEN_LEGACY == 0);
+    assert!(FWMARK_KEENETIC_MASK & FWMARK_TPROXY == 0);
+    assert!(FWMARK_ZAPRET & FWMARK_XKEEN_LEGACY == 0);
+    assert!(FWMARK_ZAPRET & FWMARK_TPROXY == 0);
+    assert!(FWMARK_XKEEN_LEGACY != FWMARK_TPROXY);
+};
+
+static NETFILTER_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+/// Гард межпроцессной (`flock` на `/tmp/xkeen-netfilter.lock`) и внутрипроцессной (`tokio::sync::Mutex`)
+/// блокировки изменений netfilter (`iptables` / `ip6tables` / `ipset` / `ip rule`).
+pub struct NetfilterLockGuard {
+    _async_guard: tokio::sync::MutexGuard<'static, ()>,
+    #[cfg(unix)]
+    _lock_file: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl Drop for NetfilterLockGuard {
+    fn drop(&mut self) {
+        if let Some(ref file) = self._lock_file {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+/// Захватывает единый lock для всех операций netfilter (внутрипроцессный `tokio::sync::Mutex` + `flock`).
+pub async fn acquire_netfilter_lock() -> NetfilterLockGuard {
+    let mutex = NETFILTER_ASYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let async_guard = mutex.lock().await;
+
+    #[cfg(unix)]
+    let lock_file = tokio::task::spawn_blocking(|| {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open("/tmp/xkeen-netfilter.lock")
+        {
+            Ok(f) => f,
+            Err(e) => {
+                crate::logger::log(&format!(
+                    "[netfilter-lock] WARN: не удалось открыть /tmp/xkeen-netfilter.lock: {e}"
+                ));
+                return None;
+            }
+        };
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            crate::logger::log(&format!(
+                "[netfilter-lock] WARN: flock(/tmp/xkeen-netfilter.lock) failed: {err}"
+            ));
+            return None;
+        }
+        Some(file)
+    })
+    .await
+    .unwrap_or(None);
+
+    NetfilterLockGuard {
+        _async_guard: async_guard,
+        #[cfg(unix)]
+        _lock_file: lock_file,
+    }
+}
+
+/// Синхронный вариант захвата единого netfilter-лока (для sync-функций вроде `apply_adguard_iptables`).
+/// Не вызывать при уже удержанном `acquire_netfilter_lock().await` в той же задаче!
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn acquire_netfilter_lock_blocking() -> NetfilterLockGuard {
+    let mutex = NETFILTER_ASYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let async_guard = mutex.blocking_lock();
+
+    #[cfg(unix)]
+    let lock_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open("/tmp/xkeen-netfilter.lock")
+            .ok()
+            .and_then(|file| {
+                let fd = file.as_raw_fd();
+                loop {
+                    let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+                    if rc == 0 {
+                        return Some(file);
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EINTR) {
+                        return None;
+                    }
+                }
+            })
+    };
+
+    NetfilterLockGuard {
+        _async_guard: async_guard,
+        #[cfg(unix)]
+        _lock_file: lock_file,
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let current_uid = unsafe { libc::geteuid() };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            if meta.uid() != current_uid {
+                return false;
+            }
+            if (meta.mode() & 0o777) != 0o700 {
+                if std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                    return false;
+                }
+            }
+            if std::fs::DirBuilder::new().mode(0o700).create(path).is_err() {
+                return false;
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                        && meta.uid() == current_uid
+                        && (meta.mode() & 0o777) == 0o700
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Возвращает приватный каталог runtime (`/opt/var/run/xkeen-route` с правами `0700`,
+/// владелец root, не симлинк; при недоступности — `/tmp/xkeen-route-run` `0700`).
+pub fn private_runtime_dir() -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let primary = std::path::Path::new("/opt/var/run/xkeen-route");
+        if ensure_private_dir(primary) {
+            return primary.to_path_buf();
+        }
+        let fallback = std::path::Path::new("/tmp/xkeen-route-run");
+        if ensure_private_dir(fallback) {
+            return fallback.to_path_buf();
+        }
+        let tmp = std::env::temp_dir().join("xkeen-route-run");
+        let _ = ensure_private_dir(&tmp);
+        tmp
+    }
+    #[cfg(not(unix))]
+    {
+        let tmp = std::env::temp_dir().join("xkeen-route-run");
+        let _ = std::fs::create_dir_all(&tmp);
+        tmp
+    }
+}
+
 /// Единый детект поддержки `-w` (без числового аргумента!) для `iptables v1.4.21` на KeeneticOS (AUDIT-013).
 pub fn iptables_wait_arg() -> Option<&'static str> {
     static WAIT_ARG: OnceLock<Option<&'static str>> = OnceLock::new();
@@ -61,6 +385,17 @@ pub fn run_iptables(args: &[&str]) -> Result<std::process::Output, String> {
 #[cfg(target_os = "linux")]
 pub fn run_iptables_ok(args: &[&str]) -> bool {
     run_iptables(args).is_ok()
+}
+
+/// Выполняет `ip6tables` с единым `-w` (если поддерживается) и возвращает `true` при коде 0.
+#[cfg(target_os = "linux")]
+pub fn run_ip6tables_ok(args: &[&str]) -> bool {
+    let mut cmd = std::process::Command::new("ip6tables");
+    if iptables_wait_arg().is_some() {
+        cmd.arg("-w");
+    }
+    cmd.args(args);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -998,18 +1333,20 @@ pub fn get_stack_memory_info() -> StackMemoryInfo {
             running: true,
         });
 
-        // AdGuard Home
+        // AdGuard Home (в Lite не отображаем неиспользуемый выключенный демон)
         let (agh_pid, agh_rss) = found_map.get("AdGuardHome").copied().unwrap_or((0, 0));
         let agh_running = agh_pid > 0 || agh_rss > 0;
-        total_rss_kb += agh_rss;
-        processes.push(ProcessMemoryInfo {
-            name: "AdGuardHome".to_string(),
-            display_name: "AdGuard Home".to_string(),
-            pid: if agh_pid > 0 { Some(agh_pid) } else { None },
-            rss_bytes: agh_rss * 1024,
-            rss_mb: ((agh_rss as f64) / 1024.0 * 10.0).round() / 10.0,
-            running: agh_running,
-        });
+        if !is_lite_edition() || agh_running {
+            total_rss_kb += agh_rss;
+            processes.push(ProcessMemoryInfo {
+                name: "AdGuardHome".to_string(),
+                display_name: "AdGuard Home".to_string(),
+                pid: if agh_pid > 0 { Some(agh_pid) } else { None },
+                rss_bytes: agh_rss * 1024,
+                rss_mb: ((agh_rss as f64) / 1024.0 * 10.0).round() / 10.0,
+                running: agh_running,
+            });
+        }
 
         // Zapret
         let (z_pid, z_rss, z_name, z_display) = if let Some(&(pid, rss)) = found_map.get("nfqws2") {
@@ -1145,7 +1482,31 @@ mod tests {
         assert!(!mem.processes.is_empty());
         assert!(mem.processes.iter().any(|p| p.name == "mihomo"));
         assert!(mem.processes.iter().any(|p| p.name == "xkeen-route"));
-        assert!(mem.processes.iter().any(|p| p.name == "AdGuardHome"));
+        if !is_lite_edition() {
+            assert!(mem.processes.iter().any(|p| p.name == "AdGuardHome"));
+        }
+    }
+
+    #[test]
+    fn test_parse_proc_mounts_is_internal_flash() {
+        let mounts_ubifs = "\
+rootfs / rootfs rw 0 0
+/dev/ubi0_0 /storage ubifs rw,relatime,compr=zlib 0 0
+/dev/ubi0_0 /opt ubifs rw,relatime,compr=zlib 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0
+";
+        assert!(parse_proc_mounts_is_internal_flash(mounts_ubifs, "/opt"));
+        assert!(parse_proc_mounts_is_internal_flash(mounts_ubifs, "/storage/entware"));
+        assert!(!parse_proc_mounts_is_internal_flash(mounts_ubifs, "/tmp/xkeen-route"));
+
+        let mounts_jffs2 = "/dev/mtdblock5 /opt jffs2 rw 0 0\n";
+        assert!(parse_proc_mounts_is_internal_flash(mounts_jffs2, "/opt"));
+
+        let mounts_usb = "\
+/dev/ubi0_0 /storage ubifs rw,compr=zlib 0 0
+/dev/sda1 /opt ext4 rw,noatime 0 0
+";
+        assert!(!parse_proc_mounts_is_internal_flash(mounts_usb, "/opt"));
     }
 
     #[test]
@@ -1442,13 +1803,14 @@ pub fn get_swap_status() -> SwapStatus {
     let swap_used_mb = swap_total_mb.saturating_sub(swap_free_mb);
     let swap_active = is_swap_active(swap_total_mb);
     let swap_file_exists = std::path::Path::new(SWAP_FILE_PATH).exists();
-    let swap_supported = is_swap_supported();
+    let flash_safe = is_flash_safe_mode();
+    let swap_supported = !flash_safe && is_swap_supported();
     let swappiness = read_swappiness();
     let (opt_disk_free_mb, opt_disk_total_mb) = get_opt_disk_space_mb().unwrap_or((0, 0));
 
     // Рекомендуем включить Swap на роутерах с ОЗУ <= 256 МБ (или при свободной ОЗУ < 32 МБ), если Swap не активен
     let recommend_swap =
-        swap_supported && !swap_active && (ram_total_mb <= 256 || ram_free_mb < 32);
+        !flash_safe && swap_supported && !swap_active && (ram_total_mb <= 256 || ram_free_mb < 32);
 
     SwapStatus {
         swap_supported,
@@ -1474,6 +1836,9 @@ pub async fn create_and_enable_swap(size_mb: u64) -> Result<SwapStatus, String> 
             "Недопустимый размер Swap: {} МБ (допустимые значения: 256, 512, 1024 МБ)",
             size_mb
         ));
+    }
+    if is_flash_safe_mode() {
+        return Err("Файл подкачки (Swap) отключён во внутренней NAND-памяти для защиты накопителя от износа".into());
     }
 
     // 1. Проверка свободного места на `/opt` (требуется Размер_Swap + 300 МБ)
@@ -1875,5 +2240,44 @@ mod diagnostics_tests {
         assert!(json.contains("\"tun_active\":true"));
         assert!(json.contains("\"dns_port\":5354"));
         assert!(json.contains("\"opt_rw\":true"));
+    }
+
+    #[test]
+    fn test_fwmark_contract_b_disjointness() {
+        assert_eq!(FWMARK_MULTIWAN_MASK, 0xf000_0000);
+        assert_eq!(FWMARK_KEENETIC_MASK, 0x0fff_fa00);
+        assert_eq!(FWMARK_ZAPRET, 0x0000_0400);
+        assert_eq!(FWMARK_XKEEN_LEGACY, 0x0000_0111);
+        assert_eq!(FWMARK_TPROXY, 0x0000_0115);
+
+        assert_eq!(FWMARK_MULTIWAN_MASK & FWMARK_KEENETIC_MASK, 0);
+        assert_eq!(FWMARK_MULTIWAN_MASK & FWMARK_ZAPRET, 0);
+        assert_eq!(FWMARK_MULTIWAN_MASK & FWMARK_XKEEN_LEGACY, 0);
+        assert_eq!(FWMARK_MULTIWAN_MASK & FWMARK_TPROXY, 0);
+        assert_eq!(FWMARK_KEENETIC_MASK & FWMARK_ZAPRET, 0);
+        assert_eq!(FWMARK_KEENETIC_MASK & FWMARK_XKEEN_LEGACY, 0);
+        assert_eq!(FWMARK_KEENETIC_MASK & FWMARK_TPROXY, 0);
+        assert_eq!(FWMARK_ZAPRET & FWMARK_XKEEN_LEGACY, 0);
+        assert_eq!(FWMARK_ZAPRET & FWMARK_TPROXY, 0);
+        assert_ne!(FWMARK_XKEEN_LEGACY, FWMARK_TPROXY);
+        assert_eq!(FWMARK_REGISTRY.multiwan_mark_mask, FWMARK_MULTIWAN_MASK);
+        assert_eq!(FWMARK_REGISTRY.zapret_fwmark, FWMARK_ZAPRET);
+        assert_eq!(FWMARK_REGISTRY.xkeen_mark, FWMARK_XKEEN_LEGACY);
+        assert_eq!(FWMARK_REGISTRY.tproxy_mark, FWMARK_TPROXY);
+        assert_eq!(FWMARK_REGISTRY.vkturn_table, 222);
+    }
+
+    #[tokio::test]
+    async fn test_acquire_netfilter_lock_reacquires_after_drop() {
+        {
+            let _g = acquire_netfilter_lock().await;
+        }
+        let _g2 = acquire_netfilter_lock().await;
+    }
+
+    #[test]
+    fn test_private_runtime_dir_exists() {
+        let dir = private_runtime_dir();
+        assert!(dir.is_dir(), "private_runtime_dir {:?} should exist", dir);
     }
 }

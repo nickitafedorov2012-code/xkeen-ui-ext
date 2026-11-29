@@ -34,7 +34,15 @@ pub struct RoutingPlan {
     pub proxy_server_targets: Vec<String>,
     pub use_statistic: bool,
     pub use_ipset: bool,
+    pub ecmp_supported: bool,
     pub management_ports: Vec<u16>,
+}
+
+impl RoutingPlan {
+    pub fn with_ecmp_supported(mut self, ecmp_supported: bool) -> Self {
+        self.ecmp_supported = ecmp_supported;
+        self
+    }
 }
 
 pub fn mark_hex(mark: u32) -> String {
@@ -99,6 +107,7 @@ pub fn build_routing_plan_full(
         proxy_server_targets,
         use_statistic,
         use_ipset,
+        ecmp_supported: true,
         management_ports,
     }
 }
@@ -246,12 +255,43 @@ pub fn build_iptables_mangle_commands(plan: &RoutingPlan) -> Vec<Vec<String>> {
                 ]);
             }
         }
-        // Весь неразмеченный прямой трафик из OUTPUT (Mihomo DIRECT, Zapret) -> L3-sticky ECMP таблица 189
-        cmds.push(vec![
-            "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
-            "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
-            "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(LAN_DIRECT_MARK),
-        ]);
+        // Весь неразмеченный прямой трафик из OUTPUT (Mihomo DIRECT, Zapret):
+        // при поддержке ECMP -> таблица 189 (LAN_DIRECT_MARK),
+        // на BusyBox ip без nexthop -> балансировка по весам через xt_statistic + CONNMARK.
+        if plan.ecmp_supported {
+            cmds.push(vec![
+                "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+                "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+                "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(LAN_DIRECT_MARK),
+            ]);
+        } else if plan.use_statistic {
+            let mut remaining: u32 = plan.active_wans.iter().map(|w| u32::from(w.weight)).sum();
+            for (idx, item) in plan.active_wans.iter().enumerate() {
+                if idx + 1 == plan.active_wans.len() || remaining <= u32::from(item.weight) {
+                    cmds.push(vec![
+                        "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+                        "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+                        "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
+                    ]);
+                    break;
+                }
+                let prob = (f64::from(item.weight) / f64::from(remaining)).clamp(0.01, 0.99);
+                remaining = remaining.saturating_sub(u32::from(item.weight));
+                cmds.push(vec![
+                    "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+                    "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+                    "-m".into(), "statistic".into(), "--mode".into(), "random".into(),
+                    "--probability".into(), format!("{prob:.4}"),
+                    "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
+                ]);
+            }
+        } else {
+            cmds.push(vec![
+                "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+                "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+                "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(plan.active_wans[0].wan.fwmark),
+            ]);
+        }
     }
 
     // 8. Сохраняем только верхний ниббл в conntrack
@@ -262,10 +302,7 @@ pub fn build_iptables_mangle_commands(plan: &RoutingPlan) -> Vec<Vec<String>> {
     ]);
 
     // --- XKEEN_MULTIWAN_PRE (mangle PREROUTING — ТОЛЬКО packet MARK, БЕЗ CONNMARK!) ---
-    cmds.push(vec![
-        "-t".into(), "mangle".into(), "-A".into(), CHAIN_PRE.into(),
-        "!".into(), "-i".into(), "br+".into(), "-j".into(), "RETURN".into(),
-    ]);
+    // AUD-31: положительное совпадение LAN-интерфейсов (br+, Bridge+, ra+) вместо `! -i br+`
     for cidr in ["127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"] {
         cmds.push(vec![
             "-t".into(), "mangle".into(), "-A".into(), CHAIN_PRE.into(),
@@ -303,11 +340,16 @@ pub fn build_iptables_mangle_commands(plan: &RoutingPlan) -> Vec<Vec<String>> {
             "-j".into(), "RETURN".into(),
         ]);
     }
-    cmds.push(vec![
-        "-t".into(), "mangle".into(), "-A".into(), CHAIN_PRE.into(),
-        "-m".into(), "mark".into(), "--mark".into(), zero_masked,
-        "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(LAN_DIRECT_MARK),
-    ]);
+    if plan.ecmp_supported {
+        for lan_if in ["br+", "Bridge+", "ra+"] {
+            cmds.push(vec![
+                "-t".into(), "mangle".into(), "-A".into(), CHAIN_PRE.into(),
+                "-i".into(), lan_if.into(),
+                "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+                "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(LAN_DIRECT_MARK),
+            ]);
+        }
+    }
 
     cmds
 }
@@ -357,6 +399,27 @@ pub async fn probe_ipset_available() -> bool {
     true
 }
 
+pub fn check_ip_version_supports_ecmp(version_output: &str) -> bool {
+    !version_output.to_ascii_lowercase().contains("busybox")
+}
+
+#[cfg(unix)]
+pub async fn probe_ecmp_nexthop_supported() -> bool {
+    match tokio::process::Command::new("ip").arg("-V").output().await {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            check_ip_version_supports_ecmp(&stdout) && check_ip_version_supports_ecmp(&stderr)
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn probe_ecmp_nexthop_supported() -> bool {
+    true
+}
+
 #[cfg(unix)]
 async fn ensure_jump_rule(chain: &str, target: &str) {
     let check = ["-t", "mangle", "-C", chain, "-j", target];
@@ -374,19 +437,33 @@ async fn remove_jump_rule(chain: &str, target: &str) {
     }
 }
 
+/// Атомарная синхронизация ipset через временный набор + `ipset swap` (AUD-15).
+pub(crate) fn build_ipset_swap_commands(set_name: &str, ips: &[String]) -> Vec<Vec<String>> {
+    if ips.is_empty() {
+        return vec![vec!["destroy".into(), set_name.into()]];
+    }
+    let tmp_name = format!("{set_name}_tmp");
+    let mut cmds = vec![
+        vec!["create".into(), set_name.into(), "hash:ip".into(), "-exist".into()],
+        vec!["create".into(), tmp_name.clone(), "hash:ip".into(), "-exist".into()],
+        vec!["flush".into(), tmp_name.clone()],
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for ip in ips {
+        if seen.insert(ip.as_str()) {
+            cmds.push(vec!["add".into(), tmp_name.clone(), ip.clone(), "-exist".into()]);
+        }
+    }
+    cmds.push(vec!["swap".into(), tmp_name.clone(), set_name.into()]);
+    cmds.push(vec!["destroy".into(), tmp_name]);
+    cmds
+}
+
 #[cfg(unix)]
 async fn sync_ipset(set_name: &str, ips: &[String]) {
-    if ips.is_empty() {
-        let _ = run_cmd("ipset", &["destroy", set_name]).await;
-        return;
-    }
-    let _ = run_cmd("ipset", &["create", set_name, "hash:ip", "-exist"]).await;
-    let _ = run_cmd("ipset", &["flush", set_name]).await;
-    let mut seen = HashSet::new();
-    for ip in ips {
-        if seen.insert(ip) {
-            let _ = run_cmd("ipset", &["add", set_name, ip, "-exist"]).await;
-        }
+    for args in build_ipset_swap_commands(set_name, ips) {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = run_cmd("ipset", &refs).await;
     }
 }
 
@@ -406,7 +483,7 @@ async fn write_ndm_hooks(port: u16) {
 
 pub(crate) fn format_ndm_hook_script(port: u16) -> String {
     format!(
-        "#!/bin/sh\ncurl -fsS -X POST -H 'Origin: http://127.0.0.1:{port}' http://127.0.0.1:{port}/api/multiwan/reconcile >/dev/null 2>&1 || true\n"
+        "#!/bin/sh\nexec 9>/tmp/xkeen-netfilter.lock\nflock -w 10 9 || exit 0\n(curl -fsS --max-time 5 -X POST -H 'Origin: http://127.0.0.1:{port}' http://127.0.0.1:{port}/api/multiwan/reconcile >/dev/null 2>&1 || true) &\n"
     )
 }
 
@@ -522,6 +599,7 @@ pub async fn apply_routing_plan(plan: &RoutingPlan, panel_port: u16) -> Result<(
         teardown_routing().await;
         return Ok(());
     }
+    let _nf_lock = crate::system::acquire_netfilter_lock().await;
 
     // 1. sysctl (L3 sticky = 0; L4 = 1 только при аварийном отсутствии xt_statistic)
     let hash_policy = if plan.use_statistic {
@@ -551,8 +629,13 @@ pub async fn apply_routing_plan(plan: &RoutingPlan, panel_port: u16) -> Result<(
         }
     }
 
-    // 2. ECMP таблица 189 для прямого/транзитного трафика
-    apply_ecmp_table_and_rule(plan).await;
+    // 2. ECMP таблица 189 для прямого/транзитного трафика (если ip поддерживает nexthop)
+    if plan.ecmp_supported {
+        apply_ecmp_table_and_rule(plan).await;
+    } else {
+        let _ = run_cmd("ip", &["rule", "del", "pref", "68"]).await;
+        let _ = run_cmd("ip", &["route", "flush", "table", &ECMP_ROUTE_TABLE.to_string()]).await;
+    }
 
     // 3. ipset для защиты платных подписок и балансировки прокси-узлов
     if plan.use_ipset {
@@ -580,6 +663,7 @@ pub async fn apply_routing_plan(_plan: &RoutingPlan, _panel_port: u16) -> Result
 
 #[cfg(unix)]
 pub async fn teardown_routing() {
+    let _nf_lock = crate::system::acquire_netfilter_lock().await;
     remove_jump_rule("OUTPUT", CHAIN_OUT).await;
     remove_jump_rule("PREROUTING", CHAIN_PRE).await;
     for chain in [CHAIN_OUT, CHAIN_PRE] {
@@ -689,12 +773,17 @@ pub fn check_routing_integrity(
         }
     }
 
-    let ecmp_lookup = format!("lookup {ECMP_ROUTE_TABLE}");
-    let ecmp_route_tbl = format!("table {ECMP_ROUTE_TABLE}");
-    let has_ecmp_rule = ip_rule_out.lines().any(|l| l.contains(&ecmp_lookup));
-    let has_ecmp_route = ip_route_all_out
-        .lines()
-        .any(|l| l.trim_start().starts_with("default ") && l.contains(&ecmp_route_tbl));
+    let missing_ecmp = if plan.ecmp_supported {
+        let ecmp_lookup = format!("lookup {ECMP_ROUTE_TABLE}");
+        let ecmp_route_tbl = format!("table {ECMP_ROUTE_TABLE}");
+        let has_ecmp_rule = ip_rule_out.lines().any(|l| l.contains(&ecmp_lookup));
+        let has_ecmp_route = ip_route_all_out
+            .lines()
+            .any(|l| l.trim_start().starts_with("default ") && l.contains(&ecmp_route_tbl));
+        !has_ecmp_rule || !has_ecmp_route
+    } else {
+        false
+    };
 
     RoutingIntegrity {
         out_jump_ok,
@@ -702,7 +791,7 @@ pub fn check_routing_integrity(
         out_chain_ok,
         pre_chain_ok,
         missing_wan_slots,
-        missing_ecmp: !has_ecmp_rule || !has_ecmp_route,
+        missing_ecmp,
     }
 }
 
@@ -759,6 +848,7 @@ pub async fn repair_routing_in_place(
     if plan.active_wans.is_empty() || integrity.is_intact() {
         return Ok(());
     }
+    let _nf_lock = crate::system::acquire_netfilter_lock().await;
     for &slot in &integrity.missing_wan_slots {
         if let Some(item) = plan.active_wans.iter().find(|w| w.wan.slot == slot) {
             apply_wan_table_and_rules(item).await?;

@@ -217,3 +217,51 @@
   - Проверены `ip rule` (`60`/`61` `fwmark`, `68` ECMP `189`, `70`/`71` source-IP), `fib_multipath_hash_policy=0`, `070-xkeen-multiwan.sh` (`Origin: http://127.0.0.1:1001`, ответ `200`), самовосстановление после удаления `OUTPUT -j XKEEN_MULTIWAN_OUT` за `0.20s`, 3× `GET /api/update/check?force=true` (`0.103s`, `0.302s`, `0.309s`).
   - Замеры скорости (8 направлений): `1-WAN apcli0` `16.86 Mbps`, `1-WAN apcli1` `23.37 Mbps`, `2-WAN BONDING (ECMP)` одновременно задействовал оба канала (`apcli0_RX = 7.03 MB` / `7.26 Mbps` + `apcli1_RX = 2.64 MB` / `2.73 Mbps`).
   - Визуальный аудит скриншотов (`final_step_6.png` Дашборд, `final_step_8.png` Настройки, `final_step_16.png` VK-туннель) — без обрезаний и наплывов, `TrafficGraph` строго 2 канала. Готово к коммиту (ожидается разрешение пользователя и номер версии).
+
+---
+
+## Реализация `XKeen Route Lite` (`xkeen-route-lite-*`)
+
+- `[DONE]` **Шаг 1: Базовая инфраструктура `Lite` и сжатие бинарника** (`backend/Cargo.toml`, `backend/build.rs`, `backend/src/updater.rs`, `frontend/vite.config.ts`, `backend/src/system.rs`, `backend/src/main.rs`, `backend/src/api/status.rs`) — `system::` 14/14 passed (full & lite).
+- `[DONE]` **Шаг 2: Полная защита NAND от записи (`Zero NAND Wear`)** (`logger.rs`, `main.rs`, `api/system_ssh.rs`, `traffic.rs`, `failover/quarantine.rs`, `failover/probe.rs`, `watchdog.rs`, `free_sub/mod.rs`, `vkturn/mod.rs`, `vkturn/health.rs`, `routing/ipset.rs`, `routing/iptables.rs`) — `regression_flash_safe` passed (full & lite, 0 warnings).
+- `[DONE]` **Шаг 3: Безопасное самообновление `Lite` и ядра `csqtt-client`** (`backend/src/updater.rs`, `backend/src/vkturn/health.rs`) — `updater::tests` 30/30 passed (full & lite).
+- `[DONE]` **Шаг 4: Автономность холодного старта и Zero-GitHub Bootstrap** (`backend/src/main.rs`, `backend/src/free_sub/mod.rs`).
+- `[DONE]` **Шаг 5: Прямой экспорт/импорт бэкапов и чистый `Lite` UI** (`backend/src/api/backups.rs`, `backend/src/api/router.rs`, `frontend/src/utils/edition.ts`, `frontend/src/utils/edition.test.tsx`, `frontend/src/types.ts`, `frontend/src/App.tsx`, `frontend/src/components/Header.tsx`, `frontend/src/components/Dashboard.tsx`, `frontend/src/components/Settings.tsx`, `frontend/src/components/settings/SystemSettingsCards.tsx`).
+- `[DONE]` **Шаг 6: CI/CD и `setup.sh`** (`.github/workflows/build.yml`, `setup.sh`).
+- `[DONE]` **Шаг 7: Тесты, кросс-сборка ARM64 (`full` и `lite`), живая проверка на `192.168.1.1`, UI-аудит и откат**:
+  - Frontend: `npm --prefix frontend test -- --run` — 50/50 файлов, 397/397 тестов зелёные; `npm --prefix frontend run build` — 0 ошибок, 0 `.map` файлов в `frontend/dist`.
+  - Backend: `cargo test --manifest-path backend/Cargo.toml` (`full`) — 882/882 зелёные; `cargo test --manifest-path backend/Cargo.toml --features lite` — все тесты зелёные (exit 0).
+  - Кросс-сборка ARM64 (`aarch64-unknown-linux-musl`): `xkeen-route-full-arm64` — `7,880,016 B` (`7.51 MB` raw, `4,076,282 B` / `3.89 MB` zlib); `xkeen-route-lite-arm64` — `7,877,536 B` (`7.51 MB` raw, `4,074,928 B` / `3.89 MB` zlib).
+  - Живой тест на `192.168.1.1`: подтверждены `edition="lite"`, `flash_safe_mode=true`, хранение логов/PID/кэша/статистики/`csqtt`/`__free_sub_probe.yaml` в `/tmp/xkeen-route/`, приём симлинка `__free_sub_probe.yaml` реальным `mihomo` v1.19.34, профиль `log-level: warning` + `store-fake-ip: false`, `GET /api/backups/export-direct` (`200`), рестарт `S99xkeen-route` и восстановление `vkturn` (`connected`, 40 потоков).
+  - UI-аудит `http://192.168.1.1:1001` (0 ошибок консоли, 0 HTTP >= 400): проверены скриншоты Дашборда (`1280x800` и `390x844`), Серверов, Белых списков, VK-туннеля и Настроек — бейдж `LITE`, скрыты AdGuard/Swap/неустановленный Zapret/локальный список бэкапов, работают кнопки прямого экспорта/восстановления `.xkbak`.
+  - Откат `192.168.1.1`: восстановлены исходные `/opt/sbin/xkeen-route` и `/opt/etc/init.d/S99xkeen-route`, удалены `.bak_pre_lite` и `/tmp/xkeen-route.lite`, сервис и `vkturn` (`connected`) подняты.
+
+- `[NEXT]` **Ожидание решения пользователя**: подтвердить разрешение на коммит и номер версии/тега (например, следующая `-beta.(N+1)`).
+
+### 2026-11-28 (Dual-WAN Deep Debug Fixes)
+- `[DONE]` **Фикс 4 багов Dual-WAN (Auto bufferbloat/EMA/hysteresis, BusyBox ECMP fallback, csqtt-client SHA-256 + hot `--wan-marks` sync)**:
+  - Изменённые файлы: `backend/src/multiwan/health.rs`, `backend/src/multiwan/routing.rs`, `backend/src/multiwan/mod.rs`, `backend/src/multiwan/tests.rs`, `backend/src/vkturn/health.rs`, `backend/src/vkturn/tests.rs`, `backend/src/api/vkturn.rs`, `frontend/src/types.ts`, `frontend/src/components/VkTurn.tsx`, `frontend/src/components/VkTurn.test.tsx`.
+  - Проверки и сборки:
+    - `npm --prefix frontend test -- --run`: 50 файлов, 398/398 тестов пройдены; `npm --prefix frontend run build` успешен (`3.08s`).
+    - `cargo test --manifest-path backend/Cargo.toml` (`full`, 885/885), `cargo test --manifest-path backend/Cargo.toml --features lite`, `cargo zigbuild --release --target aarch64-unknown-linux-musl` (`3m 55s`) — все зелёные.
+  - Живой деплой и тест на `192.168.2.1`:
+    - Бинарник залит с проверкой SHA-256 (`18bd2826036688ce46ce35e5eb6778bad6b05e6177478adb17dfe42837ffe09f`), `core_version=csqtt-core-mw-0e90df2`, `core_update_required=false`, `phase=connected`.
+    - Горячее включение Multi-WAN (`enabled=true, mode="auto"`) автоматически перезапустило `csqtt-client` с `--wan-marks` (`wan_streams: {"0x10000000":20,"0x20000000":20}`, `40/40` потоков).
+    - `XKEEN_MULTIWAN_OUT` использует `statistic --mode random` + `CONNMARK --save-mark` без `0x90000000`; `Auto`-веса стабильно держатся `65% / 35%` без осцилляций; `INET_204=204`, `BACKUP_EXPORT=200`, `.bak_dualwan_fix` удалён.
+- `[NEXT]` **Ожидание решения пользователя**: подтвердить номер версии/тега (например, следующая `-beta.(N+1)`), разрешение на `git commit` / `git push` и включать ли в этот коммит уже имеющиеся незакоммиченные правки `XKeen Route Lite`.
+
+---
+
+## Полный порт Afteroid/csqttr + фиксы VK-туннеля
+- `[IN_PROGRESS]` **Шаг 1 (`csqttr/rust-client`)**: `turn_core.rs` + `turn.rs` (не глотать `RESULT_AUTHENTICATION (-7)` при серии/ошибке HMAC), `auth.rs` (`check_ok_error` в `legacy_path`), `main.rs` (`MAX_VK_HASHES = 7`), `worker.rs` (TTL свежести кредов 30 мин, счётчик подряд идущих `TURN Allocate timeout (-6)` с инвалидацией, failover мёртвой группы на живые хеши) + анти-регрессионные тесты и `cargo test`.
+- `[NEXT]` **Шаг 2 (`xkeen-ui-ext-main/backend`)**: `config.rs`, `vkturn/{mod,auth,tunnel,health}.rs` (полный порт логики `Afteroid/csqttr`, все 5 TURN-подсетей + `95.163.0.0/16`, обработка всех событий ядра `CALL_UNAVAILABLE`/`ACTIVE_ZERO`/`NETWORK_SUSPECT`/`SERVER_RESTART`/`WORKERS`/`PROGRESS`/`DTLS`, `--validate-vk-hashes`, детектор частичной деградации).
+- `[NEXT]` **Шаг 3 (`xkeen-ui-ext-main` API + Frontend)**: `/api/vkturn/check-links`, расширение `/api/vkturn/status` и `/api/vkturn/config`, UI статусы ссылок + кнопка проверки + контролы Gooby/SRTP/TURN-подсетей/VK-авторизации.
+- `[DONE]` **Шаг 4**: Полный прогон анти-регрессионных тестов (`csqttr/rust-client` + `backend` full/lite + `frontend` vitest/build), финализация `HANDOFF_STATE.md`.
+
+---
+
+## Тотальный аудит безопасности и стабильности (AUD-01..AUD-46) — `v1.17.2-beta.1`
+- `[DONE]` **Полный аудит и исправления (`csqttr` + `xkeen-route` backend & frontend + `setup.sh` + CI)**:
+  - Закрыты все 46 пунктов аудита (`AUD-01`..`AUD-46`): DTLS-пиннинг и запрет тихого даунгрейда, лимиты распаковки маршрутов, STUN/TURN hardening, защита сессий и cookie, фильтрация опасных аргументов DPI и YAML/shell-инъекций, блокировка обходов IPv6 и `flock`/mutex-синхронизация netfilter, проверка SHA-256 обновлений/архивов, защита от затирания секретов масками и честная индикация состояния в UI.
+  - Локальные тесты: `frontend` (`vitest` 51/51 файлов, 378/378 + `vite build`), `csqttr/rust-client` (412/412), `csqttr/ios-core` (`cargo check`), `backend` default (935/935, 0 warnings) и `--features lite` (935/935, 0 warnings), `sh -n setup.sh` и проверка pinned SHA в workflows — 100% зелёные.
+- `[IN_PROGRESS]` **Бета-релиз `v1.17.2-beta.1`, кросс-сборка ARM64 и живые боевые тесты на `192.168.1.1`**.

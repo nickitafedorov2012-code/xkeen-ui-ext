@@ -131,7 +131,9 @@ pub(crate) fn apply_domain_rules_with_priority_for_target(
     if has_dev_domains {
         device_block.push(DEV_DOMAINS_BEGIN.to_string());
         for (ip, rules) in device_domains {
-            let cidr = format_src_ip_cidr(ip);
+            let Some(cidr) = format_src_ip_cidr(ip) else {
+                continue;
+            };
             for r in rules {
                 let raw_dom = r.domain.trim();
                 let dom = raw_dom.to_lowercase();
@@ -153,8 +155,7 @@ pub(crate) fn apply_domain_rules_with_priority_for_target(
                         device_block.push(format!(
                             "  - AND,((SRC-IP-CIDR,{cidr}),(DOMAIN-SUFFIX,{dom})),{target},no-resolve"
                         ));
-                    } else if crate::config::is_valid_ip_or_cidr(raw_dom) {
-                        let dst_cidr = format_src_ip_cidr(raw_dom);
+                    } else if let Some(dst_cidr) = format_src_ip_cidr(raw_dom) {
                         device_block.push(format!(
                             "  - AND,((SRC-IP-CIDR,{cidr}),(IP-CIDR,{dst_cidr})),{target},no-resolve"
                         ));
@@ -215,30 +216,36 @@ pub(crate) fn apply_domain_rules_with_priority_for_target(
 }
 
 /// Нормализует IP или CIDR строку для правила SRC-IP-CIDR (IPv4 -> /32, IPv6 -> /128, без дублирования /32/32).
-pub fn format_src_ip_cidr(ip: &str) -> String {
+/// Возвращает `None` при невалидном IP/CIDR (AUD-27).
+pub fn format_src_ip_cidr(ip: &str) -> Option<String> {
     let clean = ip.trim();
+    if clean.is_empty() {
+        return None;
+    }
     if let Some((addr_str, prefix_str)) = clean.split_once('/') {
         if let Ok(addr) = addr_str.trim().parse::<std::net::IpAddr>() {
             if let Ok(prefix) = prefix_str.trim().parse::<u8>() {
                 if (addr.is_ipv4() && prefix <= 32) || (addr.is_ipv6() && prefix <= 128) {
-                    return format!("{addr}/{prefix}");
+                    return Some(format!("{addr}/{prefix}"));
                 }
             }
         }
+        return None;
     }
     if let Ok(addr) = clean.parse::<std::net::IpAddr>() {
         let prefix = if addr.is_ipv6() { 128 } else { 32 };
-        return format!("{addr}/{prefix}");
+        return Some(format!("{addr}/{prefix}"));
     }
-    let prefix = if clean.contains(':') { "128" } else { "32" };
-    format!("{clean}/{prefix}")
+    None
 }
 
 /// Строка правила для устройства (IPv4 -> /32, IPv6 -> /128).
 pub fn rule_line(ip: &str, group_name: &str) -> String {
     // IPv4 -> /32, IPv6 -> /128
-    let cidr = format_src_ip_cidr(ip);
-    format!("  - SRC-IP-CIDR,{cidr},{group_name}")
+    match format_src_ip_cidr(ip) {
+        Some(cidr) => format!("  - SRC-IP-CIDR,{cidr},{group_name}"),
+        None => String::new(),
+    }
 }
 
 pub(crate) fn extract_block<'a>(yaml: &'a str, begin: &str, end: &str) -> Option<&'a str> {
@@ -635,5 +642,20 @@ pub fn apply_ignore_to_providers(yaml: &str, _ignore: &[String], saved: &mut std
         }
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aud27_format_src_ip_cidr_returns_none_on_invalid_ip() {
+        assert_eq!(format_src_ip_cidr("192.168.1.1").as_deref(), Some("192.168.1.1/32"));
+        assert_eq!(format_src_ip_cidr("2001:db8::1").as_deref(), Some("2001:db8::1/128"));
+        assert_eq!(format_src_ip_cidr("10.0.0.0/8").as_deref(), Some("10.0.0.0/8"));
+        assert_eq!(format_src_ip_cidr("not-an-ip"), None);
+        assert_eq!(format_src_ip_cidr("192.168.1.1/99"), None);
+        assert_eq!(format_src_ip_cidr(""), None);
+    }
 }
 

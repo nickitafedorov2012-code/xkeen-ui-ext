@@ -52,6 +52,71 @@ pub fn update_guard_marker_path(config_path: &Path) -> PathBuf {
     dir.join("update-guard.json")
 }
 
+pub fn is_valid_semver_tag(tag: &str) -> bool {
+    let s = tag.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    if s.is_empty() {
+        return false;
+    }
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=4).contains(&parts.len()) {
+        return false;
+    }
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    if let Some(p) = pre {
+        if p.is_empty()
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_private_dir_sync(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn open_private_staging_file_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    let _ = std::fs::remove_file(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+async fn open_private_staging_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let _ = tokio::fs::remove_file(path).await;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path).await
+}
+
 pub fn write_update_guard_marker(marker: &Path, state: &UpdateGuardState) -> std::io::Result<()> {
     use std::io::Write;
     let body = serde_json::to_vec_pretty(state)
@@ -60,7 +125,7 @@ pub fn write_update_guard_marker(marker: &Path, state: &UpdateGuardState) -> std
         std::fs::create_dir_all(parent)?;
     }
     let tmp = marker.with_extension("json.tmp");
-    let mut f = std::fs::File::create(&tmp)?;
+    let mut f = open_private_staging_file_sync(&tmp)?;
     f.write_all(&body)?;
     f.sync_all()?;
     std::fs::rename(&tmp, marker)
@@ -100,7 +165,7 @@ pub fn rollback_binary_atomic(bak: &Path, bin: &Path) -> Result<(), String> {
     let staging = parent.join(format!(".{file_name}.rollback.{}", std::process::id()));
 
     let bytes = std::fs::read(bak).map_err(|e| format!("чтение бэкапа {}: {e}", bak.display()))?;
-    let mut f = std::fs::File::create(&staging)
+    let mut f = open_private_staging_file_sync(&staging)
         .map_err(|e| format!("создание staging {}: {e}", staging.display()))?;
     if let Err(e) = f.write_all(&bytes) {
         let _ = std::fs::remove_file(&staging);
@@ -164,13 +229,16 @@ pub fn handle_startup_update_guard(config_path: &Path) {
                 crate::log_e!("[UPDATE] Файл бэкапа {} не найден, откат невозможен", guard.bak_path);
             }
             clear_update_guard_marker(&marker);
-            if Path::new(&guard.init_script).exists() {
+            if crate::config::is_valid_init_script_path(&guard.init_script)
+                && Path::new(&guard.init_script).exists()
+            {
                 #[cfg(unix)]
                 {
-                    let cmd = format!("(sleep 1 && {} restart) >/dev/null 2>&1 &", guard.init_script);
                     let _ = std::process::Command::new("sh")
                         .arg("-c")
-                        .arg(&cmd)
+                        .arg("(sleep 1 && exec sh \"$1\" restart) >/dev/null 2>&1 &")
+                        .arg("_")
+                        .arg(&guard.init_script)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -236,8 +304,8 @@ struct JsDelivrResolved {
     version: String,
 }
 
-/// Встроенный DEVELOPMENT.md как надёжный фоллбэк списка изменений текущей версии.
-const EMBEDDED_DEV_MD: &str = include_str!("../../DEVELOPMENT.md");
+/// Встроенные заметки последних 3 релизов из DEVELOPMENT.md (через build.rs) для компактности бинарника.
+const EMBEDDED_DEV_MD: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded_changelog.md"));
 
 /// Клиент с проксированием через Mihomo mixed-port (обход блокировок ТСПУ для локальных процессов).
 pub fn proxied_client(proxy_addr: &str) -> Option<reqwest::Client> {
@@ -564,8 +632,7 @@ async fn stream_url_to_file(
     }
 
     let expected_len = res.content_length();
-    let _ = tokio::fs::remove_file(dest).await;
-    let mut file = tokio::fs::File::create(dest)
+    let mut file = open_private_staging_file(dest)
         .await
         .map_err(|e| format!("Создание временного файла: {e}"))?;
 
@@ -1468,8 +1535,15 @@ pub fn validate_elf_header(header: &[u8], target_arch: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Список кандидатов на имя ассета в релизах GitHub для заданной архитектуры.
-pub fn get_asset_candidates(arch: &str) -> Vec<&'static str> {
+/// Список кандидатов на имя ассета в релизах GitHub для заданной архитектуры и редакции.
+pub fn get_asset_candidates_for_edition(arch: &str, is_lite: bool) -> Vec<&'static str> {
+    if is_lite {
+        return match arch {
+            "aarch64" => vec!["xkeen-route-lite-arm64-v8a"],
+            "arm" | "armv7" | "armv7-v7a" => vec!["xkeen-route-lite-armv7-v7a"],
+            _ => vec![],
+        };
+    }
     match arch {
         "aarch64" => vec!["xkeen-route-arm64-v8a"],
         "mipsel" | "mips32le" => vec!["xkeen-route-mipsel", "xkeen-route-mips32le"],
@@ -1477,6 +1551,95 @@ pub fn get_asset_candidates(arch: &str) -> Vec<&'static str> {
         "arm" | "armv7" | "armv7-v7a" => vec!["xkeen-route-armv7-v7a", "xkeen-route-armv7"],
         _ => vec![],
     }
+}
+
+/// Список кандидатов на имя ассета в релизах GitHub для текущей сборки.
+pub fn get_asset_candidates(arch: &str) -> Vec<&'static str> {
+    get_asset_candidates_for_edition(arch, crate::system::is_lite_edition())
+}
+
+/// Генерирует атомарный скрипт обновления для `flash_safe_mode` (RAM + UBIFS):
+/// 1) останавливает запущенный процесс (освобождает orphan inode на UBIFS),
+/// 2) удаляет старый бинарник и копирует новый из `/tmp` с `chmod 755` и `sync`,
+/// 3) обновляет `create-init` и запускает сервис,
+/// 4) ждёт до 25с стабильной работы и при сбое откатывает бэкап из `/tmp`.
+pub fn build_flash_safe_update_script(
+    bin_path: &str,
+    new_bin: &str,
+    bak_bin: &str,
+    init_script: &str,
+) -> String {
+    format!(
+        r#"#!/bin/sh
+set -u
+BIN="{bin_path}"
+NEW="{new_bin}"
+BAK="{bak_bin}"
+INIT="{init_script}"
+
+cleanup() {{
+  rm -f "$NEW" "$BAK" /tmp/xkeen-route-apply-update.sh 2>/dev/null || true
+}}
+
+sleep 1
+if [ -x "$INIT" ]; then
+  sh "$INIT" stop >/dev/null 2>&1 || true
+fi
+attempt=0
+while pidof xkeen-route >/dev/null 2>&1 && [ "$attempt" -lt 15 ]; do
+  attempt=$((attempt + 1))
+  sleep 1
+done
+killall -9 xkeen-route >/dev/null 2>&1 || true
+sleep 1
+
+rm -f "$BIN"
+if ! cp "$NEW" "$BIN" || ! chmod 755 "$BIN"; then
+  rm -f "$BIN"
+  cp "$BAK" "$BIN" && chmod 755 "$BIN"
+  sync
+  [ -x "$INIT" ] && sh "$INIT" start >/dev/null 2>&1 || true
+  cleanup
+  exit 1
+fi
+sync
+
+"$BIN" create-init >/dev/null 2>&1 || true
+if [ -x "$INIT" ]; then
+  sh "$INIT" start >/dev/null 2>&1 || true
+else
+  nohup "$BIN" -p 1001 >/tmp/xkeen-route/xkeen-route.log 2>&1 &
+fi
+
+healthy=0
+wait_i=0
+while [ "$wait_i" -lt 25 ]; do
+  sleep 1
+  wait_i=$((wait_i + 1))
+  if [ -x "$INIT" ] && sh "$INIT" status >/dev/null 2>&1; then
+    healthy=$((healthy + 1))
+    [ "$healthy" -ge 3 ] && break
+  elif pidof xkeen-route >/dev/null 2>&1; then
+    healthy=$((healthy + 1))
+    [ "$healthy" -ge 3 ] && break
+  else
+    healthy=0
+  fi
+done
+
+if [ "$healthy" -lt 3 ]; then
+  [ -x "$INIT" ] && sh "$INIT" stop >/dev/null 2>&1 || true
+  killall -9 xkeen-route >/dev/null 2>&1 || true
+  rm -f "$BIN"
+  cp "$BAK" "$BIN" && chmod 755 "$BIN"
+  sync
+  [ -x "$INIT" ] && sh "$INIT" start >/dev/null 2>&1 || true
+fi
+
+cleanup
+exit 0
+"#
+    )
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1563,21 +1726,38 @@ pub async fn install(
         return api_err(format!("Недопустимый путь к init-скрипту '{init_script_str}'"));
     }
 
+    let flash_safe = crate::system::is_flash_safe_mode();
+
     // Удаляем устаревший .bak до проверки места, чтобы он не занимал лишние ~11 МБ на флеше
     let old_bak = Path::new(&bin_path_str).with_extension("bak");
     if old_bak.exists() {
         let _ = tokio::fs::remove_file(&old_bak).await;
     }
 
-    // Проверка свободного места: 15 МБ на /opt/tmp (часто tmpfs в RAM) и 25 МБ в каталоге бинарника
-    const MIN_TMP_BYTES: u64 = 15 * 1024 * 1024;
-    const MIN_BIN_BYTES: u64 = 25 * 1024 * 1024;
-    if let Err(e) = check_free_space_mb(Path::new("/opt/tmp"), MIN_TMP_BYTES).await {
-        return api_err(e);
-    }
-    if let Some(bin_dir) = Path::new(&bin_path_str).parent() {
-        if let Err(e) = check_free_space_mb(bin_dir, MIN_BIN_BYTES).await {
+    // Проверка свободного места:
+    // В flash_safe_mode (NAND ubifs) требуется >= 25 МБ в /tmp (RAM) и >= 5 МБ в /opt/sbin,
+    // т.к. старый файл удаляется после остановки процесса до записи нового.
+    if flash_safe {
+        const MIN_TMP_FLASH_SAFE: u64 = 25 * 1024 * 1024;
+        const MIN_BIN_FLASH_SAFE: u64 = 5 * 1024 * 1024;
+        if let Err(e) = check_free_space_mb(Path::new("/tmp"), MIN_TMP_FLASH_SAFE).await {
             return api_err(e);
+        }
+        if let Some(bin_dir) = Path::new(&bin_path_str).parent() {
+            if let Err(e) = check_free_space_mb(bin_dir, MIN_BIN_FLASH_SAFE).await {
+                return api_err(e);
+            }
+        }
+    } else {
+        const MIN_TMP_BYTES: u64 = 15 * 1024 * 1024;
+        const MIN_BIN_BYTES: u64 = 25 * 1024 * 1024;
+        if let Err(e) = check_free_space_mb(Path::new("/opt/tmp"), MIN_TMP_BYTES).await {
+            return api_err(e);
+        }
+        if let Some(bin_dir) = Path::new(&bin_path_str).parent() {
+            if let Err(e) = check_free_space_mb(bin_dir, MIN_BIN_BYTES).await {
+                return api_err(e);
+            }
         }
     }
 
@@ -1615,6 +1795,9 @@ pub async fn install(
             Err(e) => return api_err(e),
         };
     let ver = rel.tag_name.clone();
+    if !is_valid_semver_tag(&ver) {
+        return api_err(format!("Некорректный формат версии релиза: '{ver}'"));
+    }
     if let Some(ref target) = req.target_version {
         if ver.trim_start_matches('v') != target.trim_start_matches('v') {
             return api_err(format!(
@@ -1640,9 +1823,19 @@ pub async fn install(
         .map(|c| (c.label, c.client))
         .collect();
 
-    let tmp_dir = Path::new("/opt/tmp");
-    let _ = tokio::fs::create_dir_all(tmp_dir).await;
-    let tmp = tmp_dir.join(format!("xkeen-route.{}.staging", std::process::id()));
+    let tmp_dir = if flash_safe {
+        PathBuf::from("/tmp")
+    } else {
+        let priv_dir = Path::new("/opt/tmp").join("xkeen-route-staging");
+        let _ = ensure_private_dir_sync(&priv_dir);
+        priv_dir
+    };
+    let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+    let tmp = if flash_safe {
+        tmp_dir.join("xkeen-route.new")
+    } else {
+        tmp_dir.join(format!("xkeen-route.{}.staging", std::process::id()))
+    };
 
     let limits = DownloadLimits {
         response: Duration::from_secs(20),
@@ -1767,8 +1960,60 @@ pub async fn install(
         }
     }
 
-    // Резервное копирование текущего бинарника
+    // Резервное копирование и замена:
+    // В flash_safe_mode (NAND ubifs) делаем бэкап в /tmp/xkeen-route.bak и запускаем атомарный скрипт,
+    // который останавливает текущий процесс (освобождая orphan inode), удаляет старый бинарник и копирует новый.
     let target_bin = Path::new(&bin_path_str);
+    if flash_safe {
+        let bak_tmp = Path::new("/tmp/xkeen-route.bak");
+        if target_bin.exists() {
+            let _ = tokio::fs::remove_file(bak_tmp).await;
+            if let Err(e) = tokio::fs::copy(target_bin, bak_tmp).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return api_err(format!("Не удалось создать резервную копию в /tmp/xkeen-route.bak: {e}"));
+            }
+        }
+        let apply_script_path = Path::new("/tmp/xkeen-route-apply-update.sh");
+        let script_body = build_flash_safe_update_script(
+            &bin_path_str,
+            &tmp.to_string_lossy(),
+            &bak_tmp.to_string_lossy(),
+            &init_script_str,
+        );
+        if let Err(e) = tokio::fs::write(apply_script_path, &script_body).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            let _ = tokio::fs::remove_file(bak_tmp).await;
+            return api_err(format!("Не удалось записать скрипт обновления: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(apply_script_path, std::fs::Permissions::from_mode(0o755)).await;
+        }
+        crate::log_i!("[UPDATE] Flash-safe обновление {ver} ({chosen_asset}): запуск фонового скрипта замены");
+        #[cfg(unix)]
+        {
+            let spawn_res = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg("nohup sh /tmp/xkeen-route-apply-update.sh >/tmp/xkeen-route-update.log 2>&1 &")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            match spawn_res {
+                Ok(mut child) => {
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+                Err(e) => {
+                    return api_err(format!("Не удалось запустить скрипт обновления: {e}"));
+                }
+            }
+        }
+        return api_ok(json!({ "installed": ver, "restarting": true, "success": true }));
+    }
+
     let bak_bin_buf = target_bin.with_extension("bak");
     let bak_bin = bak_bin_buf.as_path();
     if target_bin.exists() {
@@ -1795,10 +2040,25 @@ pub async fn install(
         let _ = tokio::fs::set_permissions(staged_dest, std::fs::Permissions::from_mode(0o755)).await;
     }
 
+    // AUD-29: Записываем update-guard.json + sync_all() ДО rename, чтобы при мгновенном сбое/потере питания откат был гарантирован
+    let guard_marker = update_guard_marker_path(&state.config_path);
+    let guard_state = UpdateGuardState {
+        version: ver.clone(),
+        bin_path: target_bin.to_string_lossy().to_string(),
+        bak_path: bak_bin.to_string_lossy().to_string(),
+        init_script: init_script_str.clone(),
+        started_at: current_unix_secs(),
+        attempts: 0,
+    };
+    if let Err(e) = write_update_guard_marker(&guard_marker, &guard_state) {
+        crate::log_w!("[UPDATE] Не удалось записать маркер отката: {e}");
+    }
+
     if let Err(e) = tokio::fs::rename(staged_dest, target_bin).await {
         // Не удаляем target_bin при ошибке rename — пробуем copy
         if let Err(copy_err) = tokio::fs::copy(staged_dest, target_bin).await {
             let _ = tokio::fs::remove_file(staged_dest).await;
+            clear_update_guard_marker(&guard_marker);
             return api_err(format!("Ошибка установки бинарника: {copy_err} (rename: {e})"));
         }
         let _ = tokio::fs::remove_file(staged_dest).await;
@@ -1834,50 +2094,50 @@ pub async fn install(
 
     crate::log_i!("[UPDATE] Установлена {ver} ({chosen_asset}), запуск перезапуска сервиса");
 
-    let guard_marker = update_guard_marker_path(&state.config_path);
-    let guard_state = UpdateGuardState {
-        version: ver.clone(),
-        bin_path: target_bin.to_string_lossy().to_string(),
-        bak_path: bak_bin.to_string_lossy().to_string(),
-        init_script: init_script_str.clone(),
-        started_at: current_unix_secs(),
-        attempts: 0,
-    };
-    if let Err(e) = write_update_guard_marker(&guard_marker, &guard_state) {
-        crate::log_w!("[UPDATE] Не удалось записать маркер отката: {e}");
-    }
-
-    if Path::new(&init_script_str).exists() {
+    if crate::config::is_valid_init_script_path(&init_script_str) && Path::new(&init_script_str).exists() {
         #[cfg(unix)]
         {
-            let restart_cmd = format!("(sleep 1 && {} restart) >/dev/null 2>&1 &", init_script_str);
             let spawn_res = tokio::process::Command::new("sh")
                 .arg("-c")
-                .arg(&restart_cmd)
+                .arg("(sleep 1 && exec sh \"$1\" restart) >/dev/null 2>&1 &")
+                .arg("_")
+                .arg(&init_script_str)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn();
 
-            if let Err(e) = spawn_res {
-                // Если не удалось даже запустить команду перезапуска, пробуем восстановить из .bak
-                clear_update_guard_marker(&guard_marker);
-                if bak_bin.exists() {
-                    let bak_c = bak_bin.to_path_buf();
-                    let bin_c = target_bin.to_path_buf();
-                    let _ = tokio::task::spawn_blocking(move || rollback_binary_atomic(&bak_c, &bin_c)).await;
+            match spawn_res {
+                Ok(mut child) => {
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
                 }
-                return api_err(format!("Не удалось запустить перезапуск службы: {e}"));
+                Err(e) => {
+                    // Если не удалось даже запустить команду перезапуска, пробуем восстановить из .bak
+                    clear_update_guard_marker(&guard_marker);
+                    if bak_bin.exists() {
+                        let bak_c = bak_bin.to_path_buf();
+                        let bin_c = target_bin.to_path_buf();
+                        let _ = tokio::task::spawn_blocking(move || rollback_binary_atomic(&bak_c, &bin_c)).await;
+                    }
+                    return api_err(format!("Не удалось запустить перезапуск службы: {e}"));
+                }
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = tokio::process::Command::new(init_script_str)
+            if let Ok(mut child) = tokio::process::Command::new(&init_script_str)
                 .arg("restart")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn();
+                .spawn()
+            {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
         }
         api_ok(json!({ "installed": ver, "restarting": true, "success": true }))
     } else {
@@ -2363,6 +2623,9 @@ pub async fn mihomo_install(
     if tag.is_empty() {
         return api_err("Не указана версия ядра Mihomo для установки");
     }
+    if !is_valid_semver_tag(tag) {
+        return api_err(format!("Некорректный формат версии ядра Mihomo: '{tag}'"));
+    }
 
     let validated_custom_url = if let Some(ref cu) = req.custom_url {
         match validate_mihomo_download_url(cu) {
@@ -2660,7 +2923,10 @@ pub async fn mihomo_install(
         let _ = tokio::fs::set_permissions(target_bin, std::fs::Permissions::from_mode(0o755)).await;
     }
 
-    // Перезапуск службы XKeen / Mihomo
+    // Перезапуск службы XKeen / Mihomo (AUD-06: ревалидация init-скрипта перед запуском)
+    if !crate::config::is_valid_init_script_path(&cfg.system.xkeen_init) {
+        return api_err(format!("Недопустимый путь к init-скрипту xkeen_init: '{}'", cfg.system.xkeen_init));
+    }
     let restart_status = tokio::process::Command::new("sh")
         .arg(&cfg.system.xkeen_init)
         .arg("restart")
@@ -2698,8 +2964,11 @@ pub async fn mihomo_install(
             restart_ok
         );
         let mut rollback_ok = false;
-        if bak_bin.exists()
-            && tokio::fs::copy(bak_bin, target_bin).await.is_ok() {
+        if bak_bin.exists() {
+            let bak_c = bak_bin.to_path_buf();
+            let bin_c = target_bin.to_path_buf();
+            let rb_res = tokio::task::spawn_blocking(move || rollback_binary_atomic(&bak_c, &bin_c)).await;
+            if matches!(rb_res, Ok(Ok(()))) && crate::config::is_valid_init_script_path(&cfg.system.xkeen_init) {
                 let _ = tokio::process::Command::new("sh")
                     .arg(&cfg.system.xkeen_init)
                     .arg("restart")
@@ -2713,6 +2982,7 @@ pub async fn mihomo_install(
                     rollback_ok = true;
                 }
             }
+        }
         if rollback_ok {
             return api_err("Ядро Mihomo не запустилось после обновления. Выполнен автоматический откат на предыдущую версию.");
         } else {
@@ -2972,12 +3242,38 @@ mod tests {
 
     #[test]
     fn test_get_asset_candidates_mips_and_archs() {
-        assert_eq!(get_asset_candidates("mipsel"), vec!["xkeen-route-mipsel", "xkeen-route-mips32le"]);
-        assert_eq!(get_asset_candidates("mips32le"), vec!["xkeen-route-mipsel", "xkeen-route-mips32le"]);
-        assert_eq!(get_asset_candidates("mips"), vec!["xkeen-route-mips", "xkeen-route-mips32"]);
-        assert_eq!(get_asset_candidates("mips32"), vec!["xkeen-route-mips", "xkeen-route-mips32"]);
-        assert_eq!(get_asset_candidates("aarch64"), vec!["xkeen-route-arm64-v8a"]);
-        assert_eq!(get_asset_candidates("arm"), vec!["xkeen-route-armv7-v7a", "xkeen-route-armv7"]);
+        assert_eq!(get_asset_candidates_for_edition("mipsel", false), vec!["xkeen-route-mipsel", "xkeen-route-mips32le"]);
+        assert_eq!(get_asset_candidates_for_edition("mips32le", false), vec!["xkeen-route-mipsel", "xkeen-route-mips32le"]);
+        assert_eq!(get_asset_candidates_for_edition("mips", false), vec!["xkeen-route-mips", "xkeen-route-mips32"]);
+        assert_eq!(get_asset_candidates_for_edition("mips32", false), vec!["xkeen-route-mips", "xkeen-route-mips32"]);
+        assert_eq!(get_asset_candidates_for_edition("aarch64", false), vec!["xkeen-route-arm64-v8a"]);
+        assert_eq!(get_asset_candidates_for_edition("arm", false), vec!["xkeen-route-armv7-v7a", "xkeen-route-armv7"]);
+
+        assert_eq!(get_asset_candidates_for_edition("aarch64", true), vec!["xkeen-route-lite-arm64-v8a"]);
+        assert_eq!(get_asset_candidates_for_edition("armv7-v7a", true), vec!["xkeen-route-lite-armv7-v7a"]);
+        assert!(get_asset_candidates_for_edition("mipsel", true).is_empty());
+
+        if crate::system::is_lite_edition() {
+            assert_eq!(get_asset_candidates("aarch64"), vec!["xkeen-route-lite-arm64-v8a"]);
+        } else {
+            assert_eq!(get_asset_candidates("aarch64"), vec!["xkeen-route-arm64-v8a"]);
+        }
+    }
+
+    #[test]
+    fn regression_flash_safe_update_script_stops_replaces_and_rolls_back() {
+        let s = build_flash_safe_update_script(
+            "/opt/sbin/xkeen-route",
+            "/tmp/xkeen-route.new",
+            "/tmp/xkeen-route.bak",
+            "/opt/etc/init.d/S99xkeen-route",
+        );
+        assert!(s.contains("sh \"$INIT\" stop"));
+        assert!(s.contains("rm -f \"$BIN\""));
+        assert!(s.contains("cp \"$NEW\" \"$BIN\""));
+        assert!(s.contains("\"$BIN\" create-init"));
+        assert!(s.contains("sh \"$INIT\" start"));
+        assert!(s.contains("cp \"$BAK\" \"$BIN\""));
     }
 
     #[test]
@@ -3157,9 +3453,14 @@ mod tests {
 
     #[test]
     fn test_is_release_asset_ready() {
+        let bin_name = if crate::system::is_lite_edition() {
+            "xkeen-route-lite-arm64-v8a"
+        } else {
+            "xkeen-route-arm64-v8a"
+        };
         let incomplete = GhRelease {
             tag_name: "v1.17.0-beta.1".into(),
-            assets: vec![GhReleaseAsset { name: "xkeen-route-arm64-v8a".into(), size: 1000 }],
+            assets: vec![GhReleaseAsset { name: bin_name.into(), size: 1000 }],
             ..Default::default()
         };
         assert!(!is_release_asset_ready(&incomplete, "aarch64"));
@@ -3167,8 +3468,8 @@ mod tests {
         let complete = GhRelease {
             tag_name: "v1.17.0-beta.1".into(),
             assets: vec![
-                GhReleaseAsset { name: "xkeen-route-arm64-v8a".into(), size: 1000 },
-                GhReleaseAsset { name: "xkeen-route-arm64-v8a.sha256".into(), size: 64 },
+                GhReleaseAsset { name: bin_name.into(), size: 1000 },
+                GhReleaseAsset { name: format!("{bin_name}.sha256"), size: 64 },
             ],
             ..Default::default()
         };
@@ -3555,5 +3856,25 @@ mod tests {
 
         slow_srv.abort();
         fast_srv.abort();
+    }
+
+    #[test]
+    fn aud_11_29_semver_and_private_staging_file() {
+        assert!(is_valid_semver_tag("v1.17.2-beta.1"));
+        assert!(is_valid_semver_tag("1.19.0"));
+        assert!(!is_valid_semver_tag("v1.0;rm -rf /"));
+        assert!(!is_valid_semver_tag("../evil"));
+        assert!(!is_valid_semver_tag(""));
+
+        let dir = std::env::temp_dir().join(format!("xr-aud11-staging-{}", std::process::id()));
+        ensure_private_dir_sync(&dir).unwrap();
+        let file = dir.join("test.staging");
+        {
+            use std::io::Write;
+            let mut f = open_private_staging_file_sync(&file).unwrap();
+            f.write_all(b"ok").unwrap();
+        }
+        assert!(file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

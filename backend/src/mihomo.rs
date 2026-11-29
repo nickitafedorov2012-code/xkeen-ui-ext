@@ -746,6 +746,36 @@ pub struct ProviderInfo {
     pub expire_timestamp: Option<i64>,
 }
 
+/// Маскировка URL подписки для безопасной отдачи в API (скрывает путь, токен и query-параметры).
+pub fn mask_subscription_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            return format!("{}://{}{}/***", parsed.scheme(), host, port_part);
+        }
+    }
+    "***".to_string()
+}
+
+/// Маскировка HWID для безопасной отдачи в API.
+pub fn mask_hwid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 4 {
+        return "****".to_string();
+    }
+    let prefix: String = chars[..2].iter().collect();
+    let suffix: String = chars[chars.len() - 2..].iter().collect();
+    format!("{prefix}****{suffix}")
+}
+
 /// Список всех подписок (proxy-providers) с метаданными и пользовательскими псевдонимами.
 pub async fn get_providers_info(http: &reqwest::Client, cfg: &AppConfig) -> Result<Vec<ProviderInfo>, String> {
     let v = m_get(http, cfg, "/providers/proxies").await?;
@@ -813,8 +843,8 @@ pub async fn get_providers_info(http: &reqwest::Client, cfg: &AppConfig) -> Resu
                 count,
                 vehicle_type: vtype,
                 updated_at: updated,
-                url: urls.get(pname).cloned(),
-                hwid: hwids.get(pname).cloned(),
+                url: urls.get(pname).map(|u| mask_subscription_url(u)),
+                hwid: hwids.get(pname).map(|h| mask_hwid(h)),
                 enabled: is_enabled,
                 upload_bytes,
                 download_bytes,

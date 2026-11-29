@@ -567,7 +567,11 @@ pub fn build_nfqws_args_with_desync(cfg: &crate::config::ZapretConfig, custom_de
         profiles.push(format!("--filter-tcp=80,443 --hostlist-domains=googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,discord.com,discord.gg,discordapp.com {}", fallback_desync));
     }
 
-    let args = format!("--daemon --qnum=200 --dpi-desync-fwmark=0x40000000 {}", profiles.join(" --new "));
+    let args = format!(
+        "--daemon --qnum=200 --dpi-desync-fwmark=0x{:x} {}",
+        crate::system::FWMARK_ZAPRET,
+        profiles.join(" --new ")
+    );
     let voice_enabled = cfg.discord_voice_udp;
     (args, voice_enabled)
 }
@@ -639,7 +643,11 @@ pub fn build_nfqws2_args_with_desync(cfg: &crate::config::ZapretConfig, custom_d
         profiles.push(format!("--filter-tcp=80,443 --filter-l7=tls,http --hostlist-domains=googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,discord.com,discord.gg,discordapp.com --out-range=-d10 --payload=tls_client_hello {}", fallback_desync));
     }
 
-    let args = format!("--daemon --qnum=200 --dpi-desync-fwmark=0x40000000 {}", profiles.join(" --new "));
+    let args = format!(
+        "--daemon --qnum=200 --dpi-desync-fwmark=0x{:x} {}",
+        crate::system::FWMARK_ZAPRET,
+        profiles.join(" --new ")
+    );
     let voice_enabled = cfg.discord_voice_udp;
     (args, voice_enabled)
 }
@@ -775,12 +783,118 @@ pub fn sync_zapret_hosts_content(existing: &str, cfg: &crate::config::ZapretConf
     result
 }
 
+fn is_allowed_zapret_flag(flag: &str) -> bool {
+    // Строгий allowlist флагов nfqws/nfqws2 (AUD-07).
+    // Запрещены --lua-init, --pidfile, --user, --daemon, --writeable и любые системные/файловые флаги.
+    if matches!(
+        flag,
+        "--new"
+            | "--qnum"
+            | "--filter-tcp"
+            | "--filter-udp"
+            | "--filter-l7"
+            | "--filter-ssid"
+            | "--hostlist"
+            | "--hostlist-domains"
+            | "--hostlist-exclude"
+            | "--hostlist-exclude-domains"
+            | "--hostlist-auto"
+            | "--hostlist-auto-fail-threshold"
+            | "--hostlist-auto-fail-time"
+            | "--hostlist-auto-retrans-threshold"
+            | "--ipset"
+            | "--ipset-exclude"
+            | "--ipset-ip"
+            | "--ipset-exclude-ip"
+            | "--out-range"
+            | "--in-range"
+            | "--payload"
+            | "--lua-desync"
+            | "--wssize"
+            | "--wssize-cutoff"
+            | "--orig-ttl"
+            | "--orig-mod-start"
+            | "--orig-mod-cutoff"
+            | "--dup"
+    ) {
+        return true;
+    }
+    flag == "--dpi-desync" || flag.starts_with("--dpi-desync-") || flag.starts_with("--dup-")
+}
+
+fn is_safe_arg_value(val: &str) -> bool {
+    !val.is_empty()
+        && val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ',' | ':' | '/' | '=' | '@' | '+' | '-'))
+}
+
 pub fn validate_custom_args(args: &str) -> Result<(), String> {
     for ch in args.chars() {
-        if ch == ';' || ch == '&' || ch == '|' || ch == '`' || ch == '$' || ch == '\n' || ch == '\r' || ch == '(' || ch == ')' || ch == '<' || ch == '>' || ch == '!' || ch == '"' || ch == '\'' {
-            return Err(format!("Недопустимый спецсимвол в аргументах Zapret: '{}'. Разрешены только флаги nfqws/nfqws2", ch));
+        if matches!(
+            ch,
+            ';' | '&'
+                | '|'
+                | '`'
+                | '$'
+                | '\n'
+                | '\r'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '!'
+                | '"'
+                | '\''
+                | '\\'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '~'
+                | '#'
+        ) {
+            return Err(format!(
+                "Недопустимый спецсимвол в аргументах Zapret: '{}'. Разрешены только флаги DPI-desync",
+                ch
+            ));
         }
     }
+
+    let mut expect_value = false;
+    for token in args.split_whitespace() {
+        if token.starts_with('-') {
+            expect_value = false;
+            let (flag, val_opt) = match token.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (token, None),
+            };
+            if !is_allowed_zapret_flag(flag) {
+                return Err(format!(
+                    "Запрещённый или неизвестный флаг в custom_args Zapret: '{flag}'"
+                ));
+            }
+            if let Some(v) = val_opt {
+                if !is_safe_arg_value(v) {
+                    return Err(format!("Недопустимое значение флага '{flag}': '{v}'"));
+                }
+            } else if flag != "--new" {
+                expect_value = true;
+            }
+        } else if expect_value {
+            if !is_safe_arg_value(token) {
+                return Err(format!("Недопустимое значение параметра Zapret: '{token}'"));
+            }
+            expect_value = false;
+        } else {
+            return Err(format!(
+                "Недопустимый позиционный аргумент в custom_args Zapret: '{token}'"
+            ));
+        }
+    }
+
     parse_zapret_queue_spec(args).map(|_| ())?;
     Ok(())
 }
@@ -795,7 +909,13 @@ pub fn validate_zapret_conf(content: &str) -> Result<(), String> {
             let k = key.trim();
             if k == "NFQWS_ARGS" {
                 let clean_val = val.trim().trim_matches('"').trim_matches('\'');
-                validate_custom_args(clean_val)?;
+                // В сохранённом zapret.conf присутствует `--daemon`, сгенерированный панелью;
+                // остальные флаги проходят ту же строгую allowlist-проверку (AUD-07).
+                let without_daemon: Vec<&str> = clean_val
+                    .split_whitespace()
+                    .filter(|t| *t != "--daemon")
+                    .collect();
+                validate_custom_args(&without_daemon.join(" "))?;
             } else if k == "ZAPRET_ENGINE" {
                 let clean_val = val.trim().trim_matches('"').trim_matches('\'');
                 if clean_val != "v1" && clean_val != "v2" && clean_val != "legacy" && clean_val != "modern" {
@@ -1536,5 +1656,29 @@ pub fn build_dpi_test_script(proxy_q: &str) -> String {
             echo "$(cat "$t/d_yt")#$(cat "$t/d_dc")#$(cat "$t/p_yt")#$(cat "$t/p_dc")"
             rm -rf "$t"
         "#)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aud07_validate_custom_args_strict_allowlist() {
+        assert!(validate_custom_args(
+            "--filter-tcp=80,443 --dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --new --filter-udp=443 --lua-desync=fake:blob=0x00"
+        ).is_ok());
+
+        for bad in [
+            "--lua-init=/tmp/evil.lua",
+            "--pidfile=/tmp/p.pid",
+            "--user=nobody",
+            "--daemon",
+            "--writeable",
+            "--dpi-desync=fake;id",
+            "positional_arg",
+        ] {
+            assert!(validate_custom_args(bad).is_err(), "should reject: {bad}");
+        }
+    }
 }
 

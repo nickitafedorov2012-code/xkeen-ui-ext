@@ -108,7 +108,7 @@ pub fn classify_server_whitelist_suitability(
         if let Ok(re) = regex_lite::Regex::new(&format!(r#"(?i)name:\s*['"]?{}['"]?"#, escaped_name)) {
             if let Some(m) = re.find(content) {
                 let start = m.start();
-                let snippet = &content[start..std::cmp::min(start + 1500, content.len())];
+                let snippet = utf8_safe_slice(content, start, 1500);
                 for sni_cand in ["sni:", "server-name:"] {
                     if let Some(sni_pos) = snippet.to_lowercase().find(sni_cand) {
                         let line = snippet[sni_pos..].lines().next().unwrap_or_default();
@@ -408,8 +408,12 @@ pub async fn check_domestic_direct_beacons() -> bool {
     false
 }
 
-/// Путь к файлу состояния детектора БС (рядом с quarantine.json, Баг 105)
-pub fn detector_state_path() -> std::path::PathBuf {
+pub fn detector_state_path_for(flash_safe: bool) -> std::path::PathBuf {
+    if flash_safe {
+        let dir = crate::system::runtime_tmp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("detector_state.json");
+    }
     #[cfg(target_os = "linux")]
     {
         std::path::PathBuf::from("/opt/etc/xkeen-route/detector_state.json")
@@ -418,6 +422,11 @@ pub fn detector_state_path() -> std::path::PathBuf {
     {
         std::env::temp_dir().join("xkeen-route.detector_state.json")
     }
+}
+
+/// Путь к файлу состояния детектора БС (рядом с quarantine.json, Баг 105)
+pub fn detector_state_path() -> std::path::PathBuf {
+    detector_state_path_for(crate::system::is_flash_safe_mode())
 }
 
 /// Атомарное сохранение состояния детектора БС на диск (Баг 105)
@@ -1258,8 +1267,9 @@ pub async fn evaluate_and_apply_whitelist_detector(
 /// Ручной или таймерный запуск проверки детектора белых списков
 pub async fn run_whitelist_detector_check(state: &AppState, reason: &str) -> Result<String, String> {
     let cfg = state.config.read().await.clone();
-    let speedtest_res = state.speedtest_lock.try_lock();
+    // Канонический порядок блокировок: config_lock -> CHECK_IN_PROGRESS -> speedtest_lock
     let check_res = crate::failover::CHECK_IN_PROGRESS.try_lock();
+    let speedtest_res = state.speedtest_lock.try_lock();
     let flags = crate::failover::ScanGuardFlags {
         failover_enabled: cfg.failover.enabled
             || cfg.failover.whitelist_detector.enabled
@@ -1272,11 +1282,11 @@ pub async fn run_whitelist_detector_check(state: &AppState, reason: &str) -> Res
     if let Err(skip) = crate::failover::scan_allowed(flags) {
         return Ok(skip.message("Детектор БС"));
     }
-    let Ok(_speedtest_guard) = speedtest_res else {
-        return Ok(crate::failover::SkipReason::SpeedtestRunning.message("Детектор БС"));
-    };
     let Ok(_check_guard) = check_res else {
         return Ok(crate::failover::SkipReason::CheckInProgress.message("Детектор БС"));
+    };
+    let Ok(_speedtest_guard) = speedtest_res else {
+        return Ok(crate::failover::SkipReason::SpeedtestRunning.message("Детектор БС"));
     };
 
     let servers = mihomo::get_servers(&state.http, &cfg, &cfg.failover.priority_chain).await?;
@@ -1328,4 +1338,20 @@ pub async fn current_live_status(
         }
     }
     format!("Активен '{act_label}' ({ping_str})")
+}
+
+/// Безопасный срез UTF-8 строки с округлением границ по `is_char_boundary` (AUD-17).
+pub fn utf8_safe_slice(s: &str, start: usize, max_bytes: usize) -> &str {
+    if start >= s.len() {
+        return "";
+    }
+    let mut safe_start = start;
+    while safe_start < s.len() && !s.is_char_boundary(safe_start) {
+        safe_start += 1;
+    }
+    let mut end = std::cmp::min(safe_start.saturating_add(max_bytes), s.len());
+    while end > safe_start && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[safe_start..end]
 }

@@ -74,6 +74,8 @@ export interface FailoverConfig {
 
 export interface StatusInfo {
   version: string
+  edition?: 'lite' | 'full'
+  flash_safe_mode?: boolean
   available?: boolean
   rci_available?: boolean
   mihomo_available?: boolean
@@ -477,6 +479,7 @@ export interface AppSettings {
 export interface AuthStatus {
   enabled: boolean
   authenticated: boolean
+  setup_recommended?: boolean
 }
 
 export interface ConfigFile {
@@ -1126,6 +1129,9 @@ export type VkTurnPhase =
   | 'disabled'
   | 'not_installed'
   | 'starting'
+  | 'connecting'
+  | 'reconnecting'
+  | 'stopping'
   | 'authorizing'
   | 'solving_captcha'
   | 'connected'
@@ -1140,6 +1146,7 @@ export type VkTurnPhase =
 export interface VkTurnStatus {
   installed: boolean
   core_version: string
+  core_update_required?: boolean
   phase: VkTurnPhase
   pid?: number | null
   connected_streams: number
@@ -1188,6 +1195,30 @@ export interface VkTurnStatus {
   dtls_fallback_streams?: number
   /** Распределение активных потоков по WAN-каналам (fwmark -> число потоков) */
   wan_streams?: Record<string, number>
+  /** Режим авторизации VK в csqtt: "auto" | "oauth" | "anon" и т.п. */
+  vk_auth_mode?: string
+  /** Режим хэша звонка VK: "auto" | "v1" | "v2" */
+  vk_hash_mode?: string
+  /** Режим SRTP: "auto" | "dtls" | "wrap" */
+  srtp_mode?: string
+  /** Подсеть TURN: "auto" | "msk" | "spb" | "custom" */
+  turn_subnet?: string
+  /** Пользовательские IP TURN-серверов */
+  custom_turn_ips?: string[]
+  /** Включён ли Gooby */
+  gooby_enabled?: boolean
+  /** Стратегия Gooby */
+  gooby_strategy?: string
+  /** Отпечаток сертификата сервера (SHA-256 hex) */
+  server_cert_fingerprint?: string
+  /** Список client_id */
+  client_ids?: string[]
+  /** Наличие сохранённого vk_js_bootstrap */
+  has_vk_js_bootstrap?: boolean
+  /** Текущий этап/прогресс запуска ядра */
+  startup_progress?: string | null
+  /** Строка или данные __CSQTT_TRAFFIC__| */
+  traffic_line?: string | null
   /** Фоновая установка компонента (ядра) */
   install?: VkTurnCoreInstall
 }
@@ -1219,6 +1250,16 @@ export interface VkTurnConfigPayload {
   vk_user_id?: number
   vk_user_name?: string
   turn_transport?: 'auto' | 'udp' | 'tcp' | string
+  vk_auth_mode?: string
+  vk_hash_mode?: string
+  srtp_mode?: string
+  turn_subnet?: string
+  custom_turn_ips?: string[]
+  gooby_enabled?: boolean
+  gooby_strategy?: string
+  server_cert_fingerprint?: string
+  client_ids?: string[]
+  vk_js_bootstrap?: string
 }
 
 export interface VkTurnActionResponse {

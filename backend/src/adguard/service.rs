@@ -439,6 +439,20 @@ pub fn ensure_adguard_init_script() -> Result<PathBuf, String> {
     Ok(target_script)
 }
 
+/// Путь к логу службы AdGuard Home в приватном runtime-каталоге (`0700`, AUD-44).
+pub fn agh_service_log_path() -> PathBuf {
+    crate::system::private_runtime_dir().join("agh_service.log")
+}
+
+/// Fail-closed проверка SHA-256 архива AdGuardHome по официальному `checksums.txt` (AUD-11).
+pub fn verify_adguard_checksums_txt(
+    archive_bytes: &[u8],
+    filename: &str,
+    checksums_txt: &str,
+) -> Result<String, String> {
+    crate::api::zapret::diagnostics::verify_sha256_manifest(archive_bytes, filename, checksums_txt)
+}
+
 /// Автоматическая загрузка официального бинарника AdGuard Home с CDN и установка
 pub async fn install_adguard_package() -> Result<String, String> {
     #[cfg(target_os = "linux")]
@@ -446,111 +460,103 @@ pub async fn install_adguard_package() -> Result<String, String> {
         let arch = detect_adguard_arch();
         crate::log_i!("Запуск загрузки и установки AdGuard Home для архитектуры '{}'...", arch);
 
-        let log_file = "/tmp/agh_install.log";
-        let script_cmd = format!(
-r#"
-ARCH="{arch}"
-URL1="https://static.adguard.com/adguardhome/release/AdGuardHome_linux_${{ARCH}}.tar.gz"
-URL2="https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/AdGuardHome_linux_${{ARCH}}.tar.gz"
+        let filename = format!("AdGuardHome_linux_{arch}.tar.gz");
+        let archive_urls = [
+            format!("https://static.adguard.com/adguardhome/release/{filename}"),
+            format!("https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/{filename}"),
+        ];
+        let checksum_urls = [
+            "https://static.adguard.com/adguardhome/release/checksums.txt",
+            "https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/checksums.txt",
+        ];
 
-TMP_DIR="/opt/tmp"
-mkdir -p "$TMP_DIR" /opt/var/log /opt/var/run /opt/etc/AdGuardHome /opt/bin 2>/dev/null
-TAR_FILE="$TMP_DIR/AdGuardHome.tar.gz"
-rm -f "$TAR_FILE"
-
-download_file() {{
-    dl_url="$1"
-    echo "Загрузка с $dl_url ..."
-    if command -v curl >/dev/null 2>&1; then
-        if curl -f -s -S -L --connect-timeout 15 --max-time 180 "$dl_url" -o "$TAR_FILE"; then
-            return 0
-        fi
-    fi
-    if command -v wget >/dev/null 2>&1; then
-        if wget -q -T 30 -O "$TAR_FILE" "$dl_url"; then
-            return 0
-        fi
-    fi
-    return 1
-}}
-
-SUCCESS=0
-for u in "$URL1" "$URL2"; do
-    if download_file "$u"; then
-        if [ -s "$TAR_FILE" ]; then
-            FILE_SIZE=$(wc -c < "$TAR_FILE" 2>/dev/null || echo 0)
-            if [ "$FILE_SIZE" -gt 1000000 ]; then
-                SUCCESS=1
-                echo "Архив успешно скачан ($FILE_SIZE байт)"
-                break
-            fi
-        fi
-    fi
-    rm -f "$TAR_FILE"
-done
-
-# Резервная попытка через opkg (если пакет вдруг доступен в кастомном репозитории)
-if [ "$SUCCESS" -ne 1 ]; then
-    echo "Прямая загрузка с CDN не удалась, проверка opkg..."
-    if command -v opkg >/dev/null 2>&1; then
-        opkg update >/dev/null 2>&1 && opkg install adguardhome && SUCCESS=2
-    fi
-fi
-
-if [ "$SUCCESS" -eq 0 ]; then
-    echo "Ошибка: не удалось скачать архив AdGuardHome_linux_${{ARCH}}.tar.gz с CDN static.adguard.com и GitHub." >&2
-    exit 1
-fi
-
-if [ "$SUCCESS" -eq 1 ]; then
-    echo "Распаковка $TAR_FILE в /opt..."
-    tar -xzf "$TAR_FILE" -C /opt
-    rm -f "$TAR_FILE"
-fi
-
-if [ -f /opt/AdGuardHome/AdGuardHome ]; then
-    chmod 755 /opt/AdGuardHome/AdGuardHome
-    ln -sf /opt/AdGuardHome/AdGuardHome /opt/bin/AdGuardHome
-elif [ -f /opt/bin/AdGuardHome ]; then
-    chmod 755 /opt/bin/AdGuardHome
-elif [ -f /opt/sbin/AdGuardHome ]; then
-    chmod 755 /opt/sbin/AdGuardHome
-else
-    echo "Ошибка: бинарный файл AdGuardHome не найден после распаковки архива." >&2
-    exit 1
-fi
-
-echo "AdGuard Home успешно установлен."
-"#
-        );
-
-        let timeout_res = tokio::time::timeout(
-            Duration::from_secs(210),
-            tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("exec sh -c '{script_cmd}' </dev/null >{log_file} 2>&1"))
-                .status(),
-        )
-        .await;
-
-        let status = match timeout_res {
-            Ok(Ok(st)) => st,
-            Ok(Err(e)) => return Err(format!("Ошибка запуска процесса установки: {e}")),
-            Err(_) => return Err("Превышен таймаут загрузки и установки AdGuard Home (210 сек)".to_string()),
-        };
-
-        let log = tokio::fs::read_to_string(log_file).await.unwrap_or_default().trim().to_string();
-
-        if !status.success() {
-            return Err(format!(
-                "Ошибка скачивания или установки AdGuard Home (код {:?}): {}",
-                status.code(),
-                if log.is_empty() { "нет данных в логе" } else { &log }
-            ));
+        for dir in ["/opt/var/log", "/opt/var/run", "/opt/etc/AdGuardHome", "/opt/bin", "/opt/AdGuardHome"] {
+            let _ = tokio::fs::create_dir_all(dir).await;
         }
 
+        let mut downloaded_bytes: Option<Vec<u8>> = None;
+        for url in &archive_urls {
+            if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded(url, 64 * 1024 * 1024, 180, false, &[]).await {
+                if bytes.len() > 1_000_000 {
+                    downloaded_bytes = Some(bytes);
+                    break;
+                }
+            }
+        }
+        let archive_bytes = downloaded_bytes.ok_or_else(|| {
+            format!("Ошибка: не удалось скачать архив {filename} с CDN static.adguard.com и GitHub.")
+        })?;
+
+        let mut checksums_txt: Option<String> = None;
+        for c_url in &checksum_urls {
+            if let Ok(txt) = crate::safe_http::fetch_text_bounded(c_url, 512 * 1024, 30, false, &[]).await {
+                if !txt.trim().is_empty() {
+                    checksums_txt = Some(txt);
+                    break;
+                }
+            }
+        }
+        let checksums_txt = checksums_txt.ok_or_else(|| {
+            "SHA-256 проверка AdGuard Home обязательна (fail-closed): не удалось загрузить checksums.txt".to_string()
+        })?;
+        verify_adguard_checksums_txt(&archive_bytes, &filename, &checksums_txt)?;
+
+        let stage_dir = crate::system::private_runtime_dir().join(format!(
+            "agh_stage_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&stage_dir)
+                .map_err(|e| format!("Не удалось создать приватный каталог {stage_dir:?}: {e}"))?;
+        }
+        let stage_clone = stage_dir.clone();
+        let extract_res = tokio::task::spawn_blocking(move || {
+            crate::api::zapret::diagnostics::safe_extract_targz_to_dir(&archive_bytes, &stage_clone)
+        })
+        .await
+        .map_err(|e| format!("Ошибка задачи распаковки AdGuard Home: {e}"))?;
+        if let Err(e) = extract_res {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            return Err(e);
+        }
+
+        let extracted_bin = if stage_dir.join("AdGuardHome/AdGuardHome").is_file() {
+            stage_dir.join("AdGuardHome/AdGuardHome")
+        } else if stage_dir.join("AdGuardHome").is_file() {
+            stage_dir.join("AdGuardHome")
+        } else {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            return Err("Ошибка: бинарный файл AdGuardHome не найден после распаковки архива.".to_string());
+        };
+
+        let target_bin = std::path::Path::new("/opt/AdGuardHome/AdGuardHome");
+        let tmp_bin = std::path::Path::new("/opt/AdGuardHome/AdGuardHome.new");
+        tokio::fs::copy(&extracted_bin, tmp_bin)
+            .await
+            .map_err(|e| format!("Ошибка копирования бинарника AdGuardHome: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(tmp_bin, std::fs::Permissions::from_mode(0o755));
+        }
+        tokio::fs::rename(tmp_bin, target_bin)
+            .await
+            .map_err(|e| format!("Ошибка установки бинарника AdGuardHome: {e}"))?;
+        #[cfg(unix)]
+        {
+            let _ = tokio::fs::remove_file("/opt/bin/AdGuardHome").await;
+            let _ = std::os::unix::fs::symlink(target_bin, "/opt/bin/AdGuardHome");
+        }
+        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+
         let bin = find_adguard_binary().ok_or_else(|| {
-            format!("Установка завершена, но бинарный файл не обнаружен в /opt/AdGuardHome/AdGuardHome. Лог: {log}")
+            "Установка завершена, но бинарный файл не обнаружен в /opt/AdGuardHome/AdGuardHome.".to_string()
         })?;
 
         // Создаем готовый конфиг AdGuardHome.yaml (если его еще нет), с проверкой занятости 53 и 5353 (avahi-daemon)
@@ -616,16 +622,16 @@ pub async fn service_action(action: &str) -> Result<String, String> {
 
     #[cfg(target_os = "linux")]
     {
+        let log_path = agh_service_log_path();
+        let log_file = log_path.to_string_lossy().to_string();
         if act == "stop" {
             if let Ok(script_path) = ensure_adguard_init_script() {
                 let script = script_path.to_string_lossy().to_string();
                 if crate::config::is_valid_init_script_path(&script) {
-                    let cmd_str = format!("exec '{script}' 'stop' </dev/null >/tmp/agh_service.log 2>&1");
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(10),
-                        tokio::process::Command::new("sh").arg("-c").arg(&cmd_str).status(),
-                    )
-                    .await;
+                    let cmd_str = format!("exec '{script}' 'stop' </dev/null >'{log_file}' 2>&1");
+                    let mut cmd = tokio::process::Command::new("sh");
+                    cmd.arg("-c").arg(&cmd_str).kill_on_drop(true);
+                    let _ = tokio::time::timeout(Duration::from_secs(10), cmd.status()).await;
                     let _ = set_init_script_enabled(&script_path, false);
                 }
             }
@@ -667,20 +673,13 @@ pub async fn service_action(action: &str) -> Result<String, String> {
         if !crate::config::is_valid_init_script_path(&script) {
             return Err(format!("Недопустимый путь к init-скрипту AdGuard Home: '{script}'"));
         }
-        let log_file = "/tmp/agh_service.log";
-
         // КРИТИЧЕСКИ ВАЖНО:
-        // Перенаправление stdin/stdout/stderr (exec ... </dev/null >/tmp/agh_service.log 2>&1)
-        // и жесткий таймаут 15 секунд исключают зависание tokio на пайпах фонового демона!
+        // Перенаправление stdin/stdout/stderr в приватный лог (0700 runtime dir)
+        // и жесткий таймаут 15 секунд с kill_on_drop исключают зависание tokio на пайпах фонового демона!
         let cmd_str = format!("exec '{script}' '{act}' </dev/null >'{log_file}' 2>&1");
-        let timeout_res = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(&cmd_str)
-                .status(),
-        )
-        .await;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(&cmd_str).kill_on_drop(true);
+        let timeout_res = tokio::time::timeout(Duration::from_secs(15), cmd.status()).await;
 
         let status = match timeout_res {
             Ok(Ok(st)) => st,
@@ -717,7 +716,9 @@ pub async fn service_action(action: &str) -> Result<String, String> {
                             let (patched, _) = sanitize_and_heal_adguard_yaml(&conf_str, DEFAULT_ADGUARD_DNS_FALLBACK_PORT);
                             let _ = crate::api::atomic_write_file(&conf_path, &patched).await;
                             let cmd_retry = format!("exec '{script}' '{act}' </dev/null >'{log_file}' 2>&1");
-                            let _ = tokio::process::Command::new("sh").arg("-c").arg(&cmd_retry).status().await;
+                            let mut retry_cmd = tokio::process::Command::new("sh");
+                            retry_cmd.arg("-c").arg(&cmd_retry).kill_on_drop(true);
+                            let _ = tokio::time::timeout(Duration::from_secs(15), retry_cmd.status()).await;
                             tokio::time::sleep(Duration::from_millis(1000)).await;
                             is_running = crate::system::is_process_running("AdGuardHome");
                         }
@@ -795,5 +796,30 @@ pub fn plan_adblock_toggle(cfg: &crate::config::AppConfig, target: bool) -> Vec<
         },
         AdblockStep::ResyncTunnels,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aud11_verify_adguard_checksums_txt_fail_closed() {
+        use sha2::{Digest, Sha256};
+        let payload = b"adguard-archive-payload";
+        let digest = hex::encode(Sha256::digest(payload));
+        let manifest = format!("{digest}  ./AdGuardHome_linux_arm64.tar.gz\n");
+        assert!(verify_adguard_checksums_txt(payload, "AdGuardHome_linux_arm64.tar.gz", &manifest).is_ok());
+        assert!(verify_adguard_checksums_txt(b"tampered", "AdGuardHome_linux_arm64.tar.gz", &manifest).is_err());
+        assert!(verify_adguard_checksums_txt(payload, "AdGuardHome_linux_mipsle.tar.gz", &manifest).is_err());
+        assert!(verify_adguard_checksums_txt(payload, "AdGuardHome_linux_arm64.tar.gz", "").is_err());
+    }
+
+    #[test]
+    fn test_aud44_agh_service_log_in_private_runtime_dir() {
+        let p = agh_service_log_path();
+        assert_ne!(p, std::path::Path::new("/tmp/agh_service.log"));
+        assert!(p.ends_with("agh_service.log"));
+        assert!(p.starts_with(crate::system::private_runtime_dir()));
+    }
 }
 

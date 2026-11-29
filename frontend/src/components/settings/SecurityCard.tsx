@@ -1,4 +1,5 @@
-import { apiPost } from '../../api'
+import { useState } from 'react'
+import { apiGet, apiPost } from '../../api'
 import type { AppSettings } from '../../types'
 
 interface SecurityCardProps {
@@ -34,6 +35,35 @@ export function SecurityCard({
   notify,
   refresh,
 }: SecurityCardProps) {
+  const [confirmDisable, setConfirmDisable] = useState(false)
+
+  const handleConfirmDisable = async () => {
+    if (!currentPassword.trim()) {
+      notify('Введите текущий пароль для отключения защиты', true)
+      return
+    }
+    setAuthSaving(true)
+    try {
+      await apiPost('auth/change-password', {
+        enabled: false,
+        current_password: currentPassword,
+        new_password: '',
+      })
+      setAuthEnabled(false)
+      setConfirmDisable(false)
+      setCurrentPassword('')
+      notify('Авторизация отключена')
+      await apiGet('auth/status').catch(() => null)
+      window.dispatchEvent(new CustomEvent('xr:auth-status-changed'))
+      refresh?.()
+    } catch (err: any) {
+      notify(err?.message || 'Ошибка отключения пароля', true)
+      setAuthEnabled(true)
+    } finally {
+      setAuthSaving(false)
+    }
+  }
+
   // БЕЗОПАСНОСТЬ И ПАРОЛЬ (Сжатая Apple-карточка)
   return (
       <section className="card" style={{ padding: authEnabled ? '16px' : '8px 16px', transition: 'all 0.25s ease' }}>
@@ -57,35 +87,58 @@ export function SecurityCard({
               <input
                 type="checkbox"
                 checked={authEnabled}
-                onChange={async (e) => {
+                onChange={(e) => {
                   const checked = e.target.checked
-                  setAuthEnabled(checked)
                   if (!checked && settings?.auth?.enabled) {
-                    if (window.confirm('Отключить защиту паролем для веб-панели?')) {
-                      setAuthSaving(true)
-                      try {
-                        await apiPost('auth/change-password', {
-                          enabled: false,
-                          new_password: '',
-                        })
-                        notify('Авторизация отключена')
-                        refresh?.()
-                      } catch (err: any) {
-                        notify(err.message || 'Ошибка отключения пароля', true)
-                        setAuthEnabled(true)
-                      } finally {
-                        setAuthSaving(false)
-                      }
-                    } else {
-                      setAuthEnabled(true)
-                    }
+                    setConfirmDisable(true)
+                    return
                   }
+                  setConfirmDisable(false)
+                  setAuthEnabled(checked)
                 }}
               />
               <span className="slider" />
             </label>
           </div>
         </div>
+
+        {confirmDisable && (
+          <div style={{ marginTop: 12, borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: 12 }}>
+            <p className="muted small" style={{ margin: '0 0 8px' }}>
+              Для отключения защиты введите текущий пароль администратора:
+            </p>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <input
+                className="input"
+                type="password"
+                aria-label="Текущий пароль для отключения"
+                placeholder="Текущий пароль"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                disabled={authSaving}
+              />
+              <button
+                type="button"
+                className="btn danger"
+                onClick={handleConfirmDisable}
+                disabled={authSaving}
+              >
+                {authSaving ? 'Отключение…' : 'Подтвердить отключение'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setConfirmDisable(false)
+                  setAuthEnabled(true)
+                }}
+                disabled={authSaving}
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        )}
 
         {authEnabled && (
           <div style={{ marginTop: 12, borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: 12 }}>

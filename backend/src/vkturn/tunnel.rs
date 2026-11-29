@@ -21,16 +21,14 @@ pub(super) fn build_client_args_for_uds(cfg: &VkTurnConfig, hashes: &[String], u
 
 pub(super) fn build_client_args_for_uds_with_transport(
     cfg: &VkTurnConfig,
-    hashes: &[String],
+    _hashes: &[String],
     uds_name: &str,
     transport: &str,
 ) -> Vec<String> {
     let tr = if transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
-    vec![
+    let mut args = vec![
         "-peer".into(),
         cfg.peer.trim().to_string(),
-        "-vk".into(),
-        hashes.join(","),
         "-n".into(),
         effective_workers_for_transport(cfg, tr).to_string(),
         "--exact-workers".into(),
@@ -41,19 +39,59 @@ pub(super) fn build_client_args_for_uds_with_transport(
         "-captcha-mode".into(),
         "auto".into(),
         "-obfs".into(),
-        "audio".into(),
+        normalize_obfs_mode(&cfg.obfs_mode).into(),
         "-turn-transport".into(),
         tr.into(),
-    ]
+        "-vk-auth-mode".into(),
+        normalize_vk_auth_mode(&cfg.vk_auth_mode).into(),
+        "-vk-hash-mode".into(),
+        normalize_vk_hash_mode(&cfg.vk_hash_mode).into(),
+        "-srtp-mode".into(),
+        normalize_srtp_mode(&cfg.srtp_mode).into(),
+        "-fingerprint".into(),
+        normalize_fingerprint(&cfg.fingerprint).into(),
+        "-client-ids".into(),
+        normalize_client_ids(&cfg.client_ids),
+    ];
+    let custom_ips = effective_custom_turn_ips(cfg);
+    if !custom_ips.is_empty() {
+        args.push("-custom-turn-ips".into());
+        args.push(custom_ips);
+    }
+    args.extend(gooby_cli_args(cfg.gooby_enabled, tr, &cfg.gooby_strategy));
+    if cfg.generation_id > 0 {
+        args.push("-gen".into());
+        args.push(cfg.generation_id.to_string());
+    }
+    args
 }
 
 pub fn build_client_args(cfg: &VkTurnConfig) -> Vec<String> {
     build_client_args_with_hashes(cfg, &call_hashes(cfg))
 }
 
+/// Переменные окружения клиента (хеши, соль и fingerprint передаются через env, не в argv).
+pub fn client_env_with_hashes(cfg: &VkTurnConfig, hashes: &[String], salt: &str) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        ("CSQTT_EVENTS", "1".into()),
+        ("CSQTT_PASSWORD", cfg.password.clone()),
+    ];
+    if !hashes.is_empty() {
+        env.push(("CSQTT_VK_HASHES", hashes.join(",")));
+    }
+    if !salt.trim().is_empty() {
+        env.push(("CSQTT_SALT", salt.trim().to_string()));
+    }
+    let fp = cfg.server_cert_fingerprint.trim();
+    if !fp.is_empty() {
+        env.push(("CSQTT_SERVER_CERT_FINGERPRINT", fp.to_string()));
+    }
+    env
+}
+
 /// Переменные окружения клиента.
 pub fn client_env(cfg: &VkTurnConfig) -> Vec<(&'static str, String)> {
-    vec![("CSQTT_EVENTS", "1".into()), ("CSQTT_PASSWORD", cfg.password.clone())]
+    client_env_with_hashes(cfg, &call_hashes(cfg), "")
 }
 
 // ---------- Разбор вывода клиента и состояние ----------
@@ -104,6 +142,13 @@ pub struct VkTurnRuntime {
     /// Число потоков, упавших в WRAP-SRTP (входящих 0) / ошибку DTLS в текущем запуске.
     pub dtls_fallback_streams: u32,
     pub wan_streams: std::collections::BTreeMap<String, i32>,
+    pub target_workers: u32,
+    pub startup_progress: Option<String>,
+    pub network_suspect: bool,
+    pub gooby_active: bool,
+    pub gooby_strategy: Option<String>,
+    pub traffic_tx_bps: u64,
+    pub traffic_rx_bps: u64,
     #[serde(skip)]
     pub(super) dtls_ok_workers: BTreeSet<u32>,
     #[serde(skip)]
@@ -116,10 +161,16 @@ pub struct VkTurnRuntime {
     #[serde(skip)]
     pub started_at: Option<Instant>,
     #[serde(skip)]
+    pub last_progress_at: Option<Instant>,
+    #[serde(skip)]
     pub zero_streams_since: Option<Instant>,
     /// Подряд оставшиеся без ответа запросы GETCONF при живом DTLS (признак неверного пароля).
     #[serde(skip)]
     pub getconf_silent: u32,
+    #[serde(skip)]
+    pub fatal_protocol: bool,
+    #[serde(skip)]
+    pub worker_recovery: WorkerRecoveryPolicy,
     pub log_tail: VecDeque<String>,
 }
 
@@ -143,13 +194,23 @@ impl Default for VkTurnRuntime {
             dtls_ok_streams: 0,
             dtls_fallback_streams: 0,
             wan_streams: std::collections::BTreeMap::new(),
+            target_workers: 0,
+            startup_progress: None,
+            network_suspect: false,
+            gooby_active: false,
+            gooby_strategy: None,
+            traffic_tx_bps: 0,
+            traffic_rx_bps: 0,
             dtls_ok_workers: BTreeSet::new(),
             dtls_fallback_workers: BTreeSet::new(),
             run_generation: 0,
             turn_ips: BTreeSet::new(),
             started_at: None,
+            last_progress_at: None,
             zero_streams_since: None,
             getconf_silent: 0,
+            fatal_protocol: false,
+            worker_recovery: WorkerRecoveryPolicy::default(),
             log_tail: VecDeque::with_capacity(LOG_TAIL),
         }
     }
@@ -162,6 +223,13 @@ impl VkTurnRuntime {
     }
 }
 
+/// Источник строки вывода клиента: события `__CSQTT_EVENT__|` принимаются ТОЛЬКО из stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamSource {
+    Stdout,
+    Stderr,
+}
+
 /// Что надзору нужно сделать в ответ на строку вывода клиента.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LineEffect {
@@ -170,6 +238,14 @@ pub enum LineEffect {
     CaptchaSolve,
     /// Сервер выдал адрес туннеля: настроить csq0 и передать клиенту дескриптор TUN.
     TunConfig { ip: Ipv4Addr, dns: Option<String> },
+    /// Неустранимая ошибка (FATAL_AUTH / FATAL_PROTOCOL) — немедленная остановка без цикла ретраев.
+    FatalStop,
+    /// Проверить доступность сети VK (ACTIVE_ZERO / NETWORK_SUSPECT) и отправить PAUSE/RESUME.
+    NetworkProbe,
+    /// Звонок ВК недоступен (CALL_UNAVAILABLE) — пересоздать звонки.
+    CallUnavailable { hash: String, code: i64 },
+    /// Сервер запросил перезапуск (SERVER_RESTART).
+    ServerRestart,
 }
 
 /// Состояния, которые объясняют паузу пользователю: перебор client_id не должен прятать их за «Подключаюсь…».
@@ -204,20 +280,19 @@ pub(super) fn note_getconf_silent(rt: &mut VkTurnRuntime) {
 /// `__CSQTT_STREAM__|{json}`: успешные этапы в журнал не пишем (это сотни строк JSON в минуту),
 /// ошибки — коротко и по-человечески.
 fn apply_stream_line(rt: &mut VkTurnRuntime, payload: &str) {
-    let json: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
-    let stage = json.get("stage").and_then(|v| v.as_str()).unwrap_or("");
-    let status = json.get("status").and_then(|v| v.as_str()).unwrap_or("");
-    let reason = json.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-    if stage == "getconf" {
-        match status {
+    let Some(diag) = StreamDiagnosticParser::parse(payload) else {
+        return;
+    };
+    if diag.stage == "getconf" {
+        match diag.status.as_str() {
             "ok" => rt.getconf_silent = 0,
-            "error" if reason.to_lowercase().contains("timeout") => note_getconf_silent(rt),
+            "error" if diag.reason.to_lowercase().contains("timeout") => note_getconf_silent(rt),
             _ => {}
         }
     }
-    if stage == "dtls" {
-        let worker = json.get("worker").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        match status {
+    if diag.stage == "dtls" {
+        let worker = diag.worker;
+        match diag.status.as_str() {
             "ok" => {
                 rt.dtls_fallback_workers.remove(&worker);
                 rt.dtls_ok_workers.insert(worker);
@@ -233,10 +308,38 @@ fn apply_stream_line(rt: &mut VkTurnRuntime, payload: &str) {
             _ => {}
         }
     }
-    if status == "error" {
-        let worker = json.get("worker").and_then(|v| v.as_i64()).unwrap_or(0);
-        push_log(rt, redact_line(&format!("[ПОТОК #{worker}] {stage}: {reason}")));
+    if diag.status == "error" {
+        push_log(rt, redact_line(&format!("[ПОТОК #{}] {}: {}", diag.worker, diag.stage, diag.reason)));
     }
+}
+
+fn apply_traffic_line(rt: &mut VkTurnRuntime, payload: &str) {
+    let Some(t) = TrafficDiagnosticParser::parse(payload) else {
+        return;
+    };
+    if let Some(up) = t.bytes_up {
+        rt.bytes_up = up;
+    }
+    if let Some(down) = t.bytes_down {
+        rt.bytes_down = down;
+    }
+    if let Some(tx) = t.tx_bps {
+        rt.traffic_tx_bps = tx;
+    }
+    if let Some(rx) = t.rx_bps {
+        rt.traffic_rx_bps = rx;
+    }
+    if let Some(active) = t.active {
+        rt.connected_streams = active;
+    }
+}
+
+fn extract_worker_id(line: &str) -> Option<u32> {
+    static WORKER_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let re = WORKER_RE.get_or_init(|| {
+        regex_lite::Regex::new(r"(?i)(?:worker[=\s#]*|поток[=\s#]*|#)(\d{1,4})").unwrap()
+    });
+    re.captures(line).and_then(|c| c[1].parse::<u32>().ok())
 }
 
 /// Чистая функция: решает, пора ли в режиме `auto` переключить транспорт с UDP на TCP
@@ -288,6 +391,16 @@ pub fn parse_tunconf(config: &str) -> Option<(Ipv4Addr, Option<String>)> {
 
 /// Чистая функция — покрыта тестами на строках из исходников csqtt.
 pub fn apply_log_line(rt: &mut VkTurnRuntime, line: &str, now: Instant) -> LineEffect {
+    apply_log_line_with_source(rt, line, now, StreamSource::Stdout)
+}
+
+/// Разбор строки с учётом источника: `__CSQTT_EVENT__|` обрабатывается СТРОГО из `StreamSource::Stdout`.
+pub fn apply_log_line_with_source(
+    rt: &mut VkTurnRuntime,
+    line: &str,
+    now: Instant,
+    source: StreamSource,
+) -> LineEffect {
     let line = line.trim_end_matches('\r');
     let t = line.trim();
     if t.is_empty() {
@@ -295,12 +408,20 @@ pub fn apply_log_line(rt: &mut VkTurnRuntime, line: &str, now: Instant) -> LineE
     }
 
     if let Some(rest) = t.strip_prefix(EVENT_PREFIX) {
+        if source != StreamSource::Stdout {
+            push_log(rt, redact_line("[WARN] Игнорировано событие __CSQTT_EVENT__ из stderr"));
+            return LineEffect::None;
+        }
         let (kind, payload) = rest.split_once('|').unwrap_or((rest, ""));
         let json: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
         return apply_event(rt, kind, &json, now);
     }
     if let Some(payload) = t.strip_prefix(STREAM_PREFIX) {
         apply_stream_line(rt, payload);
+        return LineEffect::None;
+    }
+    if let Some(payload) = t.strip_prefix(TRAFFIC_PREFIX) {
+        apply_traffic_line(rt, payload);
         return LineEffect::None;
     }
 
@@ -316,18 +437,35 @@ pub fn apply_log_line(rt: &mut VkTurnRuntime, line: &str, now: Instant) -> LineE
     push_log(rt, redact_line(line));
     learn_turn_ips(rt, line);
 
+    if let Some(gooby) = GoobyLogParser::parse_line(line) {
+        rt.gooby_active = gooby.active;
+        if gooby.strategy.is_some() {
+            rt.gooby_strategy = gooby.strategy;
+        }
+    }
+
     if line.contains("WRAP-SRTP") && line.contains("входящих 0") {
-        let synthetic_id = 10_000u32.saturating_add(rt.dtls_fallback_workers.len() as u32);
-        rt.dtls_fallback_workers.insert(synthetic_id);
-        rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
+        let worker_id = extract_worker_id(line).unwrap_or(0);
+        if !rt.dtls_ok_workers.contains(&worker_id) {
+            rt.dtls_fallback_workers.insert(worker_id);
+            rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
+        }
     }
 
     let no_streams = rt.connected_streams == 0;
-    if line.contains("FATAL_AUTH") {
+    if line.contains("FATAL_PROTOCOL") {
+        rt.fatal_protocol = true;
+        rt.phase = VkTurnPhase::Crashed;
+        rt.last_error = Some("Несовместимая версия протокола сервера и клиента csqtt (FATAL_PROTOCOL)".into());
+        rt.error_source = Some("csqtt");
+        rt.error_reason = Some("protocol_mismatch");
+        return LineEffect::FatalStop;
+    } else if line.contains("FATAL_AUTH") {
         rt.phase = VkTurnPhase::AuthFailed;
         rt.last_error = Some(auth_error_text(line).into());
         rt.error_source = Some("csqtt");
         rt.error_reason = Some(password_error_reason(line));
+        return LineEffect::FatalStop;
     } else if line.contains("User authorization failed")
         || line.contains("User was deleted or banned")
         || line.contains("API 5:")
@@ -385,10 +523,40 @@ fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now
     match kind {
         "READY" => {
             rt.connected_streams = rt.connected_streams.max(1);
+            rt.network_suspect = false;
             set_connected(rt);
         }
+        "WORKERS" => {
+            if let Some(w) = json.get("workers").and_then(|v| v.as_u64()) {
+                rt.target_workers = w as u32;
+            }
+        }
+        "PROGRESS" => {
+            if let Some(k) = json.get("kind").and_then(|v| v.as_str()) {
+                rt.startup_progress = Some(k.to_string());
+            }
+            rt.last_progress_at = Some(now);
+        }
+        "DTLS" => {
+            let worker = json.get("worker").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let msg = json.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("fallback") || lower.contains("timeout") || lower.contains("error") || lower.contains("fail") {
+                if !rt.dtls_ok_workers.contains(&worker) {
+                    rt.dtls_fallback_workers.insert(worker);
+                    rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
+                }
+            } else {
+                rt.dtls_fallback_workers.remove(&worker);
+                rt.dtls_ok_workers.insert(worker);
+                rt.dtls_ok_streams = rt.dtls_ok_workers.len() as u32;
+                rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
+            }
+            if !msg.is_empty() {
+                push_log(rt, redact_line(&format!("[DTLS #{worker}] {msg}")));
+            }
+        }
         "STATS" => {
-            let active = json.get("active").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u32;
             if let Some(up) = json.get("bytes_up").and_then(|v| v.as_i64()) {
                 rt.bytes_up = up.max(0) as u64;
             }
@@ -401,15 +569,50 @@ fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now
                     .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n as i32)))
                     .collect();
             }
-            rt.connected_streams = active;
-            if active > 0 {
-                set_connected(rt);
-            } else {
-                rt.zero_streams_since.get_or_insert(now);
-                if rt.phase == VkTurnPhase::Connected {
-                    rt.phase = VkTurnPhase::Degraded;
+            // Не сбрасываем connected_streams в 0 при битом JSON (без поля active).
+            if let Some(active_raw) = json.get("active").and_then(|v| v.as_i64()) {
+                let active = active_raw.max(0) as u32;
+                rt.connected_streams = active;
+                rt.worker_recovery.observe(active, rt.target_workers, now);
+                if active > 0 {
+                    rt.network_suspect = false;
+                    set_connected(rt);
+                } else {
+                    rt.zero_streams_since.get_or_insert(now);
+                    if rt.phase == VkTurnPhase::Connected {
+                        rt.phase = VkTurnPhase::Degraded;
+                    }
                 }
             }
+        }
+        "ACTIVE_ZERO" => {
+            rt.zero_streams_since.get_or_insert(now);
+            if rt.phase == VkTurnPhase::Connected {
+                rt.phase = VkTurnPhase::Degraded;
+            }
+            return LineEffect::NetworkProbe;
+        }
+        "NETWORK_SUSPECT" => {
+            rt.network_suspect = true;
+            push_log(rt, "[СЕТЬ] Обнаружены массовые таймауты — проверяю доступность VK".into());
+            return LineEffect::NetworkProbe;
+        }
+        "SERVER_RESTART" => {
+            push_log(rt, "[ТУННЕЛЬ] Сервер запросил перезапуск сессии".into());
+            return LineEffect::ServerRestart;
+        }
+        "CALL_UNAVAILABLE" => {
+            let hash = json.get("hash").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let code = json.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+            push_log(rt, format!("[ЗВОНОК] Звонок недоступен (код {code}) — обновляю ссылку"));
+            return LineEffect::CallUnavailable { hash, code };
+        }
+        "CAPTCHA_REQUEST" => {
+            push_log(rt, "[КАПЧА] Клиент запросил капчу — на роутере продолжаю авто-решение".into());
+            if rt.connected_streams == 0 && !is_sticky(rt.phase) {
+                rt.phase = VkTurnPhase::SolvingCaptcha;
+            }
+            return LineEffect::CaptchaSolve;
         }
         "CONFIG" => {
             if let Some(conf) = json.get("config").and_then(|v| v.as_str()) {
@@ -433,17 +636,26 @@ fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now
             let code = json.get("code").and_then(|v| v.as_str()).unwrap_or("");
             let fatal = json.get("fatal").and_then(|v| v.as_bool()).unwrap_or(false);
             push_log(rt, redact_line(&format!("[ОШИБКА] {msg}")));
-            if code.contains("auth") || msg.contains("FATAL_AUTH") {
+            if code == "protocol_mismatch" || msg.contains("FATAL_PROTOCOL") {
+                rt.fatal_protocol = true;
+                rt.phase = VkTurnPhase::Crashed;
+                rt.last_error = Some("Несовместимая версия протокола сервера и клиента csqtt (FATAL_PROTOCOL)".into());
+                rt.error_source = Some("csqtt");
+                rt.error_reason = Some("protocol_mismatch");
+                return LineEffect::FatalStop;
+            } else if code.contains("auth") || msg.contains("FATAL_AUTH") {
                 rt.phase = VkTurnPhase::AuthFailed;
                 rt.last_error = Some(auth_error_text(msg).into());
                 rt.error_source = Some("csqtt");
                 rt.error_reason = Some(password_error_reason(msg));
+                return LineEffect::FatalStop;
             } else {
                 rt.last_error = Some(redact_line(msg));
                 rt.error_source = Some("csqtt");
                 rt.error_reason = Some("client_error");
                 if fatal {
                     rt.phase = VkTurnPhase::Crashed;
+                    return LineEffect::FatalStop;
                 }
             }
         }
@@ -493,30 +705,63 @@ fn is_captcha_failed_line(line: &str) -> bool {
 
 /// Адреса TURN из строк лога клиента: `turn_server.urls[0]=95.163.34.143:19302`, `[TURN] Подключение к …`,
 /// `TURN: [95.163.34.143:19302 …]`, `Relay: 95.163.34.131:62836`.
+/// Принимаются только адреса из известных подсетей TURN (исключая RFC 6890 special-use).
 fn learn_turn_ips(rt: &mut VkTurnRuntime, line: &str) {
     if !line.contains("TURN") && !line.contains("turn") && !line.contains("Relay") {
         return;
     }
-    let re = regex_lite::Regex::new(r"(?:^|[^0-9.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d{2,5}").unwrap();
+    static TURN_IP_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let re = TURN_IP_RE.get_or_init(|| {
+        regex_lite::Regex::new(r"(?:^|[^0-9.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):\d{2,5}").unwrap()
+    });
     for c in re.captures_iter(line) {
         if let Ok(ip) = c[1].parse::<Ipv4Addr>() {
-            let usable = !ip.is_loopback() && !ip.is_private() && !ip.is_unspecified() && !ip.is_link_local();
-            if usable && rt.turn_ips.len() < MAX_TURN_IPS {
+            if is_valid_turn_subnet_ip(ip) && rt.turn_ips.len() < MAX_TURN_IPS {
                 rt.turn_ips.insert(ip);
             }
         }
     }
 }
 
-/// Ссылки на звонок и токены не пишем в лог панели целиком.
-/// Также скрываются токены сессий ВК: клиент печатает redirect_uri капчи с session_token.
+/// Ссылки на звонок, токены, секреты и публичные IP не пишем в лог панели целиком.
 pub fn redact_line(line: &str) -> String {
-    let links = regex_lite::Regex::new(r"(call/join/)([A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]*").unwrap();
-    let tokens = regex_lite::Regex::new(r#"((?:session_token|access_token|success_token|token)=)[^&\s\]"']+"#).unwrap();
-    let hashes = regex_lite::Regex::new(r"((?:хеш|hash)[^:\n]{0,12}:\s*)([A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]{4,}").unwrap();
+    use std::sync::OnceLock;
+    static RE_LINKS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_VK1A: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_BOOTSTRAP: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_JSON_SEC: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_KV_SEC: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_HASHES: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_IPV4: OnceLock<regex_lite::Regex> = OnceLock::new();
+
+    let links = RE_LINKS.get_or_init(|| regex_lite::Regex::new(r"(call/join/)([A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]*").unwrap());
+    let vk1a = RE_VK1A.get_or_init(|| regex_lite::Regex::new(r"vk1\.a\.[A-Za-z0-9_\-\.]+").unwrap());
+    let bootstrap = RE_BOOTSTRAP.get_or_init(|| regex_lite::Regex::new(r"VK_JS_BOOTSTRAP:[^\s]+").unwrap());
+    let json_sec = RE_JSON_SEC.get_or_init(|| {
+        regex_lite::Regex::new(r#"(?i)("(?:token|access_token|session_token|success_token|session_key|password|credential|secret|salt)"\s*:\s*")([^"]+)(")"#).unwrap()
+    });
+    let kv_sec = RE_KV_SEC.get_or_init(|| {
+        regex_lite::Regex::new(r#"(?i)((?:session_token|access_token|success_token|session_key|token|password|credential|secret|salt)=)[^&\s\]"']+"#).unwrap()
+    });
+    let hashes = RE_HASHES.get_or_init(|| regex_lite::Regex::new(r"((?:хеш|hash)[^:\n]{0,12}:\s*)([A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]{4,}").unwrap());
+    let ipv4 = RE_IPV4.get_or_init(|| regex_lite::Regex::new(r"\b(\d{1,3}\.\d{1,3})\.(\d{1,3}\.\d{1,3})\b").unwrap());
+
     let out = links.replace_all(line, "$1$2…");
-    let out = tokens.replace_all(&out, "${1}…");
-    hashes.replace_all(&out, "$1$2…").to_string()
+    let out = vk1a.replace_all(&out, "vk1.a.***");
+    let out = bootstrap.replace_all(&out, "VK_JS_BOOTSTRAP:<скрыто>");
+    let out = json_sec.replace_all(&out, "${1}[REDACTED]${3}");
+    let out = kv_sec.replace_all(&out, "${1}[REDACTED]");
+    let out = hashes.replace_all(&out, "$1$2…");
+    ipv4.replace_all(&out, |caps: &regex_lite::Captures| {
+        let full = &caps[0];
+        if let Ok(ip) = full.parse::<Ipv4Addr>() {
+            if !is_rfc6890_special_ipv4(ip) {
+                return format!("{}.*.*", &caps[1]);
+            }
+        }
+        full.to_string()
+    })
+    .to_string()
 }
 
 /// Сколько ждать без единого активного соединения, прежде чем перезапустить клиент.
@@ -602,6 +847,19 @@ pub fn normalize_vkturn_provider_in_yaml(yaml: &str) -> String {
     joined
 }
 
+fn is_valid_rule_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.contains(['\n', '\r', ',', ':', ' ', '\t']) || host.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    is_ipv4(host)
+        || host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
 /// Правила DIRECT в начало `rules:`, чтобы трафик к TURN, VK API и к VPS никогда не ушёл в туннель или петлю.
 pub fn rules_block(cfg: &VkTurnConfig) -> String {
     let mut lines = vec![format!("  {RULES_BEGIN}")];
@@ -613,10 +871,12 @@ pub fn rules_block(cfg: &VkTurnConfig) -> String {
     }
     if let Some((host, _)) = cfg.peer.trim().rsplit_once(':') {
         let clean_host = host.trim_matches(['[', ']']);
-        if is_ipv4(clean_host) {
-            lines.push(format!("  - IP-CIDR,{clean_host}/32,DIRECT,no-resolve"));
-        } else if !clean_host.is_empty() {
-            lines.push(format!("  - DOMAIN,{clean_host},DIRECT"));
+        if is_valid_rule_host(clean_host) {
+            if is_ipv4(clean_host) {
+                lines.push(format!("  - IP-CIDR,{clean_host}/32,DIRECT,no-resolve"));
+            } else {
+                lines.push(format!("  - DOMAIN,{clean_host},DIRECT"));
+            }
         }
     }
     lines.push(format!("  {RULES_END}"));
@@ -710,23 +970,26 @@ pub fn exempt_destinations(peer_ipv4: Option<Ipv4Addr>, turn_ips: &BTreeSet<Ipv4
     v
 }
 
-/// Идемпотентно: правило добавляется, только если его ещё нет; отсутствующие цепочки пропускаются.
+pub const VKTURN_CHAIN: &str = "XKEEN_VKTURN";
+
+/// Идемпотентно: все правила исключений изолированы в выделенной цепочке `XKEEN_VKTURN`,
+/// которая вызывается первой из `xkeen`, `xkeen_mask`, `XKEEN_BS`, `zapret`.
 pub fn iptables_apply_script(dsts: &[String]) -> String {
     let list = dsts.join(" ");
     format!(
         r#"for tbl in mangle nat; do
+  iptables -w -t "$tbl" -N {VKTURN_CHAIN} 2>/dev/null || true
+  iptables -w -t "$tbl" -F {VKTURN_CHAIN} 2>/dev/null || true
+  iptables -w -t "$tbl" -A {VKTURN_CHAIN} -m mark --mark {ROUTE_TABLE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+  iptables -w -t "$tbl" -A {VKTURN_CHAIN} -o {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+  iptables -w -t "$tbl" -A {VKTURN_CHAIN} -i {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+  for dst in {list}; do
+    iptables -w -t "$tbl" -A {VKTURN_CHAIN} -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+  done
   for ch in xkeen xkeen_mask XKEEN_BS zapret; do
     iptables -w -t "$tbl" -nL "$ch" >/dev/null 2>&1 || continue
-    iptables -w -t "$tbl" -C "$ch" -m mark --mark {ROUTE_TABLE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
-      || iptables -w -t "$tbl" -I "$ch" 1 -m mark --mark {ROUTE_TABLE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
-    iptables -w -t "$tbl" -C "$ch" -o {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
-      || iptables -w -t "$tbl" -I "$ch" 1 -o {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
-    iptables -w -t "$tbl" -C "$ch" -i {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
-      || iptables -w -t "$tbl" -I "$ch" 1 -i {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
-    for dst in {list}; do
-      iptables -w -t "$tbl" -C "$ch" -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
-        || iptables -w -t "$tbl" -I "$ch" 1 -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
-    done
+    iptables -w -t "$tbl" -C "$ch" -j {VKTURN_CHAIN} 2>/dev/null \
+      || iptables -w -t "$tbl" -I "$ch" 1 -j {VKTURN_CHAIN} 2>/dev/null || true
   done
 done
 for ch in OUTPUT FORWARD; do
@@ -736,25 +999,19 @@ done"#
     )
 }
 
-/// Снимает все наши правила (по комментарию), в том числе для старого адреса VPS.
+/// Снимает все наши правила без `eval` и неэкранированных подстановок.
 pub fn iptables_remove_script() -> String {
     format!(
         r#"for tbl in mangle nat; do
   for ch in xkeen xkeen_mask XKEEN_BS zapret; do
-    iptables -w -t "$tbl" -S "$ch" 2>/dev/null | grep -- "--comment {IPT_COMMENT}" | sed 's/^-A /-D /' | while read -r rule; do
-      eval iptables -w -t "$tbl" $rule 2>/dev/null || true
-    done
+    while iptables -w -t "$tbl" -D "$ch" -j {VKTURN_CHAIN} 2>/dev/null; do :; done
   done
-done
-for ch in POSTROUTING OUTPUT FORWARD PREROUTING INPUT; do
-  iptables -w -t mangle -S "$ch" 2>/dev/null | grep -- "--comment {IPT_COMMENT}" | sed 's/^-A /-D /' | while read -r rule; do
-    eval iptables -w -t mangle $rule 2>/dev/null || true
-  done
+  iptables -w -t "$tbl" -F {VKTURN_CHAIN} 2>/dev/null || true
+  iptables -w -t "$tbl" -X {VKTURN_CHAIN} 2>/dev/null || true
 done
 for ch in OUTPUT FORWARD; do
-  iptables -w -t filter -S "$ch" 2>/dev/null | grep -- "--comment {IPT_COMMENT}" | sed 's/^-A /-D /' | while read -r rule; do
-    eval iptables -w -t filter $rule 2>/dev/null || true
-  done
+  while iptables -w -t filter -D "$ch" -o {TUN_IFACE} -p udp --dport 443 -m comment --comment {IPT_COMMENT} -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do :; done
+  while iptables -w -t filter -D "$ch" -o {TUN_IFACE} -p udp --dport 443 -m comment --comment {IPT_COMMENT} -j REJECT 2>/dev/null; do :; done
 done"#
     )
 }
@@ -811,10 +1068,12 @@ pub async fn resolve_peer_ipv4(peer: &str) -> Option<Ipv4Addr> {
 
 pub async fn apply_exemptions(peer: &str, turn_ips: &BTreeSet<Ipv4Addr>) {
     let ip = resolve_peer_ipv4(peer).await;
+    let _nf_lock = crate::system::acquire_netfilter_lock().await;
     run_sh(&iptables_apply_script(&exempt_destinations(ip, turn_ips))).await;
 }
 
 pub async fn remove_exemptions() {
+    let _nf_lock = crate::system::acquire_netfilter_lock().await;
     run_sh(&iptables_remove_script()).await;
 }
 

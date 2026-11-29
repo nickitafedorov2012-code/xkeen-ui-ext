@@ -1015,6 +1015,46 @@ pub fn sanitize_proxy_value(val: &Value) -> Option<Value> {
     Some(Value::Object(clean))
 }
 
+/// Санитизация узла из недоверенного бесплатного источника (AUD-30):
+/// 1. Игнорирует `skip-cert-verify: true` (`allowInsecure=1`).
+/// 2. Отклоняет нешифрованные VLESS-узлы (`security=none` / без `tls: true`).
+pub fn sanitize_free_proxy_value(val: &Value) -> Option<Value> {
+    let mut sanitized = sanitize_proxy_value(val)?;
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.remove("skip-cert-verify");
+        let is_vless = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.eq_ignore_ascii_case("vless"));
+        if is_vless && obj.get("tls").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+    }
+    Some(sanitized)
+}
+
+/// Парсинг подписки из недоверенного бесплатного источника с жёсткой фильтрацией (AUD-30).
+pub fn parse_free_subscription_nodes_bounded(
+    raw: &str,
+    max_nodes: usize,
+) -> (Vec<Value>, Vec<(String, String)>) {
+    let (nodes, mut rejected) = parse_subscription_nodes_bounded(raw, max_nodes);
+    let mut filtered = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if let Some(clean) = sanitize_free_proxy_value(&node) {
+            filtered.push(clean);
+        } else {
+            let name = node
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            rejected.push((name, "нешифрованный VLESS (security=none) отклонён".to_string()));
+        }
+    }
+    (filtered, rejected)
+}
+
 /// Канонический ключ дедупликации по полному набору значимых параметров прокси-узла.
 pub fn node_dedup_key(v: &Value) -> String {
     let get_str = |key: &str| -> String {

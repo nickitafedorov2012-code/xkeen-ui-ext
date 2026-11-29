@@ -111,9 +111,14 @@ fn config_and_backups_routes() -> Router<AppState> {
         .route("/api/backups/restore", post(api::restore_backup))
         .route("/api/backups/delete", post(api::delete_backup))
         .route("/api/backups/export/{name}", get(api::export_backup))
+        .route("/api/backups/export-direct", get(api::export_backup_direct))
         .route(
             "/api/backups/import",
-            post(api::import_backup).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+            post(api::import_backup).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/backups/restore-direct",
+            post(api::restore_backup_direct).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route("/api/ignore", get(api::get_ignore).post(api::set_ignore))
         .route("/api/settings", get(api::get_settings).put(api::put_settings))
@@ -205,6 +210,8 @@ fn zapret_and_vkturn_routes() -> Router<AppState> {
         .route("/api/vkturn/action", post(api::vkturn_action))
         .route("/api/vkturn/auth/save", post(api::save_vkturn_auth))
         .route("/api/vkturn/auth/logout", post(api::logout_vkturn_auth))
+        .route("/api/vkturn/check-links", post(api::check_vkturn_links))
+        .route("/api/vkturn/probe", post(api::probe_vkturn))
         .route("/api/multiwan/status", get(api::get_multiwan_status))
         .route("/api/multiwan/config", post(api::post_multiwan_config))
         .route("/api/multiwan/reconcile", post(api::post_multiwan_reconcile))

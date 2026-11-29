@@ -294,10 +294,16 @@ pub fn build_curl_args() -> Vec<String> {
         "-i".to_string(),
         "-f".to_string(),
         "-L".to_string(),
+        "--proto".to_string(),
+        "=http,https".to_string(),
+        "--proto-redir".to_string(),
+        "=http,https".to_string(),
+        "--max-filesize".to_string(),
+        "5242880".to_string(),
         "--max-redirs".to_string(),
         "5".to_string(),
         "--max-time".to_string(),
-        "15".to_string(),
+        "30".to_string(),
         "-K".to_string(),
         "-".to_string(),
     ]
@@ -328,6 +334,7 @@ pub async fn write_mobile_provider_yaml_atomic(
 
 /// Загрузка мобильной подписки (V2Ray/JSON/Base64) через прокси Mihomo и сохранение в ./providers/{id}.yaml
 pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Option<&str>) -> Result<usize, String> {
+    crate::safe_http::validate_public_url(url)?;
     let ua = "v2rayNG/1.8.12";
     let (proxy_url, resolved_hwid) = {
         let cfg = state.config.read().await;
@@ -337,12 +344,6 @@ pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Opt
             .or_else(|| cfg.mobile_provider_hwids.get(id).cloned());
         (cfg.mihomo_proxy_url(), h)
     };
-    let proxied = crate::updater::proxied_client(&proxy_url);
-    let client_ref = proxied.as_ref().unwrap_or(&state.http);
-    let mut req_builder = client_ref.get(url).header("User-Agent", ua).timeout(std::time::Duration::from_secs(12));
-    if let Some(ref h) = resolved_hwid {
-        req_builder = req_builder.header("x-hwid", h.as_str());
-    }
     // 1. Сначала пробуем получить подписку через системный curl роутера (/opt/bin/curl или curl)
     // (curl на роутере идеально согласует TLS/ALPN с прокси Mihomo и сервером QRATOR)
     let curl_bin = if std::path::Path::new("/opt/bin/curl").exists() {
@@ -352,6 +353,7 @@ pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Opt
     };
     let mut cmd = tokio::process::Command::new(curl_bin);
     cmd.args(build_curl_args())
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -363,7 +365,10 @@ pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Opt
                 let _ = stdin.write_all(stdin_cfg.as_bytes()).await;
                 let _ = stdin.shutdown().await;
             }
-            child.wait_with_output().await
+            match tokio::time::timeout(std::time::Duration::from_secs(35), child.wait_with_output()).await {
+                Ok(res) => res,
+                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "curl timeout")),
+            }
         }
         Err(e) => Err(e),
     };
@@ -380,52 +385,37 @@ pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Opt
     };
 
     let text = if text.is_empty() {
-        let resp = match req_builder.send().await {
-            Ok(r) if r.status().is_success() => r,
-            _ => {
-                let mut direct_builder = state.http.get(url).header("User-Agent", ua).timeout(std::time::Duration::from_secs(12));
-                if let Some(ref h) = resolved_hwid {
-                    direct_builder = direct_builder.header("x-hwid", h.as_str());
-                }
-                direct_builder.send().await.map_err(|e| format!("HTTP {e}"))?
-            }
-        };
-        if !resp.status().is_success() {
-            return Err(format!("HTTP статус {}", resp.status()));
+        let mut hdrs: Vec<(&str, &str)> = vec![("User-Agent", ua)];
+        if let Some(ref h) = resolved_hwid {
+            hdrs.push(("x-hwid", h.as_str()));
         }
-        let headers = resp.headers();
-        if header_userinfo.is_none() {
-            header_userinfo = headers
-                .iter()
-                .find(|(k, _)| k.as_str().eq_ignore_ascii_case("subscription-userinfo"))
-                .and_then(|(_, v)| v.to_str().ok())
-                .and_then(crate::mihomo::parse_subscription_userinfo_str);
-        }
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => return Err(format!("Read bytes: {e}")),
-        };
-        String::from_utf8_lossy(&bytes).to_string()
+        crate::safe_http::fetch_text_bounded(url, 5 * 1024 * 1024, 15, false, &hdrs).await?
     } else {
         text
     };
 
     // Если основной запрос (например, с UA v2rayNG) не вернул заголовок Subscription-Userinfo,
-    // делаем лёгкий запрос (HEAD или GET с Range: bytes=0-0) с ClashMeta UA для гарантированного получения квоты
+    // делаем лёгкий запрос (GET с Range: bytes=0-0) с ClashMeta UA для гарантированного получения квоты
     if header_userinfo.is_none() {
-        let clash_ua = "ClashMeta/1.19.24";
-        let mut meta_builder = client_ref.get(url).header("User-Agent", clash_ua).header("Range", "bytes=0-0").timeout(std::time::Duration::from_secs(6));
-        if let Some(ref h) = resolved_hwid {
-            meta_builder = meta_builder.header("x-hwid", h.as_str());
-        }
-        if let Ok(meta_resp) = meta_builder.send().await {
-            let u = meta_resp.headers()
-                .iter()
-                .find(|(k, _)| k.as_str().eq_ignore_ascii_case("subscription-userinfo"))
-                .and_then(|(_, v)| v.to_str().ok())
-                .and_then(crate::mihomo::parse_subscription_userinfo_str);
-            if u.is_some() {
-                header_userinfo = u;
+        if let Ok(safe_client) = crate::safe_http::build_safe_client(6, false) {
+            let clash_ua = "ClashMeta/1.19.24";
+            let mut meta_builder = safe_client
+                .get(url)
+                .header("User-Agent", clash_ua)
+                .header("Range", "bytes=0-0");
+            if let Some(ref h) = resolved_hwid {
+                meta_builder = meta_builder.header("x-hwid", h.as_str());
+            }
+            if let Ok(meta_resp) = meta_builder.send().await {
+                let u = meta_resp
+                    .headers()
+                    .iter()
+                    .find(|(k, _)| k.as_str().eq_ignore_ascii_case("subscription-userinfo"))
+                    .and_then(|(_, v)| v.to_str().ok())
+                    .and_then(crate::mihomo::parse_subscription_userinfo_str);
+                if u.is_some() {
+                    header_userinfo = u;
+                }
             }
         }
     }
@@ -573,6 +563,10 @@ pub async fn add_provider(State(state): State<AppState>, Json(req): Json<AddProv
         }
     }
 
+    if let Err(e) = crate::safe_http::validate_public_url(&final_url) {
+        return api_err(format!("Недопустимый URL подписки: {e}"));
+    }
+
     // Проверяем, является ли подписка мобильной V2Ray/Base64: только по явному мобильному UA или по факту формата тела (баг 81)
     let mut mobile_yaml_opt: Option<(String, usize)> = None;
     let is_explicit_mobile_ua = req.user_agent.as_deref().map_or(false, |u| {
@@ -580,49 +574,22 @@ pub async fn add_provider(State(state): State<AppState>, Json(req): Json<AddProv
         l.contains("v2ray") || l.contains("happ") || l.contains("singbox") || l.contains("sing-box")
     });
 
-    if final_url.starts_with("http://") || final_url.starts_with("https://") {
+    {
         let ua = default_provider_user_agent(req.user_agent.as_deref());
-        let proxy_url = {
-            let cfg = state.config.read().await;
-            cfg.mihomo_proxy_url()
-        };
-        let proxied = crate::updater::proxied_client(&proxy_url);
-        let client_ref = proxied.as_ref().unwrap_or(&state.http);
-        let mut req_builder = client_ref.get(&final_url).header("User-Agent", ua);
+        let mut hdrs: Vec<(&str, &str)> = vec![("User-Agent", ua)];
         if let Some(h) = hwid_trimmed {
-            req_builder = req_builder.header("x-hwid", h);
+            hdrs.push(("x-hwid", h));
         }
-        let resp = match req_builder.send().await {
-            Ok(r) if r.status().is_success() => Ok(r),
-            _ => {
-                let mut direct_builder = state.http.get(&final_url).header("User-Agent", ua);
-                if let Some(h) = hwid_trimmed {
-                    direct_builder = direct_builder.header("x-hwid", h);
-                }
-                direct_builder.send().await
-            }
-        };
-        if let Ok(resp) = resp {
-            if resp.status().is_success() {
-                let userinfo_hdr = resp
-                    .headers()
-                    .iter()
-                    .find(|(k, _)| k.as_str().eq_ignore_ascii_case("subscription-userinfo"))
-                    .and_then(|(_, v)| v.to_str().ok())
-                    .and_then(crate::mihomo::parse_subscription_userinfo_str);
-                if let Ok(text) = resp.text().await {
-                    let body_kind = detect_subscription_body_kind(&text);
-                    if choose_provider_path(is_explicit_mobile_ua, body_kind) == ProviderPath::MobileFile
-                        && body_kind == SubscriptionBodyKind::Base64OrUri
-                    {
-                        if let Ok((mut conv_yaml, count)) = crate::subscription_parser::convert_subscription_to_mihomo_yaml(&text) {
-                            let parsed_ui = userinfo_hdr.or_else(|| crate::mihomo::extract_subscription_userinfo_from_body(&text));
-                            if let Some(ref u) = parsed_ui {
-                                conv_yaml = crate::mihomo::inject_or_replace_userinfo_in_yaml(&conv_yaml, u);
-                            }
-                            mobile_yaml_opt = Some((conv_yaml, count));
-                        }
+        if let Ok(text) = crate::safe_http::fetch_text_bounded(&final_url, 5 * 1024 * 1024, 15, false, &hdrs).await {
+            let body_kind = detect_subscription_body_kind(&text);
+            if choose_provider_path(is_explicit_mobile_ua, body_kind) == ProviderPath::MobileFile
+                && body_kind == SubscriptionBodyKind::Base64OrUri
+            {
+                if let Ok((mut conv_yaml, count)) = crate::subscription_parser::convert_subscription_to_mihomo_yaml(&text) {
+                    if let Some(ref u) = crate::mihomo::extract_subscription_userinfo_from_body(&text) {
+                        conv_yaml = crate::mihomo::inject_or_replace_userinfo_in_yaml(&conv_yaml, u);
                     }
+                    mobile_yaml_opt = Some((conv_yaml, count));
                 }
             }
         }

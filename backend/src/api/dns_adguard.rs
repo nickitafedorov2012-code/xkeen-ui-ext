@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{api_err, api_ok, resync_full_tunnel_from_disk, ServiceReq};
-use crate::{config, log_e, log_i, log_w, routing, transaction::ConfigTx, AppState};
+use crate::{config, log_i, log_w, routing, transaction::ConfigTx, AppState};
 // ==================== УПРАВЛЕНИЕ РЕЖИМАМИ DNS РОУТЕРА =============
 
 #[derive(Deserialize)]
@@ -158,15 +158,31 @@ pub async fn adblock_toggle_core(state: &AppState, target: Option<bool>) -> Resu
             }
             crate::adguard::AdblockStep::SyncIptables { enable, port } => {
                 if *enable {
-                    let active_port = crate::adguard::detect_adguard_dns_port().unwrap_or(*port);
-                    if let Err(e) = crate::adguard::apply_adguard_iptables(active_port) {
+                    let p = *port;
+                    let ipt_res = tokio::task::spawn_blocking(move || {
+                        let active_port = crate::adguard::detect_adguard_dns_port().unwrap_or(p);
+                        crate::adguard::apply_adguard_iptables(active_port)
+                    })
+                    .await
+                    .map_err(|e| format!("Ошибка задачи iptables: {e}"))
+                    .and_then(|r| r);
+                    if let Err(e) = ipt_res {
                         let _ = crate::adguard::set_protection(&state.http, &agh_cfg, !target_enabled).await;
                         let _ = tx.rollback().await;
                         return Err(format!("Ошибка настройки DNS-редиректа iptables: {e}"));
                     }
-                } else if let Err(e) = crate::adguard::remove_adguard_iptables_for_mihomo_config(&tx.config().mihomo.config_path) {
-                    let _ = tx.rollback().await;
-                    return Err(format!("Ошибка снятия DNS-редиректа iptables: {e}"));
+                } else {
+                    let mihomo_path = tx.config().mihomo.config_path.clone();
+                    let rm_res = tokio::task::spawn_blocking(move || {
+                        crate::adguard::remove_adguard_iptables_for_mihomo_config(&mihomo_path)
+                    })
+                    .await
+                    .map_err(|e| format!("Ошибка задачи iptables: {e}"))
+                    .and_then(|r| r);
+                    if let Err(e) = rm_res {
+                        let _ = tx.rollback().await;
+                        return Err(format!("Ошибка снятия DNS-редиректа iptables: {e}"));
+                    }
                 }
             }
             crate::adguard::AdblockStep::ResyncTunnels => {}
@@ -320,17 +336,29 @@ pub async fn adguard_sync_firewall(State(state): State<AppState>) -> Response {
     let enabled = cfg.adguard.enabled || cfg.adblock_enabled;
     let port = crate::adguard::detect_adguard_dns_port().unwrap_or(cfg.adguard.dns_port);
     let message = if !enabled {
-        let mihomo_restore_port = crate::adguard::resolve_adguard_restore_port(None, &cfg.mihomo.config_path);
-        let _ = crate::adguard::remove_adguard_iptables_with_restore_port(Some(mihomo_restore_port));
+        let mihomo_path = cfg.mihomo.config_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mihomo_restore_port = crate::adguard::resolve_adguard_restore_port(None, &mihomo_path);
+            crate::adguard::remove_adguard_iptables_with_restore_port(Some(mihomo_restore_port))
+        })
+        .await;
         "AdGuard выключен — системный DNS-редирект снят".to_string()
     } else if crate::adguard::test_agh_dns_listener(&cfg.adguard.host, port).await {
-        if let Err(e) = crate::adguard::apply_adguard_iptables(port) {
+        let ipt_res = tokio::task::spawn_blocking(move || crate::adguard::apply_adguard_iptables(port))
+            .await
+            .map_err(|e| format!("Ошибка задачи iptables: {e}"))
+            .and_then(|r| r);
+        if let Err(e) = ipt_res {
             return api_err(format!("Не удалось применить DNS-редирект AdGuard: {e}"));
         }
         format!("DNS-редирект 53 -> {port} переприменён")
     } else {
         // AdGuard не отвечает: держим DNS LAN живым, редирект не ставим
-        let _ = crate::adguard::remove_adguard_iptables_for_mihomo_config(&cfg.mihomo.config_path);
+        let mihomo_path = cfg.mihomo.config_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::adguard::remove_adguard_iptables_for_mihomo_config(&mihomo_path)
+        })
+        .await;
         return api_err(format!("AdGuard Home не отвечает на порту {port} — редирект снят, чтобы сеть не осталась без DNS"));
     };
     resync_full_tunnel_from_disk(&cfg).await;
@@ -350,9 +378,31 @@ pub struct AdGuardQueryParams {
 
 /// GET /api/adguard/status
 pub async fn adguard_status(State(state): State<AppState>) -> Response {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.cfg_snapshot().await;
     let status = crate::adguard::get_status(&state.http, &cfg.adguard).await;
-    api_ok(json!(status))
+    let dns_port = if status.dns_port > 0 {
+        status.dns_port
+    } else {
+        cfg.adguard.dns_port
+    };
+    let iptables_active = tokio::task::spawn_blocking(move || {
+        crate::adguard::is_adguard_iptables_active(dns_port)
+    })
+    .await
+    .unwrap_or(false);
+    let mut val = json!(status);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("iptables_active".to_string(), json!(iptables_active));
+        obj.insert(
+            "watchdog".to_string(),
+            json!({
+                "enabled": cfg.adguard.enabled,
+                "adblock_enabled": cfg.adblock_enabled,
+                "dns_port": dns_port,
+            }),
+        );
+    }
+    api_ok(val)
 }
 
 /// GET /api/adguard/capabilities
@@ -410,38 +460,77 @@ pub async fn adguard_set_protection(
     State(state): State<AppState>,
     Json(body): Json<ProtectionReq>,
 ) -> Response {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.cfg_snapshot().await;
     match crate::adguard::set_protection(&state.http, &cfg.adguard, body.enabled).await {
         Ok(now_enabled) => {
+            let active_port = tokio::task::spawn_blocking(crate::adguard::detect_adguard_dns_port)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(cfg.adguard.dns_port);
+
             if now_enabled {
-                let active_port = crate::adguard::detect_adguard_dns_port().unwrap_or(cfg.adguard.dns_port);
-                if let Err(e) = crate::adguard::apply_adguard_iptables(active_port) {
+                let ipt_res = tokio::task::spawn_blocking(move || {
+                    crate::adguard::apply_adguard_iptables(active_port)
+                })
+                .await
+                .map_err(|e| format!("Ошибка задачи iptables: {e}"))
+                .and_then(|r| r);
+
+                if let Err(e) = ipt_res {
+                    let _ = crate::adguard::set_protection(&state.http, &cfg.adguard, false).await;
                     return api_err(format!("Ошибка настройки DNS-редиректа iptables для AdGuard: {e}"));
                 }
                 let _ = crate::adguard::heal_adguard_live_config(&state.http, &cfg.adguard, Some(&cfg.rci.host)).await;
             } else {
-                if let Err(e) = crate::adguard::remove_adguard_iptables_for_mihomo_config(&cfg.mihomo.config_path) {
+                let mihomo_path = cfg.mihomo.config_path.clone();
+                let rm_res = tokio::task::spawn_blocking(move || {
+                    crate::adguard::remove_adguard_iptables_for_mihomo_config(&mihomo_path)
+                })
+                .await
+                .map_err(|e| format!("Ошибка задачи снятия iptables: {e}"))
+                .and_then(|r| r);
+                if let Err(e) = rm_res {
                     log_w!("Ошибка снятия DNS-редиректа iptables для AdGuard: {e}");
                 }
             }
-            if let Ok(mut tx) = ConfigTx::begin(&state).await {
-                crate::adguard::apply_integration_toggle(tx.config_mut(), now_enabled);
-                let active_port = crate::adguard::detect_adguard_dns_port().unwrap_or(cfg.adguard.dns_port);
-                if now_enabled && active_port > 0 {
-                    tx.config_mut().adguard.dns_port = active_port;
-                }
-                if let Ok(raw_yaml) = tx.read_yaml().await {
-                    if let Ok((new_yaml, _)) = routing::apply_routing(&raw_yaml, tx.config()) {
-                        let _ = tx.set_yaml(new_yaml);
+
+            let mut tx = match ConfigTx::begin(&state).await {
+                Ok(t) => t,
+                Err(e) => return api_err(format!("Ошибка начала транзакции защиты AdGuard: {e}")),
+            };
+            crate::adguard::apply_integration_toggle(tx.config_mut(), now_enabled);
+            if now_enabled && active_port > 0 {
+                tx.config_mut().adguard.dns_port = active_port;
+            }
+            if let Ok(raw_yaml) = tx.read_yaml().await {
+                if let Ok((new_yaml, _)) = routing::apply_routing(&raw_yaml, tx.config()) {
+                    if let Err(e) = tx.set_yaml(new_yaml) {
+                        let _ = tx.rollback().await;
+                        return api_err(format!("Ошибка обновления config.yaml для AdGuard: {e}"));
                     }
                 }
-                if let Err(e) = tx.commit_and_reload().await {
-                    log_e!("Ошибка сохранения транзакции защиты AdGuard: {e}");
-                }
             }
-            let latest_cfg = state.config.read().await.clone();
+            if let Err(e) = tx.commit_and_reload().await {
+                return api_err(format!("Ошибка сохранения транзакции защиты AdGuard: {e}"));
+            }
+
+            let latest_cfg = state.cfg_snapshot().await;
             resync_full_tunnel_from_disk(&latest_cfg).await;
-            api_ok(json!({ "enabled": now_enabled }))
+            let iptables_active = tokio::task::spawn_blocking(move || {
+                crate::adguard::is_adguard_iptables_active(active_port)
+            })
+            .await
+            .unwrap_or(false);
+            api_ok(json!({
+                "enabled": now_enabled,
+                "iptables_active": iptables_active,
+                "watchdog": {
+                    "enabled": latest_cfg.adguard.enabled,
+                    "adblock_enabled": latest_cfg.adblock_enabled,
+                    "dns_port": active_port,
+                }
+            }))
         }
         Err(e) => api_err(e),
     }
@@ -649,15 +738,33 @@ pub async fn adguard_set_config(
         Ok(_) => {
             log_i!("Конфигурация AdGuard Home успешно обновлена и сохранена");
             if adguard_enabled_changed || port_changed {
-                if new_enabled {
-                    let active_port = crate::adguard::detect_adguard_dns_port().unwrap_or(new_port);
-                    let _ = crate::adguard::apply_adguard_iptables(active_port);
-                } else {
-                    let _ = crate::adguard::remove_adguard_iptables();
-                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    if new_enabled {
+                        let active_port = crate::adguard::detect_adguard_dns_port().unwrap_or(new_port);
+                        let _ = crate::adguard::apply_adguard_iptables(active_port);
+                    } else {
+                        let _ = crate::adguard::remove_adguard_iptables();
+                    }
+                })
+                .await;
             }
             api_ok(json!({ "saved": true }))
         }
         Err(e) => api_err(format!("Ошибка сохранения конфигурации AdGuard Home: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_aud18_adguard_set_protection_propagates_errors_and_rolls_back() {
+        let src = include_str!("dns_adguard.rs");
+        let start = src.find("pub async fn adguard_set_protection").expect("adguard_set_protection");
+        let end = src[start..].find("pub async fn adguard_get_filtering").map(|i| start + i).unwrap_or(src.len());
+        let body = &src[start..end];
+        assert!(body.contains("set_protection(&state.http, &cfg.adguard, false)"), "must rollback protection on iptables error");
+        assert!(body.contains("return api_err(format!(\"Ошибка сохранения транзакции защиты AdGuard:"), "must propagate ConfigTx error");
+        assert!(body.contains("iptables_active"), "must expose iptables_active");
+        assert!(body.contains("watchdog"), "must expose watchdog status");
     }
 }

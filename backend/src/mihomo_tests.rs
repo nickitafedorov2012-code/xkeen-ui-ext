@@ -2106,3 +2106,18 @@ async fn regression_disconnect_direct_clears_last_selected_tunnel_server_and_blo
     clear_selected_tunnel_server();
     srv.abort();
 }
+
+#[test]
+fn regression_aud12_mask_subscription_url_and_hwid() {
+    assert_eq!(
+        mask_subscription_url("https://sub.example.com/api/v1/sub?token=secret123&hwid=ABC"),
+        "https://sub.example.com/***"
+    );
+    assert_eq!(
+        mask_subscription_url("http://sub.example.com:8443/get/xyz"),
+        "http://sub.example.com:8443/***"
+    );
+    assert_eq!(mask_hwid("ABCDEF123456"), "AB****56");
+    assert_eq!(mask_hwid("abcd"), "****");
+    assert_eq!(mask_hwid(""), "");
+}

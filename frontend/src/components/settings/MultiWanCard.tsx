@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../../api'
 import { MultiWanChannelConfig, MultiWanStatus, MultiWanWeightMode } from '../../types'
 
 interface Props {
-  notify: (msg: string, ok?: boolean) => void
+  notify: (msg: string, error?: boolean) => void
 }
 
 const KIND_ICON: Record<string, string> = {
@@ -36,6 +36,14 @@ export function MultiWanCard({ notify }: Props) {
   const [mw, setMw] = useState<MultiWanStatus | null>(null)
   const [busy, setBusy] = useState(false)
   const [probing, setProbing] = useState(false)
+  const [weightDrafts, setWeightDrafts] = useState<Record<string, number>>({})
+  const weightTimerRef = useRef<number | null>(null)
+
+  useEffect(() => () => {
+    if (weightTimerRef.current !== null) {
+      window.clearTimeout(weightTimerRef.current)
+    }
+  }, [])
 
   const loadStatus = useCallback(async () => {
     try {
@@ -64,7 +72,7 @@ export function MultiWanCard({ notify }: Props) {
       setMw(updated)
       notify('Настройки Multi-WAN применены')
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Ошибка сохранения Multi-WAN', false)
+      notify(err instanceof Error ? err.message : 'Ошибка сохранения Multi-WAN', true)
     } finally {
       setBusy(false)
     }
@@ -77,7 +85,7 @@ export function MultiWanCard({ notify }: Props) {
       setMw(updated)
       notify('Проверка каналов Multi-WAN завершена')
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Ошибка проверки каналов', false)
+      notify(err instanceof Error ? err.message : 'Ошибка проверки каналов', true)
     } finally {
       setProbing(false)
     }
@@ -87,10 +95,23 @@ export function MultiWanCard({ notify }: Props) {
     if (!mw) return
     const next: MultiWanChannelConfig[] = mw.channels.map((ch) => ({
       rci_id: ch.rci_id,
-      weight: ch.rci_id === rciId && patch.weight !== undefined ? patch.weight : ch.manual_weight,
+      weight: ch.rci_id === rciId && patch.weight !== undefined
+        ? patch.weight
+        : (weightDrafts[ch.rci_id] ?? ch.manual_weight),
       enabled: ch.rci_id === rciId && patch.enabled !== undefined ? patch.enabled : ch.enabled,
     }))
     void saveConfig({ channels: next })
+  }
+
+  const handleWeightSliderChange = (rciId: string, weight: number) => {
+    setWeightDrafts((prev) => ({ ...prev, [rciId]: weight }))
+    if (weightTimerRef.current !== null) {
+      window.clearTimeout(weightTimerRef.current)
+    }
+    weightTimerRef.current = window.setTimeout(() => {
+      weightTimerRef.current = null
+      updateChannel(rciId, { weight })
+    }, 300)
   }
 
   const enabled = mw?.enabled ?? false
@@ -264,16 +285,19 @@ export function MultiWanCard({ notify }: Props) {
                   {mode === 'manual' && (
                     <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <span className="muted">
-                        Вес: {ch.manual_weight === 0 ? 'Резерв (0%)' : `${ch.manual_weight}%`}
+                        {(() => {
+                          const w = weightDrafts[ch.rci_id] ?? ch.manual_weight
+                          return `Вес: ${w === 0 ? 'Резерв (0%)' : `${w}%`}`
+                        })()}
                       </span>
                       <input
                         type="range"
                         min={0}
                         max={100}
                         step={5}
-                        value={ch.manual_weight}
+                        value={weightDrafts[ch.rci_id] ?? ch.manual_weight}
                         disabled={busy}
-                        onChange={(e) => updateChannel(ch.rci_id, { weight: Number(e.target.value) })}
+                        onChange={(e) => handleWeightSliderChange(ch.rci_id, Number(e.target.value))}
                         data-testid={`multiwan-weight-${ch.linux_iface}`}
                       />
                     </label>

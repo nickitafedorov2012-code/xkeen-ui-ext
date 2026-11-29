@@ -349,9 +349,8 @@ pub fn build_dns_redirect_remove_cmd(port: u16) -> String {
         r#"IPT_W=""; command iptables -w -L -n >/dev/null 2>&1 && IPT_W="-w"
 IP6T_W=""; command ip6tables -w -L -n >/dev/null 2>&1 && IP6T_W="-w"
 for ipt in "iptables $IPT_W" "ip6tables $IP6T_W"; do
-  $ipt -t nat -S PREROUTING 2>/dev/null | grep 'xkeen-route-zapret' | grep -- "--to-ports {port}" | while read -r rule; do
-    del_cmd=$(echo "$rule" | sed 's/^-A/-D/')
-    $ipt -t nat $del_cmd 2>/dev/null || true
+  for num in $($ipt -t nat -L PREROUTING -n --line-numbers 2>/dev/null | grep 'xkeen-route-zapret' | grep -E "redir ports {port}\b" | awk '{{print $1}}' | sort -rn); do
+    $ipt -t nat -D PREROUTING "$num" 2>/dev/null || true
   done
   for iface in "br+" "Bridge+"; do
     for proto in udp tcp; do
@@ -1167,6 +1166,14 @@ mod tests {
         assert!(fn_def.contains("/opt/etc/zapret"));
         assert!(fn_def.contains("/opt/zapret"));
         assert!(fn_def.contains("xkeen-route"));
+    }
+
+    #[test]
+    fn test_aud38_dns_redirect_remove_cmd_no_eval_or_unquoted_del_cmd() {
+        let cmd = build_dns_redirect_remove_cmd(5353);
+        assert!(!cmd.contains("eval "));
+        assert!(!cmd.contains("$del_cmd"));
+        assert!(cmd.contains("--line-numbers"));
     }
 }
 

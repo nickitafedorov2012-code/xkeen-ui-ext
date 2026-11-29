@@ -198,6 +198,9 @@ pub fn apply_routing_with_filters_and_default_ips(
         }
         current = ensure_tcp_concurrent(&current);
         current = ensure_sniffer_enabled(&current);
+        if crate::system::is_flash_safe_mode() {
+            current = ensure_flash_safe_mihomo_profile(&current);
+        }
         current = apply_quic_reject_rules(&current);
         let (sanitized, replaced) = sanitize_rule_targets(&current);
         for r in &replaced {
@@ -362,6 +365,9 @@ pub fn apply_routing_with_filters_and_default_ips(
     current = ensure_tcp_concurrent(&current);
     // SNIFF-01: автоматический TLS/HTTP sniffer с override-destination: true
     current = ensure_sniffer_enabled(&current);
+    if crate::system::is_flash_safe_mode() {
+        current = ensure_flash_safe_mihomo_profile(&current);
+    }
 
     // QUIC-ORD-01: управляемое отклонение QUIC строго ДО белых списков и ДО всех SRC-IP-CIDR
     current = apply_quic_reject_rules(&current);

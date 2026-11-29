@@ -11,36 +11,26 @@ pub fn init_direct_iptables() -> bool {
     #[cfg(target_os = "linux")]
     {
         // 1. Создаем цепочку XKEEN_DIRECT в таблице filter, если её ещё нет
-        let _ = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-N", DIRECT_CHAIN])
-            .output();
+        let _ = crate::system::run_iptables_ok(&["-t", "filter", "-N", DIRECT_CHAIN]);
 
         // 2. Очищаем цепочку перед заполнением
-        let _ = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-F", DIRECT_CHAIN])
-            .output();
+        let _ = crate::system::run_iptables_ok(&["-t", "filter", "-F", DIRECT_CHAIN]);
 
         // 3. Правило 1: Входящий прямой трафик (! -i br+ -o br+)
-        let r1 = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-A", DIRECT_CHAIN, "!", "-i", "br+", "-o", "br+", "-m", "comment", "--comment", "xkeen_direct_in", "-j", "RETURN"])
-            .output();
+        let r1 = crate::system::run_iptables_ok(&[
+            "-t", "filter", "-A", DIRECT_CHAIN, "!", "-i", "br+", "-o", "br+", "-m", "comment", "--comment", "xkeen_direct_in", "-j", "RETURN",
+        ]);
 
         // 4. Правило 2: Исходящий прямой трафик (-i br+ ! -o br+)
-        let r2 = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-A", DIRECT_CHAIN, "-i", "br+", "!", "-o", "br+", "-m", "comment", "--comment", "xkeen_direct_out", "-j", "RETURN"])
-            .output();
+        let r2 = crate::system::run_iptables_ok(&[
+            "-t", "filter", "-A", DIRECT_CHAIN, "-i", "br+", "!", "-o", "br+", "-m", "comment", "--comment", "xkeen_direct_out", "-j", "RETURN",
+        ]);
 
-        if r1.as_ref().map_or(false, |o| o.status.success()) && r2.as_ref().map_or(false, |o| o.status.success()) {
+        if r1 && r2 {
             // 5. Проверяем наличие перехода из FORWARD
-            let check = std::process::Command::new("iptables")
-                .args(["-w", "2", "-t", "filter", "-C", "FORWARD", "-j", DIRECT_CHAIN])
-                .output();
-
-            if !check.map_or(false, |o| o.status.success()) {
+            if !crate::system::run_iptables_ok(&["-t", "filter", "-C", "FORWARD", "-j", DIRECT_CHAIN]) {
                 // Вставляем на первое место в FORWARD
-                let _ = std::process::Command::new("iptables")
-                    .args(["-w", "2", "-t", "filter", "-I", "FORWARD", "1", "-j", DIRECT_CHAIN])
-                    .output();
+                let _ = crate::system::run_iptables_ok(&["-t", "filter", "-I", "FORWARD", "1", "-j", DIRECT_CHAIN]);
             }
 
             DIRECT_IPTABLES_ACTIVE.store(true, Ordering::Release);
@@ -62,15 +52,9 @@ pub fn init_direct_iptables() -> bool {
 pub fn cleanup_direct_iptables() {
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-D", "FORWARD", "-j", DIRECT_CHAIN])
-            .output();
-        let _ = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-F", DIRECT_CHAIN])
-            .output();
-        let _ = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-X", DIRECT_CHAIN])
-            .output();
+        let _ = crate::system::run_iptables_ok(&["-t", "filter", "-D", "FORWARD", "-j", DIRECT_CHAIN]);
+        let _ = crate::system::run_iptables_ok(&["-t", "filter", "-F", DIRECT_CHAIN]);
+        let _ = crate::system::run_iptables_ok(&["-t", "filter", "-X", DIRECT_CHAIN]);
         DIRECT_IPTABLES_ACTIVE.store(false, Ordering::Release);
         crate::log_i!("[TRAFFIC] Цепочка XKEEN_DIRECT в iptables снята");
     }
@@ -116,12 +100,7 @@ pub fn parse_iptables_direct_bytes(output: &str) -> Option<(u64, u64)> {
 pub fn read_direct_bytes() -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
-        let out = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-L", DIRECT_CHAIN, "-v", "-n", "-x"])
-            .output()
-            .ok()?;
-
-        if out.status.success() {
+        if let Ok(out) = crate::system::run_iptables(&["-t", "filter", "-L", DIRECT_CHAIN, "-v", "-n", "-x"]) {
             // Детект потери перехода из FORWARD и автовосстановление на лету (баг 71)
             let _ = ensure_forward_jump_active();
             let s = String::from_utf8_lossy(&out.stdout);
@@ -132,14 +111,9 @@ pub fn read_direct_bytes() -> Option<(u64, u64)> {
         // восстанавливаем правила ТОЛЬКО если цепочки действительно нет в ядре (баг 70).
         // Если цепочка на месте, не делаем -F, чтобы не сбрасывать накопленные счётчики!
         if !is_direct_iptables_active() && init_direct_iptables() {
-            if let Ok(retry_out) = std::process::Command::new("iptables")
-                .args(["-w", "2", "-t", "filter", "-L", DIRECT_CHAIN, "-v", "-n", "-x"])
-                .output()
-            {
-                if retry_out.status.success() {
-                    let s = String::from_utf8_lossy(&retry_out.stdout);
-                    return parse_iptables_direct_bytes(&s);
-                }
+            if let Ok(retry_out) = crate::system::run_iptables(&["-t", "filter", "-L", DIRECT_CHAIN, "-v", "-n", "-x"]) {
+                let s = String::from_utf8_lossy(&retry_out.stdout);
+                return parse_iptables_direct_bytes(&s);
             }
         }
 
@@ -155,10 +129,7 @@ pub fn read_direct_bytes() -> Option<(u64, u64)> {
 pub fn is_direct_iptables_active() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let check = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-C", "FORWARD", "-j", DIRECT_CHAIN])
-            .output();
-        check.map_or(false, |o| o.status.success())
+        crate::system::run_iptables_ok(&["-t", "filter", "-C", "FORWARD", "-j", DIRECT_CHAIN])
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -192,11 +163,7 @@ pub fn ensure_forward_jump_active() -> bool {
 
         // Переход из FORWARD утерян (например, после перезапуска ndm netfilter).
         // Восстанавливаем переход БЕЗ вызова init_direct_iptables() с -F
-        let restore = std::process::Command::new("iptables")
-            .args(["-w", "2", "-t", "filter", "-I", "FORWARD", "1", "-j", DIRECT_CHAIN])
-            .output();
-
-        let ok = restore.map_or(false, |o| o.status.success());
+        let ok = crate::system::run_iptables_ok(&["-t", "filter", "-I", "FORWARD", "1", "-j", DIRECT_CHAIN]);
         DIRECT_IPTABLES_ACTIVE.store(ok, Ordering::Release);
         if ok {
             crate::log_i!("[TRAFFIC] ✓ Переход FORWARD -> XKEEN_DIRECT успешно восстановлен на лету");
@@ -270,5 +237,31 @@ Chain XKEEN_DIRECT (1 references)
 ";
         let res = parse_iptables_direct_bytes(sample);
         assert_eq!(res, Some((12000, 24000)));
+    }
+
+    #[test]
+    fn test_aud14_zero_hardcoded_w_2_iptables_in_backend() {
+        fn scan(dir: &std::path::Path, needle: &str, hits: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    scan(&p, needle, hits);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if let Ok(text) = std::fs::read_to_string(&p) {
+                        for (idx, line) in text.lines().enumerate() {
+                            if line.contains(needle) && !line.contains("test_aud14_") {
+                                hits.push(format!("{}:{}: {}", p.display(), idx + 1, line.trim()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let needle = concat!("\"-w\", ", "\"2\"");
+        let mut hits = Vec::new();
+        scan(&src_dir, needle, &mut hits);
+        assert!(hits.is_empty(), "Found hardcoded iptables -w 2 calls:\n{}", hits.join("\n"));
     }
 }

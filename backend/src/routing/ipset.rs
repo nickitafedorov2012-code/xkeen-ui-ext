@@ -295,6 +295,83 @@ pub fn ensure_tcp_concurrent(yaml: &str) -> String {
     joined
 }
 
+/// Гарантирует в `config.yaml` настройки Mihomo, безопасные для NAND-флеша:
+/// `profile.store-fake-ip: false` (не писать `cache.db` на флеш при каждом DNS-запросе)
+/// и `log-level: warning` (снижение шума).
+pub fn ensure_flash_safe_mihomo_profile(yaml: &str) -> String {
+    let eol = if yaml.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_eol = yaml.ends_with('\n');
+    let mut lines: Vec<String> = yaml.lines().map(String::from).collect();
+
+    let rules_pos = lines.iter().position(|l| {
+        !l.starts_with(' ') && !l.starts_with('\t') && l.trim() == "rules:"
+    });
+
+    // 1. log-level: warning (верхний уровень)
+    if let Some(pos) = lines.iter().position(|l| {
+        !l.starts_with(' ') && !l.starts_with('\t') && l.trim_start().starts_with("log-level:")
+    }) {
+        lines[pos] = "log-level: warning".to_string();
+    } else if let Some(rp) = rules_pos {
+        lines.insert(rp, "log-level: warning".to_string());
+    } else {
+        lines.insert(0, "log-level: warning".to_string());
+    }
+
+    // 2. profile.store-fake-ip: false
+    if let Some(start) = lines.iter().position(|l| {
+        !l.starts_with(' ') && !l.starts_with('\t') && l.trim() == "profile:"
+    }) {
+        let mut end = start + 1;
+        while end < lines.len() {
+            let l = &lines[end];
+            let trimmed = l.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || l.starts_with(' ') || l.starts_with('\t') {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let child_indent = lines[start + 1..end]
+            .iter()
+            .find_map(|l| {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    None
+                } else {
+                    let ind = l.len() - l.trim_start().len();
+                    if ind > 0 { Some(ind) } else { None }
+                }
+            })
+            .unwrap_or(2);
+        let pad = " ".repeat(child_indent);
+        let mut found_fake_ip = false;
+        for line in &mut lines[start + 1..end] {
+            if line.trim_start().starts_with("store-fake-ip:") {
+                *line = format!("{pad}store-fake-ip: false");
+                found_fake_ip = true;
+            }
+        }
+        if !found_fake_ip {
+            lines.insert(start + 1, format!("{pad}store-fake-ip: false"));
+        }
+    } else {
+        let insert_idx = lines
+            .iter()
+            .position(|l| !l.starts_with(' ') && !l.starts_with('\t') && l.trim() == "rules:")
+            .unwrap_or(lines.len());
+        lines.insert(insert_idx, "profile:".to_string());
+        lines.insert(insert_idx + 1, "  store-selected: true".to_string());
+        lines.insert(insert_idx + 2, "  store-fake-ip: false".to_string());
+    }
+
+    let mut out = lines.join(eol);
+    if had_trailing_eol && !out.ends_with(eol) {
+        out.push_str(eol);
+    }
+    out
+}
+
 /// SNIFF-01: Гарантирует наличие включённой секции `sniffer:` с `override-destination: true`
 /// в config.yaml для извлечения реального домена из TLS SNI / HTTP Host при прозрачном
 /// перехвате REDIRECT/TPROXY и корректной работы с Fake-IP / доменами РФ-каталога.

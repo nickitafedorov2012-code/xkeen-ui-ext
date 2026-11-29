@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
 import { diffSettings } from '../utils/settingsDiff'
 import type {
@@ -60,6 +60,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
     failsafe_rollback: true,
     config_path: '/opt/etc/AdGuardHome.yaml',
   })
+  const formDirtyRef = useRef(false)
 
   // Загрузка первичных данных
   const loadData = useCallback(async () => {
@@ -78,7 +79,9 @@ export default function AdGuard({ notify }: AdGuardProps) {
       if (ov) setOverview(ov)
       if (cfg) {
         setConfig(cfg)
-        setSettingsForm(cfg)
+        if (!formDirtyRef.current) {
+          setSettingsForm(cfg)
+        }
       }
       if (diag) setDiagnostics(diag)
     } catch (e: any) {
@@ -162,10 +165,16 @@ export default function AdGuard({ notify }: AdGuardProps) {
     const nextState = !status.protection_enabled
     setActionPending(true)
     try {
-      await apiPost<{ enabled: boolean }>('/adguard/protection', { enabled: nextState })
-      setStatus({ ...status, protection_enabled: nextState })
-      window.dispatchEvent(new CustomEvent('xr:adguard-protection-changed', { detail: { enabled: nextState } }))
-      notify(nextState ? 'Защита AdGuard Home включена' : 'Защита AdGuard Home временно отключена')
+      const res = await apiPost<{ enabled: boolean }>('/adguard/protection', { enabled: nextState })
+      const effectiveState = res?.enabled !== undefined ? res.enabled : nextState
+      if (nextState && !effectiveState) {
+        setStatus({ ...status, protection_enabled: false })
+        notify('Не удалось включить защиту AdGuard Home', true)
+        return
+      }
+      setStatus({ ...status, protection_enabled: effectiveState })
+      window.dispatchEvent(new CustomEvent('xr:adguard-protection-changed', { detail: { enabled: effectiveState } }))
+      notify(effectiveState ? 'Защита AdGuard Home включена' : 'Защита AdGuard Home временно отключена')
       await loadData()
     } catch (e: any) {
       notify(`Не удалось изменить статус защиты: ${e.message || e}`, true)
@@ -309,16 +318,22 @@ export default function AdGuard({ notify }: AdGuardProps) {
   // Сохранение настроек интеграции
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!Number.isInteger(settingsForm.dns_port) || settingsForm.dns_port < 1 || settingsForm.dns_port > 65535) {
+      notify('DNS порт должен быть в диапазоне от 1 до 65535', true)
+      return
+    }
     try {
       // Баг 133: только изменённые поля — иначе снимок с момента открытия откатывает порт и включение,
       // которые за это время поменял сторож. Включение меняется переключателем, не этой формой.
       const patch = diffSettings(config ?? {}, settingsForm) as Partial<AdGuardConfig> | undefined
       if (patch) delete patch.enabled
       if (!patch || Object.keys(patch).length === 0) {
+        formDirtyRef.current = false
         notify('Изменений нет')
         return
       }
       await apiPost('/adguard/config', patch)
+      formDirtyRef.current = false
       notify('Настройки интеграции AdGuard Home успешно сохранены')
       await loadData()
     } catch (e: any) {
@@ -403,7 +418,11 @@ export default function AdGuard({ notify }: AdGuardProps) {
           >
             <span>🛡️ AdGuard:</span>
             <b style={{ color: status?.protection_enabled ? '#10b981' : 'var(--text-secondary)' }}>
-              {loading && !status ? 'Проверка... ⏳' : status?.running ? (status?.protection_enabled ? 'ВКЛ 🟢' : 'ВЫКЛ ⚪') : 'ВЫКЛ ⚪'}
+              {loading && !status
+                ? 'Проверка... ⏳'
+                : status?.running && status?.protection_enabled
+                  ? (diagnostics && !diagnostics.iptables_redirect_active ? 'НЕТ IPTABLES ⚠️' : 'ВКЛ 🟢')
+                  : 'ВЫКЛ ⚪'}
             </b>
             {actionPending && <span style={{ fontSize: 11 }}>⏳</span>}
           </button>
@@ -852,7 +871,9 @@ export default function AdGuard({ notify }: AdGuardProps) {
                     }}
                   >
                     <span>{u}</span>
-                    <span className="badge badge-flow-ok">Активен</span>
+                    <span className={status?.running ? 'badge badge-flow-ok' : 'badge'}>
+                      {status?.running ? 'Активен' : 'Ожидает'}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -1303,7 +1324,9 @@ export default function AdGuard({ notify }: AdGuardProps) {
                 </li>
                 <li>
                   <span>Защитный откат DNS (Watchdog):</span>
-                  <span className="badge badge-flow-ok">Активен</span>
+                  <span className={config?.failsafe_rollback && status?.running ? 'badge badge-flow-ok' : 'badge'} data-testid="adguard-watchdog-badge">
+                    {config?.failsafe_rollback && status?.running ? 'Активен' : 'Отключен'}
+                  </span>
                 </li>
               </ul>
             </div>
@@ -1342,7 +1365,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
               </label>
               <select
                 value={settingsForm.integration_mode}
-                onChange={(e) => setSettingsForm({ ...settingsForm, integration_mode: e.target.value as any })}
+                onChange={(e) => { formDirtyRef.current = true; setSettingsForm({ ...settingsForm, integration_mode: e.target.value as any }) }}
                 className="select"
                 style={{ width: '100%' }}
               >
@@ -1358,7 +1381,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
               <input
                 type="text"
                 value={settingsForm.host}
-                onChange={(e) => setSettingsForm({ ...settingsForm, host: e.target.value })}
+                onChange={(e) => { formDirtyRef.current = true; setSettingsForm({ ...settingsForm, host: e.target.value }) }}
                 className="input"
                 style={{ width: '100%' }}
               />
@@ -1371,7 +1394,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
               <input
                 type="number"
                 value={settingsForm.http_port}
-                onChange={(e) => setSettingsForm({ ...settingsForm, http_port: parseInt(e.target.value, 10) || 3000 })}
+                onChange={(e) => { formDirtyRef.current = true; setSettingsForm({ ...settingsForm, http_port: parseInt(e.target.value, 10) || 3000 }) }}
                 className="input"
                 style={{ width: '100%' }}
               />
@@ -1384,7 +1407,14 @@ export default function AdGuard({ notify }: AdGuardProps) {
               <input
                 type="number"
                 value={settingsForm.dns_port}
-                onChange={(e) => setSettingsForm({ ...settingsForm, dns_port: parseInt(e.target.value, 10) || 53 })}
+                min={1}
+                max={65535}
+                data-testid="adguard-dns-port-input"
+                onChange={(e) => {
+                  formDirtyRef.current = true
+                  const parsed = parseInt(e.target.value, 10)
+                  setSettingsForm({ ...settingsForm, dns_port: Number.isNaN(parsed) ? 0 : parsed })
+                }}
                 className="input"
                 style={{ width: '100%' }}
               />
@@ -1397,7 +1427,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
               <input
                 type="text"
                 value={settingsForm.username || ''}
-                onChange={(e) => setSettingsForm({ ...settingsForm, username: e.target.value })}
+                onChange={(e) => { formDirtyRef.current = true; setSettingsForm({ ...settingsForm, username: e.target.value }) }}
                 placeholder="admin"
                 className="input"
                 style={{ width: '100%' }}
@@ -1411,7 +1441,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
               <input
                 type="password"
                 value={settingsForm.password || ''}
-                onChange={(e) => setSettingsForm({ ...settingsForm, password: e.target.value })}
+                onChange={(e) => { formDirtyRef.current = true; setSettingsForm({ ...settingsForm, password: e.target.value }) }}
                 placeholder="••••••••"
                 className="input"
                 style={{ width: '100%' }}

@@ -127,4 +127,45 @@ describe('MultiWanCard', () => {
     })
     expect(apiPost).toHaveBeenCalledWith('multiwan/config', { mode: 'auto' })
   })
+
+  it('calls notify with error=true on failure and debounces weight slider (AUD-33)', async () => {
+    vi.useFakeTimers()
+    const notify = vi.fn()
+    await act(async () => {
+      root?.render(<MultiWanCard notify={notify} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // 1. Slider debounce
+    const slider = container?.querySelector('[data-testid="multiwan-weight-apcli0"]') as HTMLInputElement
+    expect(slider).toBeTruthy()
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+      setter?.call(slider, '80')
+      slider.dispatchEvent(new Event('input', { bubbles: true }))
+      slider.dispatchEvent(new Event('change', { bubbles: true }))
+      setter?.call(slider, '75')
+      slider.dispatchEvent(new Event('input', { bubbles: true }))
+      slider.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(apiPost).not.toHaveBeenCalled()
+
+    await act(async () => {
+      vi.advanceTimersByTime(350)
+      await Promise.resolve()
+    })
+    expect(apiPost).toHaveBeenCalledTimes(1)
+
+    // 2. Error toast passes true (not false)
+    vi.mocked(apiPost).mockRejectedValueOnce(new Error('save failed'))
+    const toggleBtn = container?.querySelector('[data-testid="multiwan-toggle-btn"]') as HTMLButtonElement
+    await act(async () => {
+      toggleBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(notify).toHaveBeenCalledWith('save failed', true)
+    vi.useRealTimers()
+  })
 })

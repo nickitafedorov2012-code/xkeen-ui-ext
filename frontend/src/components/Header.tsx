@@ -3,6 +3,7 @@ import { apiGet, apiPost } from '../api'
 import type { StatusInfo, SystemStats } from '../types'
 import { useUpdateCheck } from '../hooks/useUpdateCheck'
 import { isUpdateAvailable } from '../utils/version'
+import { isLiteEdition } from '../utils/edition'
 
 export function is5AmCheckDue(lastCheckMs: number, nowMs?: number): boolean {
   const now = nowMs !== undefined ? new Date(nowMs) : new Date()
@@ -148,6 +149,8 @@ export default function Header({
   const [liveMetrics, setLiveMetrics] = useState<SystemStats | null>(null)
   const [updateAvailable, setUpdateAvailable] = useState(false)
   const [latestVersion, setLatestVersion] = useState('')
+  const liteMode = isLiteEdition(status)
+  const showZapretPill = !liteMode || !status?.zapret || status.zapret.installed
 
   const isRunning = !status
     ? false
@@ -194,6 +197,7 @@ export default function Header({
   const [mihomoLatestVersion, setMihomoLatestVersion] = useState('')
 
   useEffect(() => {
+    if (!showZapretPill) return
     let active = true
     const checkMihomoUpdate = async () => {
       if (document.hidden) return
@@ -217,7 +221,7 @@ export default function Header({
       active = false
       clearInterval(timer)
     }
-  }, [])
+  }, [showZapretPill])
 
   // Запрет статус и обновление (проверка в 5:00 утра раз в сутки)
   const [zapretUpdateAvailable, setZapretUpdateAvailable] = useState<boolean | null>(null)
@@ -278,6 +282,7 @@ export default function Header({
   }, [status?.zapret])
 
   useEffect(() => {
+    if (!showZapretPill) return
     let active = true
     const checkZapretDaily = async (force = false) => {
       if (document.hidden) return
@@ -315,7 +320,7 @@ export default function Header({
       active = false
       clearInterval(timer)
     }
-  }, [])
+  }, [showZapretPill])
 
   // Память и CPU (живые из 1-секундного таймера либо из статуса)
   const currentMetrics = liveMetrics || status?.system
@@ -586,6 +591,24 @@ export default function Header({
         >
           <IconBox />
           <span className="header-pill-title">XRoute</span>
+          {liteMode && (
+            <span
+              data-testid="header-lite-badge"
+              style={{
+                fontSize: 9,
+                fontWeight: 700,
+                padding: '1px 5px',
+                borderRadius: 4,
+                background: 'rgba(16, 185, 129, 0.18)',
+                color: '#34d399',
+                border: '1px solid rgba(16, 185, 129, 0.4)',
+                whiteSpace: 'nowrap',
+                lineHeight: 1.2,
+              }}
+            >
+              LITE
+            </span>
+          )}
           {(appVersion.includes('-') || appUpdateInfo?.channel === 'beta') && (
             <span
               style={{
@@ -615,37 +638,39 @@ export default function Header({
           )}
         </button>
 
-        <button
-          type="button"
-          data-testid="header-zapret-pill"
-          className={`header-pill-btn ${effectiveZapretUpdate ? 'header-pill-update-green' : ''}`}
-          onClick={() => {
-            if (onOpenZapretModal) {
-              onOpenZapretModal()
-            } else {
-              window.dispatchEvent(new CustomEvent('xr:open-zapret-modal'))
+        {showZapretPill && (
+          <button
+            type="button"
+            data-testid="header-zapret-pill"
+            className={`header-pill-btn ${effectiveZapretUpdate ? 'header-pill-update-green' : ''}`}
+            onClick={() => {
+              if (onOpenZapretModal) {
+                onOpenZapretModal()
+              } else {
+                window.dispatchEvent(new CustomEvent('xr:open-zapret-modal'))
+              }
+              onSwitchTab('zapret')
+            }}
+            title={
+              effectiveZapretUpdate
+                ? `Доступно обновление Zapret до ${effectiveZapretLatest || 'новой версии'}! Нажмите для перехода`
+                : `${zapretEngineLabel} ${zapretVersionDisplay}. Нажмите для управления Zapret`
             }
-            onSwitchTab('zapret')
-          }}
-          title={
-            effectiveZapretUpdate
-              ? `Доступно обновление Zapret до ${effectiveZapretLatest || 'новой версии'}! Нажмите для перехода`
-              : `${zapretEngineLabel} ${zapretVersionDisplay}. Нажмите для управления Zapret`
-          }
-        >
-          <IconZap />
-          <span className="header-pill-title">{zapretEngineLabel}</span>
-          <span className="header-pill-subtitle">{zapretVersionDisplay}</span>
-          {effectiveZapretUpdate && (
-            <span
-              className="update-pill-badge update-pill-badge-green"
-              data-testid="zapret-update-badge"
-              title={`Доступна новая версия ${effectiveZapretLatest}`}
-            >
-              ↑ {(effectiveZapretLatest || '').replace(/^v/, '')}
-            </span>
-          )}
-        </button>
+          >
+            <IconZap />
+            <span className="header-pill-title">{zapretEngineLabel}</span>
+            <span className="header-pill-subtitle">{zapretVersionDisplay}</span>
+            {effectiveZapretUpdate && (
+              <span
+                className="update-pill-badge update-pill-badge-green"
+                data-testid="zapret-update-badge"
+                title={`Доступна новая версия ${effectiveZapretLatest}`}
+              >
+                ↑ {(effectiveZapretLatest || '').replace(/^v/, '')}
+              </span>
+            )}
+          </button>
+        )}
       </div>
 
       {/* 4. ЗАПУСК / ОСТАНОВКА (82px: высота 38px, красный только для остановки) */}

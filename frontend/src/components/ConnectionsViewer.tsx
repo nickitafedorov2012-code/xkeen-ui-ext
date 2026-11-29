@@ -436,7 +436,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
 
   const handleCloseOne = async (id: string) => {
     try {
-      await apiDelete(`connections/${id}`)
+      await apiDelete(`connections/${encodeURIComponent(id)}`)
       setConnections((prev) => prev.filter((c) => c.id !== id))
       notify('Соединение разорвано')
     } catch (e: any) {
@@ -546,7 +546,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
         })
       }
       if (!c.isClosed) {
-        await apiDelete(`connections/${c.id}`).catch((err) => {
+        await apiDelete(`connections/${encodeURIComponent(c.id)}`).catch((err) => {
           console.warn('Не удалось закрыть соединение после добавления правила:', err)
         })
       }

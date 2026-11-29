@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod api;
 mod config;
 pub mod error;
@@ -8,6 +10,7 @@ mod logger;
 mod mihomo;
 mod rci;
 mod routing;
+pub mod safe_http;
 pub mod transaction;
 pub mod zapret;
 mod updater;
@@ -44,7 +47,11 @@ pub const VERSION: &str = match option_env!("XKEEN_ROUTE_VERSION") {
     Some(v) => v,
     None => concat!("v", env!("CARGO_PKG_VERSION"), ".0"),
 };
-pub const APP_NAME: &str = "XKeen Route";
+pub const APP_NAME: &str = if cfg!(feature = "lite") {
+    "XKeen Route Lite"
+} else {
+    "XKeen Route"
+};
 
 #[cfg(target_os = "linux")]
 pub const CONFIG_PATH: &str = "/opt/etc/xkeen-route/config.json";
@@ -64,9 +71,9 @@ pub const INIT_SCRIPT: &str = "S99xkeen-route";
     disable_help_subcommand = true
 )]
 struct Cli {
-    /// Хост веб-панели (по умолчанию 0.0.0.0)
-    #[arg(short = 'H', long = "host", default_value = "0.0.0.0")]
-    host: String,
+    /// Хост веб-панели (по умолчанию LAN-мост + 127.0.0.1, либо 0.0.0.0 при server.bind_all=true)
+    #[arg(short = 'H', long = "host")]
+    host: Option<String>,
 
     /// Порт веб-панели
     #[arg(short = 'p', long = "port", default_value = "1001")]
@@ -88,10 +95,13 @@ enum Command {
     Version,
     /// Сбросить пароль панели (отключить авторизацию)
     ResetPassword,
-    /// Установить новый пароль панели
+    /// Установить новый пароль панели (из аргумента или stdin при --stdin / отсутствии аргумента)
     SetPassword {
-        /// Новый пароль
-        password: String,
+        /// Новый пароль (если не указан или '-', читается из stdin)
+        password: Option<String>,
+        /// Прочитать пароль из stdin
+        #[arg(long)]
+        stdin: bool,
     },
 }
 
@@ -184,7 +194,21 @@ impl AppState {
     }
 }
 
-fn init_script_content(port: u16) -> String {
+pub fn init_script_content(port: u16) -> String {
+    init_script_content_for(port, crate::system::is_flash_safe_mode())
+}
+
+pub fn init_script_content_for(port: u16, flash_safe: bool) -> String {
+    let mihomo_log = if flash_safe {
+        "/tmp/xkeen-route/mihomo.log"
+    } else {
+        "/opt/var/log/mihomo.log"
+    };
+    let safe_paths_export = if flash_safe {
+        "export SAFE_PATHS=/tmp/xkeen-route\n"
+    } else {
+        ""
+    };
     format!(
         r#"#!/bin/sh
 # XKeen Route: автономный init-скрипт Entware.
@@ -194,8 +218,9 @@ fn init_script_content(port: u16) -> String {
 PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 NAME=xkeen-route
 BIN=/opt/sbin/xkeen-route
-PID_FILE=/opt/var/run/xkeen-route.pid
-LOG_FILE=/opt/etc/xkeen-route/xkeen-route.log
+PID_FILE=/tmp/xkeen-route.pid
+LOG_FILE=/tmp/xkeen-route/xkeen-route.log
+MIHOMO_LOG={mihomo_log}
 XKEEN_INIT=/opt/etc/init.d/S05xkeen
 PORT={port}
 
@@ -238,7 +263,13 @@ ensure_xkeen() {{
     while [ "$attempt" -lt 12 ]; do
         mihomo_running && return 0
         if [ -x "$XKEEN_INIT" ]; then
-            fd_out=true sh "$XKEEN_INIT" start on >/dev/null 2>&1 || true
+            {safe_paths_export}fd_out=true sh "$XKEEN_INIT" start on >/dev/null 2>&1 || true
+        elif [ -x /opt/sbin/mihomo ]; then
+            mkdir -p "$(dirname "$MIHOMO_LOG")"
+            {safe_paths_export}nohup /opt/sbin/mihomo -d /opt/etc/mihomo </dev/null >>"$MIHOMO_LOG" 2>&1 &
+        elif [ -x /opt/bin/mihomo ]; then
+            mkdir -p "$(dirname "$MIHOMO_LOG")"
+            {safe_paths_export}nohup /opt/bin/mihomo -d /opt/etc/mihomo </dev/null >>"$MIHOMO_LOG" 2>&1 &
         fi
         attempt=$((attempt + 1))
         sleep 5
@@ -250,6 +281,10 @@ ensure_xkeen() {{
 start() {{
     wait_for_opt || return 1
     mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
+    rm -f /opt/etc/xkeen-route/xkeen-route.log /opt/etc/xkeen-route/xkeen-route.log.old 2>/dev/null || true
+    if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 524288 ]; then
+        tail -c 262144 "$LOG_FILE" > "$LOG_FILE.tmp" 2>/dev/null && mv "$LOG_FILE.tmp" "$LOG_FILE" || true
+    fi
 
     # Панель стартует первой: при сбое Mihomo она остаётся доступна для диагностики.
     if ! is_running; then
@@ -346,20 +381,18 @@ async fn no_cache(req: Request, next: Next) -> Response {
     res
 }
 
-/// Логирование HTTP-запросов: метод, путь, статус, длительность.
+/// Логирование HTTP-запросов: метод, путь (без query-параметров), статус, длительность.
 async fn log_requests(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or("").to_string();
     let start = std::time::Instant::now();
     let res = next.run(req).await;
-    // Не логируем частые опросы статуса — шум.
+    // Не логируем частые опросы статуса — шум. Query-строку не логируем (AUD-26: утечка токенов).
     if path != "/api/status" && path != "/api/system/metrics" && path != "/api/system/processes" {
         log_i!(
-            "{} {}{} -> {} ({} мс)",
+            "{} {} -> {} ({} мс)",
             method,
             path,
-            if query.is_empty() { String::new() } else { format!("?{}", query) },
             res.status().as_u16(),
             start.elapsed().as_millis()
         );
@@ -412,8 +445,19 @@ async fn main() {
             }
             return;
         }
-        Some(Command::SetPassword { password }) => {
-            if let Err(e) = auth::cli_set_password(&config_path, &password) {
+        Some(Command::SetPassword { password, stdin }) => {
+            let pass_val = if stdin || password.as_deref().is_none_or(|p| p == "-") {
+                use std::io::Read;
+                let mut buf = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                    eprintln!("[ERROR] Не удалось прочитать пароль из stdin: {}", e);
+                    std::process::exit(1);
+                }
+                buf.trim_end_matches(&['\r', '\n'][..]).to_string()
+            } else {
+                password.unwrap_or_default()
+            };
+            if let Err(e) = auth::cli_set_password(&config_path, &pass_val) {
                 eprintln!("[ERROR] Не удалось установить пароль: {}", e);
                 std::process::exit(1);
             }
@@ -425,6 +469,11 @@ async fn main() {
     let cfg = config::load_and_refresh_backup(&config_path);
     logger::init(&config_path, &cfg.logs.remote_syslog);
     logger::set_level(&cfg.logs.level);
+    if system::is_flash_safe_mode() {
+        if let Some(mihomo_dir) = std::path::Path::new(&cfg.mihomo.config_path).parent() {
+            let _ = std::fs::remove_file(mihomo_dir.join("cache.db"));
+        }
+    }
     updater::handle_startup_update_guard(&config_path);
     log_i!("{} {} запущен, конфиг: {}", APP_NAME, VERSION, config_path.display());
     if !cfg.logs.remote_syslog.is_empty() {
@@ -512,14 +561,53 @@ async fn main() {
         }
         let cfg = mihomo_autostart_state.config.read().await.clone();
         let init_script = cfg.system.xkeen_init.trim();
-        let has_init = !init_script.is_empty() && std::path::Path::new(init_script).exists();
-        let start_cmd = if has_init {
-            format!("fd_out=true sh \"{init_script}\" start on </dev/null >/dev/null 2>&1")
-        } else {
-            "if [ -x /opt/sbin/xkeen ]; then /opt/sbin/xkeen -start </dev/null >/dev/null 2>&1; elif [ -x /opt/sbin/mihomo ]; then nohup /opt/sbin/mihomo -d /opt/etc/mihomo </dev/null >/opt/var/log/mihomo.log 2>&1 & elif command -v mihomo >/dev/null 2>&1; then nohup mihomo -d /opt/etc/mihomo </dev/null >/opt/var/log/mihomo.log 2>&1 & fi".to_string()
-        };
+        let has_init = !init_script.is_empty()
+            && crate::config::is_valid_init_script_path(init_script)
+            && std::path::Path::new(init_script).exists();
+        let flash_safe = crate::system::is_flash_safe_mode();
+        if flash_safe {
+            let _ = tokio::fs::create_dir_all("/tmp/xkeen-route").await;
+        }
         log_i!("[STARTUP] Mihomo не запущен и service_stopped=false — выполняем автозапуск ядра...");
-        let _ = tokio::process::Command::new("sh").arg("-c").arg(&start_cmd).output().await;
+        if has_init {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg(init_script)
+                .arg("start")
+                .arg("on")
+                .env("fd_out", "true")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if flash_safe {
+                cmd.env("SAFE_PATHS", "/tmp/xkeen-route");
+            }
+            let _ = cmd.output().await;
+        } else if std::path::Path::new("/opt/sbin/xkeen").exists() {
+            let mut cmd = tokio::process::Command::new("/opt/sbin/xkeen");
+            cmd.arg("-start")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if flash_safe {
+                cmd.env("SAFE_PATHS", "/tmp/xkeen-route");
+            }
+            let _ = cmd.output().await;
+        } else if std::path::Path::new("/opt/sbin/mihomo").exists() {
+            let mut cmd = tokio::process::Command::new("/opt/sbin/mihomo");
+            cmd.arg("-d")
+                .arg("/opt/etc/mihomo")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if flash_safe {
+                cmd.env("SAFE_PATHS", "/tmp/xkeen-route");
+            }
+            if let Ok(mut child) = cmd.spawn() {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+        }
     });
 
     // Синхронизация файлов и Keenetic ndm хуков Zapret при старте панели
@@ -584,8 +672,15 @@ async fn main() {
     // Smart Watchdog для бесплатных мульти-подписок (авто-перелистывание при зависании 0 Б/с)
     let free_sub_wd_state = state.clone();
     tokio::spawn(async move {
+        let stop = shutdown::global();
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+            if stop.is_cancelled() {
+                break;
+            }
             free_sub::check_free_sub_stall_watchdog(&free_sub_wd_state).await;
         }
     });
@@ -593,6 +688,9 @@ async fn main() {
     // Синхронизация AdGuard Home DNS-редиректа при старте панели
     let adguard_sync_state = state.clone();
     tokio::spawn(async move {
+        if crate::system::is_flash_safe_mode() && !std::path::Path::new("/opt/bin/AdGuardHome").exists() {
+            return;
+        }
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         let cfg = adguard_sync_state.config.read().await.clone();
         let agh_status = adguard::get_status(&adguard_sync_state.http, &cfg.adguard).await;
@@ -778,6 +876,42 @@ async fn main() {
                 Err(e) => log_w!("[STARTUP] Не удалось восстановить игровой режим: {}", e),
             }
         }
+
+        // Автовосстановление пула бесплатных БС (`free_wl`) после холодного ребута:
+        // если до перезагрузки был включён режим БС с провайдером `free_wl`,
+        // убеждаемся, что `free_wl.yaml` не пуст (иначе поднимаем из seed) и запускаем фоновый добор.
+        let free_wl_configured = {
+            let cfg = wl_sync_state.cfg_snapshot().await;
+            let yaml = tokio::fs::read_to_string(&cfg.mihomo.config_path).await.unwrap_or_default();
+            let has_free_wl_provider = crate::routing::parse_provider_names(&yaml)
+                .iter()
+                .any(|p| p == crate::free_sub::FREE_WL_PROVIDER_ID);
+            let target_is_free_wl = cfg.whitelist.target_server.as_deref() == Some(crate::free_sub::FREE_WL_PROVIDER_ID)
+                || active_srv.as_ref().is_some_and(|s| s.provider.as_deref() == Some(crate::free_sub::FREE_WL_PROVIDER_ID) || s.id == crate::free_sub::FREE_WL_PROVIDER_ID);
+            cfg.whitelist.enabled && (has_free_wl_provider || target_is_free_wl)
+        };
+        if free_wl_configured {
+            let cfg = wl_sync_state.cfg_snapshot().await;
+            let prov_path = std::path::Path::new(&cfg.mihomo.config_path)
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("/opt/etc/mihomo"))
+                .join("providers")
+                .join("free_wl.yaml");
+            let needs_bootstrap = tokio::fs::metadata(&prov_path)
+                .await
+                .map(|m| m.len() < 16)
+                .unwrap_or(true);
+            if needs_bootstrap {
+                log_i!("[STARTUP] Провайдер free_wl.yaml пуст или отсутствует — запускаем автовосстановление БС-пула...");
+                let _ = free_sub::spawn_one_click_connect(wl_sync_state.clone(), free_sub::FreeSubMode::Whitelist).await;
+            } else {
+                let bg_state = wl_sync_state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    let _ = free_sub::spawn_background_refill(bg_state, free_sub::FreeSubMode::Whitelist).await;
+                });
+            }
+        }
     });
 
     // Авто-миграция и плановое авто-обновление мобильных подписок (чистые имена серверов)
@@ -884,17 +1018,28 @@ async fn main() {
 
     let app = build_app_router(state.clone());
 
-    let host_ip: std::net::IpAddr = cli.host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)));
-    let addr = std::net::SocketAddr::new(host_ip, port);
-    let listener = {
+    let bind_all = {
+        let cfg = state.config.read().await;
+        cfg.server.bind_all
+    };
+    let bridge_ip = if cli.host.is_none() && !bind_all {
+        detect_lan_bridge_ip().await
+    } else {
+        None
+    };
+    let bind_addrs = resolve_bind_addrs(cli.host.as_deref(), bind_all, port, bridge_ip);
+
+    let mut listeners = Vec::with_capacity(bind_addrs.len());
+    for addr in &bind_addrs {
         let mut attempts = 0;
-        loop {
-            match tokio::net::TcpListener::bind(addr).await {
+        let listener = loop {
+            match tokio::net::TcpListener::bind(*addr).await {
                 Ok(l) => break l,
                 Err(e) if attempts < 10 => {
                     log_w!(
-                        "Порт {} временно недоступен ({}/10): {}. Повтор через 2 сек...",
+                        "Порт {} на {} временно недоступен ({}/10): {}. Повтор через 2 сек...",
                         port,
+                        addr.ip(),
                         attempts + 1,
                         e
                     );
@@ -906,8 +1051,14 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
-        }
-    };
+        };
+        listeners.push(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    if !bind_all && cli.host.as_deref() != Some("0.0.0.0") {
+        ensure_wan_panel_drop(port).await;
+    }
 
     // Баг 127: запускаем таймер очистки маркера отката только после успешного открытия HTTP-порта
     let guard_cfg_path = state.config_path.clone();
@@ -919,21 +1070,27 @@ async fn main() {
             log_i!("[UPDATE] Новая версия стабильна {}s после открытия HTTP-порта — маркер отката удалён", updater::UPDATE_GUARD_HEALTHY_SECS);
         }
     });
-    log_i!("Панель доступна на http://{}:{}", host_ip, port);
+    let bound_list: Vec<String> = bind_addrs.iter().map(|a| format!("http://{a}")).collect();
+    log_i!("Панель доступна на {}", bound_list.join(", "));
     {
         let cfg = state.config.read().await;
         if !cfg.auth.enabled {
-            log_w!("⚠️ ВНИМАНИЕ: Авторизация отключена! Панель слушает http://{}:{} без пароля. Рекомендуется настроить пароль в интерфейсе.", host_ip, port);
+            log_w!("⚠️ ВНИМАНИЕ: Авторизация отключена! Панель слушает {} без пароля. Рекомендуется настроить пароль в интерфейсе.", bound_list.join(", "));
         }
     }
-    if let Err(e) = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    {
-        log_e!("Ошибка работы HTTP сервера: {}", e);
+    let mut serve_set = tokio::task::JoinSet::new();
+    for listener in listeners {
+        let svc = app.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
+        serve_set.spawn(async move {
+            axum::serve(listener, svc)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+        });
+    }
+    while let Some(res) = serve_set.join_next().await {
+        if let Ok(Err(e)) = res {
+            log_e!("Ошибка работы HTTP сервера: {}", e);
+        }
     }
     log_i!("Остановка: новые соединения закрыты, завершаю фоновые задачи…");
     shutdown::global().cancel();
@@ -947,6 +1104,103 @@ async fn main() {
     log_i!("XKeen Route остановлен");
 }
 
+
+pub fn resolve_bind_addrs(
+    cli_host: Option<&str>,
+    bind_all: bool,
+    port: u16,
+    bridge_ip: Option<std::net::IpAddr>,
+) -> Vec<std::net::SocketAddr> {
+    if let Some(h) = cli_host {
+        let ip: std::net::IpAddr = h
+            .parse()
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        return vec![std::net::SocketAddr::new(ip, port)];
+    }
+    if bind_all {
+        return vec![std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            port,
+        )];
+    }
+    match bridge_ip {
+        Some(ip) if !ip.is_loopback() && !ip.is_unspecified() => vec![
+            std::net::SocketAddr::new(ip, port),
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port),
+        ],
+        _ => vec![std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            port,
+        )],
+    }
+}
+
+pub fn wan_panel_drop_args(port: u16) -> Vec<String> {
+    vec![
+        "INPUT".into(),
+        "-p".into(),
+        "tcp".into(),
+        "--dport".into(),
+        port.to_string(),
+        "!".into(),
+        "-i".into(),
+        "lo".into(),
+        "!".into(),
+        "-i".into(),
+        "br+".into(),
+        "!".into(),
+        "-i".into(),
+        "Bridge+".into(),
+        "!".into(),
+        "-i".into(),
+        "ra+".into(),
+        "-j".into(),
+        "DROP".into(),
+    ]
+}
+
+async fn detect_lan_bridge_ip() -> Option<std::net::IpAddr> {
+    #[cfg(target_os = "linux")]
+    {
+        for iface in ["br0", "Bridge0"] {
+            if let Ok(out) = tokio::process::Command::new("ip")
+                .args(["-4", "-o", "addr", "show", "dev", iface])
+                .output()
+                .await
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    // Format: "4: br0    inet 192.168.1.1/24 ..."
+                    if let Some(cidr) = stdout.split_whitespace().skip_while(|&w| w != "inet").nth(1) {
+                        if let Some(ip_str) = cidr.split('/').next() {
+                            if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                                return Some(ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+async fn ensure_wan_panel_drop(port: u16) {
+    let args = wan_panel_drop_args(port);
+    let mut check_args = vec!["-C".to_string()];
+    check_args.extend(args.iter().cloned());
+    let mut insert_args = vec!["-I".to_string(), "INPUT".to_string(), "1".to_string()];
+    insert_args.extend(args.iter().skip(1).cloned());
+
+    for bin in ["iptables", "ip6tables"] {
+        let check_refs: Vec<&str> = check_args.iter().map(|s| s.as_str()).collect();
+        if !system::run_netfilter_ok(bin, &check_refs).await {
+            let insert_refs: Vec<&str> = insert_args.iter().map(|s| s.as_str()).collect();
+            let _ = system::run_netfilter_ok(bin, &insert_refs).await;
+        }
+    }
+}
 
 pub fn build_app_router(state: AppState) -> Router {
     let auth_state = state.clone();
@@ -1120,7 +1374,8 @@ mod init_script_tests {
     #[test]
     fn init_script_uses_pid_file_and_requested_port() {
         let script = init_script_content(1234);
-        assert!(script.contains("PID_FILE=/opt/var/run/xkeen-route.pid"));
+        assert!(script.contains("PID_FILE=/tmp/xkeen-route.pid"));
+        assert!(script.contains("LOG_FILE=/tmp/xkeen-route/xkeen-route.log"));
         assert!(script.contains("PORT=1234"));
         assert!(script.contains("$BIN\" -p \"$PORT\""));
         assert!(script.contains("for p in $(pidof \"$NAME\" 2>/dev/null); do"));
@@ -1267,5 +1522,59 @@ mod architecture_invariant_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn regression_flash_safe_mode_paths_and_init_script_in_tmp() {
+        let cfg_path = std::path::Path::new("/opt/etc/xkeen-route/config.json");
+        let tmp_dir = crate::system::runtime_tmp_dir();
+
+        assert_eq!(crate::logger::resolve_log_path(cfg_path, true), tmp_dir.join("xkeen-route.log"));
+        assert_eq!(crate::logger::resolve_log_path(cfg_path, false), std::path::Path::new("/opt/etc/xkeen-route/xkeen-route.log"));
+
+        assert_eq!(crate::traffic::resolve_stats_path(cfg_path, true), tmp_dir.join("traffic_stats.json"));
+        assert_eq!(crate::failover::quarantine_path_for(cfg_path, true), tmp_dir.join("quarantine.json"));
+        assert_eq!(crate::failover::detector_state_path_for(true), tmp_dir.join("detector_state.json"));
+        assert_eq!(crate::watchdog::last_ip_by_mac_path_for(cfg_path, true), tmp_dir.join("dhcp_last_ip_by_mac.json"));
+        assert_eq!(crate::free_sub::cache_file_path_for(cfg_path, true), tmp_dir.join("free_sub_cache.json"));
+        assert_eq!(crate::vkturn::work_dir_for(true), tmp_dir.join("csqtt"));
+        assert_eq!(crate::vkturn::pid_file_for(true), tmp_dir.join("csqtt-client.pid"));
+
+        let init = crate::init_script_content_for(1001, true);
+        assert!(init.contains("PID_FILE=/tmp/xkeen-route.pid"));
+        assert!(init.contains("LOG_FILE=/tmp/xkeen-route/xkeen-route.log"));
+        assert!(init.contains("MIHOMO_LOG=/tmp/xkeen-route/mihomo.log"));
+        assert!(init.contains("SAFE_PATHS=/tmp/xkeen-route"));
+        assert!(init.contains("rm -f /opt/etc/xkeen-route/xkeen-route.log"));
+    }
+
+    #[test]
+    fn aud_05_bind_addrs_and_wan_drop_rule() {
+        let br: std::net::IpAddr = "192.168.1.1".parse().unwrap();
+        let addrs = crate::resolve_bind_addrs(None, false, 1001, Some(br));
+        assert_eq!(addrs.len(), 2);
+        assert_eq!(addrs[0], "192.168.1.1:1001".parse().unwrap());
+        assert_eq!(addrs[1], "127.0.0.1:1001".parse().unwrap());
+
+        // Fallback to 0.0.0.0 when no bridge exists
+        let fb = crate::resolve_bind_addrs(None, false, 1001, None);
+        assert_eq!(fb, vec!["0.0.0.0:1001".parse().unwrap()]);
+
+        // bind_all=true binds 0.0.0.0
+        let all = crate::resolve_bind_addrs(None, true, 1001, Some(br));
+        assert_eq!(all, vec!["0.0.0.0:1001".parse().unwrap()]);
+
+        // Explicit --host overrides
+        let cli = crate::resolve_bind_addrs(Some("127.0.0.1"), false, 1001, Some(br));
+        assert_eq!(cli, vec!["127.0.0.1:1001".parse().unwrap()]);
+
+        let rule = crate::wan_panel_drop_args(1001);
+        let joined = rule.join(" ");
+        assert!(joined.contains("--dport 1001"));
+        assert!(joined.contains("! -i lo"));
+        assert!(joined.contains("! -i br+"));
+        assert!(joined.contains("! -i Bridge+"));
+        assert!(joined.contains("! -i ra+"));
+        assert!(joined.ends_with("-j DROP"));
     }
 }

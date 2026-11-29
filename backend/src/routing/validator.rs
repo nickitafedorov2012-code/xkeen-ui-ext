@@ -386,15 +386,26 @@ pub fn add_file_provider_to_yaml(
         return Err(format!("Подписка с ID '{id}' уже существует"));
     }
 
-    let hc_url = health_check_url.unwrap_or(PROVIDER_HEALTH_CHECK_URL);
+    let hc_url = health_check_url.unwrap_or(PROVIDER_HEALTH_CHECK_URL).trim();
     let hc_interval = health_check_interval.unwrap_or(PROVIDER_HEALTH_CHECK_INTERVAL_SECS);
+
+    let forbidden_chars = ['\r', '\n', '"', '\'', ','];
+    if [id, file_path, hc_url]
+        .iter()
+        .any(|s| s.chars().any(|c| forbidden_chars.contains(&c)))
+    {
+        return Err("Недопустимые символы в параметрах file-подписки".into());
+    }
+
+    let quoted_path = crate::subscription_parser::yaml_quote(file_path);
+    let quoted_hc_url = crate::subscription_parser::yaml_quote(hc_url);
 
     let is_crlf = yaml.contains("\r\n");
     let eol = if is_crlf { "\r\n" } else { "\n" };
 
     let tfo = !id.eq_ignore_ascii_case(crate::vkturn::PROVIDER_ID);
     let new_block = format!(
-        "  {id}:\n    type: file\n    path: \"{file_path}\"\n    health-check:\n      enable: true\n      lazy: true\n      url: \"{hc_url}\"\n      interval: {hc_interval}\n      expected-status: {PROVIDER_HEALTH_CHECK_EXPECTED_STATUS}\n    override:\n      udp: true\n      tfo: {tfo}"
+        "  {id}:\n    type: file\n    path: {quoted_path}\n    health-check:\n      enable: true\n      lazy: true\n      url: {quoted_hc_url}\n      interval: {hc_interval}\n      expected-status: {PROVIDER_HEALTH_CHECK_EXPECTED_STATUS}\n    override:\n      udp: true\n      tfo: {tfo}"
     );
     let new_block_formatted = if is_crlf {
         new_block.replace('\n', "\r\n")
@@ -1334,7 +1345,7 @@ pub fn sanitize_ip_cidrs(list: &[String]) -> Vec<String> {
         .iter()
         .map(|s| s.trim())
         .filter(|s| crate::config::is_valid_ip_or_cidr(s))
-        .map(super::policy_routing::format_src_ip_cidr)
+        .filter_map(super::policy_routing::format_src_ip_cidr)
         .collect();
     out.sort();
     out.dedup();
@@ -1396,5 +1407,15 @@ mod n13_n14_tests {
         assert!(update_provider_hwid_in_yaml(yaml, "geodema", Some("abc\n    evil: true")).is_err());
         let ok = update_provider_hwid_in_yaml(yaml, "geodema", Some("hw\"123")).unwrap();
         assert!(ok.contains("x-hwid: [\"hw\\\"123\"]"), "HWID quotes must be escaped: {ok}");
+    }
+
+    #[test]
+    fn test_aud27_add_file_provider_rejects_forbidden_chars_and_quotes_yaml() {
+        let yaml = "proxy-providers:\n  existing:\n    type: http\n";
+        assert!(add_file_provider_to_yaml(yaml, "bad\nid", "./p.yaml", None, None).is_err());
+        assert!(add_file_provider_to_yaml(yaml, "ok_id", "./p\"\n.yaml", None, None).is_err());
+        assert!(add_file_provider_to_yaml(yaml, "ok_id", "./p.yaml", Some("https://ex.com\"evil"), None).is_err());
+        let ok = add_file_provider_to_yaml(yaml, "ok_id", "./providers\\test.yaml", None, None).unwrap();
+        assert!(ok.contains("path: \"./providers\\\\test.yaml\""), "path must use yaml_quote: {ok}");
     }
 }

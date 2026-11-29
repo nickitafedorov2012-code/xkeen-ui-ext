@@ -58,7 +58,9 @@ export function parseProxyLink(rawLink: string): ParsedNode | null {
       return parseTuic(link)
     }
   } catch (err) {
-    console.warn('Error parsing proxy link:', link, err)
+    const scheme = link.includes('://') ? link.slice(0, link.indexOf('://')) : 'unknown'
+    const errCode = err instanceof Error ? err.name : 'ParseError'
+    console.warn(`Error parsing proxy link (scheme=${scheme}, error=${errCode})`)
   }
 
   return null

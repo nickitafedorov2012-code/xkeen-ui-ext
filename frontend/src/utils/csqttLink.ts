@@ -1,3 +1,5 @@
+export const MAX_LINKS = 7;
+
 export interface ParsedCsqttProfile {
   host: string;
   port: number;
@@ -74,7 +76,7 @@ export function parseCsqttLink(raw: string): ParsedCsqttProfile | null {
       } catch {
         return null;
       }
-      if (hashes.length > 6 || hashes.some((h) => !/^[a-z0-9_-]{16,128}$/i.test(h)) || new Set(hashes).size !== hashes.length) return null;
+      if (hashes.length > MAX_LINKS || hashes.some((h) => !/^[a-z0-9_-]{16,128}$/i.test(h)) || new Set(hashes).size !== hashes.length) return null;
     }
     const token = params.get('token') ?? undefined;
     if (token !== undefined && (!token || token.length > 4096 || /\s/.test(token))) return null;

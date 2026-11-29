@@ -56,12 +56,7 @@ pub async fn post_multiwan_config(
     if let Err(e) = res {
         return api_err(e);
     }
-    state.multiwan.trigger_reconcile();
-    let mut st = state.multiwan.status().await;
-    let cfg = state.cfg_snapshot().await;
-    st.enabled = cfg.multiwan.enabled;
-    st.mode = cfg.multiwan.mode;
-    st.single_ip_subscriptions = cfg.multiwan.single_ip_subscriptions;
+    let st = state.multiwan.reconcile_now(&state).await;
     api_ok(serde_json::json!(st))
 }
 

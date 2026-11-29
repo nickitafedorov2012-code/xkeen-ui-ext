@@ -53,6 +53,10 @@ pub struct ChannelHealthSnapshot {
     pub tx_mbps: f64,
     pub rtt_ms: Option<u32>,
     pub loss_pct: u8,
+    pub rtt_ema_ms: Option<f64>,
+    pub baseline_rtt_ms: Option<f64>,
+    pub ema_mbps: f64,
+    pub peak_mbps: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +74,10 @@ pub struct ChannelHealthEntry {
     pub tx_mbps: f64,
     pub rtt_ms: Option<u32>,
     pub loss_pct: u8,
+    pub rtt_ema_ms: Option<f64>,
+    pub baseline_rtt_ms: Option<f64>,
+    pub ema_mbps: f64,
+    pub peak_mbps: f64,
 }
 
 impl Default for ChannelHealthEntry {
@@ -88,6 +96,10 @@ impl Default for ChannelHealthEntry {
             tx_mbps: 0.0,
             rtt_ms: None,
             loss_pct: 0,
+            rtt_ema_ms: None,
+            baseline_rtt_ms: None,
+            ema_mbps: 0.0,
+            peak_mbps: 0.0,
         }
     }
 }
@@ -106,6 +118,13 @@ impl ChannelHealthEntry {
                 let dtx = b.tx_bytes.saturating_sub(prev_tx) as f64;
                 self.rx_mbps = ((drx * 8.0) / (dt * 1_000_000.0) * 100.0).round() / 100.0;
                 self.tx_mbps = ((dtx * 8.0) / (dt * 1_000_000.0) * 100.0).round() / 100.0;
+                let inst_mbps = self.rx_mbps + self.tx_mbps;
+                self.ema_mbps = if self.ema_mbps <= 0.0 {
+                    inst_mbps
+                } else {
+                    self.ema_mbps * 0.75 + inst_mbps * 0.25
+                };
+                self.peak_mbps = (self.peak_mbps * 0.995).max(self.ema_mbps);
             }
         }
         self.last_rx_bytes = Some(b.rx_bytes);
@@ -116,6 +135,25 @@ impl ChannelHealthEntry {
     pub fn record_probe_outcome(&mut self, ok: bool, rtt_ms: Option<u32>, loss_pct: u8, now: Instant) {
         self.rtt_ms = rtt_ms;
         self.loss_pct = loss_pct;
+        if ok {
+            if let Some(r) = rtt_ms {
+                let r_f = f64::from(r);
+                self.rtt_ema_ms = Some(match self.rtt_ema_ms {
+                    Some(prev) => prev * 0.75 + r_f * 0.25,
+                    None => r_f,
+                });
+                self.baseline_rtt_ms = Some(match self.baseline_rtt_ms {
+                    Some(base) => {
+                        if r_f < base {
+                            base * 0.70 + r_f * 0.30
+                        } else {
+                            base * 0.98 + r_f * 0.02
+                        }
+                    }
+                    None => r_f,
+                });
+            }
+        }
 
         while let Some(&front) = self.drops.front() {
             if now.saturating_duration_since(front) > FLAPPING_WINDOW {
@@ -167,6 +205,10 @@ impl ChannelHealthEntry {
             tx_mbps: self.tx_mbps,
             rtt_ms: self.rtt_ms,
             loss_pct: self.loss_pct,
+            rtt_ema_ms: self.rtt_ema_ms,
+            baseline_rtt_ms: self.baseline_rtt_ms,
+            ema_mbps: self.ema_mbps,
+            peak_mbps: self.peak_mbps,
         }
     }
 }
@@ -287,13 +329,28 @@ pub fn compute_effective_weights(
                 .iter()
                 .map(|&idx| {
                     let h = inputs[idx].health;
-                    let rtt = h.rtt_ms.unwrap_or(80).max(15) as f64;
+                    let rtt = h
+                        .rtt_ema_ms
+                        .unwrap_or_else(|| f64::from(h.rtt_ms.unwrap_or(80)))
+                        .max(15.0);
+                    let baseline = h.baseline_rtt_ms.unwrap_or(rtt).max(15.0);
+                    let bloat_ms = (rtt - baseline).max(0.0);
+                    let bloat_penalty = if bloat_ms > 80.0 {
+                        (120.0 / (120.0 + (bloat_ms - 80.0))).clamp(0.15, 1.0)
+                    } else {
+                        1.0
+                    };
                     let loss_factor = (100.0 - f64::from(h.loss_pct)).max(10.0) / 100.0;
-                    let throughput = (h.rx_mbps + h.tx_mbps).min(200.0);
-                    (1000.0 / rtt) * loss_factor + throughput * 0.5
+                    let throughput = h
+                        .peak_mbps
+                        .max(h.ema_mbps)
+                        .max(h.rx_mbps + h.tx_mbps)
+                        .min(200.0);
+                    ((1000.0 / rtt) * loss_factor + throughput * 1.5) * bloat_penalty
                 })
                 .collect();
-            let weights = normalize_scores_to_100(&scores);
+            let raw_weights = normalize_scores_to_100(&scores);
+            let weights = quantize_weights_step5(&raw_weights);
             for (pos, &idx) in eligible_indices.iter().enumerate() {
                 result[idx].effective_weight = weights[pos];
             }
@@ -332,4 +389,87 @@ pub fn compute_effective_weights(
     }
 
     result
+}
+
+/// Округляет веса каналов до шага 5%, сохраняя сумму ровно 100 (и >= 5% для активных каналов).
+pub fn quantize_weights_step5(weights: &[u8]) -> Vec<u8> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    if weights.len() == 1 {
+        return vec![if weights[0] > 0 { 100 } else { 0 }];
+    }
+    let mut out: Vec<i32> = weights
+        .iter()
+        .map(|&w| {
+            if w == 0 {
+                0
+            } else {
+                (((i32::from(w) + 2) / 5) * 5).clamp(5, 100)
+            }
+        })
+        .collect();
+    let active_count = out.iter().filter(|&&v| v > 0).count();
+    if active_count == 0 {
+        return vec![0; weights.len()];
+    }
+    let mut sum: i32 = out.iter().sum();
+    let mut guard = 0usize;
+    while sum != 100 && guard < 128 {
+        guard += 1;
+        if sum > 100 {
+            // Уменьшаем на 5 самый большой элемент (> 5)
+            if let Some((idx, _)) = out
+                .iter()
+                .enumerate()
+                .filter(|(_, &v)| v > 5)
+                .max_by_key(|(i, &v)| (v, i32::from(weights[*i]) - v))
+            {
+                out[idx] -= 5;
+                sum -= 5;
+            } else {
+                break;
+            }
+        } else {
+            // Увеличиваем на 5 элемент с наибольшим положительным остатком от исходного веса
+            if let Some((idx, _)) = out
+                .iter()
+                .enumerate()
+                .filter(|(_, &v)| v > 0 && v < 100)
+                .max_by_key(|(i, &v)| (i32::from(weights[*i]) - v, -v))
+            {
+                out[idx] += 5;
+                sum += 5;
+            } else {
+                break;
+            }
+        }
+    }
+    out.into_iter().map(|v| v.clamp(0, 100) as u8).collect()
+}
+
+/// Проверяет, нужно ли фиксировать новые `Auto`-веса (гистерезис + cooldown), сохраняя мгновенный failover.
+pub fn should_commit_auto_weights(
+    prev: &[(String, u8)],
+    next: &[(String, u8)],
+    elapsed: Duration,
+    min_delta: u8,
+    cooldown: Duration,
+) -> bool {
+    if next.is_empty() {
+        return !prev.is_empty();
+    }
+    if prev.len() != next.len() {
+        return true;
+    }
+    let mut max_diff = 0u8;
+    for (id, w) in next {
+        match prev.iter().find(|(pid, _)| pid == id) {
+            Some((_, pw)) => {
+                max_diff = max_diff.max(w.abs_diff(*pw));
+            }
+            None => return true,
+        }
+    }
+    elapsed >= cooldown && max_diff >= min_delta
 }

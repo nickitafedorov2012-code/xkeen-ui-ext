@@ -4,14 +4,14 @@ use crate::config::MultiWanWeightMode;
 use crate::multiwan::{
     CpuAutoScaleGuard,
     discovery::{
-        WanKind, assemble_discovered_wans, assemble_discovered_wans_full, detect_gateway_collision,
-        is_excluded_linux_iface,
+        DiscoveredWan, WanKind, assemble_discovered_wans, assemble_discovered_wans_full,
+        detect_gateway_collision, is_excluded_linux_iface,
     },
     extract_proxy_servers_from_yaml,
     format_wan_marks_spec,
     health::{
-        ChannelHealthEntry, QUARANTINE_DURATION, WanChannelState, WeightedChannelInput,
-        compute_effective_weights, parse_proc_net_dev,
+        ChannelHealthEntry, ChannelHealthSnapshot, QUARANTINE_DURATION, WanChannelState,
+        WeightedChannelInput, compute_effective_weights, parse_proc_net_dev,
     },
     routing::{
         ActiveWanRoute, CHAIN_PRE, LAN_DIRECT_MARK, MULTIWAN_MARK_MASK, PROXY_SERVERS_SET,
@@ -379,4 +379,194 @@ fn ip_rule_priorities_place_fwmark_and_ecmp_above_source_routing() {
     use crate::multiwan::routing::{ECMP_RULE_PREF, FWMARK_RULE_PREF_BASE, SRC_RULE_PREF_BASE};
     assert!(FWMARK_RULE_PREF_BASE + 7 < ECMP_RULE_PREF);
     assert!(ECMP_RULE_PREF < SRC_RULE_PREF_BASE);
+}
+
+fn test_wan(rci_id: &str, linux_iface: &str, slot: u8) -> DiscoveredWan {
+    DiscoveredWan {
+        rci_id: rci_id.to_string(),
+        name: rci_id.to_string(),
+        kind: WanKind::Modem,
+        linux_iface: linux_iface.to_string(),
+        ipv4: format!("192.168.{}.2", 10 + slot),
+        gateway: format!("192.168.{}.1", 10 + slot),
+        slot,
+        table_id: 181 + u32::from(slot),
+        fwmark: (u32::from(slot) + 1) << 28,
+        keenetic_table: None,
+    }
+}
+
+#[test]
+fn regression_auto_weights_bufferbloat_quantized_and_hysteresis() {
+    use super::health::{quantize_weights_step5, should_commit_auto_weights};
+    use std::time::Duration;
+
+    let w1 = test_wan("ISP1", "cdc_br0", 0);
+    let w2 = test_wan("ISP2", "cdc_br1", 1);
+    let h1 = ChannelHealthSnapshot {
+        state: WanChannelState::Online,
+        flapping: false,
+        rx_mbps: 11.4,
+        tx_mbps: 2.0,
+        rtt_ms: Some(45),
+        loss_pct: 0,
+        rtt_ema_ms: Some(45.0),
+        baseline_rtt_ms: Some(40.0),
+        ema_mbps: 12.0,
+        peak_mbps: 13.5,
+    };
+    let h2 = ChannelHealthSnapshot {
+        state: WanChannelState::Online,
+        flapping: false,
+        rx_mbps: 2.5,
+        tx_mbps: 0.5,
+        rtt_ms: Some(500),
+        loss_pct: 0,
+        rtt_ema_ms: Some(500.0),
+        baseline_rtt_ms: Some(50.0),
+        ema_mbps: 3.0,
+        peak_mbps: 3.2,
+    };
+    let inputs = vec![
+        WeightedChannelInput {
+            wan: &w1,
+            health: &h1,
+            enabled: true,
+            manual_weight: 50,
+        },
+        WeightedChannelInput {
+            wan: &w2,
+            health: &h2,
+            enabled: true,
+            manual_weight: 50,
+        },
+    ];
+    let computed = compute_effective_weights(&inputs, MultiWanWeightMode::Auto);
+    assert_eq!(computed[0].effective_weight + computed[1].effective_weight, 100);
+    assert_eq!(computed[0].effective_weight % 5, 0);
+    assert_eq!(computed[1].effective_weight % 5, 0);
+    assert!(
+        computed[0].effective_weight >= 75,
+        "ISP1 must dominate ISP2 under bufferbloat: {:?}",
+        computed
+    );
+
+    assert_eq!(quantize_weights_step5(&[63, 37]), vec![65, 35]);
+
+    let prev = vec![("ISP1".to_string(), 75), ("ISP2".to_string(), 25)];
+    let small_shift = vec![("ISP1".to_string(), 70), ("ISP2".to_string(), 30)];
+    let big_shift = vec![("ISP1".to_string(), 85), ("ISP2".to_string(), 15)];
+    assert!(!should_commit_auto_weights(&prev, &big_shift, Duration::from_secs(12), 10, Duration::from_secs(30)));
+    assert!(!should_commit_auto_weights(&prev, &small_shift, Duration::from_secs(45), 10, Duration::from_secs(30)));
+    assert!(should_commit_auto_weights(&prev, &big_shift, Duration::from_secs(31), 10, Duration::from_secs(30)));
+    let failover = vec![("ISP1".to_string(), 100)];
+    assert!(should_commit_auto_weights(&prev, &failover, Duration::from_secs(1), 10, Duration::from_secs(30)));
+}
+
+#[test]
+fn regression_busybox_ip_omits_ecmp_table_and_uses_connmark_statistic() {
+    use super::routing::check_ip_version_supports_ecmp;
+
+    assert!(!check_ip_version_supports_ecmp("BusyBox v1.37.0 (2025-01-01) multi-call binary."));
+    assert!(check_ip_version_supports_ecmp("ip utility, iproute2-6.11.0"));
+
+    let plan = build_routing_plan_full(
+        vec![
+            ActiveWanRoute { wan: test_wan("ISP1", "cdc_br0", 0), weight: 75 },
+            ActiveWanRoute { wan: test_wan("ISP2", "cdc_br1", 1), weight: 25 },
+        ],
+        vec!["192.168.2.0/24".into()],
+        vec![],
+        vec![],
+        true,
+        true,
+        vec![1001],
+    )
+    .with_ecmp_supported(false);
+
+    let cmds = build_iptables_mangle_commands(&plan);
+    let joined: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
+    assert!(
+        !joined.iter().any(|l| l.contains("0x90000000")),
+        "BusyBox fallback must not emit LAN_DIRECT_MARK 0x90000000: {joined:?}"
+    );
+    assert!(
+        joined.iter().any(|l| l.contains("XKEEN_MULTIWAN_OUT") && l.contains("--mode random")),
+        "BusyBox fallback must use xt_statistic random balancing in OUTPUT: {joined:?}"
+    );
+
+    let integrity = check_routing_integrity(
+        &plan,
+        true,
+        true,
+        true,
+        true,
+        "60:\tfrom all fwmark 0x10000000/0xf0000000 lookup 181\n61:\tfrom all fwmark 0x20000000/0xf0000000 lookup 182\n",
+        "default via 192.168.10.1 dev cdc_br0 table 181\ndefault via 192.168.11.1 dev cdc_br1 table 182\n",
+    );
+    assert!(!integrity.missing_ecmp, "missing_ecmp must be false when ecmp_supported is false");
+    assert!(integrity.missing_wan_slots.is_empty());
+}
+
+#[test]
+fn zapret_fwmark_is_disjoint_from_multiwan_mask() {
+    assert_eq!(crate::system::FWMARK_ZAPRET & MULTIWAN_MARK_MASK, 0);
+    assert_eq!(MULTIWAN_MARK_MASK, crate::system::FWMARK_MULTIWAN_MASK);
+}
+
+#[test]
+fn test_aud15_aud31_ipset_swap_flock_and_positive_lan_match() {
+    let cmds = crate::multiwan::routing::build_ipset_swap_commands(
+        "mw_single",
+        &["1.1.1.1".to_string(), "1.1.1.1".to_string(), "8.8.8.8".to_string()],
+    );
+    let joined: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
+    assert!(joined.iter().any(|c| c == "swap mw_single_tmp mw_single"));
+    assert!(joined.iter().any(|c| c == "destroy mw_single_tmp"));
+
+    let hook = crate::multiwan::routing::format_ndm_hook_script(1001);
+    assert!(hook.contains("flock -w 10"), "NDM hook must use flock -w 10: {hook}");
+
+    let (_wans, lan_cidrs) = assemble_discovered_wans(
+        None,
+        None,
+        "2: br0: <UP>\n    inet 192.168.1.1/24 brd 192.168.1.255 scope global br0\n3: eth3: <UP>\n    inet 10.0.0.2/24 scope global eth3\n",
+        "default via 10.0.0.1 dev eth3 table 16390\n",
+    );
+    let routes = vec![ActiveWanRoute {
+        wan: _wans[0].clone(),
+        weight: 100,
+    }];
+    let plan = build_routing_plan(routes, lan_cidrs, vec![], true);
+    let mangle: Vec<String> = build_iptables_mangle_commands(&plan)
+        .into_iter()
+        .map(|a| a.join(" "))
+        .collect();
+    assert!(
+        !mangle.iter().any(|l| l.contains(CHAIN_PRE) && l.contains("! -i br+")),
+        "XKEEN_MULTIWAN_PRE must not use negative ! -i br+"
+    );
+    for lan_if in ["br+", "Bridge+", "ra+"] {
+        assert!(
+            mangle.iter().any(|l| l.contains(CHAIN_PRE) && l.contains(&format!("-i {lan_if}")) && l.contains("-j MARK")),
+            "XKEEN_MULTIWAN_PRE must positively match -i {lan_if}"
+        );
+    }
+}
+
+#[test]
+fn test_aud25_clamp_auto_workers_respects_tcp_cap_and_workers_per_group() {
+    let mut vk = crate::config::VkTurnConfig::default();
+    vk.turn_transport = "udp".to_string();
+    vk.links = vec!["https://vk.com/call/join/abc".to_string()];
+    assert_eq!(crate::multiwan::clamp_auto_workers_for_vkturn(50, &vk), 10);
+
+    vk.links = vec![
+        "https://vk.com/call/join/abc".to_string(),
+        "https://vk.com/call/join/def".to_string(),
+    ];
+    assert_eq!(crate::multiwan::clamp_auto_workers_for_vkturn(50, &vk), 20);
+
+    vk.turn_transport = "tcp".to_string();
+    assert_eq!(crate::multiwan::clamp_auto_workers_for_vkturn(50, &vk), 10);
 }

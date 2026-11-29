@@ -16,12 +16,15 @@ pub const COOKIE_NAME: &str = "xr_session";
 pub const SESSION_TTL_SECS: u64 = 24 * 60 * 60; // 24 часа вместо 30 дней
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
 
-static SEED_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static FAILED_LOGIN_ATTEMPTS: std::sync::Mutex<Option<HashMap<IpAddr, Vec<u64>>>> = std::sync::Mutex::new(None);
 
-/// Заполнение буфера криптографически стойкими случайными байтами.
-/// Использует /dev/urandom на Unix/Linux/KeeneticOS с fallback на SHA-256 CSPRNG-микс.
+/// Заполнение буфера криптографически стойкими случайными байтами (`ring::rand::SystemRandom`).
 pub fn fill_crypto_random_bytes(dest: &mut [u8]) {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    if rng.fill(dest).is_ok() {
+        return;
+    }
     #[cfg(unix)]
     {
         if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -31,33 +34,7 @@ pub fn fill_crypto_random_bytes(dest: &mut [u8]) {
             }
         }
     }
-
-    let mut hasher = Sha256::new();
-    let count = SEED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let pid = std::process::id();
-    let stack_addr = dest.as_ptr() as usize;
-
-    hasher.update(count.to_ne_bytes());
-    hasher.update(now.to_ne_bytes());
-    hasher.update(pid.to_ne_bytes());
-    hasher.update(stack_addr.to_ne_bytes());
-
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let state = RandomState::new().build_hasher().finish();
-    hasher.update(state.to_ne_bytes());
-
-    let hash = hasher.finalize();
-    let mut offset = 0;
-    while offset < dest.len() {
-        let chunk = (dest.len() - offset).min(32);
-        dest[offset..offset + chunk].copy_from_slice(&hash[..chunk]);
-        offset += chunk;
-    }
+    panic!("CSPRNG unavailable: failed to obtain cryptographic random bytes");
 }
 
 /// Генерация hex-строки из криптографически стойких случайных байт.
@@ -118,9 +95,21 @@ pub fn persist_revoked_tokens_to(
         std::fs::create_dir_all(parent)?;
     }
     let tmp_path = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp_path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
     file.write_all(&json_bytes)?;
     file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&tmp_path, path)
 }
 
@@ -272,6 +261,7 @@ pub struct ChangePasswordRequest {
 pub struct AuthStatusResponse {
     pub enabled: bool,
     pub authenticated: bool,
+    pub setup_recommended: bool,
 }
 
 /// Генерация криптографически стойкой соли (32 hex символа = 128 бит энтропии).
@@ -345,7 +335,7 @@ pub fn verify_password(password: &str, salt: &str, expected_hash: &str) -> bool 
         let parts: Vec<&str> = expected_hash.split('$').collect();
         // parts: ["", "pbkdf2", "<iter>", "<salt>", "<hex>"]
         if parts.len() == 5 {
-            let iter: u32 = parts[2].parse().unwrap_or(PBKDF2_ITERATIONS);
+            let iter: u32 = parts[2].parse().unwrap_or(PBKDF2_ITERATIONS).clamp(100_000, 1_000_000);
             let p_salt = parts[3];
             let p_hex = parts[4];
             let calculated = pbkdf2_hmac_sha256(password.as_bytes(), p_salt.as_bytes(), iter);
@@ -404,15 +394,9 @@ pub fn verify_session_token(token: &str, secret: &str) -> bool {
     false
 }
 
+#[allow(deprecated)]
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.bytes().zip(b.bytes()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    ring::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
 /// Извлечение токена из Cookie или Authorization Bearer заголовка.
@@ -437,6 +421,25 @@ pub fn extract_token(req: &Request) -> Option<String> {
     None
 }
 
+fn is_https_request(headers: &axum::http::HeaderMap, peer_is_loopback: bool) -> bool {
+    if !peer_is_loopback {
+        return false;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn build_session_cookie(token: &str, max_age: u64, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!(
+        "{}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{}",
+        COOKIE_NAME, token, max_age, sec
+    )
+}
+
 /// GET /api/auth/status
 pub async fn auth_status(State(state): State<AppState>, req: Request) -> Response {
     let cfg = state.config.read().await.clone();
@@ -444,6 +447,7 @@ pub async fn auth_status(State(state): State<AppState>, req: Request) -> Respons
         return api_ok(json!(AuthStatusResponse {
             enabled: false,
             authenticated: true,
+            setup_recommended: true,
         }));
     }
     let authenticated = match extract_token(&req) {
@@ -453,6 +457,7 @@ pub async fn auth_status(State(state): State<AppState>, req: Request) -> Respons
     api_ok(json!(AuthStatusResponse {
         enabled: true,
         authenticated,
+        setup_recommended: false,
     }))
 }
 
@@ -460,6 +465,7 @@ pub async fn auth_status(State(state): State<AppState>, req: Request) -> Respons
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Response {
     let client_ip = peer.ip();
@@ -519,12 +525,10 @@ pub async fn login(
     let token = create_session_token(&secret);
     log_i!("Успешный вход в веб-панель");
 
-    let cookie_val = format!(
-        "{}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
-        COOKIE_NAME, token, SESSION_TTL_SECS
-    );
+    let secure = is_https_request(&headers, client_ip.is_loopback());
+    let cookie_val = build_session_cookie(&token, SESSION_TTL_SECS, secure);
 
-    let mut response = api_ok(json!({ "authenticated": true, "token": token }));
+    let mut response = api_ok(json!({ "authenticated": true }));
     if let Ok(hdr) = HeaderValue::from_str(&cookie_val) {
         response.headers_mut().insert(SET_COOKIE, hdr);
     }
@@ -533,6 +537,12 @@ pub async fn login(
 
 /// POST /api/auth/logout
 pub async fn logout(State(state): State<AppState>, req: Request) -> Response {
+    let peer_is_loopback = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(false);
+    let secure = is_https_request(req.headers(), peer_is_loopback);
     if let Some(token) = extract_token(&req) {
         let secret = {
             let cfg = state.config.read().await;
@@ -543,7 +553,7 @@ pub async fn logout(State(state): State<AppState>, req: Request) -> Response {
             revoke_token(&token);
         }
     }
-    let cookie_val = format!("{}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax", COOKIE_NAME);
+    let cookie_val = build_session_cookie("", 0, secure);
     let mut response = api_ok(json!({ "authenticated": false }));
     if let Ok(hdr) = HeaderValue::from_str(&cookie_val) {
         response.headers_mut().insert(SET_COOKIE, hdr);
@@ -554,8 +564,21 @@ pub async fn logout(State(state): State<AppState>, req: Request) -> Response {
 /// POST /api/auth/change-password
 pub async fn change_password(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<ChangePasswordRequest>,
 ) -> Response {
+    let client_ip = peer.ip();
+    if !check_and_reserve_rate_limit(client_ip) {
+        log_w!("Превышен лимит попыток смены пароля (rate limit 5/мин) для IP {}", client_ip);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "success": false,
+                "error": "Слишком много попыток смены пароля. Подождите 1 минуту."
+            })),
+        )
+            .into_response();
+    }
     let snap = state.cfg_snapshot().await;
 
     // A-02: текущий пароль требуется ВСЕГДА, когда хеш уже существует (даже при
@@ -821,17 +844,18 @@ pub async fn auth_middleware(
     let path = req.uri().path().to_string();
 
     let is_protected = path.starts_with("/api/") || path.starts_with("/clash/");
-    let is_token_exempt = path == "/api/auth/login"
-        || path == "/api/auth/status"
-        || path == "/patch"
+    let is_early_public = path == "/patch"
         || path == "/api/antigravity/fix.cmd"
         || path == "/api/flow/extension.zip";
+    let is_token_exempt = path == "/api/auth/login"
+        || path == "/api/auth/status"
+        || is_early_public;
 
-    if !is_protected || (path == "/patch" || path == "/api/antigravity/fix.cmd" || path == "/api/flow/extension.zip") {
+    if !is_protected && !is_early_public {
         return next.run(req).await;
     }
 
-    // Защита от DNS-rebinding (is_legitimate_host, баг 91, A-06, AUDIT-022 — до token-exempt маршрутов)
+    // AUD-44: Защита от DNS-rebinding (host_header_policy -> is_legitimate_host) проверяется ДО early-return для /patch, fix.cmd, extension.zip
     let peer_is_loopback = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -840,6 +864,41 @@ pub async fn auth_middleware(
     let host_header = req.headers().get("host").and_then(|h| h.to_str().ok());
     if host_header_policy(host_header, peer_is_loopback) == HostHeaderPolicy::Deny {
         return reject_host_header_response(host_header, &path);
+    }
+
+    if is_early_public {
+        return next.run(req).await;
+    }
+
+    // AUD-09: Строгая проверка Origin при WebSocket upgrade (CSWSH protection)
+    let is_ws_upgrade = req
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    if is_ws_upgrade {
+        let expected_scheme = if is_https_request(req.headers(), peer_is_loopback) {
+            "https"
+        } else {
+            "http"
+        };
+        let ws_origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+        let origin_ok = ws_origin
+            .map(|o| is_trusted_origin_for_scheme(o, host_header, Some(expected_scheme)))
+            .unwrap_or(false);
+        if !origin_ok {
+            log_w!("[AUTH] ⚠️ Отклонен WebSocket upgrade с недопустимым/отсутствующим Origin к {}", path);
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "success": false,
+                    "error": "forbidden",
+                    "message": "Отклонено политикой безопасности: недопустимый или отсутствующий Origin для WebSocket"
+                })),
+            )
+                .into_response();
+        }
     }
 
     // CSRF Guard для всех мутирующих запросов (POST, PUT, DELETE, PATCH), включая /api/auth/login (Login-CSRF)
@@ -940,6 +999,27 @@ fn restart_service_if_exists() {
     }
 }
 
+fn write_config_private_atomic(config_path: &Path, serialized: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp_path = config_path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    f.write_all(serialized.as_bytes())?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, config_path)
+}
+
 /// CLI сброс пароля (xkeen-route reset-password)
 pub fn cli_reset_password(config_path: &Path) -> std::io::Result<()> {
     let mut cfg = config::load(config_path);
@@ -948,15 +1028,13 @@ pub fn cli_reset_password(config_path: &Path) -> std::io::Result<()> {
     cfg.auth.salt.clear();
     cfg.auth.session_secret.clear();
     let serialized = serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other)?;
-    let tmp_path = config_path.with_extension("tmp");
-    std::fs::write(&tmp_path, serialized)?;
-    std::fs::rename(&tmp_path, config_path)?;
+    write_config_private_atomic(config_path, &serialized)?;
     println!("[OK] Пароль успешно сброшен. Авторизация отключена.");
     restart_service_if_exists();
     Ok(())
 }
 
-/// CLI установка пароля (xkeen-route set-password <pass>)
+/// CLI установка пароля (xkeen-route set-password [pass | --stdin])
 pub fn cli_set_password(config_path: &Path, password: &str) -> std::io::Result<()> {
     if password.trim().is_empty() {
         eprintln!("[ERROR] Пароль не может быть пустым");
@@ -970,9 +1048,7 @@ pub fn cli_set_password(config_path: &Path, password: &str) -> std::io::Result<(
     cfg.auth.password_hash = hash;
     cfg.auth.session_secret = generate_secret();
     let serialized = serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other)?;
-    let tmp_path = config_path.with_extension("tmp");
-    std::fs::write(&tmp_path, serialized)?;
-    std::fs::rename(&tmp_path, config_path)?;
+    write_config_private_atomic(config_path, &serialized)?;
     println!("[OK] Новый пароль установлен. Авторизация включена.");
     restart_service_if_exists();
     Ok(())
@@ -1142,7 +1218,7 @@ mod tests {
         // Проверяем, что в auth_middleware проверка is_legitimate_host выполняется до разделения на методы GET/POST
         let auth_src = include_str!("auth.rs");
         let start = auth_src.find("pub async fn auth_middleware(").expect("auth_middleware exists");
-        let body = &auth_src[start..start + 2000];
+        let body = &auth_src[start..start + 3500];
         assert!(
             body.contains("is_legitimate_host"),
             "auth_middleware must validate Host header against is_legitimate_host for all protected requests"
@@ -1347,5 +1423,101 @@ mod tests {
             Some("[fd00::1]:1001"),
             Some("http")
         ));
+    }
+
+    #[test]
+    fn aud_09_26_44_cookie_pbkdf2_clamp_and_early_host_check() {
+        // AUD-09 & AUD-26: SameSite=Strict and optional Secure flag
+        let c_http = build_session_cookie("tok", 3600, false);
+        assert!(c_http.contains("SameSite=Strict"));
+        assert!(!c_http.contains("; Secure"));
+        let c_https = build_session_cookie("tok", 3600, true);
+        assert!(c_https.contains("SameSite=Strict; Secure"));
+
+        // AUD-26: PBKDF2 iterations clamped to [100_000, 1_000_000]
+        let salt = "testsalt";
+        let raw_100k = pbkdf2_hmac_sha256(b"pass", salt.as_bytes(), 100_000);
+        let forged_low = format!("$pbkdf2$1${}${}", salt, hex::encode(raw_100k));
+        assert!(verify_password("pass", salt, &forged_low), "clamped 1 -> 100_000 must match 100k hash");
+        let raw_1 = pbkdf2_hmac_sha256(b"pass", salt.as_bytes(), 1);
+        let weak_hash = format!("$pbkdf2$1${}${}", salt, hex::encode(raw_1));
+        assert!(!verify_password("pass", salt, &weak_hash), "1-iter hash must NOT verify when clamped to 100k");
+    }
+
+    #[tokio::test]
+    async fn aud_09_44_ws_origin_and_early_public_host_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.auth.enabled = false;
+        let cfg_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cfg)));
+        let ag = std::sync::Arc::new(crate::antigravity::AntigravityManager::new(cfg_arc.clone()));
+        let state = AppState {
+            config: cfg_arc,
+            config_path: std::sync::Arc::new(std::env::temp_dir().join("xkr-aud44-test.json")),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let app = axum::Router::new()
+            .route("/patch", axum::routing::get(|| async { "ok" }))
+            .route("/api/antigravity/fix.cmd", axum::routing::get(|| async { "ok" }))
+            .route("/api/flow/extension.zip", axum::routing::get(|| async { "ok" }))
+            .route("/api/logs/ws", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn send_raw(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        }
+
+        // AUD-44: evil Host on /patch, fix.cmd, extension.zip must return 403
+        for p in ["/patch", "/api/antigravity/fix.cmd", "/api/flow/extension.zip"] {
+            let res = send_raw(addr, &format!("GET {p} HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n")).await;
+            assert!(res.starts_with("HTTP/1.1 403"), "{p} with evil Host must be 403: {res}");
+            let ok = send_raw(addr, &format!("GET {p} HTTP/1.1\r\nHost: 192.168.1.1:1001\r\nConnection: close\r\n\r\n")).await;
+            assert!(ok.starts_with("HTTP/1.1 200"), "{p} with LAN Host must be 200: {ok}");
+        }
+
+        // AUD-09: WS upgrade without Origin or with evil Origin must return 403
+        let ws_no_origin = send_raw(
+            addr,
+            "GET /api/logs/ws HTTP/1.1\r\nHost: 192.168.1.1:1001\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        ).await;
+        assert!(ws_no_origin.starts_with("HTTP/1.1 403"), "WS without Origin must be 403: {ws_no_origin}");
+
+        let ws_evil_origin = send_raw(
+            addr,
+            "GET /api/logs/ws HTTP/1.1\r\nHost: 192.168.1.1:1001\r\nOrigin: http://evil.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        ).await;
+        assert!(ws_evil_origin.starts_with("HTTP/1.1 403"), "WS with evil Origin must be 403: {ws_evil_origin}");
+
+        let ws_ok = send_raw(
+            addr,
+            "GET /api/logs/ws HTTP/1.1\r\nHost: 192.168.1.1:1001\r\nOrigin: http://192.168.1.1:1001\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        ).await;
+        assert!(ws_ok.starts_with("HTTP/1.1 200"), "WS with trusted Origin must pass middleware: {ws_ok}");
+
+        server.abort();
     }
 }

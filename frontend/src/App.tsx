@@ -30,6 +30,7 @@ import { apiGet, apiPost } from './api'
 import type { AuthStatus, StatusInfo } from './types'
 import { useUpdateCheck } from './hooks/useUpdateCheck'
 import { tabFromHash, type TabId } from './utils/tabHash'
+import { isLiteEdition } from './utils/edition'
 
 const TABS: { id: TabId; label: string }[] = [
   { id: 'dashboard', label: '📊 Дашборд' },
@@ -95,6 +96,19 @@ export default function App() {
   const [status, setStatus] = useState<StatusInfo | null>(null)
   const [connected, setConnected] = useState(true)
   const [toasts, setToasts] = useState<Toast[]>([])
+  const liteMode = isLiteEdition(status)
+  const visibleTabs = TABS.filter((t) => {
+    if (!liteMode) return true
+    if (t.id === 'adguard') return false
+    if (t.id === 'zapret' && status?.zapret && !status.zapret.installed) return false
+    return true
+  })
+
+  useEffect(() => {
+    if (liteMode && tab === 'adguard') {
+      setTab('dashboard')
+    }
+  }, [liteMode, tab])
 
   // Авторизация
   const [authStatus, setAuthStatus] = useState<AuthStatus>({ enabled: false, authenticated: true })
@@ -335,7 +349,7 @@ export default function App() {
       </ErrorBoundary>
 
       <nav className="tabs">
-        {TABS.map((t) => (
+        {visibleTabs.map((t) => (
           <button
             key={t.id}
             className={'tab' + (tab === t.id || (tab === 'vkturn' && t.id === 'whitelist') ? ' active' : '')}

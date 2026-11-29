@@ -29,7 +29,7 @@ export default function LoginModal({ isOpen = true, onSuccess, notify }: LoginMo
     setLoading(true)
     setError(null)
     try {
-      const res = await apiPost<{ authenticated: boolean; token?: string }>('auth/login', { password })
+      const res = await apiPost<{ authenticated: boolean }>('auth/login', { password })
       if (res.authenticated) {
         notify?.('Авторизация успешна')
         onSuccess()

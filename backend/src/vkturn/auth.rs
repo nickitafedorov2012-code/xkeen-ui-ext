@@ -110,14 +110,23 @@ fn repair_glued_csqtt_query(query: &str) -> Option<String> {
     Some(format!("v=2&host={}&peer={}&password={}", &caps[1], &caps[2], &caps[3]))
 }
 
+const MAX_LINK_DECRYPT_DEPTH: usize = 3;
+
 pub fn parse_csqtt_link(raw: &str) -> Option<(String, String)> {
+    parse_csqtt_link_depth(raw, 0)
+}
+
+fn parse_csqtt_link_depth(raw: &str, depth: usize) -> Option<(String, String)> {
+    if depth >= MAX_LINK_DECRYPT_DEPTH {
+        return None;
+    }
     let s = raw.trim();
     if !s.starts_with("csqtt://") {
         return None;
     }
     if !s.starts_with("csqtt://connect?") && !s[8..].contains('@') {
         let decoded = decrypt_csqtt_link(s)?;
-        return parse_csqtt_link(&decoded);
+        return parse_csqtt_link_depth(&decoded, depth + 1);
     }
     if s.starts_with("csqtt://connect?") {
         let raw_query = s.trim_start_matches("csqtt://connect?");
@@ -164,14 +173,21 @@ pub struct CsqttProfile {
 
 /// Полный профиль для сохранения: поля, влияющие на подключение, не отбрасываются.
 pub fn parse_csqtt_profile(raw: &str) -> Option<CsqttProfile> {
+    parse_csqtt_profile_depth(raw, 0)
+}
+
+fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
+    if depth >= MAX_LINK_DECRYPT_DEPTH {
+        return None;
+    }
     let s = raw.trim();
     let payload = s.strip_prefix("csqtt://")?;
     if !payload.starts_with("connect?") {
         if payload.contains('@') {
-            let (peer, password) = parse_csqtt_link(s)?;
+            let (peer, password) = parse_csqtt_link_depth(s, depth)?;
             return Some(CsqttProfile { peer, password, links: vec![], token: None, power: None });
         }
-        return parse_csqtt_profile(&decrypt_csqtt_link(s)?);
+        return parse_csqtt_profile_depth(&decrypt_csqtt_link(s)?, depth + 1);
     }
     let raw_query = payload.strip_prefix("connect?")?.replace("&amp;", "&");
     let query = repair_glued_csqtt_query(&raw_query).unwrap_or(raw_query);
@@ -326,6 +342,15 @@ pub fn validate_auth_source(cfg: &VkTurnConfig) -> Result<(), String> {
     }
 }
 
+/// Маскирование хеша звонка VK для безопасного логирования.
+pub fn mask_call_hash(hash: &str) -> String {
+    let h = hash.trim();
+    if h.is_empty() {
+        return String::new();
+    }
+    format!("{}…", h.chars().take(4).collect::<String>())
+}
+
 /// Маскирование токена VK в логах и API.
 pub fn mask_vk_token(token: &str) -> String {
     let t = token.trim();
@@ -473,14 +498,35 @@ pub async fn fetch_vk_user_profile_at(
     }
 }
 
-/// Расчет необходимого числа звонков по числу воркеров (по архитектуре focsq: 1 звонок на 27 потоков, от 1 до MAX_LINKS).
+/// Расчет необходимого числа звонков по числу воркеров: ceil(workers / WORKERS_PER_GROUP), от 1 до MAX_LINKS.
 pub fn call_count_for_workers(workers: u32) -> usize {
-    for n in 1..=MAX_LINKS {
-        if workers <= (n as u32) * 27 {
-            return n;
+    let w = workers.max(1);
+    w.div_ceil(WORKERS_PER_GROUP).clamp(1, MAX_LINKS as u32) as usize
+}
+
+/// Пейсер запросов к VK API (минимум 380 мс между вызовами calls.start).
+pub struct VkRequestPacer {
+    min_interval: Duration,
+    last_request: Option<std::time::Instant>,
+}
+
+impl VkRequestPacer {
+    pub fn new(min_interval_ms: u64) -> Self {
+        Self {
+            min_interval: Duration::from_millis(min_interval_ms),
+            last_request: None,
         }
     }
-    MAX_LINKS
+
+    pub async fn wait(&mut self) {
+        if let Some(last) = self.last_request {
+            let elapsed = last.elapsed();
+            if elapsed < self.min_interval {
+                tokio::time::sleep(self.min_interval - elapsed).await;
+            }
+        }
+        self.last_request = Some(std::time::Instant::now());
+    }
 }
 
 pub const TOKEN_INVALID_CODES: &[i64] = &[4, 5, 27, 28];
@@ -493,6 +539,7 @@ pub fn is_token_invalid_code(code: i64) -> bool {
 pub enum VkCallResult {
     Started { call_id: String, hash: String },
     TokenInvalid { code: i64, message: String },
+    RateLimited(String),
     TransientError(String),
 }
 
@@ -521,6 +568,9 @@ pub async fn start_vk_call_single(http: &reqwest::Client, token: &str) -> VkCall
         let msg = err.get("error_msg").and_then(|m| m.as_str()).unwrap_or("Ошибка VK").to_string();
         if is_token_invalid_code(code) {
             return VkCallResult::TokenInvalid { code, message: msg };
+        }
+        if code == 6 {
+            return VkCallResult::RateLimited(format!("VK API calls.start код 6: {msg}"));
         }
         return VkCallResult::TransientError(format!("VK API calls.start код {code}: {msg}"));
     }
@@ -555,17 +605,22 @@ pub async fn start_vk_call_single(http: &reqwest::Client, token: &str) -> VkCall
 }
 
 /// Запуск легального звонка через официальный VK API calls.start (с до 3 повторных попыток, как в focsq).
+/// При коде 6 (Too many requests per second) выдерживает паузу 1000 мс.
 /// Возвращает Ok((call_id, hash)) или Err((is_token_invalid, error_message))
 pub async fn start_vk_call(http: &reqwest::Client, token: &str) -> Result<(String, String), (bool, String)> {
     let mut last_err = "Не удалось выполнить запрос calls.start".to_string();
     for attempt in 0..3 {
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            tokio::time::sleep(Duration::from_millis(AUTO_CALL_PACER_MS)).await;
         }
         match start_vk_call_single(http, token).await {
             VkCallResult::Started { call_id, hash } => return Ok((call_id, hash)),
             VkCallResult::TokenInvalid { code, message } => {
                 return Err((true, format!("Токен ВКонтакте недействителен (код {code}: {message})")));
+            }
+            VkCallResult::RateLimited(e) => {
+                last_err = e;
+                tokio::time::sleep(Duration::from_millis(1000)).await;
             }
             VkCallResult::TransientError(e) => {
                 last_err = e;

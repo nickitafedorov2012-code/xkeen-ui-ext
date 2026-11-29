@@ -329,8 +329,8 @@ pub fn build_zapret_firewall_script_with_queue(
     } else {
         let dports = format_iptables_multiport(&queue.tcp_ports);
         format!(
-            "  iptables -w -t mangle -I OUTPUT 1 -m mark ! --mark 0x40000000/0x40000000 -p tcp -m multiport --dports {dports} -m comment --comment \"xkeen-route-zapret\" -j zapret 2>/dev/null || \\\n\
-  iptables -w -t mangle -I OUTPUT 1 -m mark ! --mark 0x40000000/0x40000000 -p tcp -m multiport --dports {dports} -j zapret 2>/dev/null || true\n"
+            "  iptables -w -t mangle -I OUTPUT 1 -m mark ! --mark 0x400/0x400 -p tcp -m multiport --dports {dports} -m comment --comment \"xkeen-route-zapret\" -j zapret 2>/dev/null || \\\n\
+  iptables -w -t mangle -I OUTPUT 1 -m mark ! --mark 0x400/0x400 -p tcp -m multiport --dports {dports} -j zapret 2>/dev/null || true\n"
         )
     };
 
@@ -519,7 +519,7 @@ find_bin() {
 
 # Fallback default with fwmark to prevent loops
 ZAPRET_ENGINE="v2"
-NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x40000000 --filter-tcp=80,443 --hostlist-domains=googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,discord.com,discord.gg,discordapp.com --dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4"
+NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x400 --filter-tcp=80,443 --hostlist-domains=googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,discord.com,discord.gg,discordapp.com --dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4"
 DISCORD_VOICE_ENABLED="1"
 BLOCK_QUIC="0"
 SMART_TV_MODE="0"
@@ -626,6 +626,7 @@ stop_nfqws() {
 }
 
 add_fw() {
+  set -f
   remove_fw_rules
 
   # Dedicated zapret chain in mangle
@@ -633,7 +634,7 @@ add_fw() {
   iptables -t mangle -F zapret || { echo "ERROR: failed to flush mangle zapret chain" >&2; remove_fw_rules; return 1; }
 
   # 1. CRITICAL: Skip packets already marked by nfqws to prevent infinite packet looping
-  iptables -t mangle -A zapret -m mark --mark 0x40000000/0x40000000 -j RETURN || { echo "ERROR: failed to add fwmark bypass rule in mangle zapret" >&2; remove_fw_rules; return 1; }
+  iptables -t mangle -A zapret -m mark --mark 0x400/0x400 -j RETURN || { echo "ERROR: failed to add fwmark bypass rule in mangle zapret" >&2; remove_fw_rules; return 1; }
 
   # 2. Exclude loopback and LAN bridge (OpenWrt br+ and Keenetic Bridge+)
   iptables -t mangle -A zapret -i lo -m comment --comment "xkeen-route-zapret" -j RETURN 2>/dev/null || \
@@ -655,6 +656,7 @@ add_fw() {
   if [ -n "$EXCLUDED_IPS" ]; then
     for ex_ip in $EXCLUDED_IPS; do
       [ -n "$ex_ip" ] || continue
+      case "$ex_ip" in -*|*[!0-9a-fA-F.:/]*) continue ;; esac
       iptables -t mangle -A zapret -s "$ex_ip" -m comment --comment "xkeen-route-zapret" -j RETURN 2>/dev/null || \
       iptables -t mangle -A zapret -s "$ex_ip" -j RETURN 2>/dev/null || true
       iptables -t mangle -A zapret -d "$ex_ip" -m comment --comment "xkeen-route-zapret" -j RETURN 2>/dev/null || \
@@ -666,6 +668,7 @@ add_fw() {
   if [ -n "$EXCLUDED_MACS" ]; then
     for ex_mac in $EXCLUDED_MACS; do
       [ -n "$ex_mac" ] || continue
+      case "$ex_mac" in -*|*[!0-9a-fA-F:]*) continue ;; esac
       iptables -t mangle -A zapret -m mac --mac-source "$ex_mac" -m comment --comment "xkeen-route-zapret" -j RETURN 2>/dev/null || true
       mac_lower=$(echo "$ex_mac" | tr '[:upper:]' '[:lower:]')
       resolved_ip=$(awk -v m="$mac_lower" 'tolower($4) == m {print $1; exit}' /proc/net/arp 2>/dev/null)
@@ -690,6 +693,14 @@ __ZAPRET_TCP_QUEUE_RULES____ZAPRET_UDP_QUEUE_RULES__
   if [ "$BLOCK_QUIC" = "1" ] || [ "$SMART_TV_MODE" = "1" ]; then
     iptables -t mangle -A zapret -p udp --dport 443 -m comment --comment "xkeen-route-zapret" -j DROP 2>/dev/null || \
     iptables -t mangle -A zapret -p udp --dport 443 -j DROP 2>/dev/null || true
+    if command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -t mangle -N zapret6 2>/dev/null || true
+      ip6tables -t mangle -F zapret6 2>/dev/null || true
+      ip6tables -t mangle -A zapret6 -p udp --dport 443 -j DROP 2>/dev/null || true
+      for iface6 in br+ Bridge+ ra+; do
+        ip6tables -t mangle -I PREROUTING 1 -i "$iface6" -j zapret6 2>/dev/null || true
+      done
+    fi
   fi
 
   # 6. Discord Voice RTC UDP (50000:65535) if voice enabled
@@ -718,6 +729,7 @@ __ZAPRET_OUTPUT_TCP_RULES__
     if [ -n "$EXCLUDED_IPS" ]; then
       for ex_ip in $EXCLUDED_IPS; do
         [ -n "$ex_ip" ] || continue
+        case "$ex_ip" in -*|*[!0-9a-fA-F.:/]*) continue ;; esac
         iptables -t nat -A PREROUTING -i br+ -s "$ex_ip" -p udp --dport 53 -m comment --comment "xkeen-route-zapret" -j RETURN 2>/dev/null || \
         iptables -t nat -A PREROUTING -i br+ -s "$ex_ip" -p udp --dport 53 -j RETURN 2>/dev/null || true
         iptables -t nat -A PREROUTING -i br+ -s "$ex_ip" -p tcp --dport 53 -m comment --comment "xkeen-route-zapret" -j RETURN 2>/dev/null || \
@@ -789,19 +801,27 @@ remove_fw_rules() {
     rm -f "$FAILSAFE_PID"
   fi
 
-  # Bug 27: RETURN-правила DNS-защиты (свои — по комментарию, старые — без него)
-  iptables -t nat -S PREROUTING 2>/dev/null | grep 'xkeen-route-zapret' | grep -- '-j RETURN' | sed 's/^-A /-D /' | while read -r rule; do
-    eval "iptables -t nat $rule" 2>/dev/null || true
+  # Bug 27 / AUD-38: RETURN-правила DNS-защиты через reverse --line-numbers (без eval)
+  for num in $(iptables -t nat -L PREROUTING -n --line-numbers 2>/dev/null | grep 'xkeen-route-zapret' | grep 'RETURN' | awk '{print $1}' | sort -rn); do
+    iptables -t nat -D PREROUTING "$num" 2>/dev/null || true
   done
   while iptables -t nat -D PREROUTING -i br+ -d 127.0.0.1 -j RETURN 2>/dev/null; do :; done
   while iptables -t nat -D PREROUTING -i Bridge+ -d 127.0.0.1 -j RETURN 2>/dev/null; do :; done
   for ex_ip in $EXCLUDED_IPS; do
     [ -n "$ex_ip" ] || continue
+    case "$ex_ip" in -*|*[!0-9a-fA-F.:/]*) continue ;; esac
     for iface in br+ Bridge+; do
       while iptables -t nat -D PREROUTING -i "$iface" -s "$ex_ip" -p udp --dport 53 -j RETURN 2>/dev/null; do :; done
       while iptables -t nat -D PREROUTING -i "$iface" -s "$ex_ip" -p tcp --dport 53 -j RETURN 2>/dev/null; do :; done
     done
   done
+  if command -v ip6tables >/dev/null 2>&1; then
+    for iface6 in br+ Bridge+ ra+; do
+      while ip6tables -t mangle -D PREROUTING -i "$iface6" -j zapret6 2>/dev/null; do :; done
+    done
+    ip6tables -t mangle -F zapret6 2>/dev/null || true
+    ip6tables -t mangle -X zapret6 2>/dev/null || true
+  fi
 
   # Remove DNS redirects with our comment (Bug 31: only own rules)
   while iptables -t nat -D PREROUTING -i br+ -p udp --dport 53 -m comment --comment "xkeen-route-zapret" -j REDIRECT --to-ports __ZAPRET_DNS_PORT__ 2>/dev/null; do :; done
@@ -904,7 +924,7 @@ case "$1" in
         done
         case "$NFQWS_ARGS" in
           *--daemon*) ;;
-          *) NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x40000000 $NFQWS_ARGS" ;;
+          *) NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x400 $NFQWS_ARGS" ;;
         esac
         if "$BIN" --help 2>&1 | grep -q -- "--dpi-desync-fwmark"; then
           EFFECTIVE_ARGS=$(echo "$NFQWS_ARGS" | sed 's/--fwmark=/--dpi-desync-fwmark=/g')
@@ -916,13 +936,13 @@ case "$1" in
         case "$NFQWS_ARGS" in
           *lua-desync*|*payload=*|*out-range=*|*multisplit*|*--fwmark=*)
             logger -t zapret "WARNING: NFQWS_ARGS contains nfqws2 Lua parameters, but running legacy nfqws. Using safe fallback args."
-            NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x40000000 --filter-tcp=80,443 --hostlist-domains=googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,discord.com,discord.gg,discordapp.com --dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4"
+            NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x400 --filter-tcp=80,443 --hostlist-domains=googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,discord.com,discord.gg,discordapp.com --dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4"
             [ -f "/opt/etc/zapret/zapret-hosts.txt" ] && NFQWS_ARGS="$NFQWS_ARGS --new --filter-tcp=80,443 --hostlist=/opt/etc/zapret/zapret-hosts.txt --dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4"
             ;;
         esac
         case "$NFQWS_ARGS" in
           *--daemon*) ;;
-          *) NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x40000000 $NFQWS_ARGS" ;;
+          *) NFQWS_ARGS="--daemon --qnum=200 --dpi-desync-fwmark=0x400 $NFQWS_ARGS" ;;
         esac
         EFFECTIVE_ARGS=$(echo "$NFQWS_ARGS" | sed 's/--fwmark=/--dpi-desync-fwmark=/g')
         $BIN --pidfile="$PIDFILE" $EFFECTIVE_ARGS
@@ -1052,4 +1072,19 @@ case "$1" in
     ;;
 esac
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_aud07_aud16_aud38_s51_zapret_hardening() {
+        let script = render_s51_zapret_script_with_dns_port(5353);
+        assert!(script.contains("add_fw() {\n  set -f\n"), "add_fw must set -f");
+        assert!(script.contains("case \"$ex_ip\" in -*|*[!0-9a-fA-F.:/]*) continue ;; esac"));
+        assert!(script.contains("case \"$ex_mac\" in -*|*[!0-9a-fA-F:]*) continue ;; esac"));
+        assert!(script.contains("ip6tables -t mangle -A zapret6 -p udp --dport 443 -j DROP"));
+        assert!(!script.contains("eval "), "S51zapret must not contain eval");
+    }
+}
 

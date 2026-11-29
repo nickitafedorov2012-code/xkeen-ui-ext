@@ -25,6 +25,7 @@ import {
 import { DomainsAndNotificationsSection } from './settings/DomainsAndNotificationsSection'
 import { SystemSettingsCards, type GeoInfo } from './settings/SystemSettingsCards'
 import { SecurityCard } from './settings/SecurityCard'
+import { isLiteEdition } from '../utils/edition'
 
 export { SwapManager, cleanServerDisplayName, formatActiveServerStatus } from './settings/SwapManager'
 interface Props {
@@ -34,6 +35,7 @@ interface Props {
 }
 
 export default function Settings({ notify, status, refresh }: Props) {
+  const liteMode = isLiteEdition(status)
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [servers, setServers] = useState<ServerInfo[]>([])
   const [providers, setProviders] = useState<ProviderInfo[]>([])
@@ -349,8 +351,9 @@ export default function Settings({ notify, status, refresh }: Props) {
   }, [])
 
   useEffect(() => {
+    if (liteMode) return
     loadBackups()
-  }, [loadBackups])
+  }, [loadBackups, liteMode])
 
   const failoverJson = settings ? JSON.stringify(settings.failover) : ''
 
@@ -665,9 +668,15 @@ export default function Settings({ notify, status, refresh }: Props) {
     try {
       const text = await file.text()
       const payload = validateAndParseBackupPayload(text, file.name)
-      const data = await apiPost<{ imported: string }>('backups/import', payload)
-      notify(`Бэкап '${data.imported || file.name}' успешно импортирован`)
-      loadBackups()
+      if (liteMode) {
+        await apiPost<{ restored: string }>('backups/restore-direct', payload)
+        notify(`Конфигурация восстановлена из файла '${file.name}'`)
+        refresh?.()
+      } else {
+        const data = await apiPost<{ imported: string }>('backups/import', payload)
+        notify(`Бэкап '${data.imported || file.name}' успешно импортирован`)
+        loadBackups()
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Ошибка импорта бэкапа', true)
     } finally {
@@ -718,9 +727,19 @@ export default function Settings({ notify, status, refresh }: Props) {
   }
 
   const handleSaveAuth = async () => {
-    if (authEnabled && newPassword && newPassword !== confirmPassword) {
-      notify('Пароли не совпадают', true)
-      return
+    if (authEnabled) {
+      if (!settings?.auth?.enabled && !newPassword.trim()) {
+        notify('Введите новый пароль (минимум 6 символов)', true)
+        return
+      }
+      if (newPassword && newPassword.trim().length < 6) {
+        notify('Пароль должен содержать минимум 6 символов', true)
+        return
+      }
+      if (newPassword && newPassword !== confirmPassword) {
+        notify('Пароли не совпадают', true)
+        return
+      }
     }
     setAuthSaving(true)
     try {
@@ -733,6 +752,13 @@ export default function Settings({ notify, status, refresh }: Props) {
       setCurrentPassword('')
       setNewPassword('')
       setConfirmPassword('')
+      const updated = await apiGet<AppSettings>('settings').catch(() => null)
+      if (updated) {
+        setSettings(updated)
+        loadedSettingsRef.current = JSON.parse(JSON.stringify(updated))
+      }
+      await apiGet('auth/status').catch(() => null)
+      window.dispatchEvent(new CustomEvent('xr:auth-status-changed'))
       refresh?.()
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Ошибка сохранения настроек безопасности', true)
@@ -742,16 +768,35 @@ export default function Settings({ notify, status, refresh }: Props) {
   }
 
   const handleSaveNotifications = async () => {
+    if (telegramEnabled) {
+      if (notifTokenWarning) {
+        notify(notifTokenWarning, true)
+        return
+      }
+      if (notifChatIdWarning) {
+        notify(notifChatIdWarning, true)
+        return
+      }
+    }
+    const cleanWebhook = webhookUrl.trim()
+    if (cleanWebhook && cleanWebhook !== '******' && !/^https?:\/\/\S+$/i.test(cleanWebhook)) {
+      notify('Webhook URL должен начинаться с http:// или https://', true)
+      return
+    }
+    const payloadNotif = {
+      telegram_enabled: telegramEnabled,
+      telegram_bot_token: telegramBotToken.trim(),
+      telegram_chat_id: telegramChatId.trim(),
+      webhook_url: cleanWebhook,
+    }
     setNotifSaving(true)
     try {
       await apiPut('settings', {
-        notifications: {
-          telegram_enabled: telegramEnabled,
-          telegram_bot_token: telegramBotToken.trim(),
-          telegram_chat_id: telegramChatId.trim(),
-          webhook_url: webhookUrl.trim(),
-        },
+        notifications: payloadNotif,
       })
+      if (loadedSettingsRef.current) {
+        loadedSettingsRef.current.notifications = { ...payloadNotif }
+      }
       notify('Настройки оповещений сохранены')
       refresh?.()
     } catch (err) {
@@ -774,11 +819,13 @@ export default function Settings({ notify, status, refresh }: Props) {
     }
     setNotifTesting(true)
     try {
-      const tokenForTest = cleanNotifToken === '******' ? undefined : (cleanNotifToken || undefined);
+      const tokenForTest = cleanNotifToken === '******' ? undefined : (cleanNotifToken || undefined)
+      const cleanWebhook = webhookUrl.trim()
+      const webhookForTest = cleanWebhook === '******' ? undefined : (cleanWebhook || undefined)
       const res = await apiPost<{ message?: string; results?: string[] }>('notifications/test', {
         telegram_bot_token: tokenForTest,
         telegram_chat_id: cleanNotifChatId || undefined,
-        webhook_url: webhookUrl.trim() || undefined,
+        webhook_url: webhookForTest,
       })
       const results = Array.isArray(res?.results) ? res.results : []
       const hasError = results.some((r) => String(r).includes('❌'))
@@ -960,7 +1007,7 @@ export default function Settings({ notify, status, refresh }: Props) {
       />
 
       {/* ФАЙЛ ПОДКАЧКИ (SWAP НА USB) */}
-      <SwapManager notify={notify} />
+      {!liteMode && <SwapManager notify={notify} />}
 
       {/* ДИСПЕТЧЕР ЗАДАЧ (HTOP) */}
       <section id="task-manager-section" className="card" style={{ padding: 16 }}>

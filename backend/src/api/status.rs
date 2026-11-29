@@ -171,6 +171,8 @@ pub async fn status(State(state): State<AppState>) -> Response {
 
     api_ok(json!({
         "version": VERSION,
+        "edition": crate::system::edition_name(),
+        "flash_safe_mode": crate::system::is_flash_safe_mode(),
         "available": rci_available || mihomo_available,
         "rci_available": rci_available,
         "mihomo_available": mihomo_available,
@@ -463,9 +465,23 @@ pub async fn logs_download() -> impl IntoResponse {
 
 /// GET /api/logs/ws — живой поток журнала (WebSocket).
 pub async fn logs_ws(
+    headers: axum::http::HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
     Query(q): Query<LogsQuery>,
 ) -> Response {
+    let host_header = headers.get("host").and_then(|v| v.to_str().ok());
+    let origin_ok = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|o| crate::auth::is_trusted_origin(o, host_header))
+        .unwrap_or(false);
+    if !origin_ok {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({ "success": false, "error": "Отклонено политикой безопасности: недопустимый Origin для WebSocket" })),
+        )
+            .into_response();
+    }
     ws.on_upgrade(move |socket| async move {
         ws_logs_stream(socket, q.lines.unwrap_or(200)).await
     })
@@ -615,6 +631,13 @@ pub struct TestNotificationRequest {
     pub webhook_url: Option<String>,
 }
 
+pub fn resolve_test_webhook_url(req_val: Option<&str>, stored: &str) -> String {
+    match req_val {
+        Some(w) if !w.trim().is_empty() && w.trim() != "******" => w.trim().to_string(),
+        _ => stored.to_string(),
+    }
+}
+
 /// POST /api/notifications/test
 pub async fn test_notification(
     State(state): State<AppState>,
@@ -629,10 +652,7 @@ pub async fn test_notification(
         Some(ref c) if !c.trim().is_empty() => c.trim().to_string(),
         _ => cfg.notifications.telegram_chat_id.clone(),
     };
-    let webhook = match body.webhook_url {
-        Some(ref w) if !w.trim().is_empty() => w.trim().to_string(),
-        _ => cfg.notifications.webhook_url.clone(),
-    };
+    let webhook = resolve_test_webhook_url(body.webhook_url.as_deref(), &cfg.notifications.webhook_url);
     let proxy_url = cfg.mihomo_proxy_url();
 
     let mut results = Vec::new();
@@ -764,5 +784,18 @@ mod tests {
         assert_eq!(body["data"]["rci"]["available"], false);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aud_33_test_notification_substitutes_masked_webhook() {
+        let stored = "https://discord.com/api/webhooks/123/abc";
+        assert_eq!(resolve_test_webhook_url(Some("******"), stored), stored);
+        assert_eq!(resolve_test_webhook_url(Some("  ******  "), stored), stored);
+        assert_eq!(resolve_test_webhook_url(Some(""), stored), stored);
+        assert_eq!(resolve_test_webhook_url(None, stored), stored);
+        assert_eq!(
+            resolve_test_webhook_url(Some("https://hooks.slack.com/services/A/B/C"), stored),
+            "https://hooks.slack.com/services/A/B/C"
+        );
     }
 }

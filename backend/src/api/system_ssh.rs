@@ -224,6 +224,32 @@ pub fn mask_settings_for_api(cfg: &config::AppConfig) -> serde_json::Value {
                 *tok = serde_json::Value::String("[REDACTED]".into());
             }
         }
+        if let Some(js) = vkturn.get_mut("vk_js_bootstrap") {
+            if js.as_str().is_some_and(|s| !s.is_empty()) {
+                *js = serde_json::Value::String("******".into());
+            }
+        }
+        if let Some(links) = vkturn.get_mut("links").and_then(|v| v.as_array_mut()) {
+            for item in links.iter_mut() {
+                if item.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    *item = serde_json::Value::String("******".into());
+                }
+            }
+        }
+    }
+    if let Some(urls) = val.get_mut("mobile_provider_urls").and_then(|v| v.as_object_mut()) {
+        for (_, v) in urls.iter_mut() {
+            if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                *v = serde_json::Value::String("******".into());
+            }
+        }
+    }
+    if let Some(hwids) = val.get_mut("mobile_provider_hwids").and_then(|v| v.as_object_mut()) {
+        for (_, v) in hwids.iter_mut() {
+            if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                *v = serde_json::Value::String("******".into());
+            }
+        }
     }
 
     val
@@ -401,6 +427,45 @@ pub async fn put_settings(
 /// настройки менять НЕЛЬЗЯ: раньше любой запрос PUT /api/settings мог подменить
 /// хеш и session_secret в обход проверки текущего пароля (A-02) и захватить панель.
 /// Менять пароль/авторизацию можно только через /api/auth/change-password.
+fn is_valid_vkturn_peer(peer: &str) -> bool {
+    let trimmed = peer.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    if port == 0 {
+        return false;
+    }
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    !host_unbracketed.is_empty()
+        && host_unbracketed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+}
+
+fn is_valid_device_routing_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((ip_str, prefix_str)) = trimmed.split_once('/') {
+        if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+            if let Ok(prefix) = prefix_str.parse::<u8>() {
+                return match ip {
+                    std::net::IpAddr::V4(_) => prefix <= 32,
+                    std::net::IpAddr::V6(_) => prefix <= 128,
+                };
+            }
+        }
+    }
+    false
+}
+
 pub fn merge_settings_update(current: &config::AppConfig, body: &serde_json::Value) -> Result<config::AppConfig, String> {
     let mut merged = serde_json::to_value(current).unwrap_or_default();
     let mut patch = body.clone();
@@ -410,63 +475,29 @@ pub fn merge_settings_update(current: &config::AppConfig, body: &serde_json::Val
     crate::config::merge_value(&mut merged, &patch);
     let mut new_cfg: config::AppConfig =
         serde_json::from_value(merged).map_err(|e| format!("Некорректные настройки: {}", e))?;
-    new_cfg.auth = current.auth.clone();
     new_cfg.failover.migrate_priority();
 
-    // Восстановление замаскированных секретов (баг 141)
-    if is_secret_mask(&new_cfg.notifications.telegram_bot_token, false) {
-        new_cfg.notifications.telegram_bot_token = current.notifications.telegram_bot_token.clone();
-    }
-    if is_secret_mask(&new_cfg.notifications.webhook_url, false) {
-        new_cfg.notifications.webhook_url = current.notifications.webhook_url.clone();
-    }
-    if is_secret_mask(&new_cfg.rci.password, false) {
-        new_cfg.rci.password = current.rci.password.clone();
-    }
-    if is_secret_mask(&new_cfg.rci.token, false) {
-        new_cfg.rci.token = current.rci.token.clone();
-    }
-    if is_secret_mask(&new_cfg.mihomo.secret, false) {
-        new_cfg.mihomo.secret = current.mihomo.secret.clone();
-    }
-    if let Some(ref pw) = new_cfg.adguard.password {
-        if is_secret_mask(pw, true) {
-            new_cfg.adguard.password = current.adguard.password.clone();
-        }
-    }
-    if is_secret_mask(&new_cfg.vkturn.password, false) {
-        new_cfg.vkturn.password = current.vkturn.password.clone();
-    }
-    if let Some(ref tok) = new_cfg.vkturn.vk_token {
-        if is_secret_mask(tok, false) {
-            new_cfg.vkturn.vk_token = current.vkturn.vk_token.clone();
-        }
-    }
-    if let Some(ref tok) = new_cfg.vkturn.profile_token {
-        if is_secret_mask(tok, false) {
-            new_cfg.vkturn.profile_token = current.vkturn.profile_token.clone();
-        }
-    }
-    if is_secret_mask(&new_cfg.antigravity.own_proxy, false) {
-        new_cfg.antigravity.own_proxy = current.antigravity.own_proxy.clone();
-    }
+    // AUD-06: Централизованное сохранение auth, восстановление "******" секретов и валидация system paths
+    crate::transaction::validate_and_sanitize_config(current, &mut new_cfg)?;
 
-    // Защита от инъекций и подмены путей в system (баг 125)
-    let s = &new_cfg.system;
-    for (name, path) in [
-        ("xkeen_init", &s.xkeen_init),
-        ("xkeen_route_init", &s.xkeen_route_init),
-        ("zapret_init", &s.zapret_init),
-    ] {
-        if !path.is_empty() && !crate::config::is_valid_init_script_path(path) {
-            return Err(format!("Недопустимый путь к init-скрипту {name}: '{path}'"));
+    // AUD-27: Валидация vkturn.peer, ключей device_routing/device_domain_rules и zapret.custom_args
+    if !is_valid_vkturn_peer(&new_cfg.vkturn.peer) {
+        return Err(format!("Некорректный адрес сервера vkturn.peer: '{}'", new_cfg.vkturn.peer));
+    }
+    for key in new_cfg.device_routing.keys() {
+        if !is_valid_device_routing_key(key) {
+            return Err(format!("Некорректный IP/CIDR ключ в device_routing: '{key}'"));
         }
     }
-    if !s.xkeen_route_bin.is_empty() && !crate::config::is_valid_xkeen_bin_path(&s.xkeen_route_bin) {
-        return Err(format!("Недопустимый путь к исполняемому файлу xkeen_route_bin: '{}'", s.xkeen_route_bin));
+    for key in new_cfg.device_domain_rules.keys() {
+        if !is_valid_device_routing_key(key) {
+            return Err(format!("Некорректный IP/CIDR ключ в device_domain_rules: '{key}'"));
+        }
     }
-    if !s.mihomo_bin.is_empty() && !crate::config::is_valid_init_script_path(&s.mihomo_bin) {
-        return Err(format!("Недопустимый путь к исполняемому файлу mihomo_bin: '{}'", s.mihomo_bin));
+    if let Some(ref ca) = new_cfg.zapret.custom_args {
+        if !ca.trim().is_empty() {
+            crate::api::zapret::presets::validate_custom_args(ca)?;
+        }
     }
 
     crate::api::routing::devices::validate_schedules(&new_cfg.schedules)?;
@@ -554,8 +585,8 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
               while ip6tables $IP6T_W -D FORWARD -j XKEEN_GAMING 2>/dev/null; do :; done
               ip6tables $IP6T_W -F XKEEN_GAMING 2>/dev/null || true
               ip6tables $IP6T_W -X XKEEN_GAMING 2>/dev/null || true
-              $ipt -t nat -S PREROUTING 2>/dev/null | grep 'xkeen-route-zapret' | grep 'REDIRECT' | sed 's/^-A /-D /' | while read -r rule; do
-                $ipt -t nat $rule 2>/dev/null || true
+              $ipt -t nat -L PREROUTING -n --line-numbers 2>/dev/null | grep 'xkeen-route-zapret' | grep 'REDIRECT' | awk '{{print $1}}' | sort -rn | while read -r num; do
+                [ -n "$num" ] && $ipt -t nat -D PREROUTING "$num" 2>/dev/null || true
               done
             done
             while ip rule del fwmark 0x111/0xff lookup 111 2>/dev/null; do :; done
@@ -611,20 +642,29 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
     // Скрипт xkeen при запуске вызывает /opt/etc/init.d/S05xkeen и при его отсутствии
     // молча выходит с кодом 0, не запуская ядро. Поэтому при отсутствии init-скрипта
     // (или если он не поднял процесс) запускаем mihomo напрямую.
-    let fallback_mihomo_cmd = r#"
-killall -15 mihomo 2>/dev/null || true
-sleep 1
-if command -v mihomo >/dev/null 2>&1; then
-  nohup mihomo -d /opt/etc/mihomo </dev/null >/opt/var/log/mihomo.log 2>&1 &
-elif [ -x /opt/sbin/mihomo ]; then
-  nohup /opt/sbin/mihomo -d /opt/etc/mihomo </dev/null >/opt/var/log/mihomo.log 2>&1 &
-elif [ -x /opt/bin/mihomo ]; then
-  nohup /opt/bin/mihomo -d /opt/etc/mihomo </dev/null >/opt/var/log/mihomo.log 2>&1 &
-else
-  echo "Ни S05xkeen, ни бинарник mihomo не найдены" >&2
-  exit 1
-fi
-"#;
+    let flash_safe = crate::system::is_flash_safe_mode();
+    let mihomo_log_path = if flash_safe {
+        "/tmp/xkeen-route/mihomo.log"
+    } else {
+        "/opt/var/log/mihomo.log"
+    };
+    let fallback_mihomo_cmd = format!(
+        "mkdir -p /tmp/xkeen-route\n\
+        killall -15 mihomo 2>/dev/null || true\n\
+        sleep 1\n\
+        {}\
+        if command -v mihomo >/dev/null 2>&1; then\n\
+          nohup mihomo -d /opt/etc/mihomo </dev/null >{mihomo_log_path} 2>&1 &\n\
+        elif [ -x /opt/sbin/mihomo ]; then\n\
+          nohup /opt/sbin/mihomo -d /opt/etc/mihomo </dev/null >{mihomo_log_path} 2>&1 &\n\
+        elif [ -x /opt/bin/mihomo ]; then\n\
+          nohup /opt/bin/mihomo -d /opt/etc/mihomo </dev/null >{mihomo_log_path} 2>&1 &\n\
+        else\n\
+          echo \"Ни S05xkeen, ни бинарник mihomo не найдены\" >&2\n\
+          exit 1\n\
+        fi\n",
+        if flash_safe { "export SAFE_PATHS=/tmp/xkeen-route\n" } else { "" }
+    );
 
     let out = if std::path::Path::new(init_script).exists() {
         let mut cmd = tokio::process::Command::new("sh");
@@ -641,7 +681,7 @@ fi
         // AUDIT-080 / AUDIT-122: fallback если S05xkeen отсутствует (как на стенде WBR3000UAX)
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            tokio::process::Command::new("sh").arg("-c").arg(fallback_mihomo_cmd).output(),
+            tokio::process::Command::new("sh").arg("-c").arg(&fallback_mihomo_cmd).output(),
         )
         .await
     } else {
@@ -742,7 +782,7 @@ fi
                     log_w!("После '{}' процесс mihomo не обнаружен — пробуем прямой fallback-запуск", action);
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        tokio::process::Command::new("sh").arg("-c").arg(fallback_mihomo_cmd).output(),
+                        tokio::process::Command::new("sh").arg("-c").arg(&fallback_mihomo_cmd).output(),
                     )
                     .await;
                     for _ in 0..10 {
@@ -754,7 +794,7 @@ fi
                     }
                 }
                 if !started {
-                    let log_tail = tokio::fs::read_to_string("/opt/var/log/mihomo.log")
+                    let log_tail = tokio::fs::read_to_string(mihomo_log_path)
                         .await
                         .ok()
                         .map(|s| {
@@ -1357,6 +1397,23 @@ pub async fn list_config_files(State(state): State<AppState>) -> Response {
     api_ok(json!(files))
 }
 
+pub fn redact_adguard_yaml(content: &str) -> String {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("password:") {
+            let indent_len = line.len() - trimmed.len();
+            let indent = &line[..indent_len];
+            if !rest.trim().is_empty() {
+                out.push(format!("{indent}password: \"******\""));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
+}
+
 /// GET /api/config-files/read?file=mihomo
 pub async fn read_config_file(
     State(state): State<AppState>,
@@ -1373,6 +1430,8 @@ pub async fn read_config_file(
         Ok(content) => {
             let safe_content = if q.file == "route" {
                 crate::api::backups::redact_route_config_json(&content)
+            } else if q.file == "adguard" {
+                redact_adguard_yaml(&content)
             } else {
                 content
             };
@@ -1391,6 +1450,9 @@ pub async fn save_config_file(
     State(state): State<AppState>,
     Json(body): Json<SaveConfigFileRequest>,
 ) -> Response {
+    if matches!(body.file.as_str(), "crontab" | "xkeen_conf") {
+        return api_err("Запись системных файлов crontab и xkeen_conf через веб-редактор запрещена");
+    }
     let mut tx = match ConfigTx::begin(&state).await {
         Ok(tx) => tx,
         Err(e) => return api_err(e),
@@ -1410,7 +1472,9 @@ pub async fn save_config_file(
             return api_err(format!("Некорректная структура конфигурации в файле config.json: {e}"));
         }
         let parsed_cfg = config::parse_config_content(&body.content, &path.display().to_string());
-        tx.stage_raw_json(&body.content, parsed_cfg);
+        if let Err(e) = tx.stage_raw_json(&body.content, parsed_cfg) {
+            return api_err(e);
+        }
     } else if body.file == "mihomo" {
         if let Err(e) = tx.set_yaml(&body.content) {
             return api_err(e);
@@ -1961,5 +2025,32 @@ rules:
         assert!(switched_direct.load(Ordering::SeqCst), "reset_settings должен возвращать PROXY в DIRECT");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aud_06_12_27_28_settings_masking_and_validation() {
+        let mut cfg = config::AppConfig::default();
+        cfg.vkturn.links = vec!["https://vk.com/call/join/secret123".into()];
+        cfg.vkturn.vk_js_bootstrap = "cookie=secret".into();
+        cfg.mobile_provider_urls.insert("p1".into(), "https://sub.example/tok".into());
+        cfg.mobile_provider_hwids.insert("p1".into(), "my-hwid-1".into());
+
+        let masked = mask_settings_for_api(&cfg);
+        assert_eq!(masked["vkturn"]["links"][0], "******");
+        assert_eq!(masked["vkturn"]["vk_js_bootstrap"], "******");
+        assert_eq!(masked["mobile_provider_urls"]["p1"], "******");
+        assert_eq!(masked["mobile_provider_hwids"]["p1"], "******");
+
+        // AUD-27: reject bad vkturn.peer, bad device_routing key, bad zapret.custom_args
+        assert!(merge_settings_update(&cfg, &json!({ "vkturn": { "peer": "bad peer;rm" } })).is_err());
+        assert!(merge_settings_update(&cfg, &json!({ "device_routing": { "not-an-ip": { "servers": [] } } })).is_err());
+        assert!(merge_settings_update(&cfg, &json!({ "zapret": { "custom_args": "--lua-init=/tmp/evil.lua" } })).is_err());
+        assert!(merge_settings_update(&cfg, &json!({ "vkturn": { "peer": "1.2.3.4:46000" } })).is_ok());
+
+        // AUD-28: redact_adguard_yaml masks password
+        let agh = "users:\n  - name: admin\n    password: $2a$10$secretHash\n";
+        let red_agh = redact_adguard_yaml(agh);
+        assert!(!red_agh.contains("secretHash"));
+        assert!(red_agh.contains("password: \"******\""));
     }
 }

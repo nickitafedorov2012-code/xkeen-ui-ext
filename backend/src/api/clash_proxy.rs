@@ -1,10 +1,29 @@
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{api_err, api_ok};
 use crate::{mihomo, AppState};
+
+const MAX_CLASH_PROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn is_streaming_clash_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    matches!(trimmed, "/logs" | "/traffic" | "/memory")
+        || trimmed.starts_with("/logs/")
+        || trimmed.starts_with("/traffic/")
+        || trimmed.starts_with("/memory/")
+}
+
+pub fn is_valid_connection_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 // ==================== СКВОЗНОЙ РЕЛЕЙ CLASH API (REVERSE PROXY) =============
 
@@ -14,7 +33,21 @@ pub async fn clash_proxy(
     req: axum::extract::Request,
 ) -> Response {
     let cfg = state.config.read().await.clone();
+    if !crate::config::is_allowed_mihomo_host(&cfg.mihomo.host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "success": false, "error": "Запрещённый хост Mihomo (разрешён только loopback)" })),
+        )
+            .into_response();
+    }
     let path = req.uri().path().strip_prefix("/clash").unwrap_or("");
+    if is_streaming_clash_path(path) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": "Потоковые эндпоинты (/logs, /traffic, /memory) не поддерживаются через HTTP-прокси" })),
+        )
+            .into_response();
+    }
     let query = req.uri().query().map(|q| format!("?{}", q)).unwrap_or_default();
     let target_url = format!("{}{}{}", cfg.mihomo_url(), path, query);
 
@@ -27,12 +60,15 @@ pub async fn clash_proxy(
 
     for (k, v) in req.headers() {
         let name = k.as_str().to_ascii_lowercase();
-        if name != "host" && name != "authorization" && name != "content-length" && name != "connection" {
+        if !matches!(
+            name.as_str(),
+            "host" | "authorization" | "cookie" | "origin" | "content-length" | "connection"
+        ) {
             proxy_req = proxy_req.header(k, v);
         }
     }
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024).await {
+    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_CLASH_PROXY_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => return api_err("Ошибка чтения тела запроса"),
     };
@@ -44,20 +80,47 @@ pub async fn clash_proxy(
         Ok(resp) => {
             let status = resp.status();
             let headers = resp.headers().clone();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            if let Some(len) = resp.content_length() {
+                if len > MAX_CLASH_PROXY_BODY_BYTES as u64 {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "success": false, "error": "Ответ Clash API превышает лимит 4 МиБ" })),
+                    )
+                        .into_response();
+                }
+            }
+            let mut buf = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let Ok(chunk) = chunk else {
+                    return api_err("Ошибка чтения потокового ответа Clash API");
+                };
+                if buf.len().saturating_add(chunk.len()) > MAX_CLASH_PROXY_BODY_BYTES {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "success": false, "error": "Ответ Clash API превышает лимит 4 МиБ" })),
+                    )
+                        .into_response();
+                }
+                buf.extend_from_slice(&chunk);
+            }
 
-            let mut response = (status, bytes).into_response();
+            let mut response = (status, buf).into_response();
             for (k, v) in headers {
                 if let Some(key) = k {
                     let name = key.as_str().to_ascii_lowercase();
-                    if name != "transfer-encoding" && name != "content-length" && name != "connection" {
+                    if name != "transfer-encoding"
+                        && name != "content-length"
+                        && name != "connection"
+                        && !name.starts_with("access-control-")
+                    {
                         response.headers_mut().insert(key, v);
                     }
                 }
             }
             response
         }
-        Err(e) => api_err(format!("Ошибка проксирования к Clash API: {}", e)),
+        Err(e) => api_err(format!("Ошибка проксирования к Clash API: {}", e.without_url())),
     }
 }
 
@@ -94,7 +157,17 @@ pub async fn close_single_connection(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
+    if !is_valid_connection_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": "Недопустимый идентификатор соединения" })),
+        )
+            .into_response();
+    }
     let cfg = state.cfg_snapshot().await;
+    if !crate::config::is_allowed_mihomo_host(&cfg.mihomo.host) {
+        return api_err("Запрещённый хост Mihomo");
+    }
     let url = format!("{}/connections/{}", cfg.mihomo_url(), id);
     let mut req = state.http.delete(&url);
     if !cfg.mihomo.secret.is_empty() {
@@ -600,5 +673,25 @@ pub async fn test_rule_match(
         "estimated": !is_runtime,
         "limitations": if !is_runtime { Some("Mihomo offline: симуляция по локальной конфигурации панели без проверки активных Rule-Providers и динамических групп ядра") } else { None }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aud_08_clash_proxy_validators() {
+        assert!(is_streaming_clash_path("/logs"));
+        assert!(is_streaming_clash_path("/traffic/"));
+        assert!(is_streaming_clash_path("/memory"));
+        assert!(!is_streaming_clash_path("/proxies"));
+        assert!(!is_streaming_clash_path("/connections"));
+
+        assert!(is_valid_connection_id("abc-123_XYZ"));
+        assert!(!is_valid_connection_id(""));
+        assert!(!is_valid_connection_id("../proxies"));
+        assert!(!is_valid_connection_id("id?foo=bar"));
+        assert!(!is_valid_connection_id(&"a".repeat(129)));
+    }
 }
 

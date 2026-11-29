@@ -563,7 +563,7 @@ mod settings_and_service_regression_tests {
         assert!(joined.contains("-A XKEEN_BS6 -d fe80::/10 -j RETURN"), "локальный IPv6 не трогается");
         assert!(joined.contains("-A XKEEN_BS6 -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN"), "исключённые устройства сохраняют IPv6");
         assert!(joined.contains("-A XKEEN_BS6 -j REJECT"), "внешний IPv6 отклоняется — клиенты уходят на IPv4 через БС");
-        assert!(cleanup.contains("ip6tables -w -D FORWARD -i br+ -j XKEEN_BS6"), "парная очистка IPv6");
+        assert!(cleanup.contains("ip6tables -w -D FORWARD -i \"$iface\" -j XKEEN_BS6"), "парная очистка IPv6");
         assert!(cleanup.contains("ip6tables -w -X XKEEN_BS6"));
         cfg.whitelist.enabled = false;
         let (_, off) = build_whitelist_full_tunnel_commands(&cfg, 5000, 5001, 1053);
@@ -1015,8 +1015,8 @@ mod core_tests {
         for command in std::iter::once(cleanup.as_str()).chain(setup.iter().map(String::as_str)) {
             assert!(!command.contains("-w 2 ") && !command.ends_with("-w 2"), "legacy iptables rejects a numeric wait timeout: {command}");
         }
-        assert!(setup.iter().any(|cmd| cmd.contains("-t nat -I PREROUTING 1 -j XKEEN_BS -w")));
-        assert!(setup.iter().any(|cmd| cmd.contains("-t mangle -I PREROUTING 1 -j XKEEN_BS -w")));
+        assert!(setup.iter().any(|cmd| cmd.contains("iptables -w -t nat -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS")));
+        assert!(setup.iter().any(|cmd| cmd.contains("iptables -w -t mangle -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS")));
     }
 
     #[test]
@@ -1028,8 +1028,8 @@ mod core_tests {
             cfg.whitelist.enabled = true;
             assert!(full_tunnel_resync_needed(&cfg));
             let (_, setup) = build_whitelist_full_tunnel_commands(&cfg, 5000, 5001, 1053);
-            assert!(setup.iter().any(|cmd| cmd.contains("-t nat -I PREROUTING 1 -j XKEEN_BS")));
-            assert!(setup.iter().any(|cmd| cmd.contains("-t mangle -I PREROUTING 1 -j XKEEN_BS")));
+            assert!(setup.iter().any(|cmd| cmd.contains("-t nat -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS")));
+            assert!(setup.iter().any(|cmd| cmd.contains("-t mangle -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS")));
             cfg.whitelist.enabled = false;
             assert!(!full_tunnel_resync_needed(&cfg));
             let (cleanup, setup) = build_whitelist_full_tunnel_commands(&cfg, 5000, 5001, 1053);
@@ -1050,11 +1050,11 @@ mod core_tests {
 
         let (cleanup, setup) = build_whitelist_full_tunnel_commands(&cfg, 5000, 5001, 1053);
 
-        // Цепочки XKEEN_BS создаются и цепляются в начало PREROUTING
+        // Цепочки XKEEN_BS создаются и цепляются в начало PREROUTING (с ограничением LAN-интерфейсов, AUD-31)
         assert!(setup.iter().any(|c| c.contains("iptables -t nat -N XKEEN_BS")));
-        assert!(setup.iter().any(|c| c.contains("iptables -t nat -I PREROUTING 1 -j XKEEN_BS")));
+        assert!(setup.iter().any(|c| c.contains("iptables -w -t nat -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS")));
         assert!(setup.iter().any(|c| c.contains("iptables -t mangle -N XKEEN_BS")));
-        assert!(setup.iter().any(|c| c.contains("iptables -t mangle -I PREROUTING 1 -j XKEEN_BS")));
+        assert!(setup.iter().any(|c| c.contains("iptables -w -t mangle -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS")));
         // Трафик TUN-интерфейса csq0 и пакеты с routing-mark 222 не должны зацикливаться через XKEEN_BS
         assert!(setup.iter().any(|c| c == "iptables -t nat -A XKEEN_BS -i csq0 -j RETURN -w"));
         assert!(setup.iter().any(|c| c == "iptables -t mangle -A XKEEN_BS -i csq0 -j RETURN -w"));
@@ -1081,9 +1081,10 @@ mod core_tests {
         assert!(setup.iter().any(|c| c.contains("ip rule add fwmark 0x115 lookup 115")));
 
         // Cleanup удаляет и цепочки, и PREROUTING-джампы
-        assert!(cleanup.contains("iptables -t nat -D PREROUTING -j XKEEN_BS"));
-        assert!(cleanup.contains("iptables -t nat -X XKEEN_BS"));
-        assert!(cleanup.contains("iptables -t mangle -X XKEEN_BS"));
+        assert!(cleanup.contains("iptables -w -t nat -D PREROUTING -j XKEEN_BS"));
+        assert!(cleanup.contains("iptables -w -t nat -D PREROUTING -i \"$iface\" -j XKEEN_BS"));
+        assert!(cleanup.contains("iptables -w -t nat -X XKEEN_BS"));
+        assert!(cleanup.contains("iptables -w -t mangle -X XKEEN_BS"));
 
         // Выключенный БС не генерирует правил
         let mut cfg_off = crate::config::AppConfig::default();
@@ -1208,7 +1209,7 @@ mod core_tests {
 
         let (args, voice_enabled) = build_nfqws2_args(&cfg);
         assert!(voice_enabled);
-        assert!(args.contains("--daemon --qnum=200 --dpi-desync-fwmark=0x40000000"));
+        assert!(args.contains("--daemon --qnum=200 --dpi-desync-fwmark=0x400"));
         assert!(args.contains("--filter-tcp=80,443 --filter-l7=tls,http --hostlist-domains=googlevideo.com"));
         assert!(args.contains("--payload=tls_client_hello"));
         assert!(args.contains("--out-range=-d10"));
@@ -1277,15 +1278,16 @@ mod core_tests {
         };
         let (empty_args, empty_voice) = build_nfqws2_args(&empty_cfg);
         assert!(!empty_voice);
-        assert!(empty_args.contains("--daemon --qnum=200 --dpi-desync-fwmark=0x40000000"));
+        assert!(empty_args.contains("--daemon --qnum=200 --dpi-desync-fwmark=0x400"));
         assert!(empty_args.contains("--out-range=-d10"));
     }
 
     #[test]
     fn test_validate_custom_args_zapret2_syntax() {
-        // Zapret2 valid syntax with @, :, #, %, =, -, _, /, ., ~
-        let valid_args = "--lua-init=@/opt/zapret2/lua/zapret-lib.lua --lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid%10#tag --out-range=-d10";
+        // Zapret2 valid syntax (AUD-07: --lua-init is forbidden in custom_args)
+        let valid_args = "--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid --out-range=-d10";
         assert!(validate_custom_args(valid_args).is_ok());
+        assert!(validate_custom_args("--lua-init=@/opt/zapret2/lua/zapret-lib.lua").is_err());
 
         // Forbidden shell characters
         assert!(validate_custom_args("--arg; rm -rf /").is_err());
@@ -1478,7 +1480,7 @@ mod core_tests {
         assert!(S51ZAPRET_SCRIPT.contains("! check_adguard_active && check_dns_resolver_ready"));
 
         // Anti-regression: S51ZAPRET_SCRIPT must hook OUTPUT chain for router-local TCP (Mihomo Fake-IP DIRECT)
-        assert!(render_s51_zapret_script_with_dns_port(1053).contains("iptables -w -t mangle -I OUTPUT 1 -m mark ! --mark 0x40000000/0x40000000 -p tcp -m multiport --dports 80,443"));
+        assert!(render_s51_zapret_script_with_dns_port(1053).contains("iptables -w -t mangle -I OUTPUT 1 -m mark ! --mark 0x400/0x400 -p tcp -m multiport --dports 80,443"));
 
         // Anti-regression: BLOCKCHECK_STRATEGIES must have 10 strategies with valid Zapret 2 Lua syntax
         assert_eq!(BLOCKCHECK_STRATEGIES.len(), 10);

@@ -604,9 +604,19 @@ pub fn detect_dhcp_ip_changes(
     out
 }
 
+pub fn last_ip_by_mac_path_for(config_path: &Path, flash_safe: bool) -> std::path::PathBuf {
+    if flash_safe {
+        let dir = crate::system::runtime_tmp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("dhcp_last_ip_by_mac.json")
+    } else {
+        config_path.parent().unwrap_or_else(|| Path::new(".")).join("dhcp_last_ip_by_mac.json")
+    }
+}
+
 /// Путь к файлу постоянного сохранения привязок MAC -> IP для DHCP-сторожа (баг 118)
 pub fn default_last_ip_by_mac_path(config_path: &Path) -> std::path::PathBuf {
-    config_path.parent().unwrap_or_else(|| Path::new(".")).join("dhcp_last_ip_by_mac.json")
+    last_ip_by_mac_path_for(config_path, crate::system::is_flash_safe_mode())
 }
 
 /// Загрузка сохранённой карты MAC -> IP при старте панели (с очисткой невалидных IP вроде 0.0.0.0)
@@ -976,6 +986,34 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
     });
 }
 
+/// Запуск системной команды с жёстким таймаутом и `kill_on_drop(true)` (AUD-32 / AUD-46).
+async fn run_cmd_bounded(program: &str, args: &[&str], timeout_secs: u64) -> Result<std::process::Output, String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("Команда {program} превысила таймаут {timeout_secs}с"))?
+        .map_err(|e| format!("Ошибка запуска {program}: {e}"))
+}
+
+/// Экспоненциальный backoff между перезапусками Mihomo (60с, 120с, 240с, максимум 300с).
+pub fn mihomo_restart_backoff_secs(attempt: u32) -> u64 {
+    let shift = attempt.min(4);
+    60u64.saturating_mul(1u64 << shift).min(300)
+}
+
+/// Проверка, прошёл ли минимальный интервал ожидания перед очередным рестартом Mihomo (AUD-46).
+pub fn can_attempt_mihomo_restart(
+    last_restart: Option<std::time::Instant>,
+    now: std::time::Instant,
+    attempt: u32,
+) -> bool {
+    match last_restart {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= std::time::Duration::from_secs(mihomo_restart_backoff_secs(attempt)),
+    }
+}
+
 /// Фоновый сторожевой процесс (watchdog) для Zapret (DPI bypass).
 /// Отслеживает активность процесса nfqws и целостность правил перехвата в Netfilter/iptables.
 /// При периодических сбросах правил брандмауэра KeeneticOS (ndm, DHCP renewal, ping-check)
@@ -1019,28 +1057,19 @@ pub fn spawn_zapret_monitor(state: AppState) {
                 let orphan_running = crate::zapret::find_our_zapret_pid().await.is_some();
                 if orphan_running {
                     log_w!("[WATCHDOG] ⚠️ Zapret выключен в настройках, но nfqws ещё запущен — остановка осиротевшего процесса...");
-                    let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
-                        .arg("stop")
-                        .output()
-                        .await;
+                    let _ = run_cmd_bounded("/opt/etc/init.d/S51zapret", &["stop"], 30).await;
                 } else {
-                    let mihomo_dns_port = crate::routing::parse_mihomo_dns_listen_port(
-                        &std::fs::read_to_string(&state.config.read().await.mihomo.config_path).unwrap_or_default(),
-                    )
-                    .unwrap_or(crate::routing::DEFAULT_MIHOMO_DNS_PORT);
+                    let cfg_path = state.config.read().await.mihomo.config_path.clone();
+                    let yaml_text = tokio::fs::read_to_string(&cfg_path).await.unwrap_or_default();
+                    let mihomo_dns_port = crate::routing::parse_mihomo_dns_listen_port(&yaml_text)
+                        .unwrap_or(crate::routing::DEFAULT_MIHOMO_DNS_PORT);
                     let left_check_cmd = crate::zapret::build_zapret_iptables_left_check_cmd(mihomo_dns_port);
-                    let iptables_left = tokio::process::Command::new("sh")
-                        .arg("-c")
-                        .arg(&left_check_cmd)
-                        .output()
+                    let iptables_left = run_cmd_bounded("sh", &["-c", &left_check_cmd], 15)
                         .await
                         .map(|o| o.status.success())
                         .unwrap_or(false);
                     if iptables_left {
-                        let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
-                            .arg("stop-fw")
-                            .output()
-                            .await;
+                        let _ = run_cmd_bounded("/opt/etc/init.d/S51zapret", &["stop-fw"], 30).await;
                     }
                 }
                 continue;
@@ -1079,21 +1108,15 @@ pub fn spawn_zapret_monitor(state: AppState) {
                 // цепочка zapret с NFQUEUE оставалась в памяти, из-за чего watchdog ошибочно считал
                 // перехват активным и никогда не восстанавливал вызов zapret из POSTROUTING).
                 let ipt = crate::system::iptables_cmd_str();
-                let iptables_active = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("({ipt} -t mangle -S POSTROUTING 2>/dev/null | grep -q zapret || {ipt} -t mangle -S PREROUTING 2>/dev/null | grep -q zapret) && {ipt} -t mangle -nL zapret 2>/dev/null | grep -q NFQUEUE"))
-                    .output()
+                let ipt_check = format!("({ipt} -t mangle -S POSTROUTING 2>/dev/null | grep -q zapret || {ipt} -t mangle -S PREROUTING 2>/dev/null | grep -q zapret) && {ipt} -t mangle -nL zapret 2>/dev/null | grep -q NFQUEUE");
+                let iptables_active = run_cmd_bounded("sh", &["-c", &ipt_check], 15)
                     .await
                     .map(|o| o.status.success())
                     .unwrap_or(false);
 
                 if !iptables_active {
                     log_w!("[WATCHDOG] ⚠️ Обнаружено отключение перехвата Netfilter при работающем nfqws (сброс iptables в KeeneticOS ndm)! Восстановление правил...");
-                    let res = tokio::process::Command::new(init_script)
-                        .arg("start-fw")
-                        .output()
-                        .await;
-                    match res {
+                    match run_cmd_bounded(init_script, &["start-fw"], 30).await {
                         Ok(o) if o.status.success() => {
                             log_i!("[WATCHDOG] ✓ Правила Netfilter (iptables) для Zapret успешно восстановлены");
                         }
@@ -1115,14 +1138,13 @@ pub fn spawn_zapret_monitor(state: AppState) {
                 }
 
                 // NET-01 & Баг 31: Контроль здоровья и целостности DNS-редиректа на порт dns_port во избежание блэкаута LAN
-                let dns_port = crate::routing::parse_mihomo_dns_listen_port(
-                    &std::fs::read_to_string(&state.config.read().await.mihomo.config_path).unwrap_or_default()
-                ).unwrap_or(crate::routing::DEFAULT_MIHOMO_DNS_PORT);
+                let cfg_path = state.config.read().await.mihomo.config_path.clone();
+                let yaml_text = tokio::fs::read_to_string(&cfg_path).await.unwrap_or_default();
+                let dns_port = crate::routing::parse_mihomo_dns_listen_port(&yaml_text)
+                    .unwrap_or(crate::routing::DEFAULT_MIHOMO_DNS_PORT);
 
-                let iptables_nat_rules = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("{} -t nat -S PREROUTING 2>/dev/null", crate::system::iptables_cmd_str()))
-                    .output()
+                let nat_cmd = format!("{} -t nat -S PREROUTING 2>/dev/null", crate::system::iptables_cmd_str());
+                let iptables_nat_rules = run_cmd_bounded("sh", &["-c", &nat_cmd], 15)
                     .await
                     .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                     .unwrap_or_default();
@@ -1134,11 +1156,7 @@ pub fn spawn_zapret_monitor(state: AppState) {
                     if !resolver_ready {
                         log_w!("[WATCHDOG] ⚠️ DNS-редирект на {dns_port} активен в iptables, но резолвер не отвечает! Временное снятие редиректа для предотвращения DNS-блэкаута LAN...");
                         let remove_cmd = crate::zapret::build_dns_redirect_remove_cmd(dns_port);
-                        let _ = tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(&remove_cmd)
-                            .output()
-                            .await;
+                        let _ = run_cmd_bounded("sh", &["-c", &remove_cmd], 15).await;
                     }
                 } else {
                     // Баг 31.2: Zapret включён, но его DNS-правила пропали (например сброс NDM или перезапуск Mihomo).
@@ -1147,21 +1165,14 @@ pub fn spawn_zapret_monitor(state: AppState) {
                     if !adguard_active && crate::zapret::check_dns_resolver_ready(dns_port).await {
                         log_i!("[WATCHDOG] ℹ️ Zapret включён, но правила DNS-редиректа на {dns_port} отсутствуют, а резолвер готов. Восстановление правил...");
                         let restore_cmd = crate::zapret::build_zapret_dns_restore_cmd(dns_port);
-                        let _ = tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(&restore_cmd)
-                            .output()
-                            .await;
+                        let _ = run_cmd_bounded("sh", &["-c", &restore_cmd], 15).await;
                     }
                 }
             } else {
                 // Zapret включен в настройках, но nfqws не запущен
                 if restart_failures < 5 {
                     log_w!("[WATCHDOG] ⚠️ Служба Zapret включена, но nfqws не активен! Автоматический запуск службы...");
-                    let _ = tokio::process::Command::new(init_script)
-                        .arg("start")
-                        .output()
-                        .await;
+                    let _ = run_cmd_bounded(init_script, &["start"], 30).await;
                     restart_failures += 1;
                 } else if restart_failures == 5 {
                     log_w!("[WATCHDOG] ❌ Не удалось запустить службу Zapret после 5 попыток. Приостановка автозапуска.");
@@ -1172,10 +1183,7 @@ pub fn spawn_zapret_monitor(state: AppState) {
                     }
                     // Z-03: маркер предотвращает перезапуск S51zapret (автозапуск Entware) до явного включения пользователем
                     crate::zapret::set_zapret_disabled_marker();
-                    let _ = tokio::process::Command::new(init_script)
-                        .arg("stop-fw")
-                        .output()
-                        .await;
+                    let _ = run_cmd_bounded(init_script, &["stop-fw"], 30).await;
                     restart_failures += 1;
                 }
             }
@@ -1447,6 +1455,8 @@ pub fn spawn_mihomo_health_monitor(state: AppState) {
 
         let mut consecutive_failures: u32 = 0;
         let mut iptables_cleaned: bool = false;
+        let mut last_restart_at: Option<std::time::Instant> = None;
+        let mut restart_attempts: u32 = 0;
 
         loop {
             for _ in 0..12 {
@@ -1463,6 +1473,9 @@ pub fn spawn_mihomo_health_monitor(state: AppState) {
 
             let cfg = state.config.read().await.clone();
             let is_healthy = crate::mihomo::get_version(&state.http, &cfg).await.is_some();
+            if is_healthy {
+                restart_attempts = 0;
+            }
             let (new_failures, should_cleanup, should_restore) =
                 evaluate_mihomo_health_step(consecutive_failures, is_healthy, iptables_cleaned);
             consecutive_failures = new_failures;
@@ -1477,24 +1490,33 @@ pub fn spawn_mihomo_health_monitor(state: AppState) {
                 // c) Удаление NDM-хуков
                 crate::api::emergency_cleanup_full_tunnel_rules().await;
 
-                // d) Попытаться автоматически перезапустить Mihomo
-                #[cfg(target_os = "linux")]
-                {
-                    tokio::spawn(async {
-                        let _ = tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(
-                                "if [ -x /opt/etc/init.d/S99mihomo ]; then \
-                                    /opt/etc/init.d/S99mihomo restart >/dev/null 2>&1; \
-                                 elif [ -x /opt/etc/init.d/S05xkeen ]; then \
-                                    /opt/etc/init.d/S05xkeen restart >/dev/null 2>&1; \
-                                 elif [ -x /opt/sbin/xkeen ]; then \
-                                    /opt/sbin/xkeen -restart >/dev/null 2>&1; \
-                                 fi"
+                // d) Попытаться автоматически перезапустить Mihomo с защитой от шторма (cooldown + backoff)
+                let now = std::time::Instant::now();
+                if can_attempt_mihomo_restart(last_restart_at, now, restart_attempts) {
+                    last_restart_at = Some(now);
+                    restart_attempts = restart_attempts.saturating_add(1);
+                    #[cfg(target_os = "linux")]
+                    {
+                        tokio::spawn(async {
+                            let _ = run_cmd_bounded(
+                                "sh",
+                                &[
+                                    "-c",
+                                    "if [ -x /opt/etc/init.d/S99mihomo ]; then \
+                                        /opt/etc/init.d/S99mihomo restart >/dev/null 2>&1; \
+                                     elif [ -x /opt/etc/init.d/S05xkeen ]; then \
+                                        /opt/etc/init.d/S05xkeen restart >/dev/null 2>&1; \
+                                     elif [ -x /opt/sbin/xkeen ]; then \
+                                        /opt/sbin/xkeen -restart >/dev/null 2>&1; \
+                                     fi",
+                                ],
+                                30,
                             )
-                            .output()
                             .await;
-                    });
+                        });
+                    }
+                } else {
+                    log_i!("[WATCHDOG] Перезапуск Mihomo отложен (активен cooldown/backoff)");
                 }
 
                 // e) Установить флаг MIHOMO_DOWN = true
@@ -3196,5 +3218,37 @@ mod structural_regression_tests {
         }];
         assert!(!super::sync_mac_keyed_device_ips(&mut cfg, &rci_devs));
         assert_eq!(cfg.whitelist.devices[0].ip, "192.168.1.134");
+    }
+
+    #[test]
+    fn regression_aud46_mihomo_restart_cooldown_and_backoff() {
+        assert_eq!(super::mihomo_restart_backoff_secs(0), 60);
+        assert_eq!(super::mihomo_restart_backoff_secs(1), 120);
+        assert_eq!(super::mihomo_restart_backoff_secs(2), 240);
+        assert_eq!(super::mihomo_restart_backoff_secs(3), 300);
+        assert_eq!(super::mihomo_restart_backoff_secs(10), 300);
+
+        let t0 = std::time::Instant::now();
+        assert!(super::can_attempt_mihomo_restart(None, t0, 0));
+        assert!(!super::can_attempt_mihomo_restart(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(30),
+            0
+        ));
+        assert!(super::can_attempt_mihomo_restart(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(60),
+            0
+        ));
+        assert!(!super::can_attempt_mihomo_restart(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(90),
+            1
+        ));
+        assert!(super::can_attempt_mihomo_restart(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(120),
+            1
+        ));
     }
 }

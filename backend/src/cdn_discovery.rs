@@ -239,64 +239,26 @@ pub async fn probe_subdomains(domain: &str) -> Vec<String> {
     accept_subdomains(wc_opt, &results)
 }
 
-static PROXIED_CLIENT: std::sync::RwLock<Option<(String, reqwest::Client)>> = std::sync::RwLock::new(None);
+pub const HTML_CDN_SCAN_MAX_BYTES: usize = 150 * 1024;
 
-fn proxied_client(proxy_url: &str) -> reqwest::Client {
-    if let Ok(guard) = PROXIED_CLIENT.read() {
-        if let Some((ref cached_url, ref client)) = *guard {
-            if cached_url == proxy_url {
-                return client.clone();
-            }
-        }
-    }
-    let new_client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all(proxy_url).unwrap_or_else(|_| reqwest::Proxy::custom(|_| None::<reqwest::Url>)))
-        .timeout(Duration::from_millis(2500))
-        
-        .build()
-        .unwrap_or_default();
-    if let Ok(mut guard) = PROXIED_CLIENT.write() {
-        *guard = Some((proxy_url.to_string(), new_client.clone()));
-    }
-    new_client
-}
-
-/// Быстрый парсер HTML через локальный прокси роутера для выявления доменов статики.
-pub async fn scan_html_cdns(domain: &str, proxy_url: &str) -> Vec<String> {
+/// Быстрый парсер HTML с защитой от SSRF и строгим потоковым лимитом 150 KiB для выявления доменов статики.
+pub async fn scan_html_cdns(domain: &str, _proxy_url: &str) -> Vec<String> {
     let mut found = BTreeSet::new();
     let clean = domain.trim().trim_start_matches("www.").to_lowercase();
     if clean.is_empty() || !crate::config::is_valid_domain(&clean) {
         return Vec::new();
     }
 
-    let client = proxied_client(proxy_url);
-
     let url = format!("https://{clean}/");
-    let resp = match client.get(&url).send().await {
-        Ok(r) => r,
+    let html = match crate::safe_http::fetch_text_bounded(&url, HTML_CDN_SCAN_MAX_BYTES, 3, false, &[]).await {
+        Ok(t) => t,
         Err(_) => {
-            // Пробуем HTTP fallback
             let url_http = format!("http://{clean}/");
-            match client.get(&url_http).send().await {
-                Ok(r) => r,
+            match crate::safe_http::fetch_text_bounded(&url_http, HTML_CDN_SCAN_MAX_BYTES, 3, false, &[]).await {
+                Ok(t) => t,
                 Err(_) => return Vec::new(),
             }
         }
-    };
-
-    let html = match resp.text().await {
-        Ok(t) => {
-            if t.len() > 150_000 {
-                let mut end = 150_000;
-                while end > 0 && !t.is_char_boundary(end) {
-                    end -= 1;
-                }
-                t[..end].to_string()
-            } else {
-                t
-            }
-        }
-        Err(_) => return Vec::new(),
     };
 
     // Извлекаем URL из src="..." и href="..."
@@ -482,6 +444,24 @@ mod tests {
             ("real.example.com".to_string(), [other_pub].into_iter().collect()),
         ];
         assert_eq!(accept_subdomains(None, &results_fake_priv), vec!["real.example.com".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn regression_aud32_cdn_discovery_150kib_streaming_cap() {
+        assert_eq!(HTML_CDN_SCAN_MAX_BYTES, 150 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/huge",
+            axum::routing::get(|| async { "X".repeat(200 * 1024) }),
+        );
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://127.0.0.1:{port}/huge");
+        let err = crate::safe_http::fetch_text_bounded(&url, HTML_CDN_SCAN_MAX_BYTES, 3, true, &[])
+            .await
+            .expect_err("200 KiB body must be rejected by 150 KiB streaming cap");
+        assert!(err.contains("лимит") || err.contains("153600"));
+        srv.abort();
     }
 }
 

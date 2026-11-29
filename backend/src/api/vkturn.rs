@@ -23,6 +23,7 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().await.clone();
     let rt = state.vkturn.rt.read().await;
     let installed = crate::vkturn::VkTurnManager::core_installed();
+    let core_update_required = installed && state.vkturn.core_update_required();
     let v = &cfg.vkturn;
 
     let status_phase = if !installed {
@@ -35,7 +36,14 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
 
     api_ok(json!({
         "installed": installed,
-        "core_version": crate::vkturn::CORE_TAG,
+        "core_version": if !installed {
+            ""
+        } else if core_update_required {
+            "legacy"
+        } else {
+            crate::vkturn::CORE_TAG
+        },
+        "core_update_required": core_update_required,
         "phase": status_phase,
         "pid": rt.pid,
         "connected_streams": rt.connected_streams,
@@ -70,6 +78,32 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
         "vk_user_id": v.vk_user_id,
         "vk_user_name": v.vk_user_name,
         "vk_token_verified": v.vk_token_verified,
+        "vk_auth_mode": v.vk_auth_mode,
+        "vk_hash_mode": v.vk_hash_mode,
+        "srtp_mode": v.srtp_mode,
+        "obfs_mode": v.obfs_mode,
+        "fingerprint": v.fingerprint,
+        "client_ids": v.client_ids,
+        "gooby_enabled": v.gooby_enabled,
+        "gooby_strategy": v.gooby_strategy,
+        "turn_subnet": v.turn_subnet,
+        "custom_turn_ips": v.custom_turn_ips,
+        "server_cert_fingerprint": v.server_cert_fingerprint,
+        "has_vk_js_bootstrap": !v.vk_js_bootstrap.trim().is_empty(),
+        "generation_id": v.generation_id,
+        "target_workers": rt.target_workers,
+        "startup_progress": rt.startup_progress,
+        "network_suspect": rt.network_suspect,
+        "gooby_active": rt.gooby_active,
+        "gooby_active_strategy": rt.gooby_strategy,
+        "traffic_tx_bps": rt.traffic_tx_bps,
+        "traffic_rx_bps": rt.traffic_rx_bps,
+        "turn_subnets": crate::vkturn::TURN_SUBNETS.iter().map(|s| json!({
+            "id": s.id,
+            "title": s.title,
+            "cidr": s.cidr,
+            "count": s.count,
+        })).collect::<Vec<_>>(),
     }))
 }
 
@@ -115,6 +149,18 @@ pub struct SaveVkTurnConfigReq {
     pub profile_token: Option<String>,
     pub vk_user_id: Option<u64>,
     pub vk_user_name: Option<String>,
+    pub vk_auth_mode: Option<String>,
+    pub vk_hash_mode: Option<String>,
+    pub srtp_mode: Option<String>,
+    pub obfs_mode: Option<String>,
+    pub fingerprint: Option<String>,
+    pub client_ids: Option<Vec<String>>,
+    pub gooby_enabled: Option<bool>,
+    pub gooby_strategy: Option<String>,
+    pub turn_subnet: Option<String>,
+    pub custom_turn_ips: Option<String>,
+    pub server_cert_fingerprint: Option<String>,
+    pub vk_js_bootstrap: Option<String>,
 }
 
 /// POST /api/vkturn/config
@@ -243,6 +289,73 @@ pub async fn save_vkturn_config(
     if let Some(ref name) = body.vk_user_name {
         new_cfg.vk_user_name = Some(name.trim().to_string());
     }
+    if let Some(ref mode) = body.vk_auth_mode {
+        new_cfg.vk_auth_mode = crate::vkturn::normalize_vk_auth_mode(mode).to_string();
+    }
+    if let Some(ref hm) = body.vk_hash_mode {
+        new_cfg.vk_hash_mode = crate::vkturn::normalize_vk_hash_mode(hm).to_string();
+    }
+    if let Some(ref sm) = body.srtp_mode {
+        new_cfg.srtp_mode = crate::vkturn::normalize_srtp_mode(sm).to_string();
+    }
+    if let Some(ref om) = body.obfs_mode {
+        new_cfg.obfs_mode = crate::vkturn::normalize_obfs_mode(om).to_string();
+    }
+    if let Some(ref fp) = body.fingerprint {
+        new_cfg.fingerprint = crate::vkturn::normalize_fingerprint(fp).to_string();
+    }
+    if let Some(ref cids) = body.client_ids {
+        let valid: Vec<String> = cids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .collect();
+        new_cfg.client_ids = valid;
+    }
+    if let Some(ge) = body.gooby_enabled {
+        new_cfg.gooby_enabled = ge;
+    }
+    if let Some(ref gs) = body.gooby_strategy {
+        new_cfg.gooby_strategy = crate::vkturn::normalize_gooby_strategy(gs).to_string();
+    }
+    if let Some(ref sub) = body.turn_subnet {
+        let trimmed = sub.trim();
+        if trimmed.is_empty() {
+            new_cfg.turn_subnet.clear();
+        } else if let Some(spec) = crate::vkturn::find_turn_subnet(trimmed) {
+            new_cfg.turn_subnet = spec.id.to_string();
+        } else {
+            return api_err(format!("Неизвестная подсеть TURN: {trimmed}"));
+        }
+    }
+    if let Some(ref ips) = body.custom_turn_ips {
+        match crate::vkturn::validate_custom_turn_ips(ips) {
+            Ok(norm) => new_cfg.custom_turn_ips = norm,
+            Err(e) => return api_err(e),
+        }
+    }
+    if let Some(ref cert_fp) = body.server_cert_fingerprint {
+        match crate::vkturn::validate_server_cert_fingerprint(cert_fp) {
+            Ok(norm) => new_cfg.server_cert_fingerprint = norm,
+            Err(e) => return api_err(e),
+        }
+    }
+    if let Some(ref boot) = body.vk_js_bootstrap {
+        let b = boot.trim();
+        if b.is_empty() {
+            new_cfg.vk_js_bootstrap.clear();
+        } else if !is_secret_mask(b, false) {
+            if b.len() > 16384 || b.chars().any(|c| c.is_control()) {
+                return api_err("Некорректный формат vk_js_bootstrap");
+            }
+            new_cfg.vk_js_bootstrap = b.to_string();
+        }
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    new_cfg.generation_id = crate::vkturn::next_generation_id(now_secs, new_cfg.generation_id);
     if new_cfg.links.len() > crate::vkturn::MAX_LINKS {
         return api_err(format!("Можно указать не больше {} ссылок на звонки", crate::vkturn::MAX_LINKS));
     }
@@ -510,4 +623,172 @@ pub async fn logout_vkturn_auth(State(state): State<AppState>) -> Response {
         "success": true,
         "message": "Вы успешно вышли из учетной записи VK"
     }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct CheckVkLinksReq {
+    pub links: Option<Vec<String>>,
+}
+
+/// POST /api/vkturn/check-links — проверка ссылок на звонки VK через `--validate-vk-hashes`.
+pub async fn check_vkturn_links(
+    State(state): State<AppState>,
+    Json(body): Json<CheckVkLinksReq>,
+) -> Response {
+    let cfg = state.config.read().await.vkturn.clone();
+    let raw_links = body.links.unwrap_or_else(|| cfg.links.clone());
+    if raw_links.is_empty() {
+        return api_err("Нет ссылок для проверки");
+    }
+    let mut hashes = Vec::new();
+    let mut invalid_syntax = Vec::new();
+    for l in &raw_links {
+        let trimmed = l.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match crate::vkturn::parse_call_link(trimmed) {
+            Ok(h) => {
+                if !hashes.contains(&h) {
+                    hashes.push(h);
+                }
+            }
+            Err(_) => invalid_syntax.push(mask_call_link(trimmed)),
+        }
+    }
+    if hashes.is_empty() {
+        return api_ok(json!({
+            "success": true,
+            "ok": false,
+            "valid": [],
+            "invalid": invalid_syntax,
+            "message": "Ни одна ссылка не прошла проверку формата",
+        }));
+    }
+    if !crate::vkturn::VkTurnManager::core_installed() {
+        return api_err("Ядро csqtt-client не установлено");
+    }
+
+    let mut cmd = tokio::process::Command::new(crate::vkturn::CORE_PATH);
+    cmd.arg("--validate-vk-hashes")
+        .arg("-fingerprint")
+        .arg(crate::vkturn::normalize_fingerprint(&cfg.fingerprint))
+        .arg("-client-ids")
+        .arg(crate::vkturn::normalize_client_ids(&cfg.client_ids))
+        .env("CSQTT_EVENTS", "1")
+        .env("CSQTT_VK_HASHES", hashes.join(","))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if !cfg.password.is_empty() {
+        cmd.env("CSQTT_PASSWORD", &cfg.password);
+    }
+
+    let out = match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return api_err(format!("Ошибка запуска проверки ссылок: {e}")),
+        Err(_) => return api_err("Таймаут проверки ссылок VK (15 с)"),
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut valid = Vec::new();
+    let mut invalid = invalid_syntax;
+    for line in stdout.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("VALID|") {
+            valid.push(mask_call_link(rest));
+        } else if let Some(rest) = t.strip_prefix("INVALID|") {
+            invalid.push(mask_call_link(rest));
+        }
+    }
+    if valid.is_empty() && invalid.is_empty() && out.status.success() {
+        valid = hashes.iter().map(|h| mask_call_link(h)).collect();
+    }
+
+    api_ok(json!({
+        "success": true,
+        "ok": !valid.is_empty() && invalid.is_empty(),
+        "valid_count": valid.len(),
+        "invalid_count": invalid.len(),
+        "valid": valid,
+        "invalid": invalid,
+    }))
+}
+
+/// POST /api/vkturn/probe — изолированная проба профиля через socketpair + `FINISH_VK_CALLS\nSTOP\n`.
+pub async fn probe_vkturn(State(state): State<AppState>) -> Response {
+    let cfg = state.config.read().await.vkturn.clone();
+    if cfg.peer.trim().is_empty() || cfg.password.is_empty() {
+        return api_err("Укажите адрес сервера и пароль перед проверкой профиля");
+    }
+    if !crate::vkturn::VkTurnManager::core_installed() {
+        return api_err("Ядро csqtt-client не установлено");
+    }
+
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncWriteExt;
+        let Ok((_probe_sock, _peer_sock)) = tokio::net::UnixStream::pair() else {
+            return api_err("Не удалось создать socketpair для изолированной пробы");
+        };
+        let hashes = crate::vkturn::call_hashes(&cfg);
+        let salt = crate::auth::random_hex(16);
+        let uds_name = format!("xkeen_probe_{}", crate::auth::random_hex(6));
+        let mut args = crate::vkturn::build_client_args(&cfg);
+        if let Some(pos) = args.iter().position(|a| a == "-tun-uds") {
+            if pos + 1 < args.len() {
+                args[pos + 1] = uds_name;
+            }
+        }
+
+        let mut cmd = tokio::process::Command::new(crate::vkturn::CORE_PATH);
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in crate::vkturn::client_env_with_hashes(&cfg, &hashes, &salt) {
+            cmd.env(k, v);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return api_err(format!("Ошибка запуска пробы профиля: {e}")),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"FINISH_VK_CALLS\nSTOP\n").await;
+            let _ = stdin.flush().await;
+        }
+        let output = match tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output()).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return api_err(format!("Ошибка выполнения пробы: {e}")),
+            Err(_) => return api_err("Таймаут изолированной пробы (20 с)"),
+        };
+
+        let mut rt = crate::vkturn::VkTurnRuntime::default();
+        let now = std::time::Instant::now();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            crate::vkturn::apply_log_line_with_source(&mut rt, line, now, crate::vkturn::StreamSource::Stdout);
+        }
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            crate::vkturn::apply_log_line_with_source(&mut rt, line, now, crate::vkturn::StreamSource::Stderr);
+        }
+
+        api_ok(json!({
+            "success": true,
+            "ok": output.status.success() && rt.last_error.is_none(),
+            "phase": rt.phase,
+            "connected_streams": rt.connected_streams,
+            "dtls_ok_streams": rt.dtls_ok_streams,
+            "dtls_fallback_streams": rt.dtls_fallback_streams,
+            "last_error": rt.last_error,
+            "error_reason": rt.error_reason,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cfg;
+        api_err("Изолированная проба с socketpair поддерживается только на Unix")
+    }
 }
