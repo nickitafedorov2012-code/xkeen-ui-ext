@@ -88,14 +88,18 @@ export default function VkTurn({ notify }: VkTurnProps) {
   const [linkCheckResult, setLinkCheckResult] = useState<string | null>(null)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [savingAdvanced, setSavingAdvanced] = useState(false)
-  const [vkAuthMode, setVkAuthMode] = useState('auto')
+  const [vkAuthMode, setVkAuthMode] = useState('vkcalls')
   const [vkHashMode, setVkHashMode] = useState('auto')
   const [srtpMode, setSrtpMode] = useState('auto')
-  const [turnSubnet, setTurnSubnet] = useState('auto')
+  const [obfsMode, setObfsMode] = useState('audio')
+  const [fingerprint, setFingerprint] = useState('chrome')
+  const [turnSubnet, setTurnSubnet] = useState('')
   const [customTurnIps, setCustomTurnIps] = useState('')
+  const [clientIdsInput, setClientIdsInput] = useState('')
   const [goobyEnabled, setGoobyEnabled] = useState(false)
-  const [goobyStrategy, setGoobyStrategy] = useState('')
-  const [serverCertFingerprint, setServerCertFingerprint] = useState('')
+  const [goobyStrategy, setGoobyStrategy] = useState('current')
+  const [vkJsBootstrap, setVkJsBootstrap] = useState('')
+  const [vkJsBootstrapDirty, setVkJsBootstrapDirty] = useState(false)
   const advancedDirtyRef = useRef(false)
 
   // VK OAuth модальное окно
@@ -134,14 +138,22 @@ export default function VkTurn({ notify }: VkTurnProps) {
       }
     }
     if (!advancedDirtyRef.current) {
-      setVkAuthMode(status.vk_auth_mode || 'auto')
+      setVkAuthMode(status.vk_auth_mode || 'vkcalls')
       setVkHashMode(status.vk_hash_mode || 'auto')
       setSrtpMode(status.srtp_mode || 'auto')
-      setTurnSubnet(status.turn_subnet || 'auto')
-      setCustomTurnIps(Array.isArray(status.custom_turn_ips) ? status.custom_turn_ips.join(', ') : '')
+      setObfsMode(status.obfs_mode || 'audio')
+      setFingerprint(status.fingerprint || 'chrome')
+      setTurnSubnet(status.turn_subnet || '')
+      setCustomTurnIps(
+        typeof status.custom_turn_ips === 'string'
+          ? status.custom_turn_ips
+          : Array.isArray(status.custom_turn_ips)
+            ? (status.custom_turn_ips as unknown as string[]).join(', ')
+            : '',
+      )
+      setClientIdsInput(Array.isArray(status.client_ids) ? status.client_ids.join(', ') : '')
       setGoobyEnabled(Boolean(status.gooby_enabled))
-      setGoobyStrategy(status.gooby_strategy || '')
-      setServerCertFingerprint(status.server_cert_fingerprint || '')
+      setGoobyStrategy(status.gooby_strategy || 'current')
     }
     if (status.auth_mode === 'manual' && manualSwitchPending) {
       setManualSwitchPending(false)
@@ -240,8 +252,12 @@ export default function VkTurn({ notify }: VkTurnProps) {
 
     setActionPending(true)
     try {
-      if (status && !status.installed) {
-        notify('Скачиваю компонент VK-туннеля (около 11 МБ) — на медленном интернете это займёт несколько минут…')
+      if (status && (!status.installed || status.core_update_required)) {
+        notify(
+          status.installed
+            ? 'Обновляю компонент VK-туннеля перед запуском…'
+            : 'Скачиваю компонент VK-туннеля (около 11 МБ) — на медленном интернете это займёт несколько минут…',
+        )
         await installCore()
       }
 
@@ -641,6 +657,12 @@ export default function VkTurn({ notify }: VkTurnProps) {
         await saveVkTurnConfig({
           peer: nextPeer,
           ...(parsed.password ? { password: parsed.password } : {}),
+          ...(parsed.hashes?.length
+            ? {
+                links: parsed.hashes.map((h) => `https://vk.com/call/join/${h}`),
+                ...(!parsed.token ? { auth_mode: 'manual' } : {}),
+              }
+            : {}),
           ...(parsed.token ? { profile_token: parsed.token, auth_mode: 'profile_token' } : {}),
           ...(parsed.power ? { streams: parsed.power } : {}),
         })
@@ -1082,6 +1104,49 @@ export default function VkTurn({ notify }: VkTurnProps) {
     )
   }
 
+  const renderCoreUpdateBanner = () => (
+    <div
+      data-testid="vkturn-core-update-banner"
+      style={{
+        marginTop: 12,
+        marginBottom: 12,
+        padding: '10px 12px',
+        borderRadius: 10,
+        border: '1px solid rgba(245, 158, 11, 0.45)',
+        background: 'rgba(245, 158, 11, 0.1)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        flexWrap: 'wrap',
+      }}
+    >
+      <div style={{ fontSize: 13 }}>
+        <b>Требуется обновление ядра csqtt</b> для поддержки Multi-WAN и актуального туннеля.
+      </div>
+      <button
+        type="button"
+        className="btn primary sm"
+        data-testid="vkturn-core-update-btn"
+        disabled={actionPending || Boolean(status?.install?.running)}
+        onClick={async () => {
+          setActionPending(true)
+          try {
+            notify('Обновляю ядро csqtt...')
+            await installCore()
+            notify('Ядро csqtt обновлено')
+          } catch (err: unknown) {
+            notify(errMessage(err, 'Не удалось обновить ядро csqtt'), true)
+          } finally {
+            setActionPending(false)
+          }
+        }}
+      >
+        {status?.install?.running ? 'Обновляю…' : 'Обновить ядро'}
+      </button>
+    </div>
+  )
+
   // ---------------------------------------------------------
   // A. Мастер (туннель ещё не настроен)
   // ---------------------------------------------------------
@@ -1107,6 +1172,7 @@ export default function VkTurn({ notify }: VkTurnProps) {
         installing={installing}
         maxLinks={maxLinks}
         profileToken={profileToken}
+        coreUpdateBanner={status?.installed && status?.core_update_required ? renderCoreUpdateBanner() : null}
         renderVkAccountCard={renderVkAccountCard}
         renderAuthModal={renderAuthModal}
       />
@@ -1176,47 +1242,7 @@ export default function VkTurn({ notify }: VkTurnProps) {
           </label>
         </div>
 
-        {status?.installed && status?.core_update_required && (
-          <div
-            data-testid="vkturn-core-update-banner"
-            style={{
-              marginTop: 12,
-              padding: '10px 12px',
-              borderRadius: 10,
-              border: '1px solid rgba(245, 158, 11, 0.45)',
-              background: 'rgba(245, 158, 11, 0.1)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              flexWrap: 'wrap',
-            }}
-          >
-            <div style={{ fontSize: 13 }}>
-              <b>Требуется обновление ядра csqtt</b> для поддержки Multi-WAN и актуального туннеля.
-            </div>
-            <button
-              type="button"
-              className="btn primary sm"
-              data-testid="vkturn-core-update-btn"
-              disabled={actionPending || Boolean(status?.install?.running)}
-              onClick={async () => {
-                setActionPending(true)
-                try {
-                  notify('Обновляю ядро csqtt...')
-                  await installCore()
-                  notify('Ядро csqtt обновлено')
-                } catch (err: unknown) {
-                  notify(errMessage(err, 'Не удалось обновить ядро csqtt'), true)
-                } finally {
-                  setActionPending(false)
-                }
-              }}
-            >
-              {status?.install?.running ? 'Обновляю…' : 'Обновить ядро'}
-            </button>
-          </div>
-        )}
+        {status?.installed && status?.core_update_required && renderCoreUpdateBanner()}
 
         {/* Единый переключатель источника звонков */}
         <div
@@ -1510,10 +1536,21 @@ export default function VkTurn({ notify }: VkTurnProps) {
               setCheckingLinks(true)
               setLinkCheckResult(null)
               try {
-                const res = await apiPost<{ message?: string; valid?: number; total?: number }>('vkturn/check-links', {})
-                const msg = res?.message || (typeof res?.valid === 'number' ? `Рабочих ссылок: ${res.valid} из ${res.total ?? res.valid}` : 'Проверка ссылок завершена')
+                const res = await apiPost<{
+                  ok?: boolean
+                  message?: string
+                  valid_count?: number
+                  invalid_count?: number
+                  unavailable_count?: number
+                  total?: number
+                }>('vkturn/check-links', {})
+                const msg =
+                  res?.message ||
+                  (typeof res?.valid_count === 'number'
+                    ? `Рабочих ссылок: ${res.valid_count} из ${res.total ?? res.valid_count}`
+                    : 'Проверка ссылок завершена')
                 setLinkCheckResult(msg)
-                notify(msg)
+                notify(msg, res?.ok === false)
               } catch (err: unknown) {
                 const msg = errMessage(err, 'Ошибка проверки ссылок')
                 setLinkCheckResult(msg)
@@ -1552,11 +1589,9 @@ export default function VkTurn({ notify }: VkTurnProps) {
           </div>
         )}
 
-        {status?.traffic_line && (
+        {((status?.traffic_tx_bps ?? 0) > 0 || (status?.traffic_rx_bps ?? 0) > 0) && (
           <div className="muted" data-testid="csqtt-traffic-line" style={{ marginTop: 8, fontSize: 12.5, fontFamily: 'monospace' }}>
-            {status.traffic_line.startsWith('__CSQTT_TRAFFIC__|')
-              ? status.traffic_line.replace('__CSQTT_TRAFFIC__|', 'Трафик ядра: ')
-              : status.traffic_line}
+            {`Трафик ядра: ↓ ${formatTraffic(status?.traffic_rx_bps)}/с · ↑ ${formatTraffic(status?.traffic_tx_bps)}/с`}
           </div>
         )}
 
@@ -1576,12 +1611,13 @@ export default function VkTurn({ notify }: VkTurnProps) {
                 <span>Режим авторизации VK (vk_auth_mode)</span>
                 <select
                   className="input"
+                  data-testid="select-vk-auth-mode"
                   value={vkAuthMode}
                   onChange={(e) => { advancedDirtyRef.current = true; setVkAuthMode(e.target.value) }}
                 >
-                  <option value="auto">auto</option>
-                  <option value="oauth">oauth</option>
-                  <option value="anon">anon</option>
+                  <option value="vkcalls">vkcalls</option>
+                  <option value="legacy">legacy</option>
+                  <option value="auto_js">auto_js</option>
                 </select>
               </label>
 
@@ -1589,12 +1625,13 @@ export default function VkTurn({ notify }: VkTurnProps) {
                 <span>Режим хэша (vk_hash_mode)</span>
                 <select
                   className="input"
+                  data-testid="select-vk-hash-mode"
                   value={vkHashMode}
                   onChange={(e) => { advancedDirtyRef.current = true; setVkHashMode(e.target.value) }}
                 >
                   <option value="auto">auto</option>
-                  <option value="v1">v1</option>
-                  <option value="v2">v2</option>
+                  <option value="auto_js">auto_js</option>
+                  <option value="manual">manual</option>
                 </select>
               </label>
 
@@ -1602,12 +1639,43 @@ export default function VkTurn({ notify }: VkTurnProps) {
                 <span>Режим SRTP (srtp_mode)</span>
                 <select
                   className="input"
+                  data-testid="select-srtp-mode"
                   value={srtpMode}
                   onChange={(e) => { advancedDirtyRef.current = true; setSrtpMode(e.target.value) }}
                 >
                   <option value="auto">auto</option>
-                  <option value="dtls">dtls</option>
-                  <option value="wrap">wrap</option>
+                  <option value="dtls-srtp">dtls-srtp</option>
+                  <option value="wrap-srtp">wrap-srtp</option>
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
+                <span>Обфускация (obfs_mode)</span>
+                <select
+                  className="input"
+                  data-testid="select-obfs-mode"
+                  value={obfsMode}
+                  onChange={(e) => { advancedDirtyRef.current = true; setObfsMode(e.target.value) }}
+                >
+                  <option value="audio">audio</option>
+                  <option value="video">video</option>
+                  <option value="unified">unified</option>
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
+                <span>TLS-профиль (fingerprint)</span>
+                <select
+                  className="input"
+                  data-testid="select-fingerprint"
+                  value={fingerprint}
+                  onChange={(e) => { advancedDirtyRef.current = true; setFingerprint(e.target.value) }}
+                >
+                  <option value="chrome">chrome</option>
+                  <option value="firefox">firefox</option>
+                  <option value="safari">safari</option>
+                  <option value="edge">edge</option>
+                  <option value="opera">opera</option>
                 </select>
               </label>
 
@@ -1615,13 +1683,19 @@ export default function VkTurn({ notify }: VkTurnProps) {
                 <span>Подсеть TURN (turn_subnet)</span>
                 <select
                   className="input"
+                  data-testid="select-turn-subnet"
                   value={turnSubnet}
                   onChange={(e) => { advancedDirtyRef.current = true; setTurnSubnet(e.target.value) }}
                 >
-                  <option value="auto">auto</option>
-                  <option value="msk">msk</option>
-                  <option value="spb">spb</option>
-                  <option value="custom">custom</option>
+                  <option value="">Авто (от VK)</option>
+                  {(status?.turn_subnets || []).map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {`${s.title} (${s.count} IP)`}
+                    </option>
+                  ))}
+                  {turnSubnet && !(status?.turn_subnets || []).some((s) => s.id === turnSubnet) && (
+                    <option value={turnSubnet}>{turnSubnet}</option>
+                  )}
                 </select>
               </label>
             </div>
@@ -1632,6 +1706,7 @@ export default function VkTurn({ notify }: VkTurnProps) {
                 <input
                   type="text"
                   className="input"
+                  data-testid="input-custom-turn-ips"
                   placeholder="95.142.200.1, 95.142.200.2"
                   value={customTurnIps}
                   onChange={(e) => { advancedDirtyRef.current = true; setCustomTurnIps(e.target.value) }}
@@ -1639,16 +1714,56 @@ export default function VkTurn({ notify }: VkTurnProps) {
               </label>
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
-                <span>Отпечаток сертификата (server_cert_fingerprint)</span>
+                <span>Client IDs VK (client_ids, через запятую)</span>
                 <input
                   type="text"
                   className="input"
-                  placeholder="SHA-256 hex"
-                  value={serverCertFingerprint}
-                  onChange={(e) => { advancedDirtyRef.current = true; setServerCertFingerprint(e.target.value) }}
+                  data-testid="input-client-ids"
+                  placeholder="8202606, 6287487"
+                  value={clientIdsInput}
+                  onChange={(e) => { advancedDirtyRef.current = true; setClientIdsInput(e.target.value) }}
                 />
               </label>
             </div>
+
+            {(vkHashMode === 'auto_js' || vkAuthMode === 'auto_js' || status?.has_vk_js_bootstrap) && (
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5, flex: '1 1 260px' }}>
+                  <span>Данные Auto JS (vk_js_bootstrap)</span>
+                  <input
+                    type="password"
+                    className="input"
+                    data-testid="input-vk-js-bootstrap"
+                    autoComplete="off"
+                    placeholder={
+                      status?.has_vk_js_bootstrap
+                        ? 'Сохранено (оставьте пустым, чтобы не менять)'
+                        : 'VK_JS_BOOTSTRAP:..., JSON с token или токен VK'
+                    }
+                    value={vkJsBootstrap}
+                    onChange={(e) => {
+                      advancedDirtyRef.current = true
+                      setVkJsBootstrapDirty(true)
+                      setVkJsBootstrap(e.target.value)
+                    }}
+                  />
+                </label>
+                {status?.has_vk_js_bootstrap && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    data-testid="clear-vk-js-bootstrap-btn"
+                    onClick={() => {
+                      advancedDirtyRef.current = true
+                      setVkJsBootstrapDirty(true)
+                      setVkJsBootstrap('')
+                    }}
+                  >
+                    Очистить
+                  </button>
+                )}
+              </div>
+            )}
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
@@ -1659,15 +1774,18 @@ export default function VkTurn({ notify }: VkTurnProps) {
                 />
                 <span>Gooby (gooby_enabled)</span>
               </label>
-              <input
-                type="text"
+              <select
                 className="input"
-                placeholder="Стратегия Gooby (gooby_strategy)"
+                data-testid="select-gooby-strategy"
                 value={goobyStrategy}
                 onChange={(e) => { advancedDirtyRef.current = true; setGoobyStrategy(e.target.value) }}
                 disabled={!goobyEnabled}
                 style={{ flex: '1 1 200px' }}
-              />
+              >
+                <option value="current">current</option>
+                <option value="gentle">gentle</option>
+                <option value="extended">extended</option>
+              </select>
               <button
                 type="button"
                 className="btn btn-primary"
@@ -1676,7 +1794,12 @@ export default function VkTurn({ notify }: VkTurnProps) {
                 onClick={async () => {
                   setSavingAdvanced(true)
                   try {
-                    const ips = customTurnIps
+                    const normalizedIps = customTurnIps
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                      .join(',')
+                    const parsedClientIds = clientIdsInput
                       .split(',')
                       .map((s) => s.trim())
                       .filter(Boolean)
@@ -1684,13 +1807,18 @@ export default function VkTurn({ notify }: VkTurnProps) {
                       vk_auth_mode: vkAuthMode,
                       vk_hash_mode: vkHashMode,
                       srtp_mode: srtpMode,
+                      obfs_mode: obfsMode,
+                      fingerprint,
                       turn_subnet: turnSubnet,
-                      custom_turn_ips: ips,
+                      custom_turn_ips: normalizedIps,
+                      client_ids: parsedClientIds,
                       gooby_enabled: goobyEnabled,
-                      gooby_strategy: goobyStrategy.trim(),
-                      server_cert_fingerprint: serverCertFingerprint.trim(),
+                      gooby_strategy: goobyStrategy,
+                      ...(vkJsBootstrapDirty ? { vk_js_bootstrap: vkJsBootstrap.trim() } : {}),
                     })
                     advancedDirtyRef.current = false
+                    setVkJsBootstrapDirty(false)
+                    setVkJsBootstrap('')
                     notify('Параметры csqtt сохранены')
                     await loadStatus(true)
                   } catch (err: unknown) {

@@ -3503,4 +3503,107 @@ mod core_tests {
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn regression_vkturn_api_check_links_probe_and_validation() {
+        // 1. parse_hash_check_stdout и build_check_links_args (реальный формат HASH_CHECK:{json})
+        let args = crate::api::vkturn::build_check_links_args(
+            &config::VkTurnConfig::default(),
+            &["hashOne12345".into(), "hashTwo67890".into()],
+        );
+        assert!(args.windows(2).any(|w| w == ["-vk", "hashOne12345,hashTwo67890"]));
+
+        let parsed_ok = crate::api::vkturn::parse_hash_check_stdout(
+            "HASH_CHECK:{\"hash\":\"hashOne12345\",\"status\":\"valid\"}\nHASH_CHECK:{\"hash\":\"hashTwo67890\",\"status\":\"invalid\",\"code\":951,\"message\":\"gone\"}\n",
+            "",
+            vec![],
+        );
+        assert_eq!(parsed_ok["ok"], false);
+        assert_eq!(parsed_ok["valid_count"], 1);
+        assert_eq!(parsed_ok["invalid_count"], 1);
+        assert_eq!(parsed_ok["total"], 2);
+
+        let parsed_empty = crate::api::vkturn::parse_hash_check_stdout("", "", vec![]);
+        assert_eq!(parsed_empty["ok"], false, "пустой stdout при проверке ссылок не должен считаться валидным");
+
+        // 2. build_probe_args включает -vk, -salt, -n 3 и --exact-workers
+        let mut cfg = config::VkTurnConfig::default();
+        cfg.peer = "1.2.3.4:46000".into();
+        cfg.password = "pw".into();
+        let probe_args = crate::api::vkturn::build_probe_args(&cfg, &["probeHash123".into()], "probe_uds", "salt123");
+        assert!(probe_args.windows(2).any(|w| w == ["-vk", "probeHash123"]));
+        assert!(probe_args.windows(2).any(|w| w == ["-salt", "salt123"]));
+        assert!(probe_args.windows(2).any(|w| w == ["-n", "3"]));
+        assert!(probe_args.contains(&"--exact-workers".to_string()));
+
+        // 3. SaveVkTurnConfigReq валидация: отклонение невалидных enum/custom_turn_ips/turn_subnet и приём валидных
+        let dir = std::env::temp_dir().join(format!("xkeen_api_vkturn_val_{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+        let mut app_cfg = config::AppConfig::default();
+        app_cfg.mihomo.config_path = yaml_path.to_string_lossy().to_string();
+        std::fs::write(&yaml_path, "mode: rule\nproxies: []\nproxy-providers:\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        crate::config::save(&json_path, &app_cfg).await.unwrap();
+        let state = AppState {
+            config: std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(app_cfg))),
+            config_path: std::sync::Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(config::AppConfig::default()))))),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        for bad_json in [
+            serde_json::json!({ "vk_auth_mode": "anon" }),
+            serde_json::json!({ "vk_hash_mode": "v2" }),
+            serde_json::json!({ "srtp_mode": "dtls" }),
+            serde_json::json!({ "obfs_mode": "invalid" }),
+            serde_json::json!({ "fingerprint": "ie6" }),
+            serde_json::json!({ "gooby_strategy": "turbo" }),
+            serde_json::json!({ "auth_mode": "anonymous" }),
+            serde_json::json!({ "turn_subnet": "msk" }),
+            serde_json::json!({ "client_ids": ["123", "not_a_number"] }),
+        ] {
+            let req: crate::api::SaveVkTurnConfigReq = serde_json::from_value(bad_json.clone()).unwrap();
+            let resp = crate::api::save_vkturn_config(axum::extract::State(state.clone()), axum::Json(req)).await;
+            let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["success"], false, "невалидный параметр {bad_json} должен отклоняться: {v}");
+        }
+
+        let good_req: crate::api::SaveVkTurnConfigReq = serde_json::from_value(serde_json::json!({
+            "vk_auth_mode": "vkcalls",
+            "vk_hash_mode": "auto",
+            "srtp_mode": "dtls-srtp",
+            "obfs_mode": "video",
+            "fingerprint": "chrome",
+            "gooby_strategy": "gentle",
+            "turn_subnet": "95_163_34_0_24",
+            "custom_turn_ips": "95.142.200.1, 95.142.200.2",
+            "client_ids": ["8202606", "6287487"]
+        })).unwrap();
+        let resp = crate::api::save_vkturn_config(axum::extract::State(state.clone()), axum::Json(good_req)).await;
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["success"], true, "валидные параметры должны сохраняться: {v}");
+        let saved = &state.cfg_snapshot().await.vkturn;
+        assert_eq!(saved.turn_subnet, "95_163_34_0_24");
+        assert_eq!(saved.custom_turn_ips, "95.142.200.1,95.142.200.2");
+        assert_eq!(saved.obfs_mode, "video");
+
+        // probe_vkturn должен отклонять запуск, если основной туннель уже работает
+        state.vkturn.rt.write().await.pid = Some(99999);
+        let probe_resp = crate::api::probe_vkturn(axum::extract::State(state.clone())).await;
+        let probe_body = axum::body::to_bytes(probe_resp.into_body(), 65536).await.unwrap();
+        let probe_v: serde_json::Value = serde_json::from_slice(&probe_body).unwrap();
+        assert_eq!(probe_v["success"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

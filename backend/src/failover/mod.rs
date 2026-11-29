@@ -192,7 +192,8 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         };
         let is_manual_vkturn = is_active_vkturn && is_manual_active;
         let vkturn_tunnel_ready = if is_active_vkturn {
-            state.vkturn.rt.read().await.tunnel_ready()
+            let rt = state.vkturn.rt.read().await;
+            rt.tunnel_ready() && rt.connected_streams > 0
         } else {
             false
         };
@@ -457,7 +458,8 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
     };
     let is_manual_vkturn = is_active_vkturn && is_manual_active;
     let vkturn_tunnel_ready = if is_active_vkturn {
-        state.vkturn.rt.read().await.tunnel_ready()
+        let rt = state.vkturn.rt.read().await;
+        rt.tunnel_ready() && rt.connected_streams > 0
     } else {
         false
     };

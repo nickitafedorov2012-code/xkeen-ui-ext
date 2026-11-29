@@ -12,8 +12,8 @@ describe('parseCsqttLink', () => {
     expect(parseCsqttLink(prefix + 'short')).toBeNull();
     expect(parseCsqttLink(prefix + 'abcdefghijklmnop+abcdefghijklmnop')).toBeNull();
     expect(parseCsqttLink(prefix + 'abcdefghijklmnop+')).toBeNull();
-    expect(parseCsqttLink(prefix + Array.from({ length: 7 }, (_, i) => `abcdefghijklmnop${i}`).join('+'))?.hashes).toHaveLength(7);
-    expect(parseCsqttLink(prefix + Array.from({ length: 8 }, (_, i) => `abcdefghijklmnop${i}`).join('+'))).toBeNull();
+    expect(parseCsqttLink(prefix + Array.from({ length: 6 }, (_, i) => `abcdefghijklmnop${i}`).join('+'))?.hashes).toHaveLength(6);
+    expect(parseCsqttLink(prefix + Array.from({ length: 7 }, (_, i) => `abcdefghijklmnop${i}`).join('+'))).toBeNull();
   });
   it('rejects an ambiguous glued profile instead of truncating its password', () => {
     expect(parseCsqttLink('csqtt://connect?v=2host=example.compeer=46000password=abchashes=abcdefghijklmnop')).toBeNull();

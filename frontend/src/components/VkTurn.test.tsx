@@ -1264,5 +1264,150 @@ describe('regression_vkturn_25_frontend — UI/UX редизайн и испра
     })
     expect(actionSpy).toHaveBeenCalledWith('install_core')
   })
+
+  it('opens and saves advanced csqtt parameters with string custom_turn_ips, dynamic turn_subnet, and valid enums', async () => {
+    vi.spyOn(api, 'getVkTurnStatus').mockResolvedValue({
+      ...connectedOAuth,
+      vk_auth_mode: 'vkcalls',
+      vk_hash_mode: 'auto',
+      srtp_mode: 'auto',
+      obfs_mode: 'audio',
+      fingerprint: 'chrome',
+      turn_subnet: '95_163_34_0_24',
+      custom_turn_ips: '95.142.200.1,95.142.200.2',
+      client_ids: ['8202606', '6287487'],
+      gooby_enabled: true,
+      gooby_strategy: 'gentle',
+      traffic_tx_bps: 1024,
+      traffic_rx_bps: 4096,
+      turn_subnets: [
+        { id: '95_163_34_0_24', title: '95.163.34.0/24', cidr: '95.163.34.0/24', count: 64 },
+        { id: '91_231_135_0_24', title: '91.231.135.0/24', cidr: '91.231.135.0/24', count: 64 },
+      ],
+    })
+    const saveSpy = vi.spyOn(api, 'saveVkTurnConfig').mockResolvedValue({ success: true })
+    await remount()
+
+    // Отображается живой трафик ядра из traffic_tx_bps / traffic_rx_bps
+    const trafficEl = container?.querySelector('[data-testid="csqtt-traffic-line"]')
+    expect(trafficEl?.textContent).toContain('4.0 КБ/с')
+    expect(trafficEl?.textContent).toContain('1.0 КБ/с')
+
+    const toggleBtn = container?.querySelector('[data-testid="toggle-advanced-btn"]') as HTMLButtonElement
+    await act(async () => {
+      toggleBtn.click()
+    })
+
+    const panel = container?.querySelector('[data-testid="vkturn-advanced-controls"]') as HTMLElement
+    expect(panel).not.toBeNull()
+    expect(panel.textContent).not.toContain('server_cert_fingerprint')
+
+    const customIpsInput = container?.querySelector('[data-testid="input-custom-turn-ips"]') as HTMLInputElement
+    expect(customIpsInput.value).toBe('95.142.200.1,95.142.200.2')
+
+    const vkAuthSelect = container?.querySelector('[data-testid="select-vk-auth-mode"]') as HTMLSelectElement
+    const vkHashSelect = container?.querySelector('[data-testid="select-vk-hash-mode"]') as HTMLSelectElement
+    const srtpSelect = container?.querySelector('[data-testid="select-srtp-mode"]') as HTMLSelectElement
+    const obfsSelect = container?.querySelector('[data-testid="select-obfs-mode"]') as HTMLSelectElement
+    const fpSelect = container?.querySelector('[data-testid="select-fingerprint"]') as HTMLSelectElement
+    const subnetSelect = container?.querySelector('[data-testid="select-turn-subnet"]') as HTMLSelectElement
+    const goobySelect = container?.querySelector('[data-testid="select-gooby-strategy"]') as HTMLSelectElement
+
+    expect(Array.from(vkAuthSelect.options).map((o) => o.value)).toEqual(['vkcalls', 'legacy', 'auto_js'])
+    expect(Array.from(vkHashSelect.options).map((o) => o.value)).toEqual(['auto', 'auto_js', 'manual'])
+    expect(Array.from(srtpSelect.options).map((o) => o.value)).toEqual(['auto', 'dtls-srtp', 'wrap-srtp'])
+    expect(Array.from(obfsSelect.options).map((o) => o.value)).toEqual(['audio', 'video', 'unified'])
+    expect(Array.from(fpSelect.options).map((o) => o.value)).toEqual(['chrome', 'firefox', 'safari', 'edge', 'opera'])
+    expect(Array.from(subnetSelect.options).map((o) => o.value)).toEqual(['', '95_163_34_0_24', '91_231_135_0_24'])
+    expect(Array.from(goobySelect.options).map((o) => o.value)).toEqual(['current', 'gentle', 'extended'])
+
+    await act(async () => {
+      vkHashSelect.value = 'auto_js'
+      vkHashSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      srtpSelect.value = 'dtls-srtp'
+      srtpSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      obfsSelect.value = 'video'
+      obfsSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      subnetSelect.value = '91_231_135_0_24'
+      subnetSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await typeInto(customIpsInput, '95.142.200.10, 95.142.200.11')
+    const bootInput = container?.querySelector('[data-testid="input-vk-js-bootstrap"]') as HTMLInputElement
+    expect(bootInput).not.toBeNull()
+    await typeInto(bootInput, '{"token":"vk1.a.test"}')
+
+    const saveBtn = container?.querySelector('[data-testid="save-advanced-btn"]') as HTMLButtonElement
+    await act(async () => {
+      saveBtn.click()
+    })
+
+    expect(saveSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        vk_auth_mode: 'vkcalls',
+        vk_hash_mode: 'auto_js',
+        srtp_mode: 'dtls-srtp',
+        obfs_mode: 'video',
+        fingerprint: 'chrome',
+        turn_subnet: '91_231_135_0_24',
+        custom_turn_ips: '95.142.200.10,95.142.200.11',
+        client_ids: ['8202606', '6287487'],
+        gooby_enabled: true,
+        gooby_strategy: 'gentle',
+        vk_js_bootstrap: '{"token":"vk1.a.test"}',
+      }),
+    )
+  })
+
+  it('check-links button parses backend contract and notifies error on ok: false', async () => {
+    vi.spyOn(api, 'getVkTurnStatus').mockResolvedValue(connectedOAuth)
+    const apiPostSpy = vi.spyOn(api, 'apiPost').mockResolvedValue({
+      ok: false,
+      valid_count: 1,
+      invalid_count: 1,
+      total: 2,
+      message: 'Рабочих ссылок: 1 из 2, нерабочих: 1',
+    })
+    await remount()
+
+    const checkBtn = container?.querySelector('[data-testid="check-links-btn"]') as HTMLButtonElement
+    await act(async () => {
+      checkBtn.click()
+    })
+
+    expect(apiPostSpy).toHaveBeenCalledWith('vkturn/check-links', {})
+    const resEl = container?.querySelector('[data-testid="link-check-result"]')
+    expect(resEl?.textContent).toContain('Рабочих ссылок: 1 из 2')
+    expect(notifyMock).toHaveBeenCalledWith('Рабочих ссылок: 1 из 2, нерабочих: 1', true)
+  })
+
+  it('handleUpdatePeer preserves hashes when importing a csqtt:// profile', async () => {
+    vi.spyOn(api, 'getVkTurnStatus').mockResolvedValue({
+      ...connectedOAuth,
+      phase: 'server_unreachable',
+      tunnel_ready: false,
+      last_error: 'Сервер недоступен',
+    })
+    const saveSpy = vi.spyOn(api, 'saveVkTurnConfig').mockResolvedValue({ success: true })
+    await remount()
+
+    const peerInput = container?.querySelector('[data-testid="quick-fix-peer-input"]') as HTMLInputElement
+    await typeInto(
+      peerInput,
+      'csqtt://connect?v=2&host=198.51.100.88&peer=46000&password=pw&hashes=abcdefghijklmnop+qrstuvwxyzABCDEF&power=24',
+    )
+    await act(async () => {
+      findBtn('Сохранить адрес')!.click()
+    })
+
+    expect(saveSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        peer: '198.51.100.88:46000',
+        password: 'pw',
+        auth_mode: 'manual',
+        streams: 24,
+        links: ['https://vk.com/call/join/abcdefghijklmnop', 'https://vk.com/call/join/qrstuvwxyzABCDEF'],
+      }),
+    )
+  })
 })
 

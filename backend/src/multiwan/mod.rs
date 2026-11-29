@@ -104,15 +104,36 @@ pub struct CpuAutoScaleGuard {
 
 /// Ограничивает число потоков авто-масштабирования (AUD-25):
 /// - для TCP-транспорта не превышает `TCP_AUTO_WORKERS_CAP` (10);
-/// - с учётом числа VK-ссылок не превышает `links * WORKERS_PER_GROUP` (10 на группу).
+/// - с учётом числа активных VK-ссылок/звонков не превышает `groups * WORKERS_PER_GROUP` (10 на группу).
 pub fn clamp_auto_workers_for_vkturn(desired: usize, vk_cfg: &crate::config::VkTurnConfig) -> usize {
+    clamp_auto_workers_for_vkturn_with_transport(desired, vk_cfg, &vk_cfg.turn_transport)
+}
+
+pub fn clamp_auto_workers_for_vkturn_with_transport(
+    desired: usize,
+    vk_cfg: &crate::config::VkTurnConfig,
+    active_transport: &str,
+) -> usize {
     let mut out = desired.max(1);
-    let link_count = vk_cfg.links.iter().filter(|l| !l.trim().is_empty()).count();
-    if link_count > 0 {
-        let group_cap = link_count.saturating_mul(crate::vkturn::WORKERS_PER_GROUP as usize);
+    let is_auto_js = crate::vkturn::normalize_vk_hash_mode(&vk_cfg.vk_hash_mode) == "auto_js";
+    let group_count = if !is_auto_js {
+        let manual_links = vk_cfg.links.iter().filter(|l| !l.trim().is_empty()).count();
+        if manual_links > 0 && vk_cfg.auth_mode == "manual" {
+            manual_links
+        } else if crate::vkturn::selected_vk_token(vk_cfg).is_some() {
+            let start_workers = crate::vkturn::effective_workers_for_transport(vk_cfg, active_transport);
+            crate::vkturn::call_count_for_workers(start_workers)
+        } else {
+            manual_links
+        }
+    } else {
+        0
+    };
+    if group_count > 0 {
+        let group_cap = group_count.saturating_mul(crate::vkturn::WORKERS_PER_GROUP as usize);
         out = out.min(group_cap);
     }
-    if vk_cfg.turn_transport.eq_ignore_ascii_case("tcp") {
+    if active_transport.eq_ignore_ascii_case("tcp") {
         out = out.min(crate::vkturn::TCP_AUTO_WORKERS_CAP as usize);
     }
     out
@@ -190,6 +211,7 @@ struct SupervisorRuntime {
     last_plan: Option<RoutingPlan>,
     last_wan_marks_spec: String,
     last_auto_workers: Option<usize>,
+    last_vkturn_run_generation: u64,
     cpu_guard: CpuAutoScaleGuard,
     dns_cache: HashMap<String, (Instant, Vec<String>)>,
     xt_statistic_ok: Option<bool>,
@@ -572,13 +594,26 @@ impl MultiWanManager {
         if mw_cfg.enabled && cfg.vkturn.enabled && cfg.vkturn.streams == 0 {
             let cpu_pct = self.sample_cpu_percent().await;
             let active_len = active_routes.len();
+            let (active_transport, vk_run_gen) = {
+                let vk_rt = state.vkturn.rt.read().await;
+                (vk_rt.active_transport, vk_rt.run_generation)
+            };
             let fallback_workers = crate::vkturn::effective_workers_for_transport(
                 &cfg.vkturn,
-                &cfg.vkturn.turn_transport,
+                active_transport,
             ) as usize;
             let mut rt = self.runtime.lock().await;
+            if rt.last_vkturn_run_generation != vk_run_gen {
+                rt.last_vkturn_run_generation = vk_run_gen;
+                rt.last_auto_workers = None;
+                rt.cpu_guard.current_workers = None;
+            }
             let raw_desired = rt.cpu_guard.evaluate(active_len, cpu_pct, fallback_workers, now);
-            let desired_workers = clamp_auto_workers_for_vkturn(raw_desired, &cfg.vkturn);
+            let desired_workers = clamp_auto_workers_for_vkturn_with_transport(
+                raw_desired,
+                &cfg.vkturn,
+                active_transport,
+            );
             if rt.last_auto_workers != Some(desired_workers) {
                 rt.last_auto_workers = Some(desired_workers);
                 drop(rt);

@@ -266,8 +266,8 @@ pub const WORKERS_PER_GROUP: u32 = 10;
 pub const DEFAULT_WORKERS: u32 = 20;
 /// `MAX_WORKERS` в main.rs клиента.
 pub const MAX_WORKERS: u32 = 100;
-/// Максимум ссылок: все используются одновременно (`MAX_VK_HASHES` в Constants.kt / main.rs клиента).
-pub const MAX_LINKS: usize = 7;
+/// Максимум ссылок: все используются одновременно (`MAX_VK_HASHES` в main.rs клиента csqttr@0e90df2).
+pub const MAX_LINKS: usize = 6;
 /// Сколько адресов TURN запоминаем для исключений (защита от разрастания правил).
 const MAX_TURN_IPS: usize = 32;
 const EVENT_PREFIX: &str = "__CSQTT_EVENT__|";
@@ -275,7 +275,7 @@ const EVENT_PREFIX: &str = "__CSQTT_EVENT__|";
 const STREAM_PREFIX: &str = "__CSQTT_STREAM__|";
 /// Детальные счётчики трафика (traffic_diagnostics.rs).
 const TRAFFIC_PREFIX: &str = "__CSQTT_TRAFFIC__|";
-pub const DEFAULT_FINGERPRINT: &str = "firefox";
+pub const DEFAULT_FINGERPRINT: &str = "chrome";
 pub const DEFAULT_CLIENT_IDS: &str = "8202606,6287487";
 pub const VK_PROBE_URLS: &[&str] = &[
     "https://login.vk.ru/",
@@ -332,6 +332,24 @@ pub fn normalize_vk_auth_mode(raw: &str) -> &'static str {
     }
 }
 
+pub fn parse_vk_auth_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "vkcalls" => Ok("vkcalls"),
+        "legacy" => Ok("legacy"),
+        "auto_js" => Ok("auto_js"),
+        other => Err(format!("Некорректный режим vk_auth_mode: {other} (ожидается vkcalls, legacy или auto_js)")),
+    }
+}
+
+pub fn parse_auth_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "oauth" => Ok("oauth"),
+        "manual" => Ok("manual"),
+        "profile_token" => Ok("profile_token"),
+        other => Err(format!("Некорректный режим auth_mode: {other} (ожидается oauth, manual или profile_token)")),
+    }
+}
+
 pub fn normalize_srtp_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "wrap-srtp" | "wrap" => "wrap-srtp",
@@ -340,20 +358,52 @@ pub fn normalize_srtp_mode(raw: &str) -> &'static str {
     }
 }
 
+pub fn parse_srtp_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto"),
+        "dtls-srtp" => Ok("dtls-srtp"),
+        "wrap-srtp" => Ok("wrap-srtp"),
+        other => Err(format!("Некорректный режим srtp_mode: {other} (ожидается auto, dtls-srtp или wrap-srtp)")),
+    }
+}
+
 pub fn normalize_obfs_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "video" => "video",
         "unified" => "unified",
         _ => "audio",
+    }
+}
+
+pub fn parse_obfs_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "audio" => Ok("audio"),
+        "video" => Ok("video"),
+        "unified" => Ok("unified"),
+        other => Err(format!("Некорректный режим obfs_mode: {other} (ожидается audio, video или unified)")),
     }
 }
 
 pub fn normalize_fingerprint(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "chrome" => "chrome",
+        "firefox" => "firefox",
         "safari" => "safari",
         "edge" => "edge",
         "opera" => "opera",
         _ => DEFAULT_FINGERPRINT,
+    }
+}
+
+pub fn parse_fingerprint(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(DEFAULT_FINGERPRINT),
+        "chrome" => Ok("chrome"),
+        "firefox" => Ok("firefox"),
+        "safari" => Ok("safari"),
+        "edge" => Ok("edge"),
+        "opera" => Ok("opera"),
+        other => Err(format!("Некорректный fingerprint: {other} (ожидается chrome, firefox, safari, edge или opera)")),
     }
 }
 
@@ -365,12 +415,47 @@ pub fn normalize_gooby_strategy(raw: &str) -> &'static str {
     }
 }
 
+pub fn parse_gooby_strategy(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "current" => Ok("current"),
+        "gentle" => Ok("gentle"),
+        "extended" => Ok("extended"),
+        other => Err(format!("Некорректная стратегия gooby_strategy: {other} (ожидается current, gentle или extended)")),
+    }
+}
+
 pub fn normalize_vk_hash_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto_js" => "auto_js",
         "manual" => "manual",
         _ => "auto",
     }
+}
+
+pub fn parse_vk_hash_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok("auto"),
+        "auto_js" => Ok("auto_js"),
+        "manual" => Ok("manual"),
+        other => Err(format!("Некорректный режим vk_hash_mode: {other} (ожидается auto, auto_js или manual)")),
+    }
+}
+
+pub fn validate_client_ids(ids: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in ids {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Некорректный client_id '{s}': допускаются только цифры"));
+        }
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
 }
 
 pub fn normalize_client_ids(ids: &[String]) -> String {
@@ -555,7 +640,7 @@ pub struct GoobyLogParser;
 
 impl GoobyLogParser {
     pub fn parse_line(line: &str) -> Option<GoobyLogStatus> {
-        let lower = line.to_ascii_lowercase();
+        let lower = line.to_lowercase();
         if !lower.contains("gooby") {
             return None;
         }
@@ -568,11 +653,15 @@ impl GoobyLogParser {
         } else {
             None
         };
-        let active = !lower.contains("disabled")
-            && !lower.contains("failed")
-            && !lower.contains("error");
+        let is_err = lower.contains("disabled")
+            || lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("[фатал]")
+            || lower.contains("ошибк")
+            || lower.contains("требует")
+            || lower.contains("недоступн");
         Some(GoobyLogStatus {
-            active,
+            active: !is_err,
             strategy,
             detail: Some(line.trim().to_string()),
         })
@@ -601,7 +690,7 @@ impl StreamDiagnosticParser {
     }
 }
 
-/// Парсер `__CSQTT_TRAFFIC__|{json}`.
+/// Парсер `__CSQTT_TRAFFIC__|{json}` (`traffic_diagnostics.rs`: `app_up_bytes`, `app_down_bytes`, `elapsed_ms`, `active`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrafficDiagnostic {
     pub bytes_up: Option<u64>,
@@ -619,11 +708,20 @@ impl TrafficDiagnosticParser {
         if !json.is_object() {
             return None;
         }
+        let elapsed_ms = json.get("elapsed_ms").and_then(|v| v.as_u64()).filter(|ms| *ms > 0);
+        let app_up = json.get("app_up_bytes").and_then(|v| v.as_u64());
+        let app_down = json.get("app_down_bytes").and_then(|v| v.as_u64());
+        let tx_bps = json.get("tx_bps").and_then(|v| v.as_u64()).or_else(|| {
+            app_up.zip(elapsed_ms).map(|(b, ms)| b.saturating_mul(1000) / ms)
+        });
+        let rx_bps = json.get("rx_bps").and_then(|v| v.as_u64()).or_else(|| {
+            app_down.zip(elapsed_ms).map(|(b, ms)| b.saturating_mul(1000) / ms)
+        });
         Some(TrafficDiagnostic {
             bytes_up: json.get("bytes_up").and_then(|v| v.as_u64()),
             bytes_down: json.get("bytes_down").and_then(|v| v.as_u64()),
-            tx_bps: json.get("tx_bps").and_then(|v| v.as_u64()),
-            rx_bps: json.get("rx_bps").and_then(|v| v.as_u64()),
+            tx_bps,
+            rx_bps,
             active: json.get("active").and_then(|v| v.as_u64()).map(|n| n as u32),
         })
     }

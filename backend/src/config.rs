@@ -625,10 +625,10 @@ pub struct VkTurnConfig {
     /// Режим SRTP: "auto" | "dtls-srtp" | "wrap-srtp".
     #[serde(default = "default_srtp_mode")]
     pub srtp_mode: String,
-    /// Режим обфускации: "audio" | "unified".
+    /// Режим обфускации: "audio" | "video" | "unified".
     #[serde(default = "default_obfs_mode")]
     pub obfs_mode: String,
-    /// TLS-отпечаток браузера для VK API: "firefox" | "chrome" | "safari" | "edge" | "opera".
+    /// TLS-отпечаток браузера для VK API: "chrome" | "firefox" | "safari" | "edge" | "opera".
     #[serde(default = "default_vk_fingerprint")]
     pub fingerprint: String,
     /// Встроенный Gooby для TURN TCP/TLS.
@@ -681,7 +681,7 @@ fn default_obfs_mode() -> String {
 }
 
 fn default_vk_fingerprint() -> String {
-    "firefox".to_string()
+    "chrome".to_string()
 }
 
 fn default_gooby_strategy() -> String {

@@ -22,6 +22,7 @@ export interface VkTurnSetupWizardProps {
   installing: boolean
   maxLinks: number
   profileToken: string | null
+  coreUpdateBanner?: React.ReactNode
   renderVkAccountCard: () => React.ReactNode
   renderAuthModal: () => React.ReactNode
 }
@@ -46,6 +47,7 @@ export function VkTurnSetupWizard({
   installing,
   maxLinks,
   profileToken,
+  coreUpdateBanner,
   renderVkAccountCard,
   renderAuthModal,
 }: VkTurnSetupWizardProps) {
@@ -72,6 +74,8 @@ export function VkTurnSetupWizard({
           📋 Вставить ссылку csqtt://
         </button>
       </div>
+
+      {coreUpdateBanner}
 
       <h3 style={{ margin: '0 0 12px 0', fontSize: 15 }}>1️⃣ Сервер csqtt на VPS</h3>
       <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 16 }}>

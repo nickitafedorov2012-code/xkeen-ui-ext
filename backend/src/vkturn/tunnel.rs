@@ -21,11 +21,22 @@ pub(super) fn build_client_args_for_uds(cfg: &VkTurnConfig, hashes: &[String], u
 
 pub(super) fn build_client_args_for_uds_with_transport(
     cfg: &VkTurnConfig,
-    _hashes: &[String],
+    hashes: &[String],
     uds_name: &str,
     transport: &str,
 ) -> Vec<String> {
+    build_client_args_for_uds_with_transport_and_salt(cfg, hashes, uds_name, transport, "")
+}
+
+pub fn build_client_args_for_uds_with_transport_and_salt(
+    cfg: &VkTurnConfig,
+    hashes: &[String],
+    uds_name: &str,
+    transport: &str,
+    salt: &str,
+) -> Vec<String> {
     let tr = if transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
+    let hash_mode = normalize_vk_hash_mode(&cfg.vk_hash_mode);
     let mut args = vec![
         "-peer".into(),
         cfg.peer.trim().to_string(),
@@ -45,7 +56,7 @@ pub(super) fn build_client_args_for_uds_with_transport(
         "-vk-auth-mode".into(),
         normalize_vk_auth_mode(&cfg.vk_auth_mode).into(),
         "-vk-hash-mode".into(),
-        normalize_vk_hash_mode(&cfg.vk_hash_mode).into(),
+        hash_mode.into(),
         "-srtp-mode".into(),
         normalize_srtp_mode(&cfg.srtp_mode).into(),
         "-fingerprint".into(),
@@ -53,6 +64,26 @@ pub(super) fn build_client_args_for_uds_with_transport(
         "-client-ids".into(),
         normalize_client_ids(&cfg.client_ids),
     ];
+    if hash_mode != "auto_js" {
+        let mut clean_hashes: Vec<String> = Vec::new();
+        for h in hashes {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !clean_hashes.iter().any(|x| x == trimmed) {
+                clean_hashes.push(trimmed.to_string());
+            }
+            if clean_hashes.len() >= MAX_LINKS {
+                break;
+            }
+        }
+        if !clean_hashes.is_empty() {
+            args.push("-vk".into());
+            args.push(clean_hashes.join(","));
+        }
+    }
+    if !salt.trim().is_empty() {
+        args.push("-salt".into());
+        args.push(salt.trim().to_string());
+    }
     let custom_ips = effective_custom_turn_ips(cfg);
     if !custom_ips.is_empty() {
         args.push("-custom-turn-ips".into());
@@ -70,23 +101,13 @@ pub fn build_client_args(cfg: &VkTurnConfig) -> Vec<String> {
     build_client_args_with_hashes(cfg, &call_hashes(cfg))
 }
 
-/// Переменные окружения клиента (хеши, соль и fingerprint передаются через env, не в argv).
-pub fn client_env_with_hashes(cfg: &VkTurnConfig, hashes: &[String], salt: &str) -> Vec<(&'static str, String)> {
-    let mut env = vec![
+/// Переменные окружения, реально поддерживаемые `csqtt-client@0e90df2` (`CSQTT_PASSWORD`, `CSQTT_EVENTS`, `CSQTT_TRAFFIC_DIAGNOSTICS`).
+pub fn client_env_with_hashes(cfg: &VkTurnConfig, _hashes: &[String], _salt: &str) -> Vec<(&'static str, String)> {
+    vec![
         ("CSQTT_EVENTS", "1".into()),
         ("CSQTT_PASSWORD", cfg.password.clone()),
-    ];
-    if !hashes.is_empty() {
-        env.push(("CSQTT_VK_HASHES", hashes.join(",")));
-    }
-    if !salt.trim().is_empty() {
-        env.push(("CSQTT_SALT", salt.trim().to_string()));
-    }
-    let fp = cfg.server_cert_fingerprint.trim();
-    if !fp.is_empty() {
-        env.push(("CSQTT_SERVER_CERT_FINGERPRINT", fp.to_string()));
-    }
-    env
+        ("CSQTT_TRAFFIC_DIAGNOSTICS", "1".into()),
+    ]
 }
 
 /// Переменные окружения клиента.
@@ -154,7 +175,7 @@ pub struct VkTurnRuntime {
     #[serde(skip)]
     pub(super) dtls_fallback_workers: BTreeSet<u32>,
     #[serde(skip)]
-    pub(super) run_generation: u64,
+    pub run_generation: u64,
     /// Адреса TURN, которые ВК выдал клиенту — для исключений в iptables.
     #[serde(skip)]
     pub turn_ips: BTreeSet<Ipv4Addr>,
@@ -283,23 +304,25 @@ fn apply_stream_line(rt: &mut VkTurnRuntime, payload: &str) {
     let Some(diag) = StreamDiagnosticParser::parse(payload) else {
         return;
     };
+    let status = diag.status.to_ascii_lowercase();
     if diag.stage == "getconf" {
-        match diag.status.as_str() {
+        match status.as_str() {
             "ok" => rt.getconf_silent = 0,
+            "timeout" => note_getconf_silent(rt),
             "error" if diag.reason.to_lowercase().contains("timeout") => note_getconf_silent(rt),
             _ => {}
         }
     }
     if diag.stage == "dtls" {
         let worker = diag.worker;
-        match diag.status.as_str() {
+        match status.as_str() {
             "ok" => {
                 rt.dtls_fallback_workers.remove(&worker);
                 rt.dtls_ok_workers.insert(worker);
                 rt.dtls_ok_streams = rt.dtls_ok_workers.len() as u32;
                 rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
             }
-            "error" => {
+            "error" | "timeout" | "fallback" => {
                 if !rt.dtls_ok_workers.contains(&worker) {
                     rt.dtls_fallback_workers.insert(worker);
                     rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
@@ -308,12 +331,12 @@ fn apply_stream_line(rt: &mut VkTurnRuntime, payload: &str) {
             _ => {}
         }
     }
-    if diag.status == "error" {
+    if matches!(status.as_str(), "error" | "timeout" | "fallback") {
         push_log(rt, redact_line(&format!("[ПОТОК #{}] {}: {}", diag.worker, diag.stage, diag.reason)));
     }
 }
 
-fn apply_traffic_line(rt: &mut VkTurnRuntime, payload: &str) {
+fn apply_traffic_line(rt: &mut VkTurnRuntime, payload: &str, now: Instant) {
     let Some(t) = TrafficDiagnosticParser::parse(payload) else {
         return;
     };
@@ -331,6 +354,15 @@ fn apply_traffic_line(rt: &mut VkTurnRuntime, payload: &str) {
     }
     if let Some(active) = t.active {
         rt.connected_streams = active;
+        if active > 0 {
+            rt.network_suspect = false;
+            set_connected(rt);
+        } else {
+            rt.zero_streams_since.get_or_insert(now);
+            if rt.phase == VkTurnPhase::Connected {
+                rt.phase = VkTurnPhase::Degraded;
+            }
+        }
     }
 }
 
@@ -421,7 +453,7 @@ pub fn apply_log_line_with_source(
         return LineEffect::None;
     }
     if let Some(payload) = t.strip_prefix(TRAFFIC_PREFIX) {
-        apply_traffic_line(rt, payload);
+        apply_traffic_line(rt, payload, now);
         return LineEffect::None;
     }
 
@@ -540,13 +572,26 @@ fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now
         "DTLS" => {
             let worker = json.get("worker").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let msg = json.get("message").and_then(|v| v.as_str()).unwrap_or("");
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("fallback") || lower.contains("timeout") || lower.contains("error") || lower.contains("fail") {
+            let lower = msg.to_lowercase();
+            let is_fail = lower.contains("не состоял")
+                || lower.contains("did not finish")
+                || lower.contains("fallback")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("error")
+                || lower.contains("fail")
+                || lower.contains("отмен")
+                || lower.contains("ошибк");
+            let is_ok = lower == "ok"
+                || lower.contains("успеш")
+                || lower.contains("established")
+                || lower.contains("success");
+            if is_fail {
                 if !rt.dtls_ok_workers.contains(&worker) {
                     rt.dtls_fallback_workers.insert(worker);
                     rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
                 }
-            } else {
+            } else if is_ok {
                 rt.dtls_fallback_workers.remove(&worker);
                 rt.dtls_ok_workers.insert(worker);
                 rt.dtls_ok_streams = rt.dtls_ok_workers.len() as u32;
@@ -972,25 +1017,30 @@ pub fn exempt_destinations(peer_ipv4: Option<Ipv4Addr>, turn_ips: &BTreeSet<Ipv4
 
 pub const VKTURN_CHAIN: &str = "XKEEN_VKTURN";
 
-/// Идемпотентно: все правила исключений изолированы в выделенной цепочке `XKEEN_VKTURN`,
-/// которая вызывается первой из `xkeen`, `xkeen_mask`, `XKEEN_BS`, `zapret`.
+/// Идемпотентно: вставляет inline-правила `-j RETURN` с комментарием `{IPT_COMMENT}` в начало
+/// `xkeen`, `xkeen_mask`, `XKEEN_BS`, `zapret` (чтобы пакет реально покидал вызывающую цепочку,
+/// не попадая в TPROXY/NFQUEUE; `-j RETURN` из подцепочки лишь возвращал бы к правилу №2).
+/// Одновременно зачищает legacy-подцепочку `XKEEN_VKTURN` при обновлении.
 pub fn iptables_apply_script(dsts: &[String]) -> String {
     let list = dsts.join(" ");
     format!(
         r#"for tbl in mangle nat; do
-  iptables -w -t "$tbl" -N {VKTURN_CHAIN} 2>/dev/null || true
-  iptables -w -t "$tbl" -F {VKTURN_CHAIN} 2>/dev/null || true
-  iptables -w -t "$tbl" -A {VKTURN_CHAIN} -m mark --mark {ROUTE_TABLE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
-  iptables -w -t "$tbl" -A {VKTURN_CHAIN} -o {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
-  iptables -w -t "$tbl" -A {VKTURN_CHAIN} -i {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
-  for dst in {list}; do
-    iptables -w -t "$tbl" -A {VKTURN_CHAIN} -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
-  done
   for ch in xkeen xkeen_mask XKEEN_BS zapret; do
+    while iptables -w -t "$tbl" -D "$ch" -j {VKTURN_CHAIN} 2>/dev/null; do :; done
     iptables -w -t "$tbl" -nL "$ch" >/dev/null 2>&1 || continue
-    iptables -w -t "$tbl" -C "$ch" -j {VKTURN_CHAIN} 2>/dev/null \
-      || iptables -w -t "$tbl" -I "$ch" 1 -j {VKTURN_CHAIN} 2>/dev/null || true
+    iptables -w -t "$tbl" -C "$ch" -m mark --mark {ROUTE_TABLE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
+      || iptables -w -t "$tbl" -I "$ch" 1 -m mark --mark {ROUTE_TABLE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+    iptables -w -t "$tbl" -C "$ch" -o {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
+      || iptables -w -t "$tbl" -I "$ch" 1 -o {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+    iptables -w -t "$tbl" -C "$ch" -i {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
+      || iptables -w -t "$tbl" -I "$ch" 1 -i {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+    for dst in {list}; do
+      iptables -w -t "$tbl" -C "$ch" -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
+        || iptables -w -t "$tbl" -I "$ch" 1 -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+    done
   done
+  iptables -w -t "$tbl" -F {VKTURN_CHAIN} 2>/dev/null || true
+  iptables -w -t "$tbl" -X {VKTURN_CHAIN} 2>/dev/null || true
 done
 for ch in OUTPUT FORWARD; do
   iptables -w -t filter -C "$ch" -o {TUN_IFACE} -p udp --dport 443 -m comment --comment {IPT_COMMENT} -j REJECT --reject-with icmp-port-unreachable 2>/dev/null \
@@ -999,12 +1049,21 @@ done"#
     )
 }
 
-/// Снимает все наши правила без `eval` и неэкранированных подстановок.
+/// Снимает все наши правила без `eval`: и inline-правила `--comment {IPT_COMMENT}`,
+/// и legacy-подцепочку `XKEEN_VKTURN`.
 pub fn iptables_remove_script() -> String {
     format!(
         r#"for tbl in mangle nat; do
   for ch in xkeen xkeen_mask XKEEN_BS zapret; do
     while iptables -w -t "$tbl" -D "$ch" -j {VKTURN_CHAIN} 2>/dev/null; do :; done
+    iptables -w -t "$tbl" -S "$ch" 2>/dev/null | sed -n '/--comment {IPT_COMMENT}/s/^-A /-D /p' | (
+      set -f
+      while IFS= read -r rule; do
+        [ -n "$rule" ] || continue
+        set -- $rule
+        iptables -w -t "$tbl" "$@" 2>/dev/null || true
+      done
+    )
   done
   iptables -w -t "$tbl" -F {VKTURN_CHAIN} 2>/dev/null || true
   iptables -w -t "$tbl" -X {VKTURN_CHAIN} 2>/dev/null || true

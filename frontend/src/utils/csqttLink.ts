@@ -1,4 +1,4 @@
-export const MAX_LINKS = 7;
+export const MAX_LINKS = 6;
 
 export interface ParsedCsqttProfile {
   host: string;

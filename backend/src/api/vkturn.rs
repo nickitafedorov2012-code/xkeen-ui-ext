@@ -20,7 +20,7 @@ fn mask_call_link(link: &str) -> String {
 
 /// GET /api/vkturn/status
 pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.cfg_snapshot().await;
     let rt = state.vkturn.rt.read().await;
     let installed = crate::vkturn::VkTurnManager::core_installed();
     let core_update_required = installed && state.vkturn.core_update_required();
@@ -89,6 +89,7 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
         "turn_subnet": v.turn_subnet,
         "custom_turn_ips": v.custom_turn_ips,
         "server_cert_fingerprint": v.server_cert_fingerprint,
+        "server_cert_fingerprint_supported": false,
         "has_vk_js_bootstrap": !v.vk_js_bootstrap.trim().is_empty(),
         "generation_id": v.generation_id,
         "target_workers": rt.target_workers,
@@ -254,8 +255,11 @@ pub async fn save_vkturn_config(
             Err(e) => return api_err(e),
         }
     }
-    if let Some(am) = body.auth_mode {
-        new_cfg.auth_mode = am;
+    if let Some(ref am) = body.auth_mode {
+        match crate::vkturn::parse_auth_mode(am) {
+            Ok(norm) => new_cfg.auth_mode = norm.to_string(),
+            Err(e) => return api_err(e),
+        }
     } else if !new_cfg.links.is_empty() && crate::vkturn::selected_vk_token(&new_cfg).is_none() && new_cfg.auth_mode == "oauth" {
         // Если явно переданы ручные ссылки без токена VK и без указания auth_mode —
         // считаем режим ручным, но при явном auth_mode="oauth" требуем токен.
@@ -290,33 +294,49 @@ pub async fn save_vkturn_config(
         new_cfg.vk_user_name = Some(name.trim().to_string());
     }
     if let Some(ref mode) = body.vk_auth_mode {
-        new_cfg.vk_auth_mode = crate::vkturn::normalize_vk_auth_mode(mode).to_string();
+        match crate::vkturn::parse_vk_auth_mode(mode) {
+            Ok(norm) => new_cfg.vk_auth_mode = norm.to_string(),
+            Err(e) => return api_err(e),
+        }
     }
     if let Some(ref hm) = body.vk_hash_mode {
-        new_cfg.vk_hash_mode = crate::vkturn::normalize_vk_hash_mode(hm).to_string();
+        match crate::vkturn::parse_vk_hash_mode(hm) {
+            Ok(norm) => new_cfg.vk_hash_mode = norm.to_string(),
+            Err(e) => return api_err(e),
+        }
     }
     if let Some(ref sm) = body.srtp_mode {
-        new_cfg.srtp_mode = crate::vkturn::normalize_srtp_mode(sm).to_string();
+        match crate::vkturn::parse_srtp_mode(sm) {
+            Ok(norm) => new_cfg.srtp_mode = norm.to_string(),
+            Err(e) => return api_err(e),
+        }
     }
     if let Some(ref om) = body.obfs_mode {
-        new_cfg.obfs_mode = crate::vkturn::normalize_obfs_mode(om).to_string();
+        match crate::vkturn::parse_obfs_mode(om) {
+            Ok(norm) => new_cfg.obfs_mode = norm.to_string(),
+            Err(e) => return api_err(e),
+        }
     }
     if let Some(ref fp) = body.fingerprint {
-        new_cfg.fingerprint = crate::vkturn::normalize_fingerprint(fp).to_string();
+        match crate::vkturn::parse_fingerprint(fp) {
+            Ok(norm) => new_cfg.fingerprint = norm.to_string(),
+            Err(e) => return api_err(e),
+        }
     }
     if let Some(ref cids) = body.client_ids {
-        let valid: Vec<String> = cids
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .collect();
-        new_cfg.client_ids = valid;
+        match crate::vkturn::validate_client_ids(cids) {
+            Ok(valid) => new_cfg.client_ids = valid,
+            Err(e) => return api_err(e),
+        }
     }
     if let Some(ge) = body.gooby_enabled {
         new_cfg.gooby_enabled = ge;
     }
     if let Some(ref gs) = body.gooby_strategy {
-        new_cfg.gooby_strategy = crate::vkturn::normalize_gooby_strategy(gs).to_string();
+        match crate::vkturn::parse_gooby_strategy(gs) {
+            Ok(norm) => new_cfg.gooby_strategy = norm.to_string(),
+            Err(e) => return api_err(e),
+        }
     }
     if let Some(ref sub) = body.turn_subnet {
         let trimmed = sub.trim();
@@ -349,6 +369,9 @@ pub async fn save_vkturn_config(
                 return api_err("Некорректный формат vk_js_bootstrap");
             }
             new_cfg.vk_js_bootstrap = b.to_string();
+            if crate::vkturn::format_vk_js_bootstrap_stdin_line(&new_cfg).is_none() {
+                return api_err("Некорректный формат vk_js_bootstrap (ожидается VK_JS_BOOTSTRAP:..., JSON с token или токен VK)");
+            }
         }
     }
     let now_secs = std::time::SystemTime::now()
@@ -436,6 +459,8 @@ pub async fn vkturn_action(
                 v.profile_token = None;
                 v.auth_mode = "oauth".to_string();
                 v.streams = 0;
+                v.vk_js_bootstrap.clear();
+                v.vk_hash_mode = "auto".to_string();
                 Ok(())
             })
             .await
@@ -451,6 +476,9 @@ pub async fn vkturn_action(
             let mut masked_cfg = saved.clone();
             if let Some(ref t) = masked_cfg.vk_token {
                 masked_cfg.vk_token = Some(crate::vkturn::mask_vk_token(t));
+            }
+            if !masked_cfg.vk_js_bootstrap.is_empty() {
+                masked_cfg.vk_js_bootstrap = "******".into();
             }
             api_ok(json!({
                 "success": true,
@@ -630,12 +658,93 @@ pub struct CheckVkLinksReq {
     pub links: Option<Vec<String>>,
 }
 
+pub(crate) fn parse_hash_check_stdout(
+    stdout: &str,
+    stderr: &str,
+    invalid_syntax: Vec<String>,
+) -> serde_json::Value {
+    let mut valid = Vec::new();
+    let mut invalid = invalid_syntax;
+    let mut unavailable = Vec::new();
+
+    for line in stdout.lines() {
+        let t = line.trim();
+        let Some(raw_json) = t.strip_prefix("HASH_CHECK:") else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+            continue;
+        };
+        let masked = v
+            .get("hash")
+            .and_then(|s| s.as_str())
+            .map(mask_call_link)
+            .unwrap_or_else(|| "—".into());
+        match v.get("status").and_then(|s| s.as_str()).unwrap_or("") {
+            "valid" => valid.push(masked),
+            "invalid" => invalid.push(masked),
+            "unavailable" => unavailable.push(masked),
+            _ => {}
+        }
+    }
+
+    let valid_count = valid.len();
+    let invalid_count = invalid.len();
+    let unavailable_count = unavailable.len();
+    let total = valid_count + invalid_count + unavailable_count;
+    let ok = valid_count > 0 && invalid_count == 0 && unavailable_count == 0;
+
+    let message = if total == 0 {
+        let err_hint = stderr.lines().find(|l| !l.trim().is_empty()).map(str::trim);
+        match err_hint {
+            Some(hint) => format!("Не удалось проверить ссылки: {hint}"),
+            None => "Ядро не вернуло результатов проверки ссылок".to_string(),
+        }
+    } else if ok {
+        format!("Все ссылки рабочие ({valid_count} из {total})")
+    } else {
+        let mut parts = vec![format!("Рабочих ссылок: {valid_count} из {total}")];
+        if invalid_count > 0 {
+            parts.push(format!("нерабочих: {invalid_count}"));
+        }
+        if unavailable_count > 0 {
+            parts.push(format!("недоступно: {unavailable_count}"));
+        }
+        parts.join(", ")
+    };
+
+    json!({
+        "success": true,
+        "ok": ok,
+        "valid_count": valid_count,
+        "invalid_count": invalid_count,
+        "unavailable_count": unavailable_count,
+        "total": total,
+        "valid": valid,
+        "invalid": invalid,
+        "unavailable": unavailable,
+        "message": message,
+    })
+}
+
+pub(crate) fn build_check_links_args(cfg: &crate::config::VkTurnConfig, hashes: &[String]) -> Vec<String> {
+    vec![
+        "--validate-vk-hashes".into(),
+        "-vk".into(),
+        hashes.join(","),
+        "-fingerprint".into(),
+        crate::vkturn::normalize_fingerprint(&cfg.fingerprint).into(),
+        "-client-ids".into(),
+        crate::vkturn::normalize_client_ids(&cfg.client_ids),
+    ]
+}
+
 /// POST /api/vkturn/check-links — проверка ссылок на звонки VK через `--validate-vk-hashes`.
 pub async fn check_vkturn_links(
     State(state): State<AppState>,
     Json(body): Json<CheckVkLinksReq>,
 ) -> Response {
-    let cfg = state.config.read().await.vkturn.clone();
+    let cfg = state.cfg_snapshot().await.vkturn.clone();
     let raw_links = body.links.unwrap_or_else(|| cfg.links.clone());
     if raw_links.is_empty() {
         return api_err("Нет ссылок для проверки");
@@ -657,26 +766,30 @@ pub async fn check_vkturn_links(
         }
     }
     if hashes.is_empty() {
+        let total = invalid_syntax.len();
         return api_ok(json!({
             "success": true,
             "ok": false,
+            "valid_count": 0,
+            "invalid_count": total,
+            "unavailable_count": 0,
+            "total": total,
             "valid": [],
             "invalid": invalid_syntax,
+            "unavailable": [],
             "message": "Ни одна ссылка не прошла проверку формата",
         }));
+    }
+    if hashes.len() > crate::vkturn::MAX_LINKS {
+        return api_err(format!("Можно проверить не больше {} ссылок на звонки", crate::vkturn::MAX_LINKS));
     }
     if !crate::vkturn::VkTurnManager::core_installed() {
         return api_err("Ядро csqtt-client не установлено");
     }
 
     let mut cmd = tokio::process::Command::new(crate::vkturn::CORE_PATH);
-    cmd.arg("--validate-vk-hashes")
-        .arg("-fingerprint")
-        .arg(crate::vkturn::normalize_fingerprint(&cfg.fingerprint))
-        .arg("-client-ids")
-        .arg(crate::vkturn::normalize_client_ids(&cfg.client_ids))
+    cmd.args(build_check_links_args(&cfg, &hashes))
         .env("CSQTT_EVENTS", "1")
-        .env("CSQTT_VK_HASHES", hashes.join(","))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -692,35 +805,39 @@ pub async fn check_vkturn_links(
     };
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut valid = Vec::new();
-    let mut invalid = invalid_syntax;
-    for line in stdout.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("VALID|") {
-            valid.push(mask_call_link(rest));
-        } else if let Some(rest) = t.strip_prefix("INVALID|") {
-            invalid.push(mask_call_link(rest));
-        }
-    }
-    if valid.is_empty() && invalid.is_empty() && out.status.success() {
-        valid = hashes.iter().map(|h| mask_call_link(h)).collect();
-    }
-
-    api_ok(json!({
-        "success": true,
-        "ok": !valid.is_empty() && invalid.is_empty(),
-        "valid_count": valid.len(),
-        "invalid_count": invalid.len(),
-        "valid": valid,
-        "invalid": invalid,
-    }))
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    api_ok(parse_hash_check_stdout(&stdout, &stderr, invalid_syntax))
 }
 
-/// POST /api/vkturn/probe — изолированная проба профиля через socketpair + `FINISH_VK_CALLS\nSTOP\n`.
+pub(crate) fn build_probe_args(
+    cfg: &crate::config::VkTurnConfig,
+    hashes: &[String],
+    uds_name: &str,
+    salt: &str,
+) -> Vec<String> {
+    let mut probe_cfg = cfg.clone();
+    probe_cfg.streams = 3;
+    let transport = if cfg.turn_transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
+    crate::vkturn::build_client_args_for_uds_with_transport_and_salt(
+        &probe_cfg,
+        hashes,
+        uds_name,
+        transport,
+        salt,
+    )
+}
+
+/// POST /api/vkturn/probe — изолированная проба профиля через реальное ожидание `TUNCONF`/`READY`/`STATS` или ошибки.
 pub async fn probe_vkturn(State(state): State<AppState>) -> Response {
-    let cfg = state.config.read().await.vkturn.clone();
+    let cfg = state.cfg_snapshot().await.vkturn.clone();
     if cfg.peer.trim().is_empty() || cfg.password.is_empty() {
         return api_err("Укажите адрес сервера и пароль перед проверкой профиля");
+    }
+    if let Err(e) = crate::vkturn::validate_auth_source(&cfg) {
+        return api_err(e);
+    }
+    if state.vkturn.rt.read().await.pid.is_some() {
+        return api_err("Остановите основной VK-туннель перед запуском изолированной пробы (или используйте кнопку «Проверить»)");
     }
     if !crate::vkturn::VkTurnManager::core_installed() {
         return api_err("Ядро csqtt-client не установлено");
@@ -728,19 +845,26 @@ pub async fn probe_vkturn(State(state): State<AppState>) -> Response {
 
     #[cfg(unix)]
     {
-        use tokio::io::AsyncWriteExt;
-        let Ok((_probe_sock, _peer_sock)) = tokio::net::UnixStream::pair() else {
-            return api_err("Не удалось создать socketpair для изолированной пробы");
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let is_auto_js = crate::vkturn::normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js";
+        let mut temp_call_ids: Vec<String> = Vec::new();
+        let hashes = if is_auto_js {
+            Vec::new()
+        } else if let Some(tok) = crate::vkturn::selected_vk_token(&cfg) {
+            match crate::vkturn::start_vk_call(&state.http, tok).await {
+                Ok((cid, h)) => {
+                    temp_call_ids.push(cid);
+                    vec![h]
+                }
+                Err((_, e)) => return api_err(format!("Не удалось создать пробный звонок VK: {e}")),
+            }
+        } else {
+            crate::vkturn::call_hashes(&cfg)
         };
-        let hashes = crate::vkturn::call_hashes(&cfg);
+
         let salt = crate::auth::random_hex(16);
         let uds_name = format!("xkeen_probe_{}", crate::auth::random_hex(6));
-        let mut args = crate::vkturn::build_client_args(&cfg);
-        if let Some(pos) = args.iter().position(|a| a == "-tun-uds") {
-            if pos + 1 < args.len() {
-                args[pos + 1] = uds_name;
-            }
-        }
+        let args = build_probe_args(&cfg, &hashes, &uds_name, &salt);
 
         let mut cmd = tokio::process::Command::new(crate::vkturn::CORE_PATH);
         cmd.args(args)
@@ -754,30 +878,95 @@ pub async fn probe_vkturn(State(state): State<AppState>) -> Response {
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return api_err(format!("Ошибка запуска пробы профиля: {e}")),
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(b"FINISH_VK_CALLS\nSTOP\n").await;
-            let _ = stdin.flush().await;
-        }
-        let output = match tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output()).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => return api_err(format!("Ошибка выполнения пробы: {e}")),
-            Err(_) => return api_err("Таймаут изолированной пробы (20 с)"),
+            Err(e) => {
+                if let Some(tok) = crate::vkturn::selected_vk_token(&cfg) {
+                    crate::vkturn::finish_vk_calls_batch(&state.http, tok, &temp_call_ids).await;
+                }
+                return api_err(format!("Ошибка запуска пробы профиля: {e}"));
+            }
         };
 
-        let mut rt = crate::vkturn::VkTurnRuntime::default();
-        let now = std::time::Instant::now();
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            crate::vkturn::apply_log_line_with_source(&mut rt, line, now, crate::vkturn::StreamSource::Stdout);
+        let mut stdin = child.stdin.take();
+        if let Some(si) = stdin.as_mut() {
+            if let Some(line) = crate::vkturn::format_vk_js_bootstrap_stdin_line(&cfg) {
+                let _ = si.write_all(line.as_bytes()).await;
+                let _ = si.flush().await;
+            }
         }
-        for line in String::from_utf8_lossy(&output.stderr).lines() {
-            crate::vkturn::apply_log_line_with_source(&mut rt, line, now, crate::vkturn::StreamSource::Stderr);
+
+        let mut stdout_lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+        let mut stderr_lines = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
+        let mut rt = crate::vkturn::VkTurnRuntime::default();
+        let mut probe_ok = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut stdout_done = false;
+        let mut stderr_done = false;
+
+        loop {
+            if stdout_done && stderr_done {
+                break;
+            }
+            let next_line: Option<(crate::vkturn::StreamSource, Option<String>)> = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    if rt.last_error.is_none() {
+                        rt.last_error = Some("Таймаут изолированной пробы (20 с)".into());
+                        rt.error_reason = Some("probe_timeout");
+                    }
+                    break;
+                }
+                res = stdout_lines.next_line(), if !stdout_done => {
+                    match res {
+                        Ok(Some(l)) => Some((crate::vkturn::StreamSource::Stdout, Some(l))),
+                        _ => { stdout_done = true; None }
+                    }
+                }
+                res = stderr_lines.next_line(), if !stderr_done => {
+                    match res {
+                        Ok(Some(l)) => Some((crate::vkturn::StreamSource::Stderr, Some(l))),
+                        _ => { stderr_done = true; None }
+                    }
+                }
+            };
+            if let Some((src, Some(line))) = next_line {
+                let now = std::time::Instant::now();
+                let eff = crate::vkturn::apply_log_line_with_source(&mut rt, &line, now, src);
+                if matches!(eff, crate::vkturn::LineEffect::TunConfig { .. })
+                    || rt.phase == crate::vkturn::VkTurnPhase::Connected
+                    || rt.connected_streams > 0
+                {
+                    probe_ok = true;
+                    break;
+                }
+                if matches!(eff, crate::vkturn::LineEffect::FatalStop)
+                    || matches!(
+                        rt.phase,
+                        crate::vkturn::VkTurnPhase::AuthFailed
+                            | crate::vkturn::VkTurnPhase::LinkInvalid
+                            | crate::vkturn::VkTurnPhase::CaptchaRequired
+                            | crate::vkturn::VkTurnPhase::ServerUnreachable
+                            | crate::vkturn::VkTurnPhase::Crashed
+                    )
+                {
+                    break;
+                }
+            }
+        }
+
+        if let Some(mut si) = stdin.take() {
+            let _ = si.write_all(b"FINISH_VK_CALLS\nSTOP\n").await;
+            let _ = si.flush().await;
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        if let Some(tok) = crate::vkturn::selected_vk_token(&cfg) {
+            crate::vkturn::finish_vk_calls_batch(&state.http, tok, &temp_call_ids).await;
         }
 
         api_ok(json!({
             "success": true,
-            "ok": output.status.success() && rt.last_error.is_none(),
+            "ok": probe_ok && rt.last_error.is_none(),
             "phase": rt.phase,
             "connected_streams": rt.connected_streams,
             "dtls_ok_streams": rt.dtls_ok_streams,
@@ -789,6 +978,6 @@ pub async fn probe_vkturn(State(state): State<AppState>) -> Response {
     #[cfg(not(unix))]
     {
         let _ = cfg;
-        api_err("Изолированная проба с socketpair поддерживается только на Unix")
+        api_err("Изолированная проба поддерживается только на Unix")
     }
 }

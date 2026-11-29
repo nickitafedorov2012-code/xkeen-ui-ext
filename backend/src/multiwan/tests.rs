@@ -560,6 +560,7 @@ fn test_aud15_aud31_ipset_swap_flock_and_positive_lan_match() {
 #[test]
 fn test_aud25_clamp_auto_workers_respects_tcp_cap_and_workers_per_group() {
     let mut vk = crate::config::VkTurnConfig::default();
+    vk.auth_mode = "manual".to_string();
     vk.turn_transport = "udp".to_string();
     vk.links = vec!["https://vk.com/call/join/abc".to_string()];
     assert_eq!(crate::multiwan::clamp_auto_workers_for_vkturn(50, &vk), 10);
@@ -572,4 +573,21 @@ fn test_aud25_clamp_auto_workers_respects_tcp_cap_and_workers_per_group() {
 
     vk.turn_transport = "tcp".to_string();
     assert_eq!(crate::multiwan::clamp_auto_workers_for_vkturn(50, &vk), 10);
+
+    // OAuth-режим без links: должен учитывать число созданных звонков (1 группа при streams=0 -> cap 10)
+    let mut oauth_vk = crate::config::VkTurnConfig::default();
+    oauth_vk.auth_mode = "oauth".to_string();
+    oauth_vk.vk_token = Some("vk1.a.test".to_string());
+    oauth_vk.turn_transport = "auto".to_string();
+    assert_eq!(
+        crate::multiwan::clamp_auto_workers_for_vkturn_with_transport(50, &oauth_vk, "udp"),
+        10
+    );
+
+    // Фактический active_transport="tcp" режет до 10 даже при turn_transport="auto"
+    oauth_vk.streams = 30;
+    assert_eq!(
+        crate::multiwan::clamp_auto_workers_for_vkturn_with_transport(50, &oauth_vk, "tcp"),
+        10
+    );
 }

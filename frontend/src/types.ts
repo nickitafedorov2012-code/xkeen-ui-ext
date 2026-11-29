@@ -1195,30 +1195,40 @@ export interface VkTurnStatus {
   dtls_fallback_streams?: number
   /** Распределение активных потоков по WAN-каналам (fwmark -> число потоков) */
   wan_streams?: Record<string, number>
-  /** Режим авторизации VK в csqtt: "auto" | "oauth" | "anon" и т.п. */
-  vk_auth_mode?: string
-  /** Режим хэша звонка VK: "auto" | "v1" | "v2" */
-  vk_hash_mode?: string
-  /** Режим SRTP: "auto" | "dtls" | "wrap" */
-  srtp_mode?: string
-  /** Подсеть TURN: "auto" | "msk" | "spb" | "custom" */
+  /** Режим авторизации VK в csqtt: "vkcalls" | "legacy" | "auto_js" */
+  vk_auth_mode?: 'vkcalls' | 'legacy' | 'auto_js' | string
+  /** Режим хэша звонка VK: "auto" | "auto_js" | "manual" */
+  vk_hash_mode?: 'auto' | 'auto_js' | 'manual' | string
+  /** Режим SRTP: "auto" | "dtls-srtp" | "wrap-srtp" */
+  srtp_mode?: 'auto' | 'dtls-srtp' | 'wrap-srtp' | string
+  /** Режим обфускации трафика: "audio" | "video" | "unified" */
+  obfs_mode?: 'audio' | 'video' | 'unified' | string
+  /** TLS-отпечаток браузера для VK API */
+  fingerprint?: 'chrome' | 'firefox' | 'safari' | 'edge' | 'opera' | string
+  /** Подсеть TURN: "" (автовыбор) или ID из turn_subnets */
   turn_subnet?: string
-  /** Пользовательские IP TURN-серверов */
-  custom_turn_ips?: string[]
+  /** Список доступных подсетей TURN */
+  turn_subnets?: Array<{ id: string; title: string; cidr: string; count: number }>
+  /** Пользовательские IP TURN-серверов (строка через запятую) */
+  custom_turn_ips?: string
   /** Включён ли Gooby */
   gooby_enabled?: boolean
-  /** Стратегия Gooby */
-  gooby_strategy?: string
+  /** Стратегия Gooby: "current" | "gentle" | "extended" */
+  gooby_strategy?: 'current' | 'gentle' | 'extended' | string
   /** Отпечаток сертификата сервера (SHA-256 hex) */
   server_cert_fingerprint?: string
+  /** Поддерживается ли пиннинг сертификата текущим ядром csqtt */
+  server_cert_fingerprint_supported?: boolean
   /** Список client_id */
   client_ids?: string[]
   /** Наличие сохранённого vk_js_bootstrap */
   has_vk_js_bootstrap?: boolean
   /** Текущий этап/прогресс запуска ядра */
   startup_progress?: string | null
-  /** Строка или данные __CSQTT_TRAFFIC__| */
-  traffic_line?: string | null
+  /** Скорость передачи туннеля (байт/с) из __CSQTT_TRAFFIC__ */
+  traffic_tx_bps?: number
+  /** Скорость приёма туннеля (байт/с) из __CSQTT_TRAFFIC__ */
+  traffic_rx_bps?: number
   /** Фоновая установка компонента (ядра) */
   install?: VkTurnCoreInstall
 }
@@ -1253,8 +1263,10 @@ export interface VkTurnConfigPayload {
   vk_auth_mode?: string
   vk_hash_mode?: string
   srtp_mode?: string
+  obfs_mode?: string
+  fingerprint?: string
   turn_subnet?: string
-  custom_turn_ips?: string[]
+  custom_turn_ips?: string
   gooby_enabled?: boolean
   gooby_strategy?: string
   server_cert_fingerprint?: string

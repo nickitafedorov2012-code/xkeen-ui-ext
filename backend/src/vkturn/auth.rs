@@ -320,6 +320,12 @@ pub fn selected_vk_token(cfg: &VkTurnConfig) -> Option<&str> {
 
 /// Строгая проверка источника звонков в зависимости от выбранного режима авторизации.
 pub fn validate_auth_source(cfg: &VkTurnConfig) -> Result<(), String> {
+    if normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js" {
+        if !cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(cfg).is_some() {
+            return Ok(());
+        }
+        return Err("Выбран режим Auto JS, но не задан vk_js_bootstrap и не выполнен вход в аккаунт VK".into());
+    }
     match cfg.auth_mode.as_str() {
         "manual" => {
             if call_hashes(cfg).is_empty() {
@@ -412,6 +418,41 @@ pub fn format_vk_bootstrap_line(token: &str, user_id: u64) -> String {
     let raw = serde_json::to_string(&payload).unwrap_or_default();
     let b64 = crate::adguard::base64_encode(raw.as_bytes());
     format!("VK_JS_BOOTSTRAP:{b64}\n")
+}
+
+/// Формирует валидную строку `VK_JS_BOOTSTRAP:<base64-json>\n` для stdin csqtt-client (`vk_js_calls::Bootstrap`).
+/// Принимает как сохранённый `vk_js_bootstrap` (префикс, base64, JSON или токен), так и OAuth-токен при `auto_js`.
+pub fn format_vk_js_bootstrap_stdin_line(cfg: &VkTurnConfig) -> Option<String> {
+    use base64::Engine;
+    let raw = cfg.vk_js_bootstrap.trim();
+    if !raw.is_empty() {
+        let candidate = raw.strip_prefix("VK_JS_BOOTSTRAP:").unwrap_or(raw).trim();
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(candidate) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&decoded) {
+                if v.get("token").and_then(|t| t.as_str()).is_some_and(|t| !t.trim().is_empty()) {
+                    return Some(format!("VK_JS_BOOTSTRAP:{candidate}\n"));
+                }
+            }
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) {
+            if v.get("token").and_then(|t| t.as_str()).is_some_and(|t| !t.trim().is_empty()) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(candidate.as_bytes());
+                return Some(format!("VK_JS_BOOTSTRAP:{b64}\n"));
+            }
+        }
+        if let Ok((tok, uid)) = parse_vk_redirect_hash(candidate) {
+            return Some(format_vk_bootstrap_line(&tok, uid.or(cfg.vk_user_id).unwrap_or(0)));
+        }
+        return None;
+    }
+    if normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js"
+        || normalize_vk_auth_mode(&cfg.vk_auth_mode) == "auto_js"
+    {
+        if let Some(tok) = selected_vk_token(cfg) {
+            return Some(format_vk_bootstrap_line(tok, cfg.vk_user_id.unwrap_or(0)));
+        }
+    }
+    None
 }
 
 /// Запрос профиля пользователя через официальный VK API (users.get v=5.199).

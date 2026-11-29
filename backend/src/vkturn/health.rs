@@ -447,8 +447,13 @@ impl VkTurnManager {
         self.stop_locked(&mut slot).await;
         // Старые исключения снимаются всегда: адрес VPS мог смениться. Надзор поставит актуальные.
         remove_exemptions().await;
-        let has_token = selected_vk_token(&cfg).is_some();
-        if !cfg.enabled || (!has_token && call_hashes(&cfg).is_empty()) || cfg.password.is_empty() || cfg.peer.is_empty() {
+        let is_auto_js = normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js";
+        let has_auth = if is_auto_js {
+            !cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(&cfg).is_some()
+        } else {
+            selected_vk_token(&cfg).is_some() || !call_hashes(&cfg).is_empty()
+        };
+        if !cfg.enabled || !has_auth || cfg.password.is_empty() || cfg.peer.is_empty() {
             self.rt.write().await.phase = VkTurnPhase::Disabled;
             return;
         }
@@ -536,14 +541,21 @@ impl VkTurnManager {
             let known_turn = self.rt.read().await.turn_ips.clone();
             apply_exemptions(&cfg.peer, &known_turn).await;
 
+            let is_auto_js = normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js";
+
             // Завершаем прошлые авто-звонки, если были
             if let Some(tok) = selected_vk_token(&cfg) {
-                finish_vk_calls_batch(&state.http, tok, &auto_call_ids).await;
-                auto_call_ids.clear();
+                if !auto_call_ids.is_empty() {
+                    finish_vk_calls_batch(&state.http, tok, &auto_call_ids).await;
+                    auto_call_ids.clear();
+                }
             }
 
-            // Получаем хеши звонков: автоматически через calls.start (с VkRequestPacer) или из конфига
-            let hashes = if let Some(tok) = selected_vk_token(&cfg) {
+            // Получаем хеши звонков: в режиме auto_js их создаёт само ядро через VK_JS_BOOTSTRAP,
+            // иначе создаём через API calls.start (с VkRequestPacer) или берём из конфига.
+            let hashes = if is_auto_js {
+                Vec::new()
+            } else if let Some(tok) = selected_vk_token(&cfg) {
                 if !tok.trim().is_empty() {
                     let workers = effective_workers_for_transport(&cfg, active_transport);
                     let needed = call_count_for_workers(workers);
@@ -603,8 +615,15 @@ impl VkTurnManager {
             let uds_name = new_tun_uds_name();
             let mut transport_switched = false;
             let mut fatal_stop = false;
+            let session_salt = crate::auth::random_hex(16);
             let mut cmd = tokio::process::Command::new(&self.core_path);
-            let mut args = build_client_args_for_uds_with_transport(&cfg, &hashes, &uds_name, active_transport);
+            let mut args = build_client_args_for_uds_with_transport_and_salt(
+                &cfg,
+                &hashes,
+                &uds_name,
+                active_transport,
+                &session_salt,
+            );
             let wan_spec = self.wan_marks_spec.lock().await.clone();
             let use_wan_marks = !wan_spec.is_empty() && self.core_sha256_matches_expected_async().await;
             self.started_with_wan_marks
@@ -654,6 +673,12 @@ impl VkTurnManager {
                 rt.dtls_fallback_streams = 0;
                 rt.dtls_ok_workers.clear();
                 rt.dtls_fallback_workers.clear();
+                rt.target_workers = 0;
+                rt.wan_streams.clear();
+                rt.gooby_active = false;
+                rt.gooby_strategy = None;
+                rt.traffic_tx_bps = 0;
+                rt.traffic_rx_bps = 0;
                 rt.started_at = Some(Instant::now());
                 rt.last_progress_at = None;
                 rt.startup_progress = None;
@@ -683,27 +708,20 @@ impl VkTurnManager {
             drop(eff_tx);
             let mut stdin = child.stdin.take();
             if let Some(si) = stdin.as_mut() {
-                let raw_boot = cfg.vk_js_bootstrap.trim();
-                if !raw_boot.is_empty() {
-                    let line = if raw_boot.starts_with("VK_JS_BOOTSTRAP:") {
-                        format!("{raw_boot}\n")
-                    } else {
-                        format!("VK_JS_BOOTSTRAP:{raw_boot}\n")
-                    };
+                if let Some(line) = format_vk_js_bootstrap_stdin_line(&cfg) {
                     let _ = si.write_all(line.as_bytes()).await;
                     let _ = si.flush().await;
-                } else if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "auto_js" {
-                    if let Some(tok) = selected_vk_token(&cfg) {
-                        let line = format_vk_bootstrap_line(tok, cfg.vk_user_id.unwrap_or(0));
-                        let _ = si.write_all(line.as_bytes()).await;
-                        let _ = si.flush().await;
-                    }
+                } else if is_auto_js {
+                    crate::log_w!("[VK-туннель] Режим auto_js активен, но данные VK_JS_BOOTSTRAP отсутствуют или некорректны");
                 }
             }
             let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<String>();
             *self.stdin_tx.lock().await = Some(ctrl_tx);
             let mut fd_handoff: Option<FdHandoff> = None;
             let mut handoff_recovery = HandoffRecovery::new();
+            let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<bool>();
+            let mut probe_in_flight = false;
+            let mut paused_by_probe: Option<Instant> = None;
 
             // ждём: выход процесса / команду стоп / «висим без соединений» дольше допустимого
             let started = Instant::now();
@@ -771,11 +789,14 @@ impl VkTurnManager {
                             break "критическая ошибка авторизации или протокола".to_string();
                         }
                         LineEffect::NetworkProbe => {
-                            let reachable = VkNetworkProbePolicy::probe_vk_reachability(&state.http).await;
-                            if let Some(si) = stdin.as_mut() {
-                                let cmd_str = if reachable { b"RESUME\n".as_slice() } else { b"PAUSE\n".as_slice() };
-                                let _ = si.write_all(cmd_str).await;
-                                let _ = si.flush().await;
+                            if !probe_in_flight {
+                                probe_in_flight = true;
+                                let http = state.http.clone();
+                                let tx = probe_tx.clone();
+                                tokio::spawn(async move {
+                                    let reachable = VkNetworkProbePolicy::probe_vk_reachability(&http).await;
+                                    let _ = tx.send(reachable);
+                                });
                             }
                         }
                         LineEffect::CallUnavailable { .. } => {
@@ -793,6 +814,28 @@ impl VkTurnManager {
                         }
                         LineEffect::None => {}
                     },
+                    Some(reachable) = probe_rx.recv() => {
+                        probe_in_flight = false;
+                        if reachable {
+                            if paused_by_probe.take().is_some() {
+                                let mut rt = self.rt.write().await;
+                                rt.zero_streams_since = Some(Instant::now());
+                                rt.network_suspect = false;
+                            } else {
+                                self.rt.write().await.network_suspect = false;
+                            }
+                            if let Some(si) = stdin.as_mut() {
+                                let _ = si.write_all(b"RESUME\n").await;
+                                let _ = si.flush().await;
+                            }
+                        } else {
+                            paused_by_probe.get_or_insert_with(Instant::now);
+                            if let Some(si) = stdin.as_mut() {
+                                let _ = si.write_all(b"PAUSE\n").await;
+                                let _ = si.flush().await;
+                            }
+                        }
+                    }
                     _ = handoff_tick.tick() => {
                         if self.drive_handoff(&tun, run_generation, &uds_name, &mut fd_handoff, &mut handoff_recovery).await {
                             graceful_stop_child(&mut child, &mut stdin).await;
@@ -801,13 +844,25 @@ impl VkTurnManager {
                     }
                     _ = tick.tick() => {
                         ticks = ticks.wrapping_add(1);
+                        if paused_by_probe.is_some() && !probe_in_flight {
+                            probe_in_flight = true;
+                            let http = state.http.clone();
+                            let tx = probe_tx.clone();
+                            tokio::spawn(async move {
+                                let reachable = VkNetworkProbePolicy::probe_vk_reachability(&http).await;
+                                let _ = tx.send(reachable);
+                            });
+                        }
+                        let pause_timed_out = paused_by_probe
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(600));
                         let (turn_now, is_connected, dtls_ok, dtls_fallback, stalled, startup_stalled, recovery_action) = {
                             let mut rt = self.rt.write().await;
                             let turn_now = rt.turn_ips.clone();
                             let is_connected = rt.phase == VkTurnPhase::Connected && rt.tun_attached;
                             let dtls_ok = rt.dtls_ok_streams;
                             let dtls_fallback = rt.dtls_fallback_streams;
-                            let stalled = rt.connected_streams == 0
+                            let stalled = (paused_by_probe.is_none() || pause_timed_out)
+                                && rt.connected_streams == 0
                                 && rt.zero_streams_since.map(|t| t.elapsed() > stall_limit(rt.phase)).unwrap_or(false);
                             let startup_stalled = rt.connected_streams == 0
                                 && started.elapsed() > Duration::from_secs(STARTUP_DIAGNOSTIC_SECS)
@@ -1278,12 +1333,16 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
     }
 
     if flash_safe {
+        let prev_cfg = state.config.read().await.vkturn.clone();
         state.vkturn.stop().await;
         kill_stale_from_pidfile().await;
         let dest_tmp = format!("{CORE_PATH}.new");
         if let Err(e) = tokio::fs::copy(&tmp, &dest_tmp).await {
             let _ = tokio::fs::remove_file(&dest_tmp).await;
             let _ = tokio::fs::remove_file(&tmp).await;
+            if prev_cfg.enabled && std::path::Path::new(CORE_PATH).is_file() {
+                state.vkturn.restart(prev_cfg, state.clone()).await;
+            }
             return Err(format!("Ошибка копирования бинарника в {dest_tmp}: {e}"));
         }
         #[cfg(unix)]
@@ -1294,6 +1353,9 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
         if let Err(e) = tokio::fs::rename(&dest_tmp, CORE_PATH).await {
             let _ = tokio::fs::remove_file(&dest_tmp).await;
             let _ = tokio::fs::remove_file(&tmp).await;
+            if prev_cfg.enabled && std::path::Path::new(CORE_PATH).is_file() {
+                state.vkturn.restart(prev_cfg, state.clone()).await;
+            }
             return Err(format!("Ошибка атомарной замены бинарника {CORE_PATH}: {e}"));
         }
         let _ = tokio::fs::remove_file(&tmp).await;
