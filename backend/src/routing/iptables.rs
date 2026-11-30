@@ -125,7 +125,8 @@ pub fn apply_routing_with_filters_and_default_ips(
         return Err("В config.yaml отсутствует секция rules:".to_string());
     }
     let mut current = sync_disabled_providers_in_yaml(yaml, &cfg.disabled_providers).unwrap_or_else(|_| yaml.to_string());
-    current = ensure_active_providers_in_proxy_groups(&current, &cfg.disabled_providers);
+    current = ensure_active_providers_in_proxy_groups_for_cfg(&current, cfg);
+    current = ensure_auto_proxy_groups(&current, cfg);
     let global_whitelist_active = cfg.whitelist.enabled
         && cfg.whitelist.enabled_by != crate::config::WhitelistEnabledBy::Devices;
 

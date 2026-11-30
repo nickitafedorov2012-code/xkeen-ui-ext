@@ -3230,6 +3230,13 @@ fn is_concrete_server_candidate(name: &str) -> bool {
         && !t.eq_ignore_ascii_case("follow_failover")
 }
 
+fn is_primary_selector_candidate(name: &str) -> bool {
+    let t = name.trim();
+    is_concrete_server_candidate(t)
+        || t.eq_ignore_ascii_case("Fastest")
+        || t.eq_ignore_ascii_case("Fallback")
+}
+
 /// Вычисляет целевой сервер туннеля для восстановления селекторов после `reload_config` или старта панели.
 pub fn desired_tunnel_server_for_cfg(
     cfg: &AppConfig,
@@ -3237,8 +3244,14 @@ pub fn desired_tunnel_server_for_cfg(
 ) -> Option<String> {
     if let Some(live) = pre_reload_proxy_now
         .map(str::trim)
-        .filter(|s| is_concrete_server_candidate(s))
+        .filter(|s| is_primary_selector_candidate(s))
     {
+        if live.eq_ignore_ascii_case("Fastest") {
+            return Some("Fastest".to_string());
+        }
+        if live.eq_ignore_ascii_case("Fallback") {
+            return Some("Fallback".to_string());
+        }
         return Some(live.to_string());
     }
     if cfg.whitelist.enabled {
@@ -3364,6 +3377,7 @@ pub async fn restore_active_selectors_after_reload(
                 .map(str::to_string);
             let wl_target = desired_for_primary
                 .as_ref()
+                .filter(|c| is_concrete_server_candidate(c))
                 .filter(|c| wl_all.is_empty() || wl_all.iter().any(|x| x == *c))
                 .cloned()
                 .or_else(|| configured_wl.filter(|c| wl_all.is_empty() || wl_all.iter().any(|x| x == c)));

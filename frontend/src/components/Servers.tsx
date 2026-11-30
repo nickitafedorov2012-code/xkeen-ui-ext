@@ -385,16 +385,17 @@ export default function Servers({ notify, status, refresh }: Props) {
       }
       const isPool = isPoolServer(s)
       const isFreeSubCard = s.protocol === 'FREE-VPN' || s.protocol === 'FREE-WL'
+      const isAutoGroupCard = s.id === 'Fastest' || s.id === 'Fallback'
       if (poolOnly && !isPool) {
         return false
       }
-      if (!poolOnly && !showPools && isPool && !isFreeSubCard && !selectedProviders.has('__pool__')) {
+      if (!poolOnly && !showPools && isPool && !isFreeSubCard && !isAutoGroupCard && !selectedProviders.has('__pool__')) {
         return false
       }
       if (flowOnly && getFlowStatus(s) !== 'ok') {
         return false
       }
-      if (hideOffline && !isFreeSubCard && !s.is_active && (s.ping_ms <= 0 || s.ping_ms >= 9999)) {
+      if (hideOffline && !isFreeSubCard && !isAutoGroupCard && !s.is_active && (s.ping_ms <= 0 || s.ping_ms >= 9999)) {
         return false
       }
       if (selectedProviders.size > 0) {

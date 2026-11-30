@@ -495,6 +495,8 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
     let mut filter_done = false;
     let mut proxies_done = false;
     let mut include_seen = false;
+    let mut has_use_in_group = false;
+    let mut has_empty_use_fallback = false;
     let mut in_old_proxies_list = false;
 
     for line in yaml.lines() {
@@ -519,7 +521,7 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
                 if use_explicit && !proxies_done && !kept.is_empty() {
                     push_proxies_block(&mut out, &kept);
                 }
-                if !use_explicit && !include_seen {
+                if !use_explicit && !include_seen && (!has_use_in_group || !kept.is_empty()) && !has_empty_use_fallback {
                     out.push("    include-all: true".to_string());
                 }
             }
@@ -527,6 +529,8 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
             filter_done = false;
             proxies_done = false;
             include_seen = false;
+            has_use_in_group = false;
+            has_empty_use_fallback = false;
             in_old_proxies_list = false;
             out.push(line.to_string());
             continue;
@@ -542,7 +546,7 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
                 if use_explicit && !proxies_done && !kept.is_empty() {
                     push_proxies_block(&mut out, &kept);
                 }
-                if !use_explicit && !include_seen {
+                if !use_explicit && !include_seen && (!has_use_in_group || !kept.is_empty()) && !has_empty_use_fallback {
                     out.push("    include-all: true".to_string());
                 }
                 in_target = false;
@@ -556,6 +560,16 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
                     continue;
                 }
                 in_old_proxies_list = false;
+            }
+
+            if trimmed.ends_with("# xk-empty-use-fallback") {
+                has_empty_use_fallback = true;
+                out.push(line.to_string());
+                continue;
+            }
+
+            if trimmed == "use:" || trimmed.starts_with("use:") {
+                has_use_in_group = true;
             }
 
             if trimmed.starts_with("exclude-filter:") {
@@ -612,7 +626,7 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
         if use_explicit && !proxies_done && !kept.is_empty() {
             push_proxies_block(&mut out, &kept);
         }
-        if !use_explicit && !include_seen {
+        if !use_explicit && !include_seen && (!has_use_in_group || !kept.is_empty()) && !has_empty_use_fallback {
             out.push("    include-all: true".to_string());
         }
     }

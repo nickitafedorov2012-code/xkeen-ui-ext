@@ -3606,8 +3606,12 @@ rules:
 
         let (applied, _) = apply_routing(stale_yaml, &cfg).expect("apply_routing must succeed");
         assert!(
-            applied.contains("  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\n      - DIRECT\n    use:\n      - osnovnaya\n"),
-            "PROXY must automatically receive existing provider osnovnaya:\n{applied}"
+            applied.contains("  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\n      - DIRECT\n      - Fallback\n    use:\n      - osnovnaya\n"),
+            "PROXY must automatically receive existing provider osnovnaya and Fallback:\n{applied}"
+        );
+        assert!(
+            applied.contains("  - name: Fallback\n    type: fallback\n"),
+            "Missing Fallback group must be auto-created:\n{applied}"
         );
         assert!(
             applied.contains("  - name: '🛡️ Whitelist'\n    type: select\n    proxies:\n      - DIRECT\n    use:\n      - free_wl\n      - osnovnaya\n"),
@@ -3721,4 +3725,80 @@ rules:
         assert!(forced.contains("- GEOSITE,category-ru,DIRECT"), "category-ru added:\n{forced}");
         assert!(forced.contains("- GEOIP,RU,DIRECT"), "GEOIP,RU added:\n{forced}");
         assert!(forced.contains("- MATCH,PROXY"), "MATCH switched to PROXY:\n{forced}");
+    }
+
+    #[test]
+    fn regression_ensure_auto_proxy_groups_creates_fastest_and_fallback_idempotently() {
+        let bare_router_yaml = "\
+mixed-port: 7892
+proxy-providers:
+  geodemamain:
+    type: http
+    url: \"https://example.invalid/sub\"
+  free_wl:
+    type: file
+    path: \"./providers/free_wl.yaml\"
+  __free_sub_probe:
+    type: file
+    path: \"./providers/__free_sub_probe.yaml\"
+proxy-groups:
+# --- AUTO-CANARY-GROUP-BEGIN ---
+  - name: '🛡️ Canary Probe'
+    type: select
+    proxies:
+      - DIRECT
+      - REJECT
+    use:
+      - geodemamain
+# --- AUTO-CANARY-GROUP-END ---
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+    use:
+      - geodemamain
+rules:
+  - GEOIP,RU,DIRECT
+  - MATCH,PROXY
+";
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.whitelist_providers.push("free_wl".to_string());
+
+        let (applied, _) = apply_routing(bare_router_yaml, &cfg).expect("apply_routing must succeed");
+        assert!(applied.contains("  - name: Fastest\n    type: url-test\n"), "Fastest must be created:\n{applied}");
+        assert!(applied.contains("  - name: Fallback\n    type: fallback\n"), "Fallback must be created:\n{applied}");
+        assert!(applied.contains("    lazy: true\n"), "Auto groups must have lazy: true:\n{applied}");
+        assert!(
+            applied.contains("  - name: PROXY\n    type: select\n    proxies:\n      - DIRECT\n      - Fastest\n      - Fallback\n"),
+            "PROXY must reference Fastest and Fallback:\n{applied}"
+        );
+
+        let fastest_start = applied.find("  - name: Fastest\n").unwrap();
+        let fastest_tail = &applied[fastest_start..];
+        let fastest_end = fastest_tail.find("  - name: Fallback\n").unwrap();
+        let fastest_block = &fastest_tail[..fastest_end];
+        assert!(fastest_block.contains("- geodemamain"), "Fastest must use geodemamain:\n{fastest_block}");
+        assert!(!fastest_block.contains("free_wl"), "Fastest must isolate free_wl:\n{fastest_block}");
+        assert!(!fastest_block.contains("__free_sub_probe"), "Fastest must exclude __free_sub_probe:\n{fastest_block}");
+        assert!(!fastest_block.contains("include-all"), "Fastest must NOT inject include-all:\n{fastest_block}");
+
+        let (second_pass, _) = apply_routing(&applied, &cfg).expect("second pass must succeed");
+        assert_eq!(applied, second_pass, "apply_routing with auto groups must be strictly idempotent");
+
+        let no_prov_yaml = "\
+mixed-port: 7892
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,PROXY
+";
+        let (no_prov_applied, _) = apply_routing(no_prov_yaml, &cfg).expect("empty provider apply_routing must succeed");
+        assert!(no_prov_applied.contains("  - name: Fastest\n"), "Fastest created without providers");
+        assert!(no_prov_applied.contains("- DIRECT # xk-empty-use-fallback"), "Empty auto group must have DIRECT fallback:\n{no_prov_applied}");
+        let (no_prov_second, _) = apply_routing(&no_prov_applied, &cfg).expect("empty provider second pass must succeed");
+        let (no_prov_third, _) = apply_routing(&no_prov_second, &cfg).expect("empty provider third pass must succeed");
+        assert_eq!(no_prov_second, no_prov_third, "Empty provider auto groups must stay idempotent");
     }

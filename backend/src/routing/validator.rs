@@ -464,6 +464,10 @@ fn parse_group_name_line(trimmed: &str) -> &str {
 
 /// Гарантирует присутствие провайдера `id` в секции `use:` основных прокси-групп (`PROXY`, `Proxy`, `Fastest`, `Fallback`, `🛡️ Whitelist`, `🛡️ Canary Probe`, `🎮 Gaming`, а также основной группы маршрутизации).
 pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
+    add_provider_to_proxy_groups_internal(yaml, id, true)
+}
+
+fn add_provider_to_proxy_groups_internal(yaml: &str, id: &str, include_auto_groups: bool) -> String {
     let id = id.trim();
     if id.is_empty() {
         return yaml.to_string();
@@ -489,15 +493,18 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
     let mut target_groups: Vec<String> = vec![
         "PROXY".to_string(),
         "Proxy".to_string(),
-        "Fastest".to_string(),
-        "Fallback".to_string(),
         crate::routing::WHITELIST_GROUP_NAME.to_string(),
         "🛡️ Canary Probe".to_string(),
         "🎮 Gaming".to_string(),
     ];
+    if include_auto_groups {
+        target_groups.push("Fastest".to_string());
+        target_groups.push("Fallback".to_string());
+    }
     for extra in [main_target, match_target] {
         if !extra.is_empty()
             && !matches!(extra.as_str(), "DIRECT" | "REJECT" | "GLOBAL")
+            && (include_auto_groups || (extra != "Fastest" && extra != "Fallback"))
             && !target_groups.iter().any(|g| g == &extra)
         {
             target_groups.push(extra);
@@ -795,6 +802,7 @@ pub fn add_provider_to_proxy_groups(yaml: &str, id: &str) -> String {
 
 /// Гарантирует присутствие всех активных пользовательских подписок из `proxy-providers:`
 /// в переключаемых группах `proxy-groups` (кроме отключённых в `disabled_providers`).
+#[allow(dead_code)]
 pub fn ensure_active_providers_in_proxy_groups(yaml: &str, disabled_providers: &[String]) -> String {
     let mut current = yaml.to_string();
     for prov in parse_user_provider_names(yaml) {
@@ -804,6 +812,332 @@ pub fn ensure_active_providers_in_proxy_groups(yaml: &str, disabled_providers: &
         current = add_provider_to_proxy_groups(&current, &prov);
     }
     current
+}
+
+fn is_bs_provider_for_auto_groups(prov: &str, cfg: &crate::config::AppConfig) -> bool {
+    let p = prov.trim();
+    p.eq_ignore_ascii_case("free_wl") || crate::failover::provider_matches_whitelist(p, cfg)
+}
+
+/// Привязывает активные подписки из `proxy-providers:` с учётом изоляции БС-провайдеров от `Fastest`/`Fallback`.
+pub fn ensure_active_providers_in_proxy_groups_for_cfg(yaml: &str, cfg: &crate::config::AppConfig) -> String {
+    let mut current = yaml.to_string();
+    for prov in parse_user_provider_names(yaml) {
+        if cfg.disabled_providers.iter().any(|dp| dp.eq_ignore_ascii_case(prov.trim())) {
+            continue;
+        }
+        let include_auto = !is_bs_provider_for_auto_groups(&prov, cfg);
+        current = add_provider_to_proxy_groups_internal(&current, &prov, include_auto);
+    }
+    current
+}
+
+fn format_auto_group_proxy_entry(p: &str) -> String {
+    if p.contains(':') || p.contains('[') || p.contains(']') || p.contains('#') || p.contains('\'') || p.contains('"') {
+        format!("      - '{}'", p.replace('\'', "''"))
+    } else {
+        format!("      - {p}")
+    }
+}
+
+fn build_auto_proxy_group_lines(
+    name: &str,
+    group_type: &str,
+    tolerance: Option<u32>,
+    hc_url: &str,
+    interval: u32,
+    static_proxies: &[String],
+    providers: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(format!("  - name: {name}"));
+    out.push(format!("    type: {group_type}"));
+    out.push(format!("    url: {hc_url}"));
+    out.push(format!("    interval: {interval}"));
+    if let Some(tol) = tolerance {
+        out.push(format!("    tolerance: {tol}"));
+    }
+    out.push("    lazy: true".to_string());
+    if static_proxies.is_empty() && providers.is_empty() {
+        out.push("    proxies: # xk-empty-use-fallback".to_string());
+        out.push("      - DIRECT # xk-empty-use-fallback".to_string());
+    } else {
+        if !static_proxies.is_empty() {
+            out.push("    proxies:".to_string());
+            for sp in static_proxies {
+                out.push(format_auto_group_proxy_entry(sp));
+            }
+        }
+        if !providers.is_empty() {
+            out.push("    use:".to_string());
+            for p in providers {
+                out.push(format!("      - {p}"));
+            }
+        }
+    }
+    out
+}
+
+fn ensure_entries_in_select_group(group_slice: &mut Vec<String>, entries: &[&str]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut existing: Vec<String> = Vec::new();
+    let mut inline_idx: Option<usize> = None;
+    let mut block_idx: Option<usize> = None;
+    let mut block_end: Option<usize> = None;
+    let mut use_idx: Option<usize> = None;
+    let mut proxies_indent = 4usize;
+
+    let mut in_proxies = false;
+    for (idx, line) in group_slice.iter().enumerate() {
+        let t = line.trim();
+        let ind = line.len() - line.trim_start().len();
+        if idx == 0 {
+            continue;
+        }
+        if in_proxies {
+            if !t.is_empty() && ind <= proxies_indent {
+                in_proxies = false;
+                block_end = Some(idx);
+            } else if t.starts_with('-') {
+                let val = t.trim_start_matches('-').trim().trim_matches('\'').trim_matches('"').to_string();
+                existing.push(val);
+                continue;
+            }
+        }
+        if (t.starts_with("proxies: [") || t.starts_with("proxies:[")) && t.ends_with(']') {
+            inline_idx = Some(idx);
+            let inner = t.trim_start_matches("proxies:").trim();
+            let inner = &inner[1..inner.len() - 1];
+            for item in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                existing.push(item.trim_matches('\'').trim_matches('"').to_string());
+            }
+        } else if t == "proxies:" || t.starts_with("proxies: #") {
+            block_idx = Some(idx);
+            proxies_indent = ind;
+            in_proxies = true;
+        } else if (t == "use:" || t.starts_with("use:") || t.starts_with("# use-disabled:")) && use_idx.is_none() {
+            use_idx = Some(idx);
+        }
+    }
+    if in_proxies && block_end.is_none() {
+        block_end = Some(group_slice.len());
+    }
+
+    let missing: Vec<&str> = entries
+        .iter()
+        .copied()
+        .filter(|e| !existing.iter().any(|x| x == *e))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+
+    if let Some(idx) = inline_idx {
+        let line = &group_slice[idx];
+        let indent_sp = &line[..line.len() - line.trim_start().len()];
+        let mut items: Vec<String> = Vec::new();
+        let inner = line.trim().trim_start_matches("proxies:").trim();
+        let inner = &inner[1..inner.len() - 1];
+        for item in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            items.push(item.to_string());
+        }
+        for m in missing {
+            items.push(m.to_string());
+        }
+        group_slice[idx] = format!("{indent_sp}proxies: [{}]", items.join(", "));
+    } else if block_idx.is_some() {
+        let insert_at = block_end.unwrap_or(group_slice.len()).min(group_slice.len());
+        let item_indent = " ".repeat(proxies_indent + 2);
+        for (offset, m) in missing.into_iter().enumerate() {
+            group_slice.insert(insert_at + offset, format!("{item_indent}- {m}"));
+        }
+    } else {
+        let insert_at = use_idx.unwrap_or(group_slice.len()).min(group_slice.len());
+        group_slice.insert(insert_at, "    proxies:".to_string());
+        for (offset, m) in missing.into_iter().enumerate() {
+            group_slice.insert(insert_at + 1 + offset, format!("      - {m}"));
+        }
+    }
+}
+
+/// Гарантирует наличие встроенных авто-групп `Fastest` (`url-test`) и `Fallback` (`fallback`)
+/// в `proxy-groups:` (с `lazy: true` и изоляцией от БС-провайдеров), а также наличие ссылок
+/// на них в `proxies:` основной select-группы (`PROXY`/`Proxy`). Идемпотентна.
+pub fn ensure_auto_proxy_groups(yaml: &str, cfg: &crate::config::AppConfig) -> String {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let Some(pg_line_idx) = lines.iter().position(|l| {
+        let t = l.trim();
+        !l.starts_with(' ') && (t == "proxy-groups:" || t == "proxy-groups: []")
+    }) else {
+        return yaml.to_string();
+    };
+
+    let is_crlf = yaml.contains("\r\n");
+    let eol = if is_crlf { "\r\n" } else { "\n" };
+
+    let existing_groups = crate::routing::parse_existing_group_names(yaml);
+    let has_fastest = existing_groups.iter().any(|g| g == "Fastest");
+    let has_fallback = existing_groups.iter().any(|g| g == "Fallback");
+
+    let primary_group = ["PROXY", "Proxy"]
+        .iter()
+        .find(|g| existing_groups.iter().any(|eg| eg == **g))
+        .map(|g| (*g).to_string())
+        .or_else(|| {
+            let cand = crate::routing::find_proxy_target_group(yaml);
+            if !cand.is_empty()
+                && !matches!(
+                    cand.as_str(),
+                    "DIRECT" | "REJECT" | "GLOBAL" | "Fastest" | "Fallback" | "🎮 Gaming" | "🛡️ Canary Probe"
+                )
+                && cand != crate::routing::WHITELIST_GROUP_NAME
+                && existing_groups.iter().any(|eg| eg == &cand)
+            {
+                Some(cand)
+            } else {
+                None
+            }
+        });
+
+    let static_proxies: Vec<String> = crate::routing::parse_static_proxy_names(yaml)
+        .into_iter()
+        .filter(|n| {
+            !matches!(n.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE")
+                && !crate::failover::is_whitelist_server_full(n, n, None, cfg)
+        })
+        .collect();
+    let providers: Vec<String> = parse_user_provider_names(yaml)
+        .into_iter()
+        .filter(|p| {
+            !cfg.disabled_providers.iter().any(|dp| dp.eq_ignore_ascii_case(p.trim()))
+                && !is_bs_provider_for_auto_groups(p, cfg)
+        })
+        .collect();
+
+    let hc_url = cfg.health_check_url();
+    let interval = if cfg.mihomo.health_check_interval >= 60 {
+        cfg.mihomo.health_check_interval
+    } else {
+        300
+    };
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 24);
+    let mut i = 0usize;
+    let mut inserted_missing = false;
+
+    while i < lines.len() {
+        if i == pg_line_idx && lines[i].trim() == "proxy-groups: []" {
+            out.push("proxy-groups:".to_string());
+            i += 1;
+            continue;
+        }
+        if i > pg_line_idx && !inserted_missing {
+            let t = lines[i].trim();
+            let is_top = !lines[i].starts_with(' ') && !t.is_empty() && !t.starts_with('#');
+            if is_top {
+                if !has_fastest {
+                    out.extend(build_auto_proxy_group_lines(
+                        "Fastest",
+                        "url-test",
+                        Some(50),
+                        hc_url,
+                        interval,
+                        &static_proxies,
+                        &providers,
+                    ));
+                }
+                if !has_fallback {
+                    out.extend(build_auto_proxy_group_lines(
+                        "Fallback",
+                        "fallback",
+                        None,
+                        hc_url,
+                        interval,
+                        &static_proxies,
+                        &providers,
+                    ));
+                }
+                inserted_missing = true;
+            }
+        }
+
+        if i > pg_line_idx && !inserted_missing && lines[i].trim().starts_with("- name:") {
+            let group_start = i;
+            let mut group_end = i + 1;
+            while group_end < lines.len() {
+                let gl = lines[group_end];
+                let gt = gl.trim();
+                let g_top = !gl.starts_with(' ') && !gt.is_empty() && !gt.starts_with('#');
+                if g_top || gt.starts_with("- name:") {
+                    break;
+                }
+                group_end += 1;
+            }
+            let gname = parse_group_name_line(lines[group_start].trim()).to_string();
+            let mut group_slice: Vec<String> = lines[group_start..group_end].iter().map(|s| (*s).to_string()).collect();
+
+            if primary_group.as_deref() == Some(gname.as_str()) {
+                ensure_entries_in_select_group(&mut group_slice, &["Fastest", "Fallback"]);
+            } else if gname == "Fastest" || gname == "Fallback" {
+                let has_proxies = group_slice.iter().any(|l| {
+                    let t = l.trim();
+                    t == "proxies:" || t.starts_with("proxies:")
+                });
+                let has_use = group_slice.iter().any(|l| {
+                    let t = l.trim();
+                    t == "use:" || t.starts_with("use:")
+                });
+                let has_inc = group_slice.iter().any(|l| {
+                    let t = l.trim();
+                    t == "include-all: true" || t == "include-all-providers: true"
+                });
+                if !has_proxies && !has_use && !has_inc {
+                    group_slice.push("    proxies: # xk-empty-use-fallback".to_string());
+                    group_slice.push("      - DIRECT # xk-empty-use-fallback".to_string());
+                }
+            }
+
+            out.extend(group_slice);
+            i = group_end;
+            continue;
+        }
+
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+
+    if !inserted_missing {
+        if !has_fastest {
+            out.extend(build_auto_proxy_group_lines(
+                "Fastest",
+                "url-test",
+                Some(50),
+                hc_url,
+                interval,
+                &static_proxies,
+                &providers,
+            ));
+        }
+        if !has_fallback {
+            out.extend(build_auto_proxy_group_lines(
+                "Fallback",
+                "fallback",
+                None,
+                hc_url,
+                interval,
+                &static_proxies,
+                &providers,
+            ));
+        }
+    }
+
+    let mut res = out.join(eol);
+    if yaml.ends_with('\n') && !res.ends_with('\n') && !res.is_empty() {
+        res.push_str(eol);
+    }
+    res
 }
 
 /// Добавить служебный file-провайдер (без фонового health-check) в блок proxy-providers в config.yaml.

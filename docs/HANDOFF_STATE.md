@@ -1,10 +1,31 @@
 # HANDOFF STATE — XKeen Route UI/UX Swarm
 
-## Последнее обновление: 2026-11-30 02:16 MSK
+## Последнее обновление: 2026-11-30 12:29 MSK
 
-## Статус: [DONE] — Все оставшиеся открытые пункты из `КОСЯКИ.md` закрыты и покрыты автотестами
+## Статус: [DONE] — Системное восстановление `Fastest` и `Fallback` (YAML + reload persistence + UI) реализовано и собрано
 
 ### Текущий шаг [DONE]
+1. **`backend/src/routing/validator.rs` + `backend/src/routing/policy_routing.rs` + `backend/src/routing/iptables.rs`**:
+   - Добавлена идемпотентная функция `ensure_auto_proxy_groups(yaml, cfg)` (создаёт `Fastest` (`url-test`, `tolerance: 50`, `lazy: true`) и `Fallback` (`fallback`, `lazy: true`), наполняет не-БС провайдерами и статическими узлами, ставит `DIRECT # xk-empty-use-fallback` при пустых провайдерах и добавляет `- Fastest` и `- Fallback` в `PROXY`).
+   - Добавлена `ensure_active_providers_in_proxy_groups_for_cfg` для изоляции `free_wl` и `whitelist_providers` от `Fastest`/`Fallback`, и поправлена `apply_ignore_to_groups` в `policy_routing.rs`, чтобы не инжектить `include-all: true` при наличии `use:` без статических узлов и не ломать `# xk-empty-use-fallback`.
+   - Вызовы встроены в `apply_routing_with_filters_and_default_ips` (работает и на `reconcile_startup_yaml`, и при добавлении подписок).
+2. **`backend/src/mihomo.rs` + `backend/src/mihomo_tests.rs`**:
+   - Добавлена `is_primary_selector_candidate`: выбор `Fastest` или `Fallback` в `PROXY` сохраняется после `reload_config` и рестарта панели, а `🛡️ Whitelist` по-прежнему остаётся на своём БС-сервере (`is_concrete_server_candidate`).
+3. **`frontend/src/components/Servers.tsx` + `frontend/src/components/Servers.subscriptions.test.tsx`**:
+   - `Fastest` и `Fallback` показываются сразу в основном списке серверов (наравне с `FREE-VPN`/`FREE-WL`, в т.ч. при включённом `Скрыть оффлайн`).
+4. **Проверки после финальной правки**:
+   - `npm --prefix frontend test -- --run`: **53 файла, 444/444** ✅
+   - `npm --prefix frontend run build`: **built in 2.10s**, 0 ошибок TS ✅
+   - `cargo test --manifest-path backend/Cargo.toml --quiet`: **953/953** ✅
+   - `cargo zigbuild --manifest-path backend/Cargo.toml --release --target aarch64-unknown-linux-musl`: собран `backend/target/aarch64-unknown-linux-musl/release/xkeen-route` ✅
+
+### Следующий шаг [DONE]
+Выпущен коммит и тег `v1.17.4-beta.2` в ветку `dev` с обновлением `DEVELOPMENT.md`, `backend/Cargo.toml`, `backend/Cargo.lock` и `frontend/package.json` по согласованию с пользователем.
+
+---
+
+## Предыдущая история (выполнено ранее)
+### Предыдущий шаг [DONE] — Все оставшиеся открытые пункты из `КОСЯКИ.md` закрыты и покрыты автотестами
 Все выявленные остаточные проблемы из `КОСЯКИ.md` закрыты и проверены тестами:
 1. `frontend/src/components/Devices.tsx` (`Devices.test.tsx`): переведены все оставшиеся английские строки (`Нет оффлайн устройств`, `и ещё N…`, `Выбрано: N`, `Сменить политику`, `Сменить сервер`, `Удалить`, `Отмена`, `мс`).
 2. `frontend/src/components/zapret/AnalyticsSection.tsx`, `ZapretMainCard.tsx`, `Zapret.tsx`, `frontend/src/styles/light-theme-sections.css` (`Zapret.test.tsx`): добавлены семантические хуки светлой темы (`zapret-analytics-card`, `zapret-main-card`) с полными `[data-theme="light"]` переопределениями (убраны нечитаемые тёмные градиенты и светлый текст на белом фоне), статус `○ НЕ УСТАНОВЛЕН` при отсутствии Zapret и `HelpTip` на `NFQUEUE`, `--queue-bypass` и `UDP 443 DROP`.

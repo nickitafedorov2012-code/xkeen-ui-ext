@@ -97,7 +97,7 @@ describe('subscription controls', () => {
     }
   })
 
-  it('renders FREE-VPN and FREE-WL pool cards even when showPools is false', async () => {
+  it('renders FREE-VPN, FREE-WL, Fastest and Fallback cards even when showPools is false, while hiding PROXY', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === '/api/providers') {
         return response({ providers: [
@@ -116,7 +116,15 @@ describe('subscription controls', () => {
             ping_ms: 95, is_active: false, is_priority: false, is_pool: true, is_whitelist: true, provider: 'free_wl',
           },
           {
-            id: 'Fastest', name: 'Fastest Pool', protocol: 'URL-TEST', host: 'pool', port: 0,
+            id: 'Fastest', name: '⚡ Fastest (Авто)', protocol: 'URL-TEST', host: 'Авто: NL', port: 0,
+            ping_ms: 50, is_active: false, is_priority: false, is_pool: true, is_whitelist: false,
+          },
+          {
+            id: 'Fallback', name: '🛡️ Fallback (Авто)', protocol: 'FALLBACK', host: 'Авто: NL', port: 0,
+            ping_ms: 60, is_active: false, is_priority: false, is_pool: true, is_whitelist: false,
+          },
+          {
+            id: 'PROXY', name: '🌐 PROXY', protocol: 'POOL (SELECTOR)', host: 'Выбран: NL', port: 0,
             ping_ms: 50, is_active: false, is_priority: false, is_pool: true, is_whitelist: false,
           },
         ] })
@@ -129,7 +137,9 @@ describe('subscription controls', () => {
       await act(async () => { root.render(<Servers notify={vi.fn()} />) })
       expect(container.textContent).toContain('Бесплатный VPN (Авто)')
       expect(container.textContent).toContain('Бесплатный обход БС (Авто)')
-      expect(container.textContent).not.toContain('Fastest Pool')
+      expect(container.textContent).toContain('⚡ Fastest (Авто)')
+      expect(container.textContent).toContain('🛡️ Fallback (Авто)')
+      expect(container.textContent).not.toContain('🌐 PROXY')
     } finally { await act(async () => { root.unmount() }); container.remove() }
   })
 

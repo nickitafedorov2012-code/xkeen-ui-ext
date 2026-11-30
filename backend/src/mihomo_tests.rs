@@ -1038,18 +1038,18 @@ async fn regression_v1_16_15_desired_tunnel_server_and_reload_selector_restore()
     cfg.whitelist.follow_failover = false;
     cfg.whitelist.target_server = Some("📞 VK-туннель [БС]".into());
 
-    // 1. desired_tunnel_server_for_cfg: concrete pre_reload wins over cfg; meta-groups ignored
+    // 1. desired_tunnel_server_for_cfg: concrete pre_reload or explicit Fastest/Fallback wins over cfg
     assert_eq!(
         desired_tunnel_server_for_cfg(&cfg, Some("🇫🇮 Finland")).as_deref(),
         Some("🇫🇮 Finland")
     );
     assert_eq!(
         desired_tunnel_server_for_cfg(&cfg, Some("Fallback")).as_deref(),
-        Some("📞 VK-туннель [БС]")
+        Some("Fallback")
     );
     assert_eq!(
         desired_tunnel_server_for_cfg(&cfg, Some("Fastest")).as_deref(),
-        Some("📞 VK-туннель [БС]")
+        Some("Fastest")
     );
     assert_eq!(
         desired_tunnel_server_for_cfg(&cfg, None).as_deref(),
@@ -2154,5 +2154,94 @@ fn regression_select_groups_to_switch_prefers_custom_selector_over_global() {
     assert!(
         groups.iter().any(|g| g == "🌐 Proxy"),
         "Custom main selector must not be dropped because of GLOBAL: {groups:?}"
+    );
+}
+
+#[tokio::test]
+async fn regression_reload_config_preserves_fastest_and_fallback_selection_without_overwriting_whitelist() {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    let _cache_guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_proxies_cache_for_test();
+
+    let mut cfg = AppConfig::default();
+    cfg.failover.priority_server = "🇩🇪 Обход".into();
+    cfg.failover.priority_chain = vec!["🇩🇪 Обход".into()];
+    cfg.whitelist.enabled = true;
+    cfg.whitelist.target_server = Some("📞 VK-туннель [БС]".into());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.mihomo.host = "127.0.0.1".into();
+    cfg.mihomo.port = listener.local_addr().unwrap().port();
+
+    let reloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reloaded_srv = reloaded.clone();
+    let calls: Arc<Mutex<Vec<(axum::http::Method, String, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let calls_srv = calls.clone();
+
+    let app = Router::new().fallback(move |req: Request| {
+        let reloaded_srv = reloaded_srv.clone();
+        let calls_srv = calls_srv.clone();
+        async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let body_bytes = axum::body::to_bytes(req.into_body(), 4096)
+                .await
+                .unwrap_or_default();
+            let body_name = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                .ok()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string));
+            calls_srv.lock().unwrap().push((method.clone(), path.clone(), body_name));
+
+            match (method, path.as_str()) {
+                (axum::http::Method::GET, "/proxies") => {
+                    let (proxy_now, wl_now) = if reloaded_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("DIRECT", "DIRECT")
+                    } else {
+                        ("Fastest", "📞 VK-туннель [БС]")
+                    };
+                    Json(json!({
+                        "proxies": {
+                            "PROXY": { "type": "Selector", "now": proxy_now, "all": ["DIRECT", "Fastest", "Fallback", "🇩🇪 Обход"] },
+                            "Fastest": { "type": "URLTest", "now": "🇩🇪 Обход", "all": ["🇩🇪 Обход"] },
+                            "Fallback": { "type": "Fallback", "now": "🇩🇪 Обход", "all": ["🇩🇪 Обход"] },
+                            "🛡️ Whitelist": { "type": "Selector", "now": wl_now, "all": ["DIRECT", "Fastest", "Fallback", "📞 VK-туннель [БС]"] },
+                            "🇩🇪 Обход": { "type": "Vless" },
+                            "📞 VK-туннель [БС]": { "type": "Vless" },
+                        }
+                    }))
+                    .into_response()
+                }
+                (axum::http::Method::PUT, "/configs") => {
+                    reloaded_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => StatusCode::NO_CONTENT.into_response(),
+            }
+        }
+    });
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+
+    reload_config(&http, &cfg).await.expect("reload_config must succeed");
+    mock.abort();
+    clear_proxies_cache_for_test();
+
+    let wl_path = format!("/proxies/{}", urlencoding_lite(crate::routing::WHITELIST_GROUP_NAME));
+    let recorded = calls.lock().unwrap();
+    assert!(
+        recorded.iter().any(|(m, p, n)| {
+            *m == axum::http::Method::PUT && p == "/proxies/PROXY" && n.as_deref() == Some("Fastest")
+        }),
+        "PROXY selector must preserve Fastest across reload_config: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|(m, p, n)| {
+            *m == axum::http::Method::PUT && *p == wl_path && n.as_deref() == Some("📞 VK-туннель [БС]")
+        }),
+        "🛡️ Whitelist must keep its BS target server instead of Fastest: {recorded:?}"
     );
 }
