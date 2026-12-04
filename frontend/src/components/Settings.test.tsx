@@ -100,16 +100,16 @@ describe('Settings Component — Best-Ping Failover Configuration', () => {
       root!.render(<Settings notify={notifyMock} status={null} refresh={refreshMock} />)
     })
 
-    const toggle = container?.querySelector('[data-testid="settings-best-ping-toggle"]') as HTMLInputElement | null
+    const toggle = container?.querySelector('[data-testid="settings-best-ping-toggle"]') as HTMLElement | null
     expect(toggle).not.toBeNull()
-    expect(toggle?.checked).toBe(false)
+    expect(toggle?.getAttribute('aria-checked')).toBe('false')
 
     // Toggle Best-Ping to true
     await act(async () => {
       toggle?.click()
     })
 
-    expect(toggle?.checked).toBe(true)
+    expect(toggle?.getAttribute('aria-checked')).toBe('true')
 
     // Trigger auto-save debounce (400ms)
     await act(async () => {
@@ -629,16 +629,16 @@ describe('Settings Component — Failover Zombie Servers and Canary Last Result'
       root!.render(<Settings notify={notifyMock} status={null} refresh={refreshMock} />)
     })
 
-    const toggle = container?.querySelector('[data-testid="settings-smart-failover-toggle"]') as HTMLInputElement
+    const toggle = container?.querySelector('[data-testid="settings-smart-failover-toggle"]') as HTMLElement
     expect(toggle).toBeTruthy()
-    expect(toggle.checked).toBe(true)
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
 
     // Toggle off
     await act(async () => {
       toggle.click()
     })
 
-    expect(toggle.checked).toBe(false)
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
   })
 
   it('handles individual traffic resets for direct, vps and whitelist', async () => {

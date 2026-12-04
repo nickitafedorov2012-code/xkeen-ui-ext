@@ -144,7 +144,8 @@ describe('XboxDns Component — Xbox Live & SmartDNS Management', () => {
       keeneticBtn!.click()
     })
 
-    expect(container?.textContent).toContain('ip host auth.xboxlive.com 188.68.214.130')
+    expect(container?.textContent).toContain('Применить на роутере в 1 клик')
+    expect(container?.textContent).not.toContain('system configuration save')
   })
 
   it('triggers apply Keenetic Zero-Touch automation on button click', async () => {

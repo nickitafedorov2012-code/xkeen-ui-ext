@@ -1,4 +1,5 @@
 import type { Dispatch, SetStateAction } from 'react'
+import { ToggleSwitch } from '../ui/ToggleSwitch'
 
 interface DomainsAndNotificationsSectionProps {
   notify: (msg: string, isError?: boolean) => void
@@ -216,14 +217,11 @@ export function DomainsAndNotificationsSection({
             <p className="muted small">Мгновенные уведомления в Telegram при падении серверов и переключении Failover.</p>
             <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
               <b>Telegram оповещения</b>
-              <label className="switch">
-                <input
-                  type="checkbox"
-                  checked={telegramEnabled}
-                  onChange={(e) => setTelegramEnabled(e.target.checked)}
-                />
-                <span className="slider" />
-              </label>
+              <ToggleSwitch
+                checked={telegramEnabled}
+                onChange={(checked) => setTelegramEnabled(checked)}
+                title="Включить или отключить Telegram оповещения"
+              />
             </div>
 
             {/* BOT TOKEN */}

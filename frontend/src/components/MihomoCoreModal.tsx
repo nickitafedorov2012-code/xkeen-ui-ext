@@ -19,6 +19,7 @@ interface MihomoReleasesResponse {
   current_full: string
   latest_version: string
   arch: string
+  tun_enabled?: boolean
   releases: MihomoReleaseItem[]
 }
 
@@ -64,6 +65,7 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated, cu
   const [stage, setStage] = useState('')
   const [customTag, setCustomTag] = useState('')
   const [showAlpha, setShowAlpha] = useState(false)
+  const [withoutGvisor, setWithoutGvisor] = useState(false)
   const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({})
 
   const loadReleases = useCallback(async () => {
@@ -124,6 +126,7 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated, cu
       const res = await apiPost<{ success: boolean; version: string; full_version?: string; message: string }>('mihomo/install', {
         tag,
         custom_url: tag === 'Prerelease-Alpha' && customUrl ? customUrl : undefined,
+        without_gvisor: withoutGvisor && !data?.tun_enabled,
       })
 
       setStage(`Ядро Mihomo ${res.version || tag} успешно установлено!`)
@@ -272,6 +275,34 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated, cu
         </div>
 
         {/* Индикатор прогресса установки */}
+        {!data?.tun_enabled && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '8px 12px',
+              marginBottom: 12,
+              borderRadius: 10,
+              background: 'var(--bg-elevated)',
+              border: '1px solid var(--border)',
+              fontSize: 12.5,
+            }}
+          >
+            <div>
+              <div style={{ fontWeight: 600 }}>Облегчённая сборка без gVisor</div>
+              <div className="muted small">
+                TUN не используется (работают redir/tproxy) — экономия до ~22 МБ RAM при наличии сборки без gVisor
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={withoutGvisor}
+              disabled={Boolean(installingTag)}
+              onChange={(checked) => setWithoutGvisor(checked)}
+            />
+          </div>
+        )}
         {installingTag && (
           <div
             style={{

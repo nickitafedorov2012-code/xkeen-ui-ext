@@ -2241,36 +2241,93 @@ pub async fn detect_mihomo_arch() -> &'static str {
     fallback
 }
 
-pub fn find_mihomo_asset<'a>(assets: &'a [MihomoReleaseAsset], arch: &str) -> Option<&'a MihomoReleaseAsset> {
+pub fn find_mihomo_asset_with_variant<'a>(
+    assets: &'a [MihomoReleaseAsset],
+    arch: &str,
+    without_gvisor: bool,
+) -> Option<&'a MihomoReleaseAsset> {
     let candidates: Vec<&MihomoReleaseAsset> = assets
         .iter()
         .filter(|a| a.name.ends_with(".gz") && a.name.contains("linux"))
         .collect();
 
-    match arch {
-        "arm64" => {
-            candidates.iter().find(|a| a.name.contains("arm64") && !a.name.contains("armv")).copied()
+    let arch_matches: Vec<&MihomoReleaseAsset> = match arch {
+        "arm64" => candidates
+            .into_iter()
+            .filter(|a| a.name.contains("arm64") && !a.name.contains("armv"))
+            .collect(),
+        "mipsle" | "mipsle-softfloat" => candidates
+            .into_iter()
+            .filter(|a| a.name.contains("mipsle-softfloat") || a.name.contains("mipsle"))
+            .collect(),
+        "mipsle-hardfloat" => candidates
+            .into_iter()
+            .filter(|a| a.name.contains("mipsle-hardfloat") || a.name.contains("mipsle"))
+            .collect(),
+        "mips" | "mips-hardfloat" => candidates
+            .into_iter()
+            .filter(|a| {
+                a.name.contains("mips-hardfloat")
+                    || (a.name.contains("linux-mips-")
+                        && !a.name.contains("mips64")
+                        && !a.name.contains("mipsle"))
+            })
+            .collect(),
+        "mips-softfloat" => candidates
+            .into_iter()
+            .filter(|a| a.name.contains("mips-softfloat"))
+            .collect(),
+        "amd64" => candidates
+            .into_iter()
+            .filter(|a| {
+                a.name.contains("amd64-compatible")
+                    || a.name.contains("amd64-v1")
+                    || a.name.contains("amd64")
+            })
+            .collect(),
+        "armv7" => candidates
+            .into_iter()
+            .filter(|a| a.name.contains("armv7"))
+            .collect(),
+        _ => candidates,
+    };
+
+    if without_gvisor {
+        if let Some(lite) = arch_matches.iter().find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            l.contains("nogvisor") || l.contains("no-gvisor") || l.contains("without_gvisor") || l.contains("lite")
+        }) {
+            return Some(*lite);
         }
-        "mipsle" | "mipsle-softfloat" => {
-            candidates.iter().find(|a| a.name.contains("mipsle-softfloat") || a.name.contains("mipsle")).copied()
+        // Если явного nogvisor-ассета нет, предпочитаем сборку без явного суффикса gvisor
+        if let Some(no_gv) = arch_matches
+            .iter()
+            .find(|a| !a.name.to_ascii_lowercase().contains("gvisor"))
+        {
+            return Some(*no_gv);
         }
-        "mipsle-hardfloat" => {
-            candidates.iter().find(|a| a.name.contains("mipsle-hardfloat") || a.name.contains("mipsle")).copied()
-        }
-        "mips" | "mips-hardfloat" => {
-            candidates.iter().find(|a| a.name.contains("mips-hardfloat") || (a.name.contains("linux-mips-") && !a.name.contains("mips64") && !a.name.contains("mipsle"))).copied()
-        }
-        "mips-softfloat" => {
-            candidates.iter().find(|a| a.name.contains("mips-softfloat")).copied()
-        }
-        "amd64" => {
-            candidates.iter().find(|a| a.name.contains("amd64-compatible") || a.name.contains("amd64-v1") || a.name.contains("amd64")).copied()
-        }
-        "armv7" => {
-            candidates.iter().find(|a| a.name.contains("armv7")).copied()
-        }
-        _ => candidates.into_iter().next(),
     }
+
+    arch_matches.into_iter().next()
+}
+
+pub fn find_mihomo_asset<'a>(assets: &'a [MihomoReleaseAsset], arch: &str) -> Option<&'a MihomoReleaseAsset> {
+    find_mihomo_asset_with_variant(assets, arch, false)
+}
+
+pub fn is_mihomo_tun_enabled_in_yaml(yaml: &str) -> bool {
+    let mut in_tun = false;
+    for line in yaml.lines() {
+        let t = line.trim();
+        if !line.starts_with(' ') && !line.starts_with('\t') && !t.is_empty() && !t.starts_with('#') {
+            in_tun = t == "tun:";
+            continue;
+        }
+        if in_tun && t == "enable: true" {
+            return true;
+        }
+    }
+    false
 }
 
 async fn fetch_mihomo_releases(
@@ -2534,6 +2591,10 @@ pub async fn mihomo_releases(
     };
 
     let clean_current = current_ver.trim_start_matches('v');
+    let tun_enabled = tokio::fs::read_to_string(&cfg.mihomo.config_path)
+        .await
+        .map(|y| is_mihomo_tun_enabled_in_yaml(&y))
+        .unwrap_or(false);
     let mut items = Vec::new();
     let mut latest_stable = String::new();
 
@@ -2541,6 +2602,7 @@ pub async fn mihomo_releases(
         let clean_tag = r.tag_name.trim_start_matches('v');
         let is_cur = !clean_current.is_empty() && (clean_tag == clean_current || r.tag_name == current_ver);
         let asset = find_mihomo_asset(&r.assets, arch);
+        let lite_asset = find_mihomo_asset_with_variant(&r.assets, arch, true);
 
         if latest_stable.is_empty() && !r.prerelease && r.tag_name.starts_with('v') {
             latest_stable = r.tag_name.clone();
@@ -2555,6 +2617,8 @@ pub async fn mihomo_releases(
             "is_current": is_cur,
             "download_url": asset.map(|a| a.browser_download_url.clone()),
             "file_size": asset.map(|a| a.size).unwrap_or(0),
+            "lite_download_url": lite_asset.map(|a| a.browser_download_url.clone()),
+            "lite_file_size": lite_asset.map(|a| a.size).unwrap_or(0),
         }));
     }
 
@@ -2563,6 +2627,7 @@ pub async fn mihomo_releases(
         "current_full": full_ver,
         "latest_version": latest_stable,
         "arch": arch,
+        "tun_enabled": tun_enabled,
         "releases": items,
     }))
 }
@@ -2573,6 +2638,8 @@ pub struct MihomoInstallReq {
     pub custom_url: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub without_gvisor: bool,
 }
 
 /// Строгая валидация URL загрузки ядра Mihomo (запрещает path traversal, query, fragment, userinfo и сторонние хосты).
@@ -2660,7 +2727,7 @@ pub async fn mihomo_install(
         }
         validated
     } else {
-        let matched = matched_rel.and_then(|r| find_mihomo_asset(&r.assets, arch));
+        let matched = matched_rel.and_then(|r| find_mihomo_asset_with_variant(&r.assets, arch, req.without_gvisor));
 
         if let (Some(rel), Some(asset)) = (matched_rel, matched) {
             expected_sha256 = extract_hash_from_checksum_text(&rel.body, &asset.name);

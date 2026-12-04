@@ -863,6 +863,7 @@ pub async fn init_default_routing_rules(State(state): State<AppState>) -> Respon
         Ok(y) => y,
         Err(e) => return api_err(e),
     };
+    tx.config_mut().routing_presets.proxy_mode = "all_except_ru".to_string();
     let (routed_yaml, _) = match routing::apply_routing(&updated_yaml, tx.config()) {
         Ok(r) => r,
         Err(e) => return api_err(format!("Ошибка генерации правил маршрутизации: {e}")),
@@ -876,6 +877,46 @@ pub async fn init_default_routing_rules(State(state): State<AppState>) -> Respon
     api_ok(json!({
         "applied": true,
         "message": "Базовые правила маршрутизации (РФ напрямую, остальное через VPN) применены"
+    }))
+}
+
+/// POST /api/routing/apply-default-presets — сброс и применение рекомендуемых правил маршрутизации:
+/// режим «Только заблокированное» (локальный шаблон zxc-rv refilter+zkeenip, MATCH,DIRECT),
+/// торренты напрямую (анти-DMCA), QUIC REJECT, оптимизация RAM/FD Mihomo.
+pub async fn apply_default_routing_presets(State(state): State<AppState>) -> Response {
+    let mut tx = match ConfigTx::begin(&state).await {
+        Ok(t) => t,
+        Err(e) => return api_err(format!("Ошибка начала транзакции: {e}")),
+    };
+    tx.config_mut().routing_presets = crate::config::RoutingPresetsConfig::default();
+    let raw_yaml = match tx.read_yaml().await {
+        Ok(y) => y,
+        Err(e) => return api_err(format!("Ошибка чтения config.yaml: {e}")),
+    };
+    let (routed_yaml, _) = match routing::apply_routing(&raw_yaml, tx.config()) {
+        Ok(r) => r,
+        Err(e) => return api_err(format!("Ошибка генерации правил маршрутизации: {e}")),
+    };
+    if let Err(e) = tx.set_yaml(routed_yaml) {
+        return api_err(format!("Ошибка валидации config.yaml: {e}"));
+    }
+    let final_cfg = tx.config().clone();
+    if let Err(e) = tx.commit_and_reload().await {
+        return api_err(format!("Ошибка применения правил в Mihomo: {e}"));
+    }
+    drop(tx);
+
+    let yaml = tokio::fs::read_to_string(&final_cfg.mihomo.config_path)
+        .await
+        .unwrap_or_default();
+    let ports = crate::routing::redir_ports(&yaml);
+    let dns_port = crate::api::resolve_active_dns_port(&final_cfg);
+    let _ = crate::api::routing::sync_full_tunnel_modes(&final_cfg, ports.redir, ports.tproxy, dns_port).await;
+
+    api_ok(json!({
+        "applied": true,
+        "routing_presets": final_cfg.routing_presets,
+        "message": "Рекомендуемые правила маршрутизации применены («Только заблокированное» + торренты напрямую)"
     }))
 }
 

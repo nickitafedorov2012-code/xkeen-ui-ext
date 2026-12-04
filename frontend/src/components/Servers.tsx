@@ -1194,7 +1194,7 @@ export default function Servers({ notify, status, refresh }: Props) {
                 }}
                 onClick={() => setFlowRepairOpen(true)}
               >
-                🔓 Анлок Flow
+                Разблокировка Flow
               </button>
             )}
 

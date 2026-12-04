@@ -1,4 +1,4 @@
-п»ї/* ======================================================== */
+/* ======================================================== */
 /* AdGuard Home Modern Glassmorphism Design System (.agh-*) */
 /* ======================================================== */
 
@@ -97,7 +97,7 @@
 
 .agh-status-badge.stopped {
   background: rgba(239, 68, 68, 0.15);
-  color: #f87171;
+  color: var(--accent-red);
   border: 1px solid rgba(239, 68, 68, 0.4);
 }
 
@@ -155,8 +155,8 @@
 }
 
 .agh-tab.active {
-  background: linear-gradient(135deg, var(--accent-blue, #3b82f6) 0%, #2563eb 100%);
-  border-color: var(--accent-blue, #3b82f6);
+  background: linear-gradient(135deg, var(--accent-blue, var(--accent-blue)) 0%, #2563eb 100%);
+  border-color: var(--accent-blue, var(--accent-blue));
   color: #ffffff;
   font-weight: 600;
   box-shadow: 0 4px 14px rgba(59, 130, 246, 0.35);
@@ -266,9 +266,9 @@
   gap: 14px;
 }
 
-/* FE-MOBILE: РґР»РёРЅРЅС‹Рµ nowrap-РґРѕРјРµРЅС‹ (agh-stat-domain) СЂР°СЃРїРёСЂР°Р»Рё 1fr-С‚СЂРµРєРё РґРѕ С€РёСЂРёРЅС‹
-   С‚РµРєСЃС‚Р° (~770px) вЂ” РєР°СЂС‚РѕС‡РєРё РІС‹Р»РµР·Р°Р»Рё Р·Р° СЌРєСЂР°РЅ; min-width:0 РґР°С‘С‚ С‚СЂРµРєР°Рј СЃР¶РёРјР°С‚СЊСЃСЏ,
-   Р° ellipsis Сѓ РґРѕРјРµРЅР° вЂ” РѕР±СЂРµР·Р°С‚СЊСЃСЏ РєСЂР°СЃРёРІРѕ */
+/* FE-MOBILE: длинные nowrap-домены (agh-stat-domain) распирали 1fr-треки до ширины
+   текста (~770px) — карточки вылезали за экран; min-width:0 даёт трекам сжиматься,
+   а ellipsis у домена — обрезаться красиво */
 .agh-stats-grid > * {
   min-width: 0;
 }
@@ -383,11 +383,11 @@
 }
 
 .agh-stat-bar-fill.blue {
-  background: linear-gradient(90deg, #38bdf8, #2563eb);
+  background: linear-gradient(90deg, var(--accent-blue), #2563eb);
 }
 
 .agh-stat-bar-fill.red {
-  background: linear-gradient(90deg, #f87171, #ef4444);
+  background: linear-gradient(90deg, var(--accent-red), var(--accent-red));
 }
 
 .agh-stat-bar-fill.emerald {
@@ -489,13 +489,13 @@
 
 .agh-pill.blocked {
   background: rgba(239, 68, 68, 0.15);
-  color: #f87171;
+  color: var(--accent-red);
   border: 1px solid rgba(239, 68, 68, 0.3);
 }
 
 .agh-pill.rewrite {
   background: rgba(56, 189, 248, 0.15);
-  color: #38bdf8;
+  color: var(--accent-blue);
   border: 1px solid rgba(56, 189, 248, 0.3);
 }
 
@@ -547,7 +547,7 @@
 }
 
 .agh-rules-editor:focus {
-  border-color: var(--accent-blue, #3b82f6);
+  border-color: var(--accent-blue, var(--accent-blue));
   box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22);
 }
 
@@ -578,8 +578,8 @@
 }
 
 [data-theme="light"] .agh-tab.active {
-  background: linear-gradient(135deg, var(--accent-blue, #3b82f6) 0%, #2563eb 100%);
-  border-color: var(--accent-blue, #3b82f6);
+  background: linear-gradient(135deg, var(--accent-blue, var(--accent-blue)) 0%, #2563eb 100%);
+  border-color: var(--accent-blue, var(--accent-blue));
   color: #ffffff;
 }
 
@@ -607,7 +607,7 @@
 }
 
 /* ============================================================================
- * РЎС‚РёР»Рё РґР»СЏ РєР°СЂС‚РѕС‡РєРё Swap Рё СѓРјРЅРѕРіРѕ Р±Р°РЅРЅРµСЂР°
+ * Стили для карточки Swap и умного баннера
  * ============================================================================ */
 
 .progress-bar {
@@ -628,7 +628,7 @@
 
 .badge-success {
   background: rgba(34, 197, 94, 0.15);
-  color: #4ade80;
+  color: var(--accent-green);
   border: 1px solid rgba(34, 197, 94, 0.35);
 }
 
@@ -653,7 +653,7 @@
 }
 
 .btn-tab.active {
-  background: var(--accent, #38bdf8);
+  background: var(--accent, var(--accent-blue));
   color: #0f172a;
   font-weight: 600;
 }
@@ -687,7 +687,7 @@
   font-weight: 700;
   line-height: 1;
   background: var(--surface-hover, rgba(255, 255, 255, 0.08));
-  color: var(--accent, #38bdf8);
+  color: var(--accent, var(--accent-blue));
   border: 1px solid var(--border, rgba(255, 255, 255, 0.18));
   cursor: pointer;
   transition: transform 0.2s ease, opacity 0.2s ease, background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
@@ -696,16 +696,16 @@
 }
 
 .badge-help-btn:hover {
-  background: var(--accent, #38bdf8);
+  background: var(--accent, var(--accent-blue));
   color: #0f172a;
-  border-color: var(--accent, #38bdf8);
+  border-color: var(--accent, var(--accent-blue));
   transform: scale(1.1);
 }
 
 .badge-help-btn.active {
-  background: var(--accent, #38bdf8);
+  background: var(--accent, var(--accent-blue));
   color: #0f172a;
-  border-color: var(--accent, #38bdf8);
+  border-color: var(--accent, var(--accent-blue));
 }
 
 .help-box-tip {

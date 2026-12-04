@@ -1,5 +1,5 @@
-Ôªø/* ==========================================================================
-   –ú–û–î–ê–õ–¨–ù–´–ï –û–ö–ù–ê (MODAL SYSTEM)
+/* ==========================================================================
+   ÃŒƒ¿À‹Õ€≈ Œ Õ¿ (MODAL SYSTEM)
    ========================================================================== */
 .modal-backdrop {
   position: fixed;
@@ -73,7 +73,7 @@
 }
 
 /* ==========================================================================
-   –≠–ö–†–ê–ù –í–•–û–î–ê (LOGIN MODAL)
+   › –¿Õ ¬’Œƒ¿ (LOGIN MODAL)
    ========================================================================== */
 .login-card {
   max-width: 420px;
@@ -220,7 +220,7 @@
 }
 
 /* ==========================================================================
-   –ö–ê–¢–ê–õ–û–ì –ü–†–ï–°–ï–¢–û–í (PRESET CATALOG MODAL)
+    ¿“¿ÀŒ√ œ–≈—≈“Œ¬ (PRESET CATALOG MODAL)
    ========================================================================== */
 .presets-card {
   max-width: 820px !important;
@@ -271,7 +271,7 @@
 
 .preset-tab.active {
   background: #2563eb;
-  border-color: #3b82f6;
+  border-color: var(--accent-blue);
   color: #fff;
   box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
 }
@@ -357,7 +357,7 @@
 }
 
 .preset-service-card.selected {
-  border-color: var(--accent, #38bdf8);
+  border-color: var(--accent, var(--accent-blue));
   background: rgba(56, 189, 248, 0.08);
   box-shadow: 0 0 12px rgba(56, 189, 248, 0.12);
 }
@@ -396,7 +396,7 @@
 .preset-service-checkbox {
   width: 18px;
   height: 18px;
-  accent-color: #38bdf8;
+  accent-color: var(--accent-blue);
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -478,7 +478,7 @@
   cursor: pointer;
 }
 .editor-select:focus {
-  border-color: #38bdf8;
+  border-color: var(--accent-blue);
   box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
 }
 
@@ -533,7 +533,7 @@
 
 .editor-badge-dirty {
   background: rgba(245, 158, 11, 0.15);
-  color: #f59e0b;
+  color: var(--accent-amber);
   border: 1px solid rgba(245, 158, 11, 0.35);
   padding: 1px 6px;
   border-radius: 4px;
@@ -543,7 +543,7 @@
 
 .editor-badge-err {
   background: rgba(239, 68, 68, 0.15);
-  color: #ef4444;
+  color: var(--accent-red);
   border: 1px solid rgba(239, 68, 68, 0.35);
   padding: 1px 6px;
   border-radius: 4px;
@@ -660,7 +660,7 @@
 .update-version-badge {
   font-size: 11px;
   background: rgba(56, 189, 248, 0.18);
-  color: #38bdf8;
+  color: var(--accent-blue);
   border-color: rgba(56, 189, 248, 0.4);
 }
 
@@ -689,7 +689,7 @@
   font-weight: 700;
   font-size: 13.5px;
   margin-bottom: 12px;
-  color: #38bdf8;
+  color: var(--accent-blue);
 }
 
 .update-note-item {
@@ -811,7 +811,7 @@
 .badge-speed {
   background: rgba(245, 158, 11, 0.15);
   border-color: rgba(245, 158, 11, 0.4);
-  color: #f59e0b;
+  color: var(--accent-amber);
   font-weight: 700;
   font-family: var(--font-mono, 'SF Mono', ui-monospace, 'Cascadia Code', monospace);
   font-variant-numeric: tabular-nums;
@@ -819,14 +819,14 @@
 
 .btn.btn-speedtest,
 .btn-speedtest {
-  color: #f59e0b;
+  color: var(--accent-amber);
   border-color: rgba(245, 158, 11, 0.3);
 }
 
 .btn.btn-speedtest:hover,
 .btn-speedtest:hover {
   background: rgba(245, 158, 11, 0.1);
-  border-color: #f59e0b;
+  border-color: var(--accent-amber);
 }
 
 .btn-speedtest.loading {
@@ -888,9 +888,9 @@
   margin-bottom: 2px;
 }
 
-.log-line.error { color: #f87171; }
-.log-line.warn { color: #fbbf24; }
-.log-line.info { color: #38bdf8; }
+.log-line.error { color: var(--accent-red); }
+.log-line.warn { color: var(--accent-amber); }
+.log-line.info { color: var(--accent-blue); }
 
 .logs-level-pills {
   display: inline-flex;
@@ -929,19 +929,19 @@
 
 .logs-pill-info.active {
   background: rgba(56, 189, 248, 0.2);
-  color: #38bdf8;
+  color: var(--accent-blue);
   border: 1px solid rgba(56, 189, 248, 0.4);
 }
 
 .logs-pill-warn.active {
   background: rgba(251, 191, 36, 0.2);
-  color: #fbbf24;
+  color: var(--accent-amber);
   border: 1px solid rgba(251, 191, 36, 0.4);
 }
 
 .logs-pill-error.active {
   background: rgba(248, 113, 113, 0.2);
-  color: #f87171;
+  color: var(--accent-red);
   border: 1px solid rgba(248, 113, 113, 0.4);
 }
 
@@ -1081,7 +1081,7 @@
 }
 
 /* ==========================================================================
-   –î–û–°–¢–£–ü–ù–û–°–¢–¨ (ACCESSIBILITY: FOCUS & REDUCED MOTION)
+   ƒŒ—“”œÕŒ—“‹ (ACCESSIBILITY: FOCUS & REDUCED MOTION)
    ========================================================================== */
 .input:focus-visible,
 .devices-search-input:focus-visible,
@@ -1104,7 +1104,7 @@ button.delete-btn:focus-visible {
 
 .device-select:focus-visible {
   outline: none !important;
-  border-color: #38bdf8 !important;
+  border-color: var(--accent-blue) !important;
   box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25) !important;
 }
 

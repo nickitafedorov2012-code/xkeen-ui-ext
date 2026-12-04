@@ -629,23 +629,31 @@ pub async fn test_rule_match(
         }));
     }
 
-    let is_torrent_tracker = domain == "rutracker.org" || domain.ends_with(".rutracker.org")
-        || domain == "nnmclub.to" || domain.ends_with(".nnmclub.to")
-        || domain == "rutor.info" || domain.ends_with(".rutor.info")
-        || domain == "opentor.org" || domain.ends_with(".opentor.org")
-        || domain == "pornolab.net" || domain.ends_with(".pornolab.net")
-        || domain == "torrent" || domain.ends_with(".torrent");
+    let is_torrent_tracker = crate::routing::TORRENT_DOMAINS
+        .iter()
+        .any(|d| domain == *d || domain.ends_with(&format!(".{}", d)))
+        || domain == "torrent"
+        || domain.ends_with(".torrent");
     if is_torrent_tracker {
+        let torrent_proxy = cfg.routing_presets.torrent_mode.trim().eq_ignore_ascii_case("proxy");
+        let (target_group, resolved_server, reason) = if torrent_proxy {
+            ("PROXY", active_srv.clone(), "Торренты и P2P направлены через VPN (настройка «Торренты и P2P»)")
+        } else {
+            ("DIRECT", "DIRECT (Напрямую)".to_string(), "Торренты и P2P направлены напрямую (анти-DMCA, независимо от Zapret)")
+        };
         return api_ok(json!({
-            "matched_rule": "RULE-SET,public-tracker@domain,Torrent",
-            "rule_type": "RULE_SET",
-            "target_group": "Torrent",
-            "resolved_server": "DIRECT",
-            "reason": "P2P и торрент-трафик (Torrent группа)",
+            "matched_rule": format!("DOMAIN-SUFFIX,{domain},{target_group}"),
+            "rule_type": "ROUTING_PRESET_TORRENT",
+            "target_group": target_group,
+            "resolved_server": resolved_server,
+            "reason": reason,
             "estimated": !is_runtime,
-            "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по статической маске без активного рантайма") } else { None }
+            "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по конфигурации панели без активного рантайма") } else { None }
         }));
     }
+
+    let is_blocked_only = cfg.routing_presets.proxy_mode.trim().is_empty()
+        || cfg.routing_presets.proxy_mode.trim().eq_ignore_ascii_case("blocked_only");
 
     // Российские домены и RU Geosite
     if domain.ends_with(".ru") || domain.ends_with(".su") || domain.ends_with(".рф")
@@ -653,23 +661,35 @@ pub async fn test_rule_match(
         || domain == "gosuslugi.ru" || domain == "kinopoisk.ru"
     {
         return api_ok(json!({
-            "matched_rule": "RULE-SET,category-ru@domain,DIRECT",
+            "matched_rule": if is_blocked_only { "MATCH,DIRECT" } else { "GEOSITE,category-ru,DIRECT" },
             "rule_type": "GEO_DIRECT",
             "target_group": "DIRECT",
             "resolved_server": "DIRECT (Напрямую)",
-            "reason": "Российский сегмент интернета (RU Geosite) — прямой доступ без прокси",
+            "reason": "Российский сегмент интернета — прямой доступ без прокси",
             "estimated": !is_runtime,
             "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по статической маске без активного рантайма") } else { None }
         }));
     }
 
-    // 9. Финальное базовое правило (MATCH)
+    // 9. Финальное базовое правило (MATCH) с учётом режима проксирования (blocked_only vs all_except_ru)
+    if is_blocked_only {
+        return api_ok(json!({
+            "matched_rule": "MATCH,DIRECT",
+            "rule_type": "MATCH",
+            "target_group": "DIRECT",
+            "resolved_server": "DIRECT (Напрямую)",
+            "reason": "Режим «Только заблокированное» (refilter + zkeenip): незаблокированные сайты идут напрямую (MATCH,DIRECT)",
+            "estimated": !is_runtime,
+            "limitations": if !is_runtime { Some("Mihomo offline: симуляция по локальной конфигурации панели без проверки активных Rule-Providers (refilter/zkeenip)") } else { None }
+        }));
+    }
+
     api_ok(json!({
         "matched_rule": "MATCH,PROXY",
         "rule_type": "MATCH",
         "target_group": "PROXY",
         "resolved_server": active_srv,
-        "reason": "Сработало финальное правило маршрутизации по умолчанию (MATCH)",
+        "reason": "Режим «Всё, кроме РФ»: финальное правило направляет трафик через VPN (MATCH,PROXY)",
         "estimated": !is_runtime,
         "limitations": if !is_runtime { Some("Mihomo offline: симуляция по локальной конфигурации панели без проверки активных Rule-Providers и динамических групп ядра") } else { None }
     }))

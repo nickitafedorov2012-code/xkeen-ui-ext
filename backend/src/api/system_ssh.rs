@@ -325,12 +325,14 @@ pub fn settings_change_effects(old: &config::AppConfig, new: &config::AppConfig)
         || old.gaming != new.gaming
         || old.zapret != new.zapret
         || old.flow_server != new.flow_server
+        || old.routing_presets != new.routing_presets
     {
         effects.push(SettingsEffect::RoutingYaml);
     }
     if old.whitelist != new.whitelist
         || old.gaming != new.gaming
         || old.zapret != new.zapret
+        || old.routing_presets != new.routing_presets
     {
         effects.push(SettingsEffect::IptablesTunnelModes);
     }
@@ -674,10 +676,15 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
     } else {
         "/opt/var/log/mihomo.log"
     };
+    let (mem_mb, gogc) = crate::system::sync_mihomo_memory_profile(&cfg);
+    let mem_limit_val = format!("{mem_mb}MiB");
+    let gogc_val = gogc.to_string();
     let fallback_mihomo_cmd = format!(
         "mkdir -p /tmp/xkeen-route\n\
         killall -15 mihomo 2>/dev/null || true\n\
         sleep 1\n\
+        export GOMEMLIMIT={mem_limit_val}\n\
+        export GOGC={gogc_val}\n\
         {}\
         if command -v mihomo >/dev/null 2>&1; then\n\
           nohup mihomo -d /opt/etc/mihomo </dev/null >{mihomo_log_path} 2>&1 &\n\
@@ -694,7 +701,11 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
 
     let out = if std::path::Path::new(init_script).exists() {
         let mut cmd = tokio::process::Command::new("sh");
-        cmd.env("fd_out", "true").arg(init_script).arg(script_arg);
+        cmd.env("fd_out", "true")
+            .env("GOMEMLIMIT", &mem_limit_val)
+            .env("GOGC", &gogc_val)
+            .arg(init_script)
+            .arg(script_arg);
         if is_start_action {
             cmd.arg("on");
         }

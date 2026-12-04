@@ -499,14 +499,8 @@ export default function XboxDns({ notify }: XboxDnsProps) {
               </button>
             </div>
 
-            <div>
-              <b>Ручная команда CLI (если требуется настроить альтернативный роутер вручную):</b>
-            </div>
-            <pre style={{ background: 'rgba(0,0,0,0.3)', padding: 10, borderRadius: 6, margin: '6px 0', overflowX: 'auto', fontSize: 12.5 }}>
-              <code>{`ip host auth.xboxlive.com 188.68.214.130\nip host xsts.auth.xboxlive.com 188.68.214.130\nip host title.mgt.xboxlive.com 188.68.214.130\nsystem configuration save`}</code>
-            </pre>
             <div className="muted small">
-              При этом на роутере адрес <code>188.68.214.130</code> автоматически исключается из перехвата VPN/Mihomo через ipset <code>user_exclude</code>.
+              После нажатия кнопки на роутере автоматически прописываются хосты авторизации и адрес <code>188.68.214.130</code> исключается из перехвата VPN/Mihomo через ipset <code>user_exclude</code>.
             </div>
           </div>
         )}

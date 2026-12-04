@@ -420,9 +420,9 @@ export default function Antigravity({ notify }: Props) {
                 fontSize: 12,
               }}
               onClick={() => setRepairModalOpen(true)}
-              title="Обход регионального фильтра cPZSdc и сброс зависшего редиректа"
+              title="Обход регионального фильтра Google Flow и сброс зависшего редиректа"
             >
-              🔓 Починка Flow
+              Починка Flow
             </button>
           </div>
         </div>
@@ -630,10 +630,11 @@ export default function Antigravity({ notify }: Props) {
           </div>
           <div className="ag-hero-controls">
             {getStatusBadge()}
-            <label className="switch" title="Включить / отключить службу">
-              <input type="checkbox" checked={enabled} onChange={toggleEnabled} />
-              <span className="slider" />
-            </label>
+            <ToggleSwitch
+              checked={enabled}
+              onChange={() => toggleEnabled()}
+              title="Включить / отключить службу"
+            />
             <button className="btn primary" onClick={runCheck} disabled={checking}>
               {checking ? '⏳ Проверка…' : '🔄 Проверить сейчас'}
             </button>

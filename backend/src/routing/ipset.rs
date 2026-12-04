@@ -195,7 +195,7 @@ pub fn apply_quic_reject_rules(yaml: &str) -> String {
     for (i, line) in lines.iter().enumerate().skip(rules_pos + 1) {
         let t = line.trim();
         if t.starts_with("# --- AUTO-") && t.ends_with("-BEGIN ---") {
-            if t == GAMING_BEGIN || t == WHITELIST_BEGIN || t == RULES_BEGIN {
+            if t == GAMING_BEGIN || t == WHITELIST_BEGIN || t == RULES_BEGIN || t == ROUTING_PRESETS_BEGIN {
                 target_idx = Some(i);
                 break;
             }

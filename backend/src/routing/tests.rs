@@ -1364,6 +1364,7 @@ rules:
     fn test_apply_whitelist_rules_lifecycle() {
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - GEOIP,RU,DIRECT\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.custom_domains.push("user-added.example".into());
         cfg.whitelist.devices.push(crate::config::WhitelistDevice {
@@ -1419,6 +1420,7 @@ rules:
   - MATCH,PROXY
 "#;
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
         cfg.whitelist.custom_domains = vec!["user-explicit-direct.example".into()];
@@ -1474,6 +1476,7 @@ rules:
   - MATCH,PROXY
 "#;
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.enabled_by = crate::config::WhitelistEnabledBy::Devices;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
@@ -1547,6 +1550,7 @@ rules:
     fn regression_strict_domain_settings_updates_keep_global_lists_first() {
         let yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.enabled_by = crate::config::WhitelistEnabledBy::Devices;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
@@ -1601,6 +1605,7 @@ rules:
   - MATCH,PROXY
 "#;
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
         cfg.gaming.enabled = true;
@@ -1762,6 +1767,7 @@ rules:
     fn test_whitelist_strict_direct_no_geoip_ru_wildcard() {
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - GEOIP,RU,DIRECT\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.devices.push(crate::config::WhitelistDevice {
             mac: "AA:BB:CC:DD:EE:01".into(),
@@ -1794,6 +1800,7 @@ rules:
     fn test_whitelist_device_pinned_server_rule_precedes_catchall() {
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - GEOIP,RU,DIRECT\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.devices.push(crate::config::WhitelistDevice {
             mac: "AA:BB:CC:DD:EE:02".into(),
@@ -1839,6 +1846,7 @@ rules:
     fn test_whitelist_device_empty_pinned_server_falls_back_to_target() {
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.devices.push(crate::config::WhitelistDevice {
             mac: "AA:BB:CC:DD:EE:04".into(),
@@ -1893,6 +1901,7 @@ rules:
     fn test_whitelist_direct_push_rules_precede_google_ai() {
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - GEOIP,RU,DIRECT\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.enabled_by = crate::config::WhitelistEnabledBy::Devices;
         cfg.direct_domains = vec!["fcm.googleapis.com".into()];
@@ -1956,6 +1965,7 @@ rules:
         // но whitelist включен на всю сеть) DNS-политика отсутствовала.
         let yaml = "port: 7890\ndns:\n  enable: true\nproxy-groups:\nrules:\n  - MATCH,DIRECT\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.devices.clear(); // Режим Zero-Touch без явных устройств!
         cfg.whitelist.custom_domains = vec!["my-bank.ru".into()];
@@ -1984,6 +1994,7 @@ rules:
     fn test_whitelist_nameserver_policy_injection() {
         let base_yaml = "port: 7890\ndns:\n  enable: true\n  nameserver:\n    - 77.88.8.8\nrules:\n  - MATCH,DIRECT\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.devices.push(crate::config::WhitelistDevice {
             mac: "AA:BB:CC:DD:EE:01".into(),
@@ -2046,6 +2057,7 @@ rules:
     fn test_zero_touch_whitelist_subnet_rules_and_exclusions() {
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
         cfg.whitelist.excluded_devices = vec!["192.168.1.99".into()];
@@ -2077,6 +2089,7 @@ rules:
     fn test_standard_whitelist_strategy_no_subnet_redirection() {
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::Standard;
         cfg.whitelist.custom_domains = vec!["my-direct.ru".into()];
@@ -2191,6 +2204,7 @@ IP address       HW type     Flags       HW address            Mask     Device\n
         // (доменные правила force_domains, zapret-hybrid, gaming направляют трафик в PROXY/VPS в обход БС).
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - GEOIP,RU,DIRECT\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.enabled_by = crate::config::WhitelistEnabledBy::Devices;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
@@ -2311,6 +2325,7 @@ rules:
   - MATCH,PROXY
 "#;
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
 
@@ -2337,6 +2352,7 @@ rules:
     fn test_ozon_and_domestic_cdns_in_whitelist_catalog() {
         let base_yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
 
@@ -2447,6 +2463,7 @@ rules:
         // proxy_catalog_domains должны исключаться как из DIRECT-правил, так и из nameserver-policy (127.0.0.1:53)
         let base_yaml = "port: 7890\ndns:\n  enable: true\n  nameserver:\n    - 77.88.8.8\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\nrules:\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.enabled_by = crate::config::WhitelistEnabledBy::Devices;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
@@ -2684,6 +2701,7 @@ rules:
         // Баг 39: целевой узел БС из подписки подставлялся сырым именем в catch-all — Mihomo отвергал конфиг.
         let base = "mode: rule\nproxies:\n  - name: Static-1\n    type: ss\n    server: 1.1.1.1\n    port: 1\nproxy-providers:\n  sub1:\n    type: http\n    url: http://x\n    path: ./providers/sub1.yaml\nproxy-groups:\n  - name: PROXY\n    type: select\n    use: [sub1]\nrules:\n  - MATCH,PROXY\n";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.target_server = Some("RU Node From Subscription".to_string());
         let (yaml, _) = apply_routing(base, &cfg).unwrap();
@@ -2829,6 +2847,7 @@ rules:
     #[test]
     fn test_quic_reject_rule_precedes_whitelist_catchall() {
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.enabled_by = crate::config::WhitelistEnabledBy::Devices;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
@@ -3011,6 +3030,7 @@ rules:
         );
 
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.target_server = Some("follow_failover".into());
         cfg.disabled_providers = vec!["platinum".into()];
@@ -3075,6 +3095,7 @@ rules:
         );
 
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
         cfg.whitelist.custom_domains = vec!["seller-auth.wildberries.ru".into()];
@@ -3193,6 +3214,7 @@ rules:
 
         // Whitelist custom_domains with IP must emit IP-CIDR in rules and never '+.<ip>' in nameserver-policy
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.custom_domains = vec!["104.18.124.108".to_string(), "wb.ru".to_string()];
         let wl = apply_whitelist_rules(base_yaml, &cfg, None);
@@ -3221,6 +3243,7 @@ rules:
         );
 
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
         cfg.whitelist.custom_domains = vec![
@@ -3368,6 +3391,7 @@ rules:
 
         // Проверяем также через apply_routing_with_filters в режиме БС
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
         let mut filters = std::collections::BTreeMap::new();
         let (applied, _) = apply_routing_with_filters(base_no_sniffer, &cfg, &mut filters)
@@ -3395,6 +3419,7 @@ rules:
   - MATCH,DIRECT
 ";
         let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.whitelist.enabled = true;
 
         let applied = apply_whitelist_dns(base_yaml, &cfg, "127.0.0.1:53");
@@ -3801,4 +3826,114 @@ rules:
         let (no_prov_second, _) = apply_routing(&no_prov_applied, &cfg).expect("empty provider second pass must succeed");
         let (no_prov_third, _) = apply_routing(&no_prov_second, &cfg).expect("empty provider third pass must succeed");
         assert_eq!(no_prov_second, no_prov_third, "Empty provider auto groups must stay idempotent");
+    }
+
+
+    #[test]
+    fn regression_block1_default_blocked_only_zxc_rv_and_mode_switch() {
+        let base_yaml = "\
+mixed-port: 7892
+redir-port: 5000
+tproxy-port: 5001
+external-controller: 0.0.0.0:9090
+geodata-mode: true
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,PROXY
+";
+        let mut cfg = crate::config::AppConfig::default();
+        assert_eq!(cfg.routing_presets.proxy_mode, "blocked_only");
+        assert_eq!(cfg.routing_presets.torrent_mode, "direct");
+        assert!(!cfg.zapret.enabled);
+
+        cfg.force_domains = vec!["custom-force.example".into()];
+        cfg.direct_domains = vec!["custom-direct.example".into()];
+        cfg.routing_presets.torrent_client_ports = vec![1569];
+
+        // 1. Дефолтный режим blocked_only (локальный шаблон zxc-rv)
+        let (applied, _) = apply_routing(base_yaml, &cfg).expect("apply_routing blocked_only");
+        assert!(applied.contains("redir-port: 5000"), "must preserve redir-port");
+        assert!(applied.contains("tproxy-port: 5001"), "must preserve tproxy-port");
+        assert!(applied.contains("external-controller: 0.0.0.0:9090"), "must preserve external-controller");
+        assert!(applied.contains("rule-providers:"), "must inject zxc-rv rule-providers");
+        assert!(applied.contains("refilter@domain:"), "must include refilter@domain provider");
+        assert!(applied.contains("youtube@domain:"), "must include youtube@domain provider");
+        assert!(applied.contains("proxy: PROXY"), "rule-providers must use active proxy group");
+        assert!(applied.contains("- RULE-SET,refilter@domain,PROXY"), "must include refilter rule");
+        assert!(applied.contains("- DOMAIN-SUFFIX,t-ru.org,DIRECT"), "must include t-ru.org torrent rule even when zapret is disabled");
+        assert!(applied.contains("- DST-PORT,6881-6889,DIRECT"), "must include DHT/P2P port rule");
+        assert!(applied.contains("- SRC-PORT,1569,DIRECT"), "must include torrent client SRC-PORT");
+        assert!(applied.contains("- DST-PORT,1569,DIRECT"), "must include torrent client DST-PORT");
+        assert!(applied.contains("- MATCH,DIRECT"), "blocked_only must end with MATCH,DIRECT");
+        assert!(applied.contains("custom-force.example"), "must preserve force_domains");
+        assert!(applied.contains("custom-direct.example"), "must preserve direct_domains");
+        assert!(applied.contains("geodata-loader: memconservative"), "Block 2: must enforce memconservative");
+        assert!(applied.contains("udp-nat-timeout: 60"), "Block 2: must set udp-nat-timeout");
+        assert!(!has_match_direct_catchall_without_zapret(&applied, &cfg), "MATCH,DIRECT is valid in blocked_only mode");
+
+        // Идемпотентность (после стабилизации порядка корневых ключей)
+        let (second, _) = apply_routing(&applied, &cfg).expect("second pass blocked_only");
+        let (third, _) = apply_routing(&second, &cfg).expect("third pass blocked_only");
+        assert_eq!(second, third, "apply_routing must be idempotent in blocked_only mode");
+
+        // 2. Переключение в all_except_ru + torrent_mode = proxy
+        cfg.routing_presets.proxy_mode = "all_except_ru".into();
+        cfg.routing_presets.torrent_mode = "proxy".into();
+        let (all_ru, _) = apply_routing(&applied, &cfg).expect("apply_routing all_except_ru");
+        assert!(!all_ru.contains(ZXC_PROVIDERS_BEGIN), "all_except_ru must strip zxc rule-providers block");
+        assert!(all_ru.contains("- GEOSITE,category-ru,DIRECT"), "all_except_ru must include category-ru");
+        assert!(all_ru.contains("- GEOIP,RU,DIRECT"), "all_except_ru must include GEOIP,RU");
+        assert!(all_ru.contains("- MATCH,PROXY"), "all_except_ru must end with MATCH,PROXY");
+        assert!(all_ru.contains("- DOMAIN-SUFFIX,t-ru.org,PROXY"), "torrent_mode=proxy must route torrents via PROXY");
+        assert!(all_ru.contains("- SRC-PORT,1569,PROXY"), "torrent_mode=proxy must route client ports via PROXY");
+        assert!(all_ru.contains("custom-force.example"), "must preserve force_domains on mode switch");
+        assert!(all_ru.contains("custom-direct.example"), "must preserve direct_domains on mode switch");
+
+        // 3. Обратное переключение в blocked_only
+        cfg.routing_presets.proxy_mode = "blocked_only".into();
+        cfg.routing_presets.torrent_mode = "direct".into();
+        let (back, _) = apply_routing(&all_ru, &cfg).expect("switch back to blocked_only");
+        assert!(back.contains("- RULE-SET,refilter@domain,PROXY"));
+        assert!(back.contains("- MATCH,DIRECT"));
+        assert!(back.contains("- DOMAIN-SUFFIX,t-ru.org,DIRECT"));
+    }
+
+    #[test]
+    fn regression_block2_tproxy_p2p_udp_bypass_and_memory_profile() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.torrent_mode = "direct".into();
+        cfg.routing_presets.torrent_client_ports = vec![1569, 53, 443, 51413];
+        cfg.gaming.enabled = true;
+        cfg.gaming.devices.push(crate::config::GamingDevice {
+            name: "PS5".into(),
+            ip: "192.168.1.50".into(),
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            enabled: true,
+            ..Default::default()
+        });
+
+        let cmds = build_tproxy_p2p_udp_bypass_commands(&cfg);
+        let joined = cmds.join("\n");
+        assert!(joined.contains("XKEEN_P2P_BYPASS"), "must create XKEEN_P2P_BYPASS chain");
+        assert!(joined.contains("-s 192.168.1.50/32 -j RETURN"), "must preserve Gaming Full-Tunnel device");
+        assert!(joined.contains("--dport 6881:6889 -j ACCEPT"), "must bypass DHT/P2P 6881:6889");
+        assert!(joined.contains("--sport 1569 -j ACCEPT"), "must bypass client port 1569");
+        assert!(joined.contains("--dport 51413 -j ACCEPT"), "must bypass client port 51413");
+        assert!(!joined.contains("--dport 53 -j ACCEPT"), "must never bypass DNS port 53");
+        assert!(!joined.contains("--dport 443 -j ACCEPT"), "must never bypass QUIC port 443");
+
+        // При torrent_mode = proxy цепочка очищается без ACCEPT-правил
+        cfg.routing_presets.torrent_mode = "proxy".into();
+        let proxy_cmds = build_tproxy_p2p_udp_bypass_commands(&cfg).join("\n");
+        assert!(!proxy_cmds.contains("--dport 6881:6889"), "proxy torrent mode must not add UDP bypass");
+
+        // Адаптивный профиль GOMEMLIMIT / GOGC
+        assert_eq!(crate::system::recommended_mihomo_memory_profile(256, 0), (72, 50));
+        assert_eq!(crate::system::recommended_mihomo_memory_profile(512, 0), (112, 60));
+        assert_eq!(crate::system::recommended_mihomo_memory_profile(1024, 0), (192, 75));
+        assert_eq!(crate::system::recommended_mihomo_memory_profile(512, 96), (96, 50));
     }

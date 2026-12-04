@@ -1,4 +1,4 @@
-п»ї:root {
+:root {
   --bg: #0f1115;
   --panel: #161a22;
   --panel-2: #1c2130;
@@ -15,9 +15,9 @@
   --text-muted: #8b93a7;
   --accent: #4f8cff;
   --accent-2: #2f6fe0;
-  --green: #22c55e;
+  --green: var(--accent-green);
   --yellow: #eab308;
-  --red: #ef4444;
+  --red: var(--accent-red);
   --btn-secondary-bg: #334155;
 }
 
@@ -27,7 +27,7 @@
   scrollbar-color: #2b3548 transparent;
 }
 
-/* РЎС‚РёР»РёР·Р°С†РёСЏ СЃРєСЂРѕР»Р»Р±Р°СЂРѕРІ (Dark Theme) */
+/* Стилизация скроллбаров (Dark Theme) */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -48,7 +48,7 @@
   background: transparent;
 }
 
-/* РЎС‚РёР»РёР·Р°С†РёСЏ СЃРєСЂРѕР»Р»Р±Р°СЂРѕРІ (Light Theme) */
+/* Стилизация скроллбаров (Light Theme) */
 [data-theme="light"] * {
   scrollbar-color: #cbd5e1 transparent;
 }
@@ -67,9 +67,9 @@ html, body {
   margin: 0;
   padding: 0;
   max-width: 100vw;
-  /* FE-MOBILE: clip РІРјРµСЃС‚Рѕ hidden вЂ” hidden РїСЂРµРІСЂР°С‰Р°РµС‚ body РІ scroll-РєРѕРЅС‚РµР№РЅРµСЂ
-     Рё Р»РѕРјР°РµС‚ position: sticky Сѓ С‚Р°Р±-РЅР°РІРёРіР°С†РёРё; clip С‚Р°Рє Р¶Рµ Р·Р°РїСЂРµС‰Р°РµС‚
-     РіРѕСЂРёР·РѕРЅС‚Р°Р»СЊРЅС‹Р№ СЃРєСЂРѕР»Р», РЅРѕ sticky РїСЂРѕРґРѕР»Р¶Р°РµС‚ СЂР°Р±РѕС‚Р°С‚СЊ */
+  /* FE-MOBILE: clip вместо hidden — hidden превращает body в scroll-контейнер
+     и ломает position: sticky у таб-навигации; clip так же запрещает
+     горизонтальный скролл, но sticky продолжает работать */
   overflow-x: clip;
   background: var(--bg);
   color: var(--text);
@@ -79,7 +79,7 @@ html, body {
 
 .app { max-width: 1180px; margin: 0 auto; padding: 16px 20px 40px; box-sizing: border-box; }
 
-/* Р’РµСЂС…РЅСЏСЏ РїР°РЅРµР»СЊ РІ СЃС‚РёР»Рµ XKeen UI: 5 РіСЂСѓРїРї РІ РѕРґРЅСѓ РіРѕСЂРёР·РѕРЅС‚Р°Р»СЊРЅСѓСЋ СЃС‚СЂРѕРєСѓ */
+/* Верхняя панель в стиле XKeen UI: 5 групп в одну горизонтальную строку */
 .header-bar,
 .toolbar.header-bar {
   display: grid;
@@ -102,7 +102,7 @@ html, body {
   width: 100%;
 }
 
-/* 1. Р“СЂСѓРїРїР° Р»РѕРіРѕС‚РёРїР° */
+/* 1. Группа логотипа */
 .header-brand-group {
   grid-area: logo;
   display: flex;
@@ -147,7 +147,7 @@ html, body {
   -webkit-text-fill-color: transparent;
 }
 
-/* 2. Р“СЂСѓРїРїР° СЃС‚Р°С‚СѓСЃР°: РєРѕРјРїР°РєС‚РЅС‹Р№ Р±РµР№РґР¶ СЃРѕ РІСЃС‚СЂРѕРµРЅРЅС‹Рј РїРѕРїРѕРІРµСЂРѕРј СЃС‚РµРєР° РїСЂРѕС†РµСЃСЃРѕРІ */
+/* 2. Группа статуса: компактный бейдж со встроенным поповером стека процессов */
 .header-status-group {
   grid-area: status;
   display: flex;
@@ -229,13 +229,13 @@ html, body {
 }
 
 .status-dot-running {
-  background-color: #22c55e;
-  box-shadow: 0 0 6px #22c55e;
+  background-color: var(--accent-green);
+  box-shadow: 0 0 6px var(--accent-green);
 }
 
 .status-dot-stopped {
-  background-color: #ef4444;
-  box-shadow: 0 0 6px #ef4444;
+  background-color: var(--accent-red);
+  box-shadow: 0 0 6px var(--accent-red);
 }
 
 .status-label {
@@ -280,7 +280,7 @@ html, body {
   letter-spacing: 0.2px;
 }
 
-/* Р’СЃРїР»С‹РІР°СЋС‰РµРµ Apple-style РѕРєРЅРѕ РёРЅС„РѕСЂРјР°С†РёРё Рѕ СЃР»СѓР¶Р±Р°С… XKeen Рё СЂРµСЃСѓСЂСЃР°С… СЂРѕСѓС‚РµСЂР° */
+/* Всплывающее Apple-style окно информации о службах XKeen и ресурсах роутера */
 .header-status-popover {
   display: none;
   position: absolute;
@@ -356,7 +356,7 @@ html, body {
 
 .proc-val-active {
   font-weight: 600;
-  color: #38bdf8;
+  color: var(--accent-blue);
   font-variant-numeric: tabular-nums;
 }
 
@@ -367,14 +367,14 @@ html, body {
 
 .status-popover-hint {
   font-size: 10.5px;
-  color: #38bdf8;
+  color: var(--accent-blue);
   text-align: center;
   padding-top: 6px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   opacity: 0.85;
 }
 
-/* 3. Р“СЂСѓРїРїР° РІРµСЂСЃРёР№: Р±РµР· Р¶РµСЃС‚РєРѕРіРѕ min-width: 380px */
+/* 3. Группа версий: без жесткого min-width: 380px */
 .header-versions-group {
   grid-area: versions;
   display: flex;
@@ -389,7 +389,7 @@ html, body {
   font-weight: 700;
   letter-spacing: 0.5px;
   background: rgba(245, 158, 11, 0.18);
-  color: #fbbf24;
+  color: var(--accent-amber);
   border: 1px solid rgba(245, 158, 11, 0.4);
   padding: 2px 6px;
   border-radius: 6px;
@@ -452,7 +452,7 @@ html, body {
 
 .stack-mem-val {
   font-weight: 600;
-  color: #38bdf8;
+  color: var(--accent-blue);
   font-variant-numeric: tabular-nums;
 }
 
@@ -480,7 +480,7 @@ html, body {
   border-radius: 10px;
   padding: 10px 14px;
   font-size: 13px;
-  color: #fbbf24;
+  color: var(--accent-amber);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -514,7 +514,7 @@ html, body {
 
 .sparkline-bar {
   width: 3px;
-  background: #38bdf8;
+  background: var(--accent-blue);
   border-radius: 1px;
   transition: height 0.2s ease;
 }
@@ -525,11 +525,11 @@ html, body {
   border-radius: 50%;
   display: inline-block;
 }
-.jitter-dot.good { background-color: #22c55e; box-shadow: 0 0 4px #22c55e; }
+.jitter-dot.good { background-color: var(--accent-green); box-shadow: 0 0 4px var(--accent-green); }
 .jitter-dot.warn { background-color: #eab308; box-shadow: 0 0 4px #eab308; }
-.jitter-dot.bad { background-color: #ef4444; box-shadow: 0 0 4px #ef4444; }
+.jitter-dot.bad { background-color: var(--accent-red); box-shadow: 0 0 4px var(--accent-red); }
 
-/* 4. Р“СЂСѓРїРїР° Р·Р°РїСѓСЃРє/РѕСЃС‚Р°РЅРѕРІРєР°: 82 px (РєРЅРѕРїРєРё РІС‹СЃРѕС‚РѕР№ 38 px, РїСЂРѕРјРµР¶СѓС‚РѕРє 6 px) */
+/* 4. Группа запуск/остановка: 82 px (кнопки высотой 38 px, промежуток 6 px) */
 .header-service-actions {
   grid-area: service;
   min-width: 82px;
@@ -587,7 +587,7 @@ html, body {
   height: 38px;
 }
 
-/* РћР±С‰РёРµ СЃС‚РёР»Рё СЃР»СѓР¶РµР±РЅС‹С… РєРЅРѕРїРѕРє С‚СѓР»Р±Р°СЂР° */
+/* Общие стили служебных кнопок тулбара */
 .header-action-btn {
   width: 38px;
   height: 38px;
@@ -616,15 +616,15 @@ html, body {
   cursor: default;
 }
 
-/* РљСЂР°СЃРЅС‹Рј РІС‹РґРµР»РёС‚СЊ С‚РѕР»СЊРєРѕ РѕСЃС‚Р°РЅРѕРІРєСѓ */
+/* Красным выделить только остановку */
 .header-action-btn.header-action-btn-stop {
   border-color: rgba(239, 68, 68, 0.5);
   background: rgba(239, 68, 68, 0.12);
-  color: #ef4444;
+  color: var(--accent-red);
 }
 
 .header-action-btn.header-action-btn-stop:hover:not(:disabled) {
-  border-color: #ef4444;
+  border-color: var(--accent-red);
   background: rgba(239, 68, 68, 0.22);
   box-shadow: 0 0 10px rgba(239, 68, 68, 0.35);
 }
@@ -632,15 +632,15 @@ html, body {
 .header-action-btn.header-action-btn-start {
   border-color: rgba(34, 197, 94, 0.45);
   background: rgba(34, 197, 94, 0.12);
-  color: var(--accent-green, #22c55e);
+  color: var(--accent-green, var(--accent-green));
 }
 
 .header-action-btn.header-action-btn-start:hover:not(:disabled) {
-  border-color: var(--accent-green, #22c55e);
+  border-color: var(--accent-green, var(--accent-green));
   background: rgba(34, 197, 94, 0.22);
 }
 
-/* 5. Р§РµС‚С‹СЂРµ СЃР»СѓР¶РµР±РЅС‹Рµ РєРЅРѕРїРєРё: 159 px (РІС‹СЃРѕС‚Р° 38 px, РїСЂРѕРјРµР¶СѓС‚РѕРє 5 px) */
+/* 5. Четыре служебные кнопки: 159 px (высота 38 px, промежуток 5 px) */
 .header-utility-actions {
   grid-area: utility;
   width: 159px;
@@ -665,7 +665,7 @@ html, body {
   color: #fff;
 }
 
-/* РЎРёРЅРёРј РІС‹РґРµР»РёС‚СЊ Р°РєС‚РёРІРЅСѓСЋ РЅР°СЃС‚СЂРѕР№РєСѓ, Р° РЅРµ РІСЃРµ РёРєРѕРЅРєРё СЃСЂР°Р·Сѓ */
+/* Синим выделить активную настройку, а не все иконки сразу */
 .header-utility-actions .header-action-btn.active,
 .header-action-btn.active,
 [data-theme="light"] .header-utility-actions .header-action-btn.active {
@@ -748,22 +748,22 @@ html, body {
 
 .header-pill-btn.header-pill-update:hover,
 .header-pill-btn.header-pill-update-blue:hover {
-  border-color: #38bdf8;
+  border-color: var(--accent-blue);
   background: rgba(56, 189, 248, 0.22);
   box-shadow: 0 0 16px rgba(56, 189, 248, 0.5), inset 0 0 8px rgba(56, 189, 248, 0.15);
 }
 
 .header-pill-btn.header-pill-update .header-pill-title,
 .header-pill-btn.header-pill-update-blue .header-pill-title {
-  color: #38bdf8;
+  color: var(--accent-blue);
 }
 
 .header-pill-btn.header-pill-update svg,
 .header-pill-btn.header-pill-update-blue svg {
-  stroke: #38bdf8;
+  stroke: var(--accent-blue);
 }
 
-/* Р—РµР»РµРЅР°СЏ РёРЅРґРёРєР°С†РёСЏ РѕР±РЅРѕРІР»РµРЅРёСЏ (РґР»СЏ СЏРґСЂР° Mihomo Рё Р—Р°РїСЂРµС‚Р°) */
+/* Зеленая индикация обновления (для ядра Mihomo и Запрета) */
 .header-pill-btn.header-pill-update-green {
   position: relative;
   border-color: rgba(34, 197, 94, 0.7);
@@ -782,20 +782,20 @@ html, body {
 }
 
 .header-pill-btn.header-pill-update-green:hover {
-  border-color: #22c55e;
+  border-color: var(--accent-green);
   background: rgba(34, 197, 94, 0.22);
   box-shadow: 0 0 16px rgba(34, 197, 94, 0.5), inset 0 0 8px rgba(34, 197, 94, 0.15);
 }
 
 .header-pill-btn.header-pill-update-green .header-pill-title {
-  color: #22c55e;
+  color: var(--accent-green);
 }
 
 .header-pill-btn.header-pill-update-green svg {
-  stroke: #22c55e;
+  stroke: var(--accent-green);
 }
 
-/* РљСЂР°СЃРЅР°СЏ РёРЅРґРёРєР°С†РёСЏ (СЃРѕС…СЂР°РЅРµРЅР° РґР»СЏ РѕС€РёР±РѕРє / РїСЂРµРґСѓРїСЂРµР¶РґРµРЅРёР№) */
+/* Красная индикация (сохранена для ошибок / предупреждений) */
 .header-pill-btn.header-pill-update-red {
   position: relative;
   border-color: rgba(239, 68, 68, 0.7);
@@ -814,20 +814,20 @@ html, body {
 }
 
 .header-pill-btn.header-pill-update-red:hover {
-  border-color: #ef4444;
+  border-color: var(--accent-red);
   background: rgba(239, 68, 68, 0.22);
   box-shadow: 0 0 16px rgba(239, 68, 68, 0.5), inset 0 0 8px rgba(239, 68, 68, 0.15);
 }
 
 .header-pill-btn.header-pill-update-red .header-pill-title {
-  color: #ef4444;
+  color: var(--accent-red);
 }
 
 .header-pill-btn.header-pill-update-red svg {
-  stroke: #ef4444;
+  stroke: var(--accent-red);
 }
 
-/* РЎРєСЂС‹С‚РёРµ РґСѓР±Р»РёСЂСѓСЋС‰РµРіРѕСЃСЏ РїРѕРґР·Р°РіРѕР»РѕРІРєР° РїСЂРё РЅР°Р»РёС‡РёРё Р±РµР№РґР¶Р° РѕР±РЅРѕРІР»РµРЅРёСЏ РґР»СЏ РїСЂРµРґРѕС‚РІСЂР°С‰РµРЅРёСЏ РЅР°Р»РѕР¶РµРЅРёСЏ */
+/* Скрытие дублирующегося подзаголовка при наличии бейджа обновления для предотвращения наложения */
 .header-pill-btn.header-pill-update .header-pill-subtitle,
 .header-pill-btn.header-pill-update-blue .header-pill-subtitle,
 .header-pill-btn.header-pill-update-green .header-pill-subtitle,
@@ -856,7 +856,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  background: linear-gradient(135deg, #16a34a, #22c55e);
+  background: linear-gradient(135deg, #16a34a, var(--accent-green));
   color: #ffffff;
   font-size: 11px;
   font-weight: 700;
@@ -871,7 +871,7 @@ html, body {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  background: linear-gradient(135deg, #dc2626, #ef4444);
+  background: linear-gradient(135deg, #dc2626, var(--accent-red));
   color: #ffffff;
   font-size: 11px;
   font-weight: 700;
@@ -909,9 +909,9 @@ html, body {
   to { transform: rotate(360deg); }
 }
 
-/* РђРґР°РїС‚РёРІРЅРѕСЃС‚СЊ: РїСЂРё С€РёСЂРёРЅРµ РѕРєРЅР° РјРµРЅСЊС€Рµ 1140 px РїРµСЂРµРєР»СЋС‡Р°РµРј РїР°РЅРµР»СЊ РЅР° РґРІРµ СЃС‚СЂРѕРєРё:
-   Р’ РїРµСЂРІРѕР№ СЃС‚СЂРѕРєРµ вЂ” Р»РѕРіРѕС‚РёРї СЃР»РµРІР° Рё С‡РµС‚С‹СЂРµ СЃР»СѓР¶РµР±РЅС‹Рµ РєРЅРѕРїРєРё СЃРїСЂР°РІР°;
-   Р’Рѕ РІС‚РѕСЂРѕР№ СЃС‚СЂРѕРєРµ вЂ” СЃС‚Р°С‚СѓСЃ, РІРµСЂСЃРёРё Рё РєРЅРѕРїРєРё РїРµСЂРµР·Р°РїСѓСЃРєР°/РѕСЃС‚Р°РЅРѕРІРєРё. */
+/* Адаптивность: при ширине окна меньше 1140 px переключаем панель на две строки:
+   В первой строке — логотип слева и четыре служебные кнопки справа;
+   Во второй строке — статус, версии и кнопки перезапуска/остановки. */
 @media (max-width: 1139.98px) {
   .header-bar,
   .toolbar.header-bar {
@@ -952,7 +952,7 @@ html, body {
   }
 }
 
-/* РњРѕР±РёР»СЊРЅС‹Р№ СЌРєСЂР°РЅ / РїР»Р°РЅС€РµС‚ < 820px */
+/* Мобильный экран / планшет < 820px */
 @media (max-width: 819.98px) {
   .header-bar,
   .toolbar.header-bar {
@@ -991,7 +991,7 @@ html, body {
   }
 }
 
-/* РљРѕРјРїР°РєС‚РЅС‹Р№ РјРѕР±РёР»СЊРЅС‹Р№ Р·Р°РіРѕР»РѕРІРѕРє РґР»СЏ СѓР·РєРёС… СЌРєСЂР°РЅРѕРІ 390x844 (AUDIT-123) */
+/* Компактный мобильный заголовок для узких экранов 390x844 (AUDIT-123) */
 @media (max-width: 560px) {
   .header-bar,
   .toolbar.header-bar {
@@ -1115,7 +1115,7 @@ html, body {
   background: var(--accent-blue-soft, rgba(10, 132, 255, 0.16));
   background: color-mix(in srgb, var(--accent-blue, #0A84FF) 15%, transparent);
   border-color: color-mix(in srgb, var(--accent-blue, #0A84FF) 42%, transparent);
-  color: var(--accent-blue, #38bdf8);
+  color: var(--accent-blue, var(--accent-blue));
   font-weight: 600;
   box-shadow: 0 1px 6px rgba(10, 132, 255, 0.14);
 }

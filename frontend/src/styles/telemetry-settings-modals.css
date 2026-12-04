@@ -1,4 +1,4 @@
-Ôªø/* ==========================================================================
+/* ==========================================================================
    POLICIES MAP
    ========================================================================== */
 .policies-map-view {
@@ -51,7 +51,7 @@
   background: rgba(16, 185, 129, 0.15);
 }
 .map-node.active-target {
-  border-color: #a855f7;
+  border-color: var(--accent-purple);
   background: rgba(168, 85, 247, 0.15);
 }
 .node-title {
@@ -126,9 +126,9 @@
   font-size: 11px;
   font-weight: 600;
 }
-.schedule-action-badge.block { background: rgba(239, 68, 68, 0.2); color: #ef4444; }
+.schedule-action-badge.block { background: rgba(239, 68, 68, 0.2); color: var(--accent-red); }
 .schedule-action-badge.direct { background: rgba(16, 185, 129, 0.2); color: #10b981; }
-.schedule-action-badge.proxy { background: rgba(56, 189, 248, 0.2); color: #38bdf8; }
+.schedule-action-badge.proxy { background: rgba(56, 189, 248, 0.2); color: var(--accent-blue); }
 .schedule-days-row {
   font-size: 11px;
   color: var(--text-secondary, #94a3b8);
@@ -305,7 +305,7 @@
 
 .logs-pill.logs-pill-info.active {
   background: rgba(34, 197, 94, 0.25);
-  color: #4ade80;
+  color: var(--accent-green);
 }
 
 .logs-pill.logs-pill-warn.active {
@@ -367,17 +367,17 @@
 }
 
 .log-error {
-  color: #f87171 !important;
+  color: var(--accent-red) !important;
   background: rgba(239, 68, 68, 0.08);
 }
 
 .log-warn {
-  color: #fbbf24 !important;
+  color: var(--accent-amber) !important;
   background: rgba(234, 179, 8, 0.06);
 }
 
 .log-success {
-  color: #4ade80 !important;
+  color: var(--accent-green) !important;
 }
 
 .logs-status-bar {
@@ -390,7 +390,7 @@
 }
 
 .logs-paused-badge {
-  color: #fbbf24;
+  color: var(--accent-amber);
   font-weight: 600;
   display: inline-flex;
   align-items: center;
@@ -401,8 +401,8 @@
 .task-manager-expanded {
   position: fixed !important;
   inset: 16px !important;
-  z-index: 999 !important;
-  background: var(--bg-card, #0d1117) !important;
+  z-index: var(--z-modal, 500) !important;
+  background: var(--bg-surface) !important;
   border: 1px solid var(--border) !important;
   border-radius: 12px !important;
   padding: 20px !important;
@@ -416,7 +416,7 @@
 }
 
 /* ==========================================================================
-   –ò–°–ü–†–ê–í–õ–ï–ù–ò–ï –û–¢–°–¢–£–ü–û–í –ú–û–î–ê–õ–¨–ù–´–• –û–ö–û–ù (MihomoCoreModal, UpdateModal, ScheduleModal, ZapretModal)
+   »—œ–¿¬À≈Õ»≈ Œ“—“”œŒ¬ ÃŒƒ¿À‹Õ€’ Œ ŒÕ (MihomoCoreModal, UpdateModal, ScheduleModal, ZapretModal)
    ========================================================================== */
 .modal-card.padded-modal,
 .modal-card.update-modal-card,
@@ -523,20 +523,20 @@
   padding: 2px 8px;
   border-radius: 6px;
   background: rgba(56, 189, 248, 0.14);
-  color: #38bdf8;
+  color: var(--accent-blue);
   border: 1px solid rgba(56, 189, 248, 0.3);
   margin-right: auto;
 }
 
 .schedule-action-badge.block {
   background: rgba(239, 68, 68, 0.15);
-  color: #f87171;
+  color: var(--accent-red);
   border-color: rgba(239, 68, 68, 0.35);
 }
 
 .schedule-action-badge.direct {
   background: rgba(34, 197, 94, 0.15);
-  color: #4ade80;
+  color: var(--accent-green);
   border-color: rgba(34, 197, 94, 0.35);
 }
 
@@ -607,12 +607,12 @@
 
 .day-pill.active {
   background: linear-gradient(135deg, #2563eb, #1d4ed8);
-  border-color: #38bdf8;
+  border-color: var(--accent-blue);
   color: #fff;
   box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
 }
 
-/* –†–∞—Å—Ç—è–≥–∏–≤–∞–Ω–∏–µ –∫–∞—Ä—Ç–æ—á–µ–∫ –≤–µ—Ä—Ö–Ω–µ–≥–æ —Ä—è–¥–∞ –î–∞—à–±–æ—Ä–¥–∞ –ø–æ –æ–¥–Ω–æ–π –≤—ã—Å–æ—Ç–µ */
+/* –‡ÒÚˇ„Ë‚‡ÌËÂ Í‡ÚÓ˜ÂÍ ‚ÂıÌÂ„Ó ˇ‰‡ ƒ‡¯·Ó‰‡ ÔÓ Ó‰ÌÓÈ ‚˚ÒÓÚÂ */
 .grid2.stretch-cards {
   align-items: stretch;
 }

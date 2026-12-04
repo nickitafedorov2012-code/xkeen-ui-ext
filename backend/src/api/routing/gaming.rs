@@ -1054,6 +1054,9 @@ pub async fn sync_full_tunnel_modes(
     if let Err(e) = sync_whitelist_full_tunnel(&wl_cfg, redir_port, tproxy_port, dns_port).await {
         errs.push(format!("whitelist: {e}"));
     }
+    if let Err(e) = crate::routing::sync_tproxy_p2p_udp_bypass(cfg).await {
+        errs.push(format!("p2p_bypass: {e}"));
+    }
     if rp_filter_restore_needed(gaming_active, bs_active) {
         let _ = tokio::process::Command::new("sh").arg("-c").arg(rp_filter_restore_script()).output().await;
     }

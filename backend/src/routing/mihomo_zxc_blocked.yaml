@@ -1,0 +1,74 @@
+# Локальный шаблон маршрутизации Mihomo «Только заблокированное» (refilter + zkeenip, на базе zxc-rv)
+# Вшивается в бинарник XKeen Route (include_str!) — переключение режима не требует обращения к GitHub за шаблоном.
+# Плейсхолдер __PROXY__ при применении заменяется на активную прокси-группу XKeen Route (обычно PROXY).
+
+rule-providers:
+  akamai@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/akamai@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/akamai.mrs }
+  akamai@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/akamai@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/akamai@ipcidr.mrs }
+  amazon@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/amazon@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/amazon.mrs }
+  amazon@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/amazon@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/amazon@ipcidr.mrs }
+  category-ai@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/category-ai@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ai-!cn.mrs }
+  cdn77@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/cdn77@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/cdn77@ipcidr.mrs }
+  cloudflare@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/cloudflare@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cloudflare.mrs }
+  cloudflare@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/cloudflare@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/cloudflare@ipcidr.mrs }
+  digitalocean@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/digitalocean@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/digitalocean.mrs }
+  digitalocean@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/digitalocean@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/digitalocean@ipcidr.mrs }
+  discord@classical: { type: http, format: text, behavior: classical, interval: 86400, proxy: __PROXY__, path: ./ruleset/discord@classical.list, url: https://github.com/zxc-rv/assets/raw/main/rules/discord.list }
+  fastly@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/fastly@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/fastly.mrs }
+  fastly@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/fastly@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/fastly@ipcidr.mrs }
+  gcore@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/gcore@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/gcore@ipcidr.mrs }
+  github@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/github@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/github.mrs }
+  google@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/google@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google.mrs }
+  google@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/google@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/google@ipcidr.mrs }
+  hetzner@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/hetzner@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/hetzner.mrs }
+  hetzner@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/hetzner@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/hetzner@ipcidr.mrs }
+  meta@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/meta@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/meta.mrs }
+  meta@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/meta@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/meta@ipcidr.mrs }
+  oracle@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/oracle@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/oracle.mrs }
+  oracle@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/oracle@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/oracle@ipcidr.mrs }
+  ovh@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/ovh@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/ovh@ipcidr.mrs }
+  reddit@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/reddit@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/reddit.mrs }
+  refilter@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/refilter@domain.mrs, url: https://github.com/legiz-ru/mihomo-rule-sets/raw/main/re-filter/domain-rule.mrs }
+  scaleway@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/scaleway@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/scaleway@ipcidr.mrs }
+  spotify@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/spotify@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/spotify.mrs }
+  steam@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/steam@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/steam.mrs }
+  speedtest@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/speedtest@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/speedtest.mrs }
+  telegram@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/telegram@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/telegram.mrs }
+  telegram@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/telegram@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/telegram@ipcidr.mrs }
+  twitch@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/twitch@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/twitch.mrs }
+  twitter@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/twitter@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/twitter.mrs }
+  tiktok@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/tiktok@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/tiktok.mrs }
+  vodafone@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/vodafone@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/vodafone@ipcidr.mrs }
+  vultr@ipcidr: { type: http, format: mrs, behavior: ipcidr, interval: 86400, proxy: __PROXY__, path: ./ruleset/vultr@ipcidr.mrs, url: https://github.com/zxc-rv/zkeenip-rulesets/releases/latest/download/vultr@ipcidr.mrs }
+  youtube@domain: { type: http, format: mrs, behavior: domain, interval: 86400, proxy: __PROXY__, path: ./ruleset/youtube@domain.mrs, url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/youtube.mrs }
+
+rules:
+  - OR,((DOMAIN-SUFFIX,gql.twitch.tv),(DOMAIN-SUFFIX,usher.ttvnw.net)),__PROXY__
+  - RULE-SET,category-ai@domain,__PROXY__
+  - RULE-SET,steam@domain,DIRECT
+  - RULE-SET,spotify@domain,__PROXY__
+  - RULE-SET,reddit@domain,DIRECT
+  - RULE-SET,youtube@domain,__PROXY__
+  - RULE-SET,twitch@domain,DIRECT
+  - RULE-SET,twitter@domain,__PROXY__
+  - RULE-SET,tiktok@domain,__PROXY__
+  - RULE-SET,discord@classical,__PROXY__
+  - RULE-SET,speedtest@domain,__PROXY__
+  - OR,((RULE-SET,meta@domain),(RULE-SET,meta@ipcidr,no-resolve)),__PROXY__
+  - OR,((RULE-SET,telegram@domain),(RULE-SET,telegram@ipcidr,no-resolve)),__PROXY__
+  - RULE-SET,refilter@domain,__PROXY__
+  - RULE-SET,github@domain,DIRECT
+  - OR,((RULE-SET,google@domain),(RULE-SET,google@ipcidr)),DIRECT
+  - OR,((RULE-SET,amazon@domain),(RULE-SET,amazon@ipcidr)),__PROXY__
+  - OR,((RULE-SET,akamai@domain),(RULE-SET,akamai@ipcidr)),__PROXY__
+  - OR,((RULE-SET,cloudflare@domain),(RULE-SET,cloudflare@ipcidr)),__PROXY__
+  - OR,((RULE-SET,digitalocean@domain),(RULE-SET,digitalocean@ipcidr)),__PROXY__
+  - OR,((RULE-SET,fastly@domain),(RULE-SET,fastly@ipcidr)),__PROXY__
+  - OR,((RULE-SET,oracle@domain),(RULE-SET,oracle@ipcidr)),__PROXY__
+  - OR,((RULE-SET,hetzner@domain),(RULE-SET,hetzner@ipcidr)),__PROXY__
+  - RULE-SET,scaleway@ipcidr,__PROXY__
+  - RULE-SET,ovh@ipcidr,__PROXY__
+  - RULE-SET,vultr@ipcidr,__PROXY__
+  - RULE-SET,vodafone@ipcidr,__PROXY__
+  - RULE-SET,gcore@ipcidr,__PROXY__
+  - RULE-SET,cdn77@ipcidr,__PROXY__

@@ -310,13 +310,13 @@ describe('Bug 50 — UI conflict pairs integration', () => {
     const adblockSpan = Array.from(container!.querySelectorAll('span')).find((s) =>
       s.textContent?.includes('Включить AdBlock для всех устройств')
     )
-    const adblockCheckbox = (adblockSpan?.closest('label') ?? adblockSpan?.parentElement)?.querySelector(
-      'input[type="checkbox"]'
-    ) as HTMLInputElement | null
-    expect(adblockCheckbox).toBeTruthy()
+    const adblockToggle = (adblockSpan?.closest('label') ?? adblockSpan?.parentElement)?.querySelector(
+      '[role="switch"], input[type="checkbox"]'
+    ) as HTMLElement | null
+    expect(adblockToggle).toBeTruthy()
 
     await act(async () => {
-      adblockCheckbox!.click()
+      adblockToggle!.click()
     })
 
     expect(postSpy).toHaveBeenCalledWith('adblock/toggle', { enabled: true })

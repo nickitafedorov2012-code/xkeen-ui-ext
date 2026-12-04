@@ -236,12 +236,29 @@ textarea:focus-visible {
   background: rgba(0, 0, 0, 0.04);
 }
 
-.hig-segmented-item.is-active {
+.hig-segmented-item.is-active,
+.hig-segmented-item.is-active span,
+[data-theme="light"] .hig-segmented-item.is-active,
+[data-theme="light"] .hig-segmented-item.is-active span {
   background: var(--accent-blue);
   border-color: var(--accent-blue);
-  color: #FFFFFF;
+  color: #FFFFFF !important;
   font-weight: 600;
   box-shadow: 0 1px 4px rgba(10, 132, 255, 0.28);
+}
+
+.hig-segmented-item.is-active span,
+[data-theme="light"] .hig-segmented-item.is-active span {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+@media (max-width: 480px) {
+  .hig-segmented--full .hig-segmented-item {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
 }
 
 .hig-segmented-item:disabled {

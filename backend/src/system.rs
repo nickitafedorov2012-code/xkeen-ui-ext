@@ -150,6 +150,75 @@ const _: () = {
 
 static NETFILTER_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
+/// Блок 2: Адаптивный профиль памяти Go GC для Mihomo `(gomemlimit_mb, gogc)`
+/// в зависимости от объёма ОЗУ роутера (`total_ram_mb`) и ручного переопределения (`override_mb`).
+/// - Для 256 МБ роутеров: 72 MiB, GOGC=50
+/// - Для 512 МБ роутеров: 112 MiB, GOGC=60
+/// - Для >600 МБ роутеров: 192 MiB, GOGC=75
+pub fn recommended_mihomo_memory_profile(total_ram_mb: u64, override_mb: u32) -> (u32, u32) {
+    if override_mb >= 32 {
+        return (override_mb.clamp(32, 512), 50);
+    }
+    if total_ram_mb <= 280 {
+        (72, 50)
+    } else if total_ram_mb <= 600 {
+        (112, 60)
+    } else {
+        (192, 75)
+    }
+}
+
+/// Определение общего объёма RAM в МБ из `/proc/meminfo` (на Linux, иначе 512 МБ).
+pub fn detect_total_ram_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<u64>() {
+                            return (kb / 1024).max(128);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    512
+}
+
+/// Синхронизирует `xkeen.mihomo.gomemlimit_mb` в `/opt/etc/xkeen/xkeen.json` (если файл есть)
+/// и возвращает рассчитанный профиль `(gomemlimit_mb, gogc)`.
+pub fn sync_mihomo_memory_profile(cfg: &crate::config::AppConfig) -> (u32, u32) {
+    let total_mb = detect_total_ram_mb();
+    let (mem_mb, gogc) = recommended_mihomo_memory_profile(total_mb, cfg.mihomo.gomemlimit_mb);
+
+    #[cfg(target_os = "linux")]
+    {
+        let xkeen_json_path = std::path::Path::new("/opt/etc/xkeen/xkeen.json");
+        if xkeen_json_path.exists() {
+            if let Ok(raw) = std::fs::read_to_string(xkeen_json_path) {
+                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(xkeen_obj) = v.get_mut("xkeen").and_then(|x| x.as_object_mut()) {
+                        let mihomo_obj = xkeen_obj
+                            .entry("mihomo")
+                            .or_insert_with(|| serde_json::json!({}));
+                        if let Some(m) = mihomo_obj.as_object_mut() {
+                            m.insert("gomemlimit_mb".into(), serde_json::json!(mem_mb));
+                            m.insert("gogc".into(), serde_json::json!(gogc));
+                        }
+                        if let Ok(serialized) = serde_json::to_string_pretty(&v) {
+                            let _ = std::fs::write(xkeen_json_path, serialized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (mem_mb, gogc)
+}
+
 /// POSIX-совместимый фрагмент блокировки для NDM netfilter-хуков:
 /// использует `flock -w 10`, а при отсутствии бинарника `flock` (KeeneticOS) — `mkdir /tmp/xkeen-netfilter.lock.d`.
 pub const NDM_NETFILTER_LOCK_SNIPPET: &str = "\

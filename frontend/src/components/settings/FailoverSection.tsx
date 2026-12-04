@@ -995,12 +995,11 @@ export function FailoverSection({
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                      <input
-                        type="checkbox"
+                      <ToggleSwitch
+                        size="sm"
                         checked={inChain}
                         onChange={() => toggleProviderInChain(p.id)}
                         title={inChain ? 'Исключить из приоритетной цепочки' : 'Включить в приоритетную цепочку'}
-                        style={{ cursor: 'pointer', margin: 0 }}
                       />
                       {inChain && (
                         <span
@@ -1087,14 +1086,11 @@ export function FailoverSection({
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <span>Возвращаться на приоритетный при восстановлении</span>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-          <label className="switch" title="Автовозврат при восстановлении связи">
-            <input
-              type="checkbox"
-              checked={settings.failover.auto_restore_priority}
-              onChange={(e) => patch((s) => (s.failover.auto_restore_priority = e.target.checked))}
-            />
-            <span className="slider" />
-          </label>
+          <ToggleSwitch
+            checked={settings.failover.auto_restore_priority}
+            onChange={(checked) => patch((s) => (s.failover.auto_restore_priority = checked))}
+            title="Автовозврат при восстановлении связи"
+          />
           <span style={{ fontSize: 13, minWidth: 64, color: settings.failover.auto_restore_priority ? 'var(--green)' : 'var(--muted)' }}>
             {settings.failover.auto_restore_priority ? 'Да' : 'Нет'}
           </span>
@@ -1104,41 +1100,35 @@ export function FailoverSection({
       {/* Карантин сбойных серверов (зомби) */}
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
-          <b style={{ display: 'block', fontSize: 13 }}>🛡️ Карантин сбойных серверов (зомби)</b>
+          <b style={{ display: 'block', fontSize: 13 }}>Карантин сбойных серверов (зомби)</b>
           <span className="muted small">Автоматически изолирует нестабильные узлы. Если выключено — серверы никогда не блокируются в карантине</span>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-          <label className="switch" title="Включить или выключить автоматический карантин">
-            <input
-              type="checkbox"
-              checked={settings.failover.quarantine_enabled ?? true}
-              onChange={(e) => patch((s) => (s.failover.quarantine_enabled = e.target.checked))}
-              data-testid="settings-quarantine-toggle"
-            />
-            <span className="slider" />
-          </label>
+          <ToggleSwitch
+            checked={settings.failover.quarantine_enabled ?? true}
+            onChange={(checked) => patch((s) => (s.failover.quarantine_enabled = checked))}
+            title="Включить или выключить автоматический карантин"
+            testId="settings-quarantine-toggle"
+          />
           <span style={{ fontSize: 13, minWidth: 64, color: (settings.failover.quarantine_enabled ?? true) ? 'var(--green)' : 'var(--muted)' }}>
             {(settings.failover.quarantine_enabled ?? true) ? 'Включён' : 'Выключен'}
           </span>
         </div>
       </div>
 
-      {/* 🧠 Умный фейловер (приоритет VPS над белыми списками) */}
+      {/* Умный фейловер (приоритет VPS над белыми списками) */}
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
-          <b style={{ display: 'block', fontSize: 13 }}>🧠 Умный фейловер (приоритет VPS над белыми списками)</b>
+          <b style={{ display: 'block', fontSize: 13 }}>Умный фейловер (приоритет VPS над белыми списками)</b>
           <span className="muted small">Автоматически возвращает трафик на VPS, когда они оживают, защищая лимитированные узлы [БС]</span>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-          <label className="switch" title="Включить или выключить умный фейловер">
-            <input
-              type="checkbox"
-              checked={settings.failover.smart_failover_enabled ?? true}
-              onChange={(e) => patch((s) => (s.failover.smart_failover_enabled = e.target.checked))}
-              data-testid="settings-smart-failover-toggle"
-            />
-            <span className="slider" />
-          </label>
+          <ToggleSwitch
+            checked={settings.failover.smart_failover_enabled ?? true}
+            onChange={(checked) => patch((s) => (s.failover.smart_failover_enabled = checked))}
+            title="Включить или выключить умный фейловер"
+            testId="settings-smart-failover-toggle"
+          />
           <span style={{ fontSize: 13, minWidth: 64, color: (settings.failover.smart_failover_enabled ?? true) ? 'var(--green)' : 'var(--muted)' }}>
             {(settings.failover.smart_failover_enabled ?? true) ? 'Включён' : 'Выключен'}
           </span>
@@ -1148,19 +1138,16 @@ export function FailoverSection({
       {/* Best-Ping Failover (Динамический выбор узла с наименьшей задержкой) */}
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
-          <b style={{ display: 'block', fontSize: 13 }}>🚀 Режим Best-Ping (пул до 15 узлов)</b>
+          <b style={{ display: 'block', fontSize: 13 }}>Режим Best-Ping (пул до 15 узлов)</b>
           <span className="muted small">Автоматический опрос пула серверов и переключение на узел с минимальным пингом</span>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-          <label className="switch" title="Включить режим динамического выбора лучшего пинга">
-            <input
-              type="checkbox"
-              checked={Boolean(settings.failover.best_ping_enabled)}
-              onChange={(e) => patch((s) => (s.failover.best_ping_enabled = e.target.checked))}
-              data-testid="settings-best-ping-toggle"
-            />
-            <span className="slider" />
-          </label>
+          <ToggleSwitch
+            checked={Boolean(settings.failover.best_ping_enabled)}
+            onChange={(checked) => patch((s) => (s.failover.best_ping_enabled = checked))}
+            title="Включить режим динамического выбора лучшего пинга"
+            testId="settings-best-ping-toggle"
+          />
           <span style={{ fontSize: 13, minWidth: 64, color: settings.failover.best_ping_enabled ? 'var(--green)' : 'var(--muted)' }}>
             {settings.failover.best_ping_enabled ? 'Включён' : 'Выключен'}
           </span>

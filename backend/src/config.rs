@@ -68,6 +68,9 @@ pub struct MihomoConfig {
     pub health_check_url: String,
     /// Интервал health-check для подписок (сек).
     pub health_check_interval: u32,
+    /// Лимит памяти Go GC (GOMEMLIMIT, МБ). 0 = автоподбор по объёму ОЗУ роутера (96-128 МБ для 512 МБ, 64-80 МБ для 256 МБ).
+    #[serde(default)]
+    pub gomemlimit_mb: u32,
 }
 
 impl Default for MihomoConfig {
@@ -83,6 +86,52 @@ impl Default for MihomoConfig {
             device_providers: Vec::new(),
             health_check_url: "http://www.gstatic.com/generate_204".into(),
             health_check_interval: 300,
+            gomemlimit_mb: 0,
+        }
+    }
+}
+
+fn default_proxy_mode() -> String {
+    "blocked_only".into()
+}
+
+fn default_torrent_mode() -> String {
+    "direct".into()
+}
+
+/// Настройки базовых пресетов маршрутизации Mihomo (режим проксирования, торренты, QUIC, игровые загрузки).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct RoutingPresetsConfig {
+    /// Режим проксирования: "blocked_only" (по умолчанию, локальный шаблон zxc-rv refilter+zkeenip) | "all_except_ru".
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    /// Маршрутизация торрентов и P2P: "direct" (по умолчанию, анти-DMCA) | "proxy".
+    #[serde(default = "default_torrent_mode")]
+    pub torrent_mode: String,
+    /// Пользовательские порты торрент-клиентов (например 1569 для qBittorrent) -> SRC-PORT/DST-PORT + TPROXY UDP bypass.
+    #[serde(default)]
+    pub torrent_client_ports: Vec<u16>,
+    /// Направлять .ru, .su, .рф напрямую (актуально в режиме "all_except_ru").
+    #[serde(default = "default_true")]
+    pub ru_tlds_direct: bool,
+    /// Блокировать QUIC (UDP/443 -> REJECT) для корректного перехвата SNI.
+    #[serde(default = "default_true")]
+    pub block_quic: bool,
+    /// Направлять CDN загрузок игр (Steam/PS/Xbox/Epic) напрямую.
+    #[serde(default)]
+    pub game_downloads_direct: bool,
+}
+
+impl Default for RoutingPresetsConfig {
+    fn default() -> Self {
+        Self {
+            proxy_mode: default_proxy_mode(),
+            torrent_mode: default_torrent_mode(),
+            torrent_client_ports: Vec::new(),
+            ru_tlds_direct: true,
+            block_quic: true,
+            game_downloads_direct: false,
         }
     }
 }
@@ -554,6 +603,9 @@ pub struct AppConfig {
     /// Настройки привязки HTTP-сервера веб-панели.
     #[serde(default)]
     pub server: ServerConfig,
+    /// Настройки базовых пресетов маршрутизации Mihomo (режим проксирования, торренты, QUIC, игровые загрузки).
+    #[serde(default)]
+    pub routing_presets: RoutingPresetsConfig,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1539,6 +1591,7 @@ impl Default for AppConfig {
             vkturn: VkTurnConfig::default(),
             multiwan: MultiWanConfig::default(),
             server: ServerConfig::default(),
+            routing_presets: RoutingPresetsConfig::default(),
         }
     }
 }

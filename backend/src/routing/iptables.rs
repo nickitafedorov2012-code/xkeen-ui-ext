@@ -141,6 +141,7 @@ pub fn apply_routing_with_filters_and_default_ips(
         current = remove_adblock_rules(&current);
         current = remove_flow_rules(&current);
         current = remove_whitelist_rules(&current);
+        current = remove_routing_presets_rules(&current);
         current = remove_quic_reject_rules(&current);
         current = crate::vkturn::remove_rules(&current);
         current = isolate_rules_for_global_whitelist(&current);
@@ -208,10 +209,17 @@ pub fn apply_routing_with_filters_and_default_ips(
         }
         current = ensure_tcp_concurrent(&current);
         current = ensure_sniffer_enabled(&current);
+        current = ensure_geodata_memconservative(&current);
+        current = ensure_udp_nat_timeout(&current);
+        current = optimize_provider_health_checks(&current);
         if crate::system::is_flash_safe_mode() {
             current = ensure_flash_safe_mihomo_profile(&current);
         }
-        current = apply_quic_reject_rules(&current);
+        current = if cfg.routing_presets.block_quic {
+            apply_quic_reject_rules(&current)
+        } else {
+            remove_quic_reject_rules(&current)
+        };
         let (sanitized, replaced) = sanitize_rule_targets(&current);
         for r in &replaced {
             crate::log_w!("[ROUTING] Цель правила '{r}' не является группой или прокси — заменена (INV-4)");
@@ -376,16 +384,28 @@ pub fn apply_routing_with_filters_and_default_ips(
         )?;
     }
 
+    // 8. Пресеты маршрутизации (режим blocked_only по локальному шаблону zxc-rv или all_except_ru,
+    // торренты/P2P независимо от Zapret, локальные домены, NTP, игровые загрузки) — перед MATCH.
+    current = apply_routing_presets_rules(&current, cfg);
+
     // DNS-HE-01: параллельный TCP-дозвон Happy Eyeballs (RFC 8305) для исключения задержек YouTube
     current = ensure_tcp_concurrent(&current);
     // SNIFF-01: автоматический TLS/HTTP sniffer с override-destination: true
     current = ensure_sniffer_enabled(&current);
+    // Блок 2: системная оптимизация RAM/FD/health-check Mihomo
+    current = ensure_geodata_memconservative(&current);
+    current = ensure_udp_nat_timeout(&current);
+    current = optimize_provider_health_checks(&current);
     if crate::system::is_flash_safe_mode() {
         current = ensure_flash_safe_mihomo_profile(&current);
     }
 
     // QUIC-ORD-01: управляемое отклонение QUIC строго ДО белых списков и ДО всех SRC-IP-CIDR
-    current = apply_quic_reject_rules(&current);
+    current = if cfg.routing_presets.block_quic {
+        apply_quic_reject_rules(&current)
+    } else {
+        remove_quic_reject_rules(&current)
+    };
 
     // INV-4 (баги 12, 39, 51): страховка — цель правила обязана быть группой, статическим прокси или
     // встроенной целью. Иначе Mihomo отвергает весь конфиг. Неизвестная цель заменяется группой блока.
@@ -599,9 +619,14 @@ fn find_valid_proxy_target(yaml: &str) -> Option<String> {
     }
 }
 
-/// Проверяет, заканчивается ли секция `rules:` на `MATCH,DIRECT` при выключенных Zapret и общем БС.
+/// Проверяет, заканчивается ли секция `rules:` на `MATCH,DIRECT` при выключенных Zapret и общем БС
+/// (в режиме `blocked_only` финал `MATCH,DIRECT` является штатным, если блок `AUTO-ROUTING-PRESETS` уже применён).
 pub fn has_match_direct_catchall_without_zapret(yaml: &str, cfg: &crate::config::AppConfig) -> bool {
     if cfg.zapret.enabled || is_global_whitelist_active(cfg) {
+        return false;
+    }
+    let mode = cfg.routing_presets.proxy_mode.trim();
+    if (mode.is_empty() || mode.eq_ignore_ascii_case("blocked_only")) && yaml.contains(ROUTING_PRESETS_BEGIN) {
         return false;
     }
     let info = inspect_user_rules_in_section(yaml);
@@ -725,6 +750,74 @@ pub fn apply_default_routing_rules_force(yaml: &str) -> Result<String, String> {
         joined.push_str(eol);
     }
     Ok(joined)
+}
+
+/// Блок 2: Строит команды iptables (таблица mangle, цепочка XKEEN_P2P_BYPASS)
+/// для раннего обхода BitTorrent/DHT/uTP UDP трафика мимо TPROXY Mihomo.
+/// Сохраняет работу DNS (53/5353/5354), QUIC (443), VK-TURN и устройств в Gaming Full-Tunnel.
+pub fn build_tproxy_p2p_udp_bypass_commands(cfg: &crate::config::AppConfig) -> Vec<String> {
+    let mut cmds = vec![
+        "iptables -w -t mangle -N XKEEN_P2P_BYPASS 2>/dev/null || true".to_string(),
+        "iptables -w -t mangle -F XKEEN_P2P_BYPASS 2>/dev/null || true".to_string(),
+        "iptables -w -t mangle -C PREROUTING -j XKEEN_P2P_BYPASS 2>/dev/null || iptables -w -t mangle -I PREROUTING 1 -j XKEEN_P2P_BYPASS".to_string(),
+    ];
+
+    let global_wl = is_global_whitelist_active(cfg);
+    let torrent_direct = !cfg.routing_presets.torrent_mode.trim().eq_ignore_ascii_case("proxy");
+    if global_wl || !torrent_direct {
+        return cmds;
+    }
+
+    // Устройства в активном Gaming режиме возвращаются в PREROUTING -> TPROXY без обхода
+    if cfg.gaming.enabled {
+        for dev in &cfg.gaming.devices {
+            if dev.enabled && !dev.ip.trim().is_empty() && crate::config::is_valid_ip_or_cidr(dev.ip.trim()) {
+                let ip = dev.ip.trim();
+                let cidr = if ip.contains('/') { ip.to_string() } else { format!("{ip}/32") };
+                cmds.push(format!("iptables -w -t mangle -A XKEEN_P2P_BYPASS -s {cidr} -j RETURN"));
+            }
+        }
+    }
+
+    // Стандартные DHT / BitTorrent / uTP порты (6881-6889) идут напрямую в обход TPROXY
+    cmds.push("iptables -w -t mangle -A XKEEN_P2P_BYPASS -i br+ -p udp --dport 6881:6889 -j ACCEPT".to_string());
+    cmds.push("iptables -w -t mangle -A XKEEN_P2P_BYPASS -i br+ -p udp --sport 6881:6889 -j ACCEPT".to_string());
+
+    // Пользовательские порты торрент-клиентов (например 1569 для qBittorrent),
+    // с защитой системных портов DNS (53, 5353, 5354) и QUIC (443)
+    let mut seen = std::collections::BTreeSet::new();
+    for &p in &cfg.routing_presets.torrent_client_ports {
+        if p > 0 && !matches!(p, 53 | 443 | 5353 | 5354) && seen.insert(p) {
+            cmds.push(format!("iptables -w -t mangle -A XKEEN_P2P_BYPASS -i br+ -p udp --sport {p} -j ACCEPT"));
+            cmds.push(format!("iptables -w -t mangle -A XKEEN_P2P_BYPASS -i br+ -p udp --dport {p} -j ACCEPT"));
+        }
+    }
+
+    cmds
+}
+
+/// Применяет правила XKEEN_P2P_BYPASS в таблице mangle на Linux-роутере.
+pub async fn sync_tproxy_p2p_udp_bypass(cfg: &crate::config::AppConfig) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let cmds = build_tproxy_p2p_udp_bypass_commands(cfg);
+        let script = cmds.join(" && ");
+        let out = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .await
+            .map_err(|e| format!("Ошибка запуска iptables для XKEEN_P2P_BYPASS: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("iptables XKEEN_P2P_BYPASS завершился с ошибкой: {}", err.trim()));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cfg;
+    }
+    Ok(())
 }
 
 /// Очистка устаревших ipset списков при смене режимов маршрутизации (BUG-19).

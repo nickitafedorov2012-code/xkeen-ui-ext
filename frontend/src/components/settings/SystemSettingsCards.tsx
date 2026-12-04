@@ -1,10 +1,20 @@
 import { useState, type ChangeEvent, type RefObject } from 'react'
 import { apiPost } from '../../api'
-import type { AppSettings, DnsEnhancedMode, StatusInfo } from '../../types'
+import type { AppSettings, DnsEnhancedMode, RoutingPresetsConfig, StatusInfo } from '../../types'
 import NumberInput from '../NumberInput'
 import { HelpTip } from '../ui/HelpTip'
+import { SegmentedControl } from '../ui/SegmentedControl'
 import { ToggleSwitch } from '../ui/ToggleSwitch'
 import { isLiteEdition } from '../../utils/edition'
+
+const DEFAULT_ROUTING_PRESETS: RoutingPresetsConfig = {
+  proxy_mode: 'blocked_only',
+  torrent_mode: 'direct',
+  torrent_client_ports: [],
+  ru_tlds_direct: true,
+  block_quic: true,
+  game_downloads_direct: false,
+}
 
 export interface GeoInfo {
   geoip: { size: number; updated_at: string }
@@ -68,7 +78,71 @@ export function SystemSettingsCards({
 }: SystemSettingsCardsProps) {
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetBusy, setResetBusy] = useState(false)
+  const [presetsBusy, setPresetsBusy] = useState(false)
   const liteMode = isLiteEdition(status)
+
+  const routingPresets: RoutingPresetsConfig = {
+    ...DEFAULT_ROUTING_PRESETS,
+    ...(settings.routing_presets || {}),
+    torrent_client_ports: Array.isArray(settings.routing_presets?.torrent_client_ports)
+      ? settings.routing_presets.torrent_client_ports
+      : [],
+  }
+  const [torrentPortsDraft, setTorrentPortsDraft] = useState<string>(() =>
+    routingPresets.torrent_client_ports.join(', ')
+  )
+  const isBlockedOnly = !routingPresets.proxy_mode || routingPresets.proxy_mode === 'blocked_only'
+
+  const saveRoutingPresets = async (next: RoutingPresetsConfig, toastMsg?: string) => {
+    setPresetsBusy(true)
+    patch((s) => {
+      s.routing_presets = next
+    })
+    try {
+      await apiPost('settings', { routing_presets: next })
+      if (toastMsg) notify?.(toastMsg)
+    } catch (e) {
+      notify?.(`Ошибка сохранения правил: ${e instanceof Error ? e.message : String(e)}`, true)
+    } finally {
+      setPresetsBusy(false)
+    }
+  }
+
+  const handleApplyDefaultPresets = async () => {
+    setPresetsBusy(true)
+    try {
+      const res = await apiPost<{ routing_presets?: RoutingPresetsConfig; message?: string }>(
+        'routing/apply-default-presets',
+        {}
+      )
+      const applied = res?.routing_presets || DEFAULT_ROUTING_PRESETS
+      patch((s) => {
+        s.routing_presets = applied
+      })
+      setTorrentPortsDraft((applied.torrent_client_ports || []).join(', '))
+      notify?.(res?.message || 'Рекомендуемые правила маршрутизации применены')
+    } catch (e) {
+      notify?.(`Ошибка применения правил: ${e instanceof Error ? e.message : String(e)}`, true)
+    } finally {
+      setPresetsBusy(false)
+    }
+  }
+
+  const handleCommitTorrentPorts = () => {
+    const parsed = Array.from(
+      new Set(
+        torrentPortsDraft
+          .split(/[\s,;]+/)
+          .map((s) => parseInt(s.trim(), 10))
+          .filter((n) => Number.isFinite(n) && n >= 1 && n <= 65535)
+      )
+    )
+    setTorrentPortsDraft(parsed.join(', '))
+    saveRoutingPresets(
+      { ...routingPresets, torrent_client_ports: parsed },
+      parsed.length > 0 ? `Порты торрент-клиентов сохранены (${parsed.join(', ')})` : 'Список портов торрент-клиентов очищен'
+    )
+  }
 
   const handleResetSettings = async () => {
     setResetBusy(true)
@@ -86,12 +160,158 @@ export function SystemSettingsCards({
 
   return (
     <>
+          {/* ПРАВИЛА МАРШРУТИЗАЦИИ MIHOMO (БЛОК 1) */}
+          <section className="card" data-testid="routing-presets-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
+              <h2 style={{ margin: 0 }}>Правила маршрутизации</h2>
+              <span className="badge badge-accent">
+                {isBlockedOnly ? 'Только заблокированное' : 'Всё, кроме РФ'}
+              </span>
+            </div>
+
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                <span style={{ fontSize: 13, fontWeight: 600 }}>Режим проксирования</span>
+                <HelpTip text="«Только заблокированное» использует локальный шаблон refilter + zkeenip (YouTube, Discord, Telegram, Meta, AI и заблокированные ресурсы идут через VPN, остальное напрямую). «Всё, кроме РФ» направляет весь зарубежный трафик через VPN." />
+              </div>
+              <SegmentedControl
+                fullWidth
+                value={isBlockedOnly ? 'blocked_only' : 'all_except_ru'}
+                onChange={(val) =>
+                  saveRoutingPresets(
+                    { ...routingPresets, proxy_mode: val },
+                    val === 'blocked_only'
+                      ? 'Включён режим «Только заблокированное» (refilter + zkeenip)'
+                      : 'Включён режим «Всё, кроме РФ»'
+                  )
+                }
+                options={[
+                  { value: 'blocked_only', label: 'Только заблокированное', disabled: presetsBusy },
+                  { value: 'all_except_ru', label: 'Всё, кроме РФ', disabled: presetsBusy },
+                ]}
+              />
+              <p className="muted small" style={{ marginTop: 6, marginBottom: 0 }}>
+                {isBlockedOnly
+                  ? 'Локальный шаблон refilter + zkeenip: через VPN идут только заблокированные сервисы и домены, весь остальной трафик идёт напрямую без лишней нагрузки на VPS.'
+                  : 'Весь зарубежный трафик идёт через VPN; российские домены и IP идут напрямую.'}
+              </p>
+            </div>
+
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                Торренты и P2P
+                <HelpTip text="Работает всегда, независимо от Zapret. Режим «Напрямую» исключает трекеры, DHT/P2P-порты 6881–6889 и порты клиента из VPN (защита от DMCA и обрезки P2P на сервере)." />
+              </span>
+              <SegmentedControl
+                size="sm"
+                value={routingPresets.torrent_mode === 'proxy' ? 'proxy' : 'direct'}
+                onChange={(val) =>
+                  saveRoutingPresets(
+                    { ...routingPresets, torrent_mode: val },
+                    val === 'direct' ? 'Торренты и P2P направлены напрямую' : 'Торренты и P2P направлены через VPN'
+                  )
+                }
+                options={[
+                  { value: 'direct', label: 'Напрямую', disabled: presetsBusy },
+                  { value: 'proxy', label: 'Через VPN', disabled: presetsBusy },
+                ]}
+              />
+            </div>
+
+            <div className="row" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                Порты торрент-клиентов
+                <HelpTip text="Укажите порты входящих соединений ваших торрент-клиентов (например, 1569 для qBittorrent) через запятую. Трафик по этим портам обойдёт TPROXY и не будет копить UDP-сокеты в Mihomo." />
+              </span>
+              <div style={{ display: 'flex', gap: 6, flex: '1 1 200px', maxWidth: 280 }}>
+                <input
+                  className="input"
+                  style={{ width: '100%' }}
+                  data-testid="torrent-client-ports-input"
+                  placeholder="Например: 1569, 51413"
+                  value={torrentPortsDraft}
+                  disabled={presetsBusy}
+                  onChange={(e) => setTorrentPortsDraft(e.target.value)}
+                  onBlur={handleCommitTorrentPorts}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleCommitTorrentPorts()
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                Блокировать QUIC (UDP 443)
+                <HelpTip text="Отклоняет HTTP/3 (UDP 443), чтобы браузеры переходили на TCP/TLS и Mihomo корректно определял домены по SNI." />
+              </span>
+              <ToggleSwitch
+                checked={routingPresets.block_quic}
+                disabled={presetsBusy}
+                onChange={(checked) =>
+                  saveRoutingPresets(
+                    { ...routingPresets, block_quic: checked },
+                    checked ? 'Блокировка QUIC (UDP 443) включена' : 'Блокировка QUIC отключена'
+                  )
+                }
+              />
+            </div>
+
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                Игровые загрузки напрямую
+                <HelpTip text="Направляет CDN скачивания игр Steam, PlayStation, Xbox и Epic Games напрямую в обход VPN для максимальной скорости." />
+              </span>
+              <ToggleSwitch
+                checked={routingPresets.game_downloads_direct}
+                disabled={presetsBusy}
+                onChange={(checked) =>
+                  saveRoutingPresets(
+                    { ...routingPresets, game_downloads_direct: checked },
+                    checked ? 'CDN игровых загрузок направлены напрямую' : 'Игровые загрузки идут по общим правилам'
+                  )
+                }
+              />
+            </div>
+
+            {!isBlockedOnly && (
+              <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  РФ-домены (.ru / .su / .рф) напрямую
+                  <HelpTip text="Направляет российские домены и GeoIP RU мимо VPN в режиме «Всё, кроме РФ»." />
+                </span>
+                <ToggleSwitch
+                  checked={routingPresets.ru_tlds_direct}
+                  disabled={presetsBusy}
+                  onChange={(checked) =>
+                    saveRoutingPresets(
+                      { ...routingPresets, ru_tlds_direct: checked },
+                      checked ? 'РФ-домены направлены напрямую' : 'РФ-домены идут по общим правилам'
+                    )
+                  }
+                />
+              </div>
+            )}
+
+            <div style={{ marginTop: 10, display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn sm primary"
+                data-testid="apply-default-presets-btn"
+                disabled={presetsBusy}
+                onClick={handleApplyDefaultPresets}
+              >
+                {presetsBusy ? 'Применение…' : 'Применить рекомендуемые правила'}
+              </button>
+            </div>
+          </section>
+
           {/* ADBLOCK */}
           <section className="card">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-              <h2 style={{ margin: 0 }}>🛡️ Блокировка рекламы (AdBlock)</h2>
-              <span className={`badge ${adblockEnabled ? 'badge-online' : ''}`} style={{ color: adblockEnabled ? '#22c55e' : 'var(--muted)' }}>
-                {adblockEnabled ? '🟢 Активно на роутере' : '⚪ Отключено'}
+              <h2 style={{ margin: 0 }}>Блокировка рекламы (AdBlock)</h2>
+              <span className={`badge ${adblockEnabled ? 'badge-online' : ''}`} style={{ color: adblockEnabled ? 'var(--green)' : 'var(--muted)' }}>
+                {adblockEnabled ? 'Активно на роутере' : 'Отключено'}
               </span>
             </div>
             <p className="muted small">
@@ -100,17 +320,13 @@ export function SystemSettingsCards({
             <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
               <span>Включить AdBlock для всех устройств</span>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-                <label className="switch">
-                  <input
-                    type="checkbox"
-                    checked={adblockEnabled}
-                    disabled={adblockBusy}
-                    onChange={(e) => handleToggleAdblock(e.target.checked)}
-                  />
-                  <span className="slider" />
-                </label>
+                <ToggleSwitch
+                  checked={adblockEnabled}
+                  disabled={adblockBusy}
+                  onChange={(checked) => handleToggleAdblock(checked)}
+                />
                 <span style={{ fontSize: 13, minWidth: 64, color: adblockEnabled ? 'var(--green)' : 'var(--muted)' }}>
-                  {adblockBusy ? '⏳…' : adblockEnabled ? 'Да' : 'Нет'}
+                  {adblockBusy ? '…' : adblockEnabled ? 'Да' : 'Нет'}
                 </span>
               </div>
             </div>
@@ -301,7 +517,16 @@ export function SystemSettingsCards({
                 onChange={(e) => patch((s) => (s.mihomo.device_providers = e.target.value.split(',').map((x) => x.trim()).filter(Boolean)))}
               />
             </label>
-            <p className="muted small">Имена proxy-providers, подключаемые к per-device группам (use:). Пусто — берутся все из config.yaml автоматически.</p>
+            <label className="row"><span>Лимит памяти Go GC (GOMEMLIMIT, МБ)</span>
+              <NumberInput
+                min={0}
+                max={512}
+                fallback={0}
+                value={settings.mihomo.gomemlimit_mb ?? 0}
+                onChange={(val) => patch((s) => (s.mihomo.gomemlimit_mb = val))}
+              />
+            </label>
+            <p className="muted small">0 = автоподбор по ОЗУ роутера (112 МБ для 512 МБ RAM, 72 МБ для 256 МБ RAM). Позволяет избежать раздувания Mihomo в памяти.</p>
           </section>
 
           {/* БЭКАПЫ */}

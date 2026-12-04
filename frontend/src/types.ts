@@ -447,9 +447,19 @@ export interface WhitelistDetectorStatus {
   cooldown_remaining_secs?: number
 }
 
+export interface RoutingPresetsConfig {
+  proxy_mode: 'blocked_only' | 'all_except_ru' | string
+  torrent_mode: 'direct' | 'proxy' | string
+  torrent_client_ports: number[]
+  ru_tlds_direct: boolean
+  block_quic: boolean
+  game_downloads_direct: boolean
+}
+
 export interface AppSettings {
   rci: { host: string; port: number; login: string; password: string; use_https: boolean; token: string }
-  mihomo: { host: string; port: number; secret: string; config_path: string; device_providers: string[] }
+  mihomo: { host: string; port: number; secret: string; config_path: string; device_providers: string[]; gomemlimit_mb?: number }
+  routing_presets?: RoutingPresetsConfig
   failover: {
     enabled: boolean
     ping_threshold_ms: number

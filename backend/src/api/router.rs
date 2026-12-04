@@ -89,6 +89,7 @@ fn devices_and_routing_routes() -> Router<AppState> {
         .route("/api/policies/map", get(api::get_policies_map))
         .route("/api/routing", get(api::get_routing).post(api::apply_routing))
         .route("/api/routing/init-default-rules", post(api::init_default_routing_rules))
+        .route("/api/routing/apply-default-presets", post(api::apply_default_routing_presets))
         .route("/api/device-routing", get(api::get_device_routing).post(api::set_device_routing))
         .route("/api/domains", get(api::get_domains).post(api::set_domains))
         .route("/api/domains/force-add", post(api::force_add_domain))
@@ -122,7 +123,7 @@ fn config_and_backups_routes() -> Router<AppState> {
             post(api::restore_backup_direct).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route("/api/ignore", get(api::get_ignore).post(api::set_ignore))
-        .route("/api/settings", get(api::get_settings).put(api::put_settings))
+        .route("/api/settings", get(api::get_settings).put(api::put_settings).post(api::put_settings))
         .route("/api/settings/reset", post(api::reset_settings))
         .route("/api/settings/priority", post(api::set_priority))
 }
