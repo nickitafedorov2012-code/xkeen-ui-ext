@@ -24,6 +24,7 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
   const [loggingOut, setLoggingOut] = useState(false)
   const [savingMode, setSavingMode] = useState(false)
   const [resettingDeviceId, setResettingDeviceId] = useState(false)
+  const [showTokenForm, setShowTokenForm] = useState(false)
 
   // Модалка предупреждения при первом включении Авто ВК (auto_js)
   const [disclaimerOpen, setDisclaimerOpen] = useState(false)
@@ -49,6 +50,8 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
   }, [authInput])
 
   const hasToken = Boolean(status.vk_token_present ?? status.has_token)
+  const authRequired = status.phase === 'auth_required'
+  const isFormExpanded = !hasToken || authRequired || showTokenForm
   const currentAuthMode = status.vk_auth_mode || 'vkcalls'
   const currentHashMode = status.vk_hash_mode || 'auto_api'
 
@@ -67,6 +70,7 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
       })
       notify(res.message || 'Токен VK сохранён')
       setAuthInput('')
+      setShowTokenForm(false)
       await onRefreshStatus()
     } catch (err) {
       notify(errMessage(err, 'Не удалось сохранить токен VK'), true)
@@ -172,17 +176,45 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
     <div data-testid="vkturn-tab-auth" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {/* Блок 1: Токен VK + QR-код OAuth */}
       <div className="card" style={{ padding: 16 }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 12 }}>
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            marginBottom: isFormExpanded ? 12 : 0,
+          }}
+        >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <h3 style={{ margin: 0, fontSize: 15 }}>Аккаунт ВКонтакте</h3>
             <HelpTip text="Токен сохраняется локально без лишних запросов к users.get/account.getAppPermissions — это снижает риск антифрода VK." />
           </div>
           {hasToken && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span style={{ fontSize: 13, color: '#22c55e', fontWeight: 600 }}>
-                ✓ {status.vk_user_name || (status.vk_user_id ? `VK ID ${status.vk_user_id}` : 'Токен сохранён')}
-                {status.vk_token ? ` (${status.vk_token})` : ''}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span
+                data-testid="vkturn-auth-account-status"
+                style={{
+                  fontSize: 13,
+                  color: authRequired ? '#f59e0b' : '#22c55e',
+                  fontWeight: 600,
+                }}
+              >
+                {authRequired
+                  ? `⚠️ Токен VK устарел (${status.vk_user_name || (status.vk_user_id ? `VK ID ${status.vk_user_id}` : 'требуется повторный вход')})`
+                  : `✓ ${status.vk_user_name || (status.vk_user_id ? `VK ID ${status.vk_user_id}` : 'Токен сохранён')}${status.vk_token ? ` (${status.vk_token})` : ''}`}
               </span>
+              {!authRequired && (
+                <button
+                  type="button"
+                  data-testid="vkturn-toggle-token-form"
+                  className="btn btn-secondary"
+                  style={{ fontSize: 12, padding: '4px 10px', whiteSpace: 'nowrap' }}
+                  onClick={() => setShowTokenForm((v) => !v)}
+                >
+                  {showTokenForm ? 'Скрыть форму' : 'Обновить токен'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-danger"
@@ -196,109 +228,114 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
           )}
         </div>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'flex-start' }}>
-          <div style={{ flex: 1, minWidth: 260, display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              1. Откройте страницу авторизации VK (кнопкой ниже или по QR-коду с телефона).<br />
-              2. Подтвердите вход — браузер перенаправит на пустую страницу <code>oauth.vk.ru/blank.html#access_token=…</code>.<br />
-              3. Скопируйте <strong>полный адрес</strong> из адресной строки и вставьте сюда.
-            </div>
+        {isFormExpanded && (
+          <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'flex-start' }}>
+              <div style={{ flex: 1, minWidth: 260, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                  1. Откройте страницу авторизации VK (кнопкой ниже или по QR-коду с телефона).<br />
+                  2. Подтвердите вход — браузер перенаправит на пустую страницу <code>oauth.vk.ru/blank.html#access_token=…</code>.<br />
+                  3. Скопируйте <strong>полный адрес</strong> из адресной строки и вставьте сюда.
+                </div>
 
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <a
-                href={VK_AUTH_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="btn btn-primary"
-                style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
-              >
-                🔗 Открыть oauth.vk.ru
-              </a>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => {
-                  navigator.clipboard?.writeText(VK_AUTH_URL)
-                  notify('Ссылка авторизации скопирована')
-                }}
-                style={{ whiteSpace: 'nowrap' }}
-              >
-                Скопировать ссылку
-              </button>
-            </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <a
+                    href={VK_AUTH_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-primary"
+                    style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
+                  >
+                    🔗 Открыть oauth.vk.ru
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(VK_AUTH_URL)
+                      notify('Ссылка авторизации скопирована')
+                    }}
+                    style={{ whiteSpace: 'nowrap' }}
+                  >
+                    Скопировать ссылку
+                  </button>
+                </div>
 
-            <form onSubmit={handleSaveToken} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <textarea
-                data-testid="vkturn-oauth-input"
-                rows={2}
-                value={authInput}
-                onChange={(e) => setAuthInput(e.target.value)}
-                placeholder="Вставьте https://oauth.vk.ru/blank.html#access_token=... или токен vk1.a...."
-                style={{ width: '100%', resize: 'vertical', fontFamily: 'monospace', fontSize: 12 }}
-              />
-              {parsedPreview && (
+                <form onSubmit={handleSaveToken} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <textarea
+                    data-testid="vkturn-oauth-input"
+                    className="input"
+                    rows={2}
+                    value={authInput}
+                    onChange={(e) => setAuthInput(e.target.value)}
+                    placeholder="Вставьте https://oauth.vk.ru/blank.html#access_token=... или токен vk1.a...."
+                    style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', fontFamily: 'monospace', fontSize: 12 }}
+                  />
+                  {parsedPreview && (
+                    <div
+                      data-testid="vkturn-oauth-diagnostic"
+                      style={{
+                        fontSize: 12.5,
+                        padding: '6px 10px',
+                        borderRadius: 6,
+                        background: parsedPreview.ok ? 'rgba(34,197,94,0.12)' : 'rgba(239,68,68,0.12)',
+                        color: parsedPreview.ok ? '#4ade80' : '#fca5a5',
+                      }}
+                    >
+                      {parsedPreview.ok
+                        ? `✓ Токен распознан${parsedPreview.userId ? ` (VK ID ${parsedPreview.userId})` : ''}`
+                        : `⚠️ ${parsedPreview.error}`}
+                    </div>
+                  )}
+                  <div>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={submittingAuth || !authInput.trim() || (parsedPreview !== null && !parsedPreview.ok)}
+                    >
+                      {submittingAuth ? 'Сохраняю…' : 'Сохранить токен VK'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {qrDataUrl && (
                 <div
-                  data-testid="vkturn-oauth-diagnostic"
+                  data-testid="vkturn-oauth-qr"
                   style={{
-                    fontSize: 12.5,
-                    padding: '6px 10px',
-                    borderRadius: 6,
-                    background: parsedPreview.ok ? 'rgba(34,197,94,0.12)' : 'rgba(239,68,68,0.12)',
-                    color: parsedPreview.ok ? '#4ade80' : '#fca5a5',
+                    padding: 10,
+                    borderRadius: 10,
+                    background: '#ffffff',
+                    border: '1px solid var(--border)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexShrink: 0,
                   }}
                 >
-                  {parsedPreview.ok
-                    ? `✓ Токен распознан${parsedPreview.userId ? ` (VK ID ${parsedPreview.userId})` : ''}`
-                    : `⚠️ ${parsedPreview.error}`}
+                  <img src={qrDataUrl} alt="QR-код авторизации VK" width={156} height={156} style={{ display: 'block' }} />
+                  <span style={{ fontSize: 11, color: '#334155', fontWeight: 600 }}>Вход с телефона</span>
                 </div>
               )}
-              <div>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={submittingAuth || !authInput.trim() || (parsedPreview !== null && !parsedPreview.ok)}
-                >
-                  {submittingAuth ? 'Сохраняю…' : 'Сохранить токен VK'}
-                </button>
-              </div>
-            </form>
-          </div>
+            </div>
 
-          {qrDataUrl && (
             <div
-              data-testid="vkturn-oauth-qr"
               style={{
-                padding: 10,
-                borderRadius: 10,
-                background: '#ffffff',
-                border: '1px solid var(--border)',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                gap: 6,
-                flexShrink: 0,
+                marginTop: 12,
+                padding: '8px 12px',
+                borderRadius: 8,
+                background: 'rgba(245, 158, 11, 0.08)',
+                border: '1px solid rgba(245, 158, 11, 0.25)',
+                fontSize: 12,
+                color: 'var(--text-secondary)',
               }}
             >
-              <img src={qrDataUrl} alt="QR-код авторизации VK" width={156} height={156} style={{ display: 'block' }} />
-              <span style={{ fontSize: 11, color: '#334155', fontWeight: 600 }}>Вход с телефона</span>
+              🛡️ <strong>Анти-бан памятка:</strong> используйте отдельный (не основной) аккаунт VK, не включайте 80–100
+              потоков без необходимости и не используйте один токен одновременно на нескольких устройствах.
             </div>
-          )}
-        </div>
-
-        <div
-          style={{
-            marginTop: 12,
-            padding: '8px 12px',
-            borderRadius: 8,
-            background: 'rgba(245, 158, 11, 0.08)',
-            border: '1px solid rgba(245, 158, 11, 0.25)',
-            fontSize: 12,
-            color: 'var(--text-secondary)',
-          }}
-        >
-          🛡️ <strong>Анти-бан памятка:</strong> используйте отдельный (не основной) аккаунт VK, не включайте 80–100
-          потоков без необходимости и не используйте один токен одновременно на нескольких устройствах.
-        </div>
+          </>
+        )}
       </div>
 
       {/* Блок 2: Режимы авторизации и хешей */}
@@ -307,13 +344,13 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
               <strong style={{ fontSize: 13.5 }}>Режим авторизации ядра</strong>
-              <HelpTip text="«Авто ВК» (auto_js) — встроенная авторизация и ротация звонков ядра focsq. «Звонки» (vkcalls) — классическое подключение по звонкам." />
+              <HelpTip text="«Авто ВК» (auto_js) — встроенная авторизация и ротация звонков ядра focsq. «Звонки» (vkcalls) — классическое подключение по звонкам. «Legacy» (legacy) — старый режим совместимости." />
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {[
                 { id: 'auto_js', label: 'Авто ВК' },
                 { id: 'vkcalls', label: 'Звонки' },
-                { id: 'captcha', label: 'Капча' },
+                { id: 'legacy', label: 'Legacy (старый)' },
               ].map((opt) => (
                 <button
                   key={opt.id}
@@ -378,10 +415,11 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <input
                 type="text"
+                className="input"
                 value={newLink}
                 onChange={(e) => setNewLink(e.target.value)}
                 placeholder="https://vk.com/call/join/..."
-                style={{ flex: 1, minWidth: 220 }}
+                style={{ flex: 1, minWidth: 220, boxSizing: 'border-box' }}
               />
               <button
                 type="button"

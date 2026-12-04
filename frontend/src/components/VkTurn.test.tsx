@@ -249,11 +249,23 @@ describe('VkTurn 4-tab UI (focsq)', () => {
     expect(container.querySelector('[data-testid="vkturn-tab-auth"]')).not.toBeNull()
   })
 
-  it('shows QR code SVG, silent_token diagnostic, and BanDisclaimerModal on first auto_js enable', async () => {
+  it('collapses OAuth form when logged in, expands on toggle, shows QR SVG, silent_token diagnostic, and BanDisclaimerModal', async () => {
     await renderVkTurn()
     const authTabBtn = container.querySelector('[data-testid="vkturn-subtab-auth"]') as HTMLButtonElement
     await act(async () => {
       authTabBtn.click()
+    })
+
+    // Collapsed by default when logged in and token is valid
+    expect(container.querySelector('[data-testid="vkturn-oauth-qr"]')).toBeNull()
+    expect(container.querySelector('[data-testid="vkturn-oauth-input"]')).toBeNull()
+    expect(container.querySelector('[data-testid="vkturn-auth-account-status"]')?.textContent).toContain('✓ VK ID 777111')
+
+    // Expand form via "Обновить токен"
+    const toggleBtn = container.querySelector('[data-testid="vkturn-toggle-token-form"]') as HTMLButtonElement
+    expect(toggleBtn).not.toBeNull()
+    await act(async () => {
+      toggleBtn.click()
     })
 
     // QR code rendered via local generateQrSvg
@@ -262,10 +274,19 @@ describe('VkTurn 4-tab UI (focsq)', () => {
     expect(qrImg.src.startsWith('data:image/svg+xml')).toBe(true)
     expect(VK_AUTH_URL).toContain('oauth.vk.ru')
 
-    // silent_token diagnostic
+    // silent_token diagnostic & .input class
     const oauthInput = container.querySelector('[data-testid="vkturn-oauth-input"]') as HTMLTextAreaElement
+    expect(oauthInput.className).toContain('input')
     await setInputValue(oauthInput, 'https://id.vk.ru/auth#silent_token=bad123')
     expect(container.querySelector('[data-testid="vkturn-oauth-diagnostic"]')?.textContent).toContain('silent_token')
+
+    // Legacy auth mode button sends "legacy" (not invalid "captcha")
+    const legacyBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Legacy (старый)')!
+    expect(legacyBtn).not.toBeNull()
+    await act(async () => {
+      legacyBtn.click()
+    })
+    expect(mockApi.saveVkTurnConfig).toHaveBeenCalledWith({ vk_auth_mode: 'legacy' })
 
     // Click "Авто ВК" -> opens BanDisclaimerModal
     const autoVkBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Авто ВК')!
@@ -357,5 +378,56 @@ describe('VkTurn 4-tab UI (focsq)', () => {
       httpCheckbox.click()
     })
     expect(container.textContent).toContain('Разрешить незашифрованный HTTP?')
+  })
+
+  it('replaces green VK badges with amber warning and auto-expands OAuth form on auth_required', async () => {
+    await renderVkTurn(makeStatus({ phase: 'auth_required', vk_token_present: true, has_token: true }))
+    const headerBadge = container.querySelector('[data-testid="vkturn-token-badge"]')
+    expect(headerBadge?.textContent).toContain('Токен VK устарел')
+    expect(headerBadge?.textContent).not.toContain('VK подключён')
+
+    const authTabBtn = container.querySelector('[data-testid="vkturn-subtab-auth"]') as HTMLButtonElement
+    await act(async () => {
+      authTabBtn.click()
+    })
+    const accountStatus = container.querySelector('[data-testid="vkturn-auth-account-status"]')
+    expect(accountStatus?.textContent).toContain('Токен VK устарел')
+    expect(accountStatus?.textContent).not.toContain('✓')
+    // Form and QR auto-expanded without toggle click
+    expect(container.querySelector('[data-testid="vkturn-oauth-input"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="vkturn-oauth-qr"]')).not.toBeNull()
+  })
+
+  it('applies .input class to all text/password inputs and textareas across VK-tunnel tabs', async () => {
+    await renderVkTurn(makeStatus({ vk_hash_mode: 'manual', links: ['https://vk.com/call/join/abc'], links_count: 1 }))
+
+    // Profiles tab
+    const profileInputs = container.querySelectorAll('input[type="text"], input[type="password"], textarea')
+    expect(profileInputs.length).toBeGreaterThan(0)
+    profileInputs.forEach((el) => expect(el.className).toContain('input'))
+
+    // Auth tab (manual link input)
+    await act(async () => {
+      ;(container.querySelector('[data-testid="vkturn-subtab-auth"]') as HTMLButtonElement).click()
+    })
+    const authInputs = container.querySelectorAll('input[type="text"], input[type="password"], textarea')
+    expect(authInputs.length).toBeGreaterThan(0)
+    authInputs.forEach((el) => expect(el.className).toContain('input'))
+
+    // Core settings tab
+    await act(async () => {
+      ;(container.querySelector('[data-testid="vkturn-subtab-core"]') as HTMLButtonElement).click()
+    })
+    const coreInputs = container.querySelectorAll('input[type="text"], input[type="password"], textarea')
+    expect(coreInputs.length).toBeGreaterThan(0)
+    coreInputs.forEach((el) => expect(el.className).toContain('input'))
+
+    // Logs tab
+    await act(async () => {
+      ;(container.querySelector('[data-testid="vkturn-subtab-logs"]') as HTMLButtonElement).click()
+    })
+    const logInputs = container.querySelectorAll('input[type="text"], input[type="password"], textarea')
+    expect(logInputs.length).toBeGreaterThan(0)
+    logInputs.forEach((el) => expect(el.className).toContain('input'))
   })
 })

@@ -510,6 +510,9 @@ impl VkTurnManager {
         rt.tun_configured = false;
         rt.turn_ips.clear();
         rt.phase = VkTurnPhase::Disabled;
+        rt.last_error = None;
+        rt.error_source = None;
+        rt.error_reason = None;
     }
 
     async fn supervise(self: Arc<Self>, cfg: VkTurnConfig, mut stop_rx: watch::Receiver<bool>, state: crate::AppState) {
@@ -663,6 +666,9 @@ impl VkTurnManager {
             {
                 let mut rt = self.rt.write().await;
                 rt.phase = VkTurnPhase::Starting;
+                rt.last_error = None;
+                rt.error_source = None;
+                rt.error_reason = None;
                 rt.pid = pid;
                 rt.connected_streams = 0;
                 rt.tun_attached = false;

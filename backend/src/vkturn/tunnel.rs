@@ -580,6 +580,8 @@ pub fn apply_log_line_with_source(
                 "Сервер csqtt на VPS не отвечает: проверьте адрес, порт и пароль подключения (при неверном пароле сервер молчит)".into(),
             );
         }
+    } else if is_getconf_timeout_line(line) {
+        note_getconf_silent(rt);
     } else if is_call_unavailable_line(line) {
         if no_streams {
             rt.phase = VkTurnPhase::LinkInvalid;
@@ -794,6 +796,14 @@ fn password_error_reason(line: &str) -> &'static str {
     else if text.contains("deactivated") || text.contains("деактивирован") { "password_deactivated" }
     else if text.contains("wrong_password") || text.contains("invalid password") || text.contains("неверный пароль") { "password_invalid" }
     else { "authentication_rejected" }
+}
+
+/// Текстовые строки ядра focsq о таймауте GETCONF (focsq не шлёт `__CSQTT_STREAM__|`).
+fn is_getconf_timeout_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    (lower.contains("getconf")
+        && (lower.contains("timeout") || lower.contains("таймаут") || lower.contains("timed out")))
+        || line.contains("[GETCONF][RETRY]")
 }
 
 /// Ошибки ВК «звонок недоступен».

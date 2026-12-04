@@ -103,10 +103,11 @@ export function VkTurnLogsTab({
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
             <input
               type="text"
+              className="input"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               placeholder="Фильтр по логам…"
-              style={{ height: 30, fontSize: 12.5, minWidth: 160 }}
+              style={{ height: 30, fontSize: 12.5, minWidth: 160, boxSizing: 'border-box' }}
             />
             <button
               type="button"

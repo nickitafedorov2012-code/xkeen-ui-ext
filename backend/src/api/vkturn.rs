@@ -396,6 +396,20 @@ pub async fn save_vkturn_config(
     } else if new_cfg.vk_auth_mode == "auto_js" {
         new_cfg.vk_hash_mode = "auto_js".to_string();
     }
+    // Если пользователь явно переключился на автоматический режим (auto_js / auto_api),
+    // а auth_mode оставался устаревшим "manual" при наличии сохранённого токена —
+    // автоматически переводим auth_mode в "oauth" (или "profile_token").
+    if body.auth_mode.is_none()
+        && (explicit_auth_mode || explicit_hash_mode)
+        && new_cfg.auth_mode == "manual"
+        && matches!(new_cfg.vk_hash_mode.as_str(), "auto_js" | "auto_api")
+    {
+        if new_cfg.vk_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            new_cfg.auth_mode = "oauth".to_string();
+        } else if new_cfg.profile_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            new_cfg.auth_mode = "profile_token".to_string();
+        }
+    }
     if let Some(acc) = body.ban_disclaimer_accepted {
         new_cfg.ban_disclaimer_accepted = acc;
     }
@@ -758,9 +772,7 @@ pub async fn save_vkturn_auth(
     let name_for_save = user_name.clone();
 
     let saved = match crate::vkturn::commit_vkturn(&state, move |v| {
-        if v.auth_mode != "manual" && v.auth_mode != "profile_token" {
-            v.auth_mode = auth_mode;
-        }
+        v.auth_mode = auth_mode;
         v.vk_token = Some(token_for_save);
         v.vk_token_verified = true;
         v.vk_user_id = if real_uid > 0 { Some(real_uid) } else { None };

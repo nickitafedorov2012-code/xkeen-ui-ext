@@ -372,18 +372,20 @@ export function VkTurnProfilesTab({
             <>
               <input
                 type="text"
+                className="input"
                 value={csqttLink}
                 onChange={(e) => setCsqttLink(e.target.value)}
                 placeholder="csqtt://connect?v=2&host=... или зашифрованная ссылка csqtt://..."
-                style={{ width: '100%' }}
+                style={{ width: '100%', boxSizing: 'border-box' }}
               />
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
                 <input
                   type="text"
+                  className="input"
                   value={profName}
                   onChange={(e) => setProfName(e.target.value)}
                   placeholder="Название (необязательно)"
-                  style={{ flex: 1, minWidth: 180 }}
+                  style={{ flex: 1, minWidth: 180, boxSizing: 'border-box' }}
                 />
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
                   <input
@@ -402,21 +404,27 @@ export function VkTurnProfilesTab({
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
               <input
                 type="text"
+                className="input"
                 value={profName}
                 onChange={(e) => setProfName(e.target.value)}
                 placeholder="Название профиля"
+                style={{ width: '100%', boxSizing: 'border-box' }}
               />
               <input
                 type="text"
+                className="input"
                 value={profPeer}
                 onChange={(e) => setProfPeer(e.target.value)}
                 placeholder="host:46000"
+                style={{ width: '100%', boxSizing: 'border-box' }}
               />
               <input
                 type="password"
+                className="input"
                 value={profPassword}
                 onChange={(e) => setProfPassword(e.target.value)}
                 placeholder={editingId ? 'Пароль (оставьте пустым чтобы не менять)' : 'Пароль сервера'}
+                style={{ width: '100%', boxSizing: 'border-box' }}
               />
               <select
                 aria-label="Потоки профиля"
@@ -477,10 +485,11 @@ export function VkTurnProfilesTab({
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             <input
               type="text"
+              className="input"
               value={subUrl}
               onChange={(e) => setSubUrl(e.target.value)}
               placeholder="https://example.com/sub/..."
-              style={{ flex: 1, minWidth: 220 }}
+              style={{ flex: 1, minWidth: 220, boxSizing: 'border-box' }}
             />
             <button type="submit" className="btn btn-primary" disabled={importingSub} style={{ whiteSpace: 'nowrap' }}>
               {importingSub ? 'Загружаю…' : 'Импортировать подписку'}

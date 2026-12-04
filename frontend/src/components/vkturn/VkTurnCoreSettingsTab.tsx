@@ -206,9 +206,11 @@ export function VkTurnCoreSettingsTab({
             <span>Свои IP TURN (через запятую)</span>
             <input
               type="text"
+              className="input"
               value={customTurnIps}
               onChange={(e) => setCustomTurnIps(e.target.value)}
               placeholder="95.163.34.143, 95.163.34.144"
+              style={{ width: '100%', boxSizing: 'border-box' }}
             />
           </label>
 
@@ -216,9 +218,11 @@ export function VkTurnCoreSettingsTab({
             <span>VK Client IDs (через запятую)</span>
             <input
               type="text"
+              className="input"
               value={clientIds}
               onChange={(e) => setClientIds(e.target.value)}
               placeholder="По умолчанию встроенные"
+              style={{ width: '100%', boxSizing: 'border-box' }}
             />
           </label>
         </div>
@@ -283,11 +287,12 @@ export function VkTurnCoreSettingsTab({
             </div>
 
             <textarea
+              className="input"
               rows={2}
               value={directDomains}
               onChange={(e) => setDirectDomains(e.target.value)}
               placeholder="Домены для direct/whitelist (по одному на строку или через запятую)"
-              style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
+              style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
@@ -302,11 +307,12 @@ export function VkTurnCoreSettingsTab({
             </div>
 
             <textarea
+              className="input"
               rows={2}
               value={directIps}
               onChange={(e) => setDirectIps(e.target.value)}
               placeholder="IP/CIDR для direct/whitelist (например 192.168.0.0/16)"
-              style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
+              style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
           </div>
         )}

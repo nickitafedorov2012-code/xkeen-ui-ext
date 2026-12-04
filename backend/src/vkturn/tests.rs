@@ -2031,3 +2031,135 @@ fn test_token_invalid_and_960_transition_to_auth_required_fatal_stop() {
     assert!(matches!(eff2, LineEffect::FatalStop));
     assert_eq!(rt2.phase, VkTurnPhase::AuthRequired);
 }
+
+#[tokio::test]
+async fn regression_save_vkturn_auth_promotes_manual_auth_mode_preserves_hash_mode() {
+    let (root, state) = setup_saved_state("auth-promotes-manual").await;
+    commit_vkturn(&state, |v| {
+        v.enabled = true;
+        v.peer = "10.0.0.1:46000".into();
+        v.password = "pw".into();
+        v.auth_mode = "manual".into();
+        v.vk_hash_mode = "manual".into();
+        v.links = vec!["https://vk.com/call/join/abcdefghijklmnop".into()];
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let auth_req = crate::api::VkTurnAuthSaveReq {
+        token: Some("vk1.a.PersonalToken1234567890".into()),
+        user_id: Some(825705916),
+        ..Default::default()
+    };
+    let res = response_json(
+        crate::api::save_vkturn_auth(axum::extract::State(state.clone()), axum::Json(auth_req)).await,
+    )
+    .await;
+    assert_eq!(res["success"], true);
+
+    let saved = state.config.read().await.vkturn.clone();
+    assert_eq!(saved.auth_mode, "oauth");
+    assert_eq!(saved.vk_hash_mode, "manual");
+    assert_eq!(selected_vk_token(&saved), Some("vk1.a.PersonalToken1234567890"));
+
+    // Переключение на «Авто ВК» должно пройти валидацию без ошибки отсутствия входа VK
+    let mode_req = crate::api::SaveVkTurnConfigReq {
+        vk_auth_mode: Some("auto_js".into()),
+        ..Default::default()
+    };
+    let mode_res = response_json(
+        crate::api::save_vkturn_config(axum::extract::State(state.clone()), axum::Json(mode_req)).await,
+    )
+    .await;
+    assert_eq!(mode_res["success"], true, "unexpected error: {mode_res}");
+    let after = state.config.read().await.vkturn.clone();
+    assert_eq!(after.vk_auth_mode, "auto_js");
+    assert_eq!(after.vk_hash_mode, "auto_js");
+    assert_eq!(after.auth_mode, "oauth");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn regression_switching_to_auto_js_promotes_stale_manual_auth_mode() {
+    let (root, state) = setup_saved_state("stale-manual-to-auto-js").await;
+    commit_vkturn(&state, |v| {
+        v.enabled = true;
+        v.peer = "10.0.0.1:46000".into();
+        v.password = "pw".into();
+        v.auth_mode = "manual".into();
+        v.vk_hash_mode = "manual".into();
+        v.vk_token = Some("vk1.a.ExistingToken1234567890".into());
+        v.links = vec!["https://vk.com/call/join/abcdefghijklmnop".into()];
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let mode_req = crate::api::SaveVkTurnConfigReq {
+        vk_hash_mode: Some("auto_js".into()),
+        ..Default::default()
+    };
+    let mode_res = response_json(
+        crate::api::save_vkturn_config(axum::extract::State(state.clone()), axum::Json(mode_req)).await,
+    )
+    .await;
+    assert_eq!(mode_res["success"], true, "unexpected error: {mode_res}");
+    let after = state.config.read().await.vkturn.clone();
+    assert_eq!(after.auth_mode, "oauth");
+    assert_eq!(after.vk_hash_mode, "auto_js");
+    assert_eq!(after.vk_auth_mode, "auto_js");
+    assert_eq!(selected_vk_token(&after), Some("vk1.a.ExistingToken1234567890"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn regression_stop_clears_stale_vk_error_banner() {
+    let (_root, state) = setup_saved_state("clear-stale-vk-error").await;
+    {
+        let mut rt = state.vkturn.rt.write().await;
+        rt.phase = VkTurnPhase::AuthRequired;
+        rt.last_error = Some("VK отклонил анонимный вход (error_code=960).".into());
+        rt.error_source = Some("vk");
+        rt.error_reason = Some("vkcalls_960");
+    }
+    state.vkturn.stop().await;
+    let rt = state.vkturn.rt.read().await;
+    assert_eq!(rt.phase, VkTurnPhase::Disabled);
+    assert!(rt.last_error.is_none(), "stale last_error must be cleared on stop/restart");
+    assert!(rt.error_source.is_none(), "stale error_source must be cleared on stop/restart");
+    assert!(rt.error_reason.is_none(), "stale error_reason must be cleared on stop/restart");
+    let _ = std::fs::remove_dir_all(_root);
+}
+
+#[test]
+fn regression_focsq_plain_text_getconf_timeout_triggers_server_unreachable() {
+    let mut rt = VkTurnRuntime::default();
+    rt.phase = VkTurnPhase::Authorizing;
+    let now = Instant::now();
+
+    for _ in 0..GETCONF_SILENT_THRESHOLD {
+        apply_log_line(
+            &mut rt,
+            "[TURN][TCP] создание аллокации завершилось: GETCONF чтение ответа конфига: timeout после 4 попыток",
+            now,
+        );
+    }
+    assert_eq!(rt.phase, VkTurnPhase::ServerUnreachable);
+    assert_eq!(rt.error_source, Some("network"));
+    assert_eq!(rt.error_reason, Some("server_timeout"));
+    assert!(rt.last_error.as_deref().unwrap_or("").contains("не ответил"));
+
+    // Также проверяем строку [GETCONF][RETRY]
+    let mut rt2 = VkTurnRuntime::default();
+    rt2.phase = VkTurnPhase::Authorizing;
+    for _ in 0..GETCONF_SILENT_THRESHOLD {
+        apply_log_line(
+            &mut rt2,
+            "[GETCONF][RETRY] Нет подтверждения, 40 попыток восстановления",
+            now,
+        );
+    }
+    assert_eq!(rt2.phase, VkTurnPhase::ServerUnreachable);
+    assert_eq!(rt2.error_reason, Some("server_timeout"));
+}

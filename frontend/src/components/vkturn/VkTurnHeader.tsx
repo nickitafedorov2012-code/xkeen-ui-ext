@@ -42,6 +42,7 @@ export function VkTurnHeader({
   const installRunning = Boolean(status.install?.running)
   const needsCoreAction = !status.installed || Boolean(status.core_update_required)
   const hasToken = Boolean(status.vk_token_present ?? status.has_token)
+  const authRequired = status.phase === 'auth_required'
   const transportLabel = (status.active_transport || status.turn_transport || 'auto').toUpperCase()
 
   return (
@@ -100,17 +101,24 @@ export function VkTurnHeader({
             {hashModeBadgeLabel(status.vk_hash_mode)}
           </span>
           <span
+            data-testid="vkturn-token-badge"
             style={{
               fontSize: 12,
               padding: '3px 8px',
               borderRadius: 6,
-              background: hasToken ? 'rgba(34,197,94,0.12)' : 'rgba(245,158,11,0.12)',
-              color: hasToken ? '#22c55e' : '#f59e0b',
+              background: hasToken && !authRequired ? 'rgba(34,197,94,0.12)' : 'rgba(245,158,11,0.12)',
+              color: hasToken && !authRequired ? '#22c55e' : '#f59e0b',
               whiteSpace: 'nowrap',
               flexShrink: 0,
             }}
           >
-            {hasToken ? 'VK подключён' : 'Нет токена VK'}
+            {authRequired
+              ? hasToken
+                ? '⚠️ Токен VK устарел'
+                : '⚠️ Требуется вход VK'
+              : hasToken
+                ? 'VK подключён'
+                : 'Нет токена VK'}
           </span>
         </div>
 
