@@ -3948,3 +3948,68 @@ rules:
         assert_eq!(crate::system::recommended_mihomo_memory_profile(1024, 0), (192, 75));
         assert_eq!(crate::system::recommended_mihomo_memory_profile(512, 96), (96, 50));
     }
+
+    #[test]
+    fn regression_dns_anti_poison_rewrites_plain_udp_to_proxied_doh_and_skips_dead_adguard() {
+        let poisoned_yaml = "\
+port: 7890
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  ipv6: false
+  enhanced-mode: redir-host
+  nameserver:
+    # --- AUTO-ADGUARD-DNS-BEGIN ---
+    - 127.0.0.1:5354
+    # --- AUTO-ADGUARD-DNS-END ---
+    - 1.1.1.1
+    - 8.8.8.8
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,PROXY
+";
+        let fixed = ensure_dns_anti_poison(poisoned_yaml);
+        assert!(fixed.contains("- 'https://1.1.1.1/dns-query#PROXY'"), "must upgrade 1.1.1.1 to DoH via PROXY:\n{fixed}");
+        assert!(fixed.contains("- 'https://8.8.8.8/dns-query#PROXY'"), "must upgrade 8.8.8.8 to DoH via PROXY:\n{fixed}");
+        assert!(!fixed.contains("\n    - 1.1.1.1\n"), "must not leave plain UDP 1.1.1.1:\n{fixed}");
+        assert!(!fixed.contains("\n    - 8.8.8.8\n"), "must not leave plain UDP 8.8.8.8:\n{fixed}");
+        assert!(fixed.contains("  default-nameserver:\n    - 127.0.0.1:53\n    - 77.88.8.8"), "must add default-nameserver:\n{fixed}");
+        assert!(fixed.contains("  proxy-server-nameserver:\n    - 127.0.0.1:53\n    - 77.88.8.8"), "must add proxy-server-nameserver:\n{fixed}");
+        assert!(fixed.contains("- 127.0.0.1:5354"), "must preserve local AdGuard entry when present");
+
+        // Идемпотентность
+        let fixed_twice = ensure_dns_anti_poison(&fixed);
+        assert_eq!(fixed, fixed_twice, "ensure_dns_anti_poison must be idempotent");
+
+        // Flow-style nameserver: [1.1.1.1, 1.0.0.1, 77.88.8.8]
+        let flow_yaml = "\
+dns:
+  enable: true
+  nameserver: [1.1.1.1, 1.0.0.1, 77.88.8.8]
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+";
+        let fixed_flow = ensure_dns_anti_poison(flow_yaml);
+        assert_eq!(fixed_flow.matches("https://1.1.1.1/dns-query#PROXY").count(), 1, "must deduplicate 1.1.1.1 and 1.0.0.1");
+        assert!(fixed_flow.contains("- 77.88.8.8"), "must preserve local/Russian DNS 77.88.8.8");
+
+        // При упавшем AdGuard (adguard_down = true) мёртвый 127.0.0.1:5354 не должен инжектироваться
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.adguard.enabled = true;
+        cfg.adguard.dns_port = 5354;
+        let (en_alive, port_alive, dns_alive) = resolve_adguard_dns_endpoint_with_health(&cfg, false);
+        assert!(en_alive);
+        assert_eq!(port_alive, 5354);
+        assert_eq!(dns_alive, "127.0.0.1:5354");
+
+        let (en_down, _, dns_down) = resolve_adguard_dns_endpoint_with_health(&cfg, true);
+        assert!(!en_down, "dead AdGuard must not be injected into Mihomo nameserver");
+        assert_eq!(dns_down, "127.0.0.1:53");
+    }

@@ -33,6 +33,42 @@ esac
 
 msg() { printf "%b\n" "$1"; }
 
+disable_ipv6() {
+  msg "${GREEN}🌐 Отключение IPv6 (KeeneticOS + XKeen)...${NC}"
+  if command -v ndmc >/dev/null 2>&1; then
+    _cfg=$(ndmc -c "show running-config" 2>/dev/null)
+    _cmds=$(printf '%s\n' "$_cfg" | awk '
+      /^interface / { iface=$2 }
+      /^!/ { iface="" }
+      iface != "" && /^[[:space:]]+ipv6 address/ { print "interface " iface " no ipv6 address" }
+      iface != "" && /^[[:space:]]+ipv6 prefix/ { print "interface " iface " no ipv6 prefix" }
+      iface != "" && /^[[:space:]]+ipv6cp$/ { print "interface " iface " no ipv6cp" }
+      /^ipv6 subnet / { print "no ipv6 subnet " $3 }
+    ')
+    if [ -n "$_cmds" ]; then
+      printf '%s\n' "$_cmds" | while IFS= read -r _ndm_cmd; do
+        [ -n "$_ndm_cmd" ] && ndmc -c "$_ndm_cmd" >/dev/null 2>&1 || true
+      done
+      ndmc -c "system configuration save" >/dev/null 2>&1 || true
+    fi
+  fi
+  for _f in /opt/etc/init.d/S*xkeen*; do
+    [ -f "$_f" ] && sed -i 's/ipv6_support="[a-z]*"/ipv6_support="off"/' "$_f" 2>/dev/null || true
+  done
+  if [ -x /opt/sbin/xkeen ]; then
+    /opt/sbin/xkeen -ipv6 off </dev/null >/dev/null 2>&1 || true
+  fi
+  sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+  for _dir in /proc/sys/net/ipv6/conf/*; do
+    [ -d "$_dir" ] || continue
+    _iface="${_dir##*/}"
+    case "$_iface" in
+      all|ezcfg0|t2s*) continue ;;
+      *) [ -f "$_dir/disable_ipv6" ] && echo 1 > "$_dir/disable_ipv6" 2>/dev/null || true ;;
+    esac
+  done
+}
+
 get_arch() {
   case "$(opkg print-architecture)" in
     *aarch64*) echo 'arm64-v8a' ;;
@@ -154,6 +190,8 @@ do_install() {
   "$BIN" create-init || { msg "${RED} ❌ Ошибка создания init${NC}"; return 1; }
 
   mkdir -p "$CONF_DIR"
+
+  disable_ipv6
 
   # Резервный watchdog: start идемпотентен и заодно восстанавливает XKeen/Mihomo.
   if which crontab >/dev/null 2>&1; then

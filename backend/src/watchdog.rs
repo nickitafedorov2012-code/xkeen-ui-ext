@@ -1291,10 +1291,34 @@ pub fn spawn_zapret_update_checker(state: AppState) {
     });
 }
 
+/// Интервал backoff (в секундах) для авто-перезапуска AdGuard Home сторожем: 60 -> 120 -> 300 -> 600.
+pub fn adguard_restart_backoff_secs(attempts: u32) -> u64 {
+    match attempts {
+        0 => 60,
+        1 => 120,
+        2 => 300,
+        _ => 600,
+    }
+}
+
+/// Проверка, можно ли предпринять попытку авто-перезапуска AdGuard Home (с учётом cooldown/backoff).
+pub fn can_attempt_adguard_restart(
+    last_restart_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    attempts: u32,
+) -> bool {
+    match last_restart_at {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev)
+            >= std::time::Duration::from_secs(adguard_restart_backoff_secs(attempts)),
+    }
+}
+
 /// Фоновый сторож AdGuard Home: предотвращение DNS-блэкаутов при падении службы.
 /// Если iptables-редирект XKEEN_ADGUARD активен, но AdGuard DNS listener не отвечает,
-/// сторож временно снимает правила iptables для спасения доступа в интернет на роутере и в LAN.
-/// Как только AdGuard оживает, правила автоматически восстанавливаются.
+/// сторож временно снимает правила iptables и удаляет мёртвый 127.0.0.1:<port> из Mihomo DNS.
+/// При включённом AdGuard и установленном бинарнике сторож пытается автоматически поднять службу (с backoff).
+/// Как только AdGuard оживает, правила iptables и DNS Mihomo автоматически восстанавливаются.
 pub fn spawn_adguard_monitor(state: AppState) {
     tokio::spawn(async move {
         // Начальная пауза для старта служб
@@ -1306,6 +1330,8 @@ pub fn spawn_adguard_monitor(state: AppState) {
         }
 
         let mut iptables_temporarily_suspended = false;
+        let mut last_restart_at: Option<std::time::Instant> = None;
+        let mut restart_attempts: u32 = 0;
 
         loop {
             for _ in 0..6 {
@@ -1391,10 +1417,79 @@ pub fn spawn_adguard_monitor(state: AppState) {
 
             // Баг 1: флаг «AdGuard мёртв» обновляется на каждом тике сторожа через decide_adguard_down,
             // независимо от того, стоят ли сейчас правила iptables или сняты
-            let listener_ok = crate::adguard::test_agh_dns_listener(&host, dns_port).await;
-            let process_running = agh_status.running;
+            let mut listener_ok = crate::adguard::test_agh_dns_listener(&host, dns_port).await;
+            let mut process_running = agh_status.running;
+
+            if listener_ok {
+                restart_attempts = 0;
+            } else if enabled && !process_running && !mihomo_down {
+                // Zero-Touch самолечение: AdGuard включён в конфигурации и установлен, но процесс остановлен
+                let has_binary = tokio::task::spawn_blocking(crate::adguard::find_adguard_binary)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let now = std::time::Instant::now();
+                if has_binary && can_attempt_adguard_restart(last_restart_at, now, restart_attempts) {
+                    last_restart_at = Some(now);
+                    restart_attempts = restart_attempts.saturating_add(1);
+                    log_w!(
+                        "[WATCHDOG] ⚠️ AdGuard Home включён, но процесс остановлен — автоматический запуск (попытка #{})...",
+                        restart_attempts
+                    );
+                    match crate::adguard::service_action("start").await {
+                        Ok(msg) => {
+                            log_i!("[WATCHDOG] ✓ AdGuard Home запущен: {}", msg);
+                            if crate::adguard::test_agh_dns_listener(&host, dns_port).await {
+                                listener_ok = true;
+                                process_running = true;
+                                restart_attempts = 0;
+                            }
+                        }
+                        Err(e) => {
+                            log_w!("[WATCHDOG] Не удалось автоматически запустить AdGuard Home: {}", e);
+                        }
+                    }
+                }
+            }
+
             let adguard_down = decide_adguard_down(enabled || is_running_protected, process_running, listener_ok);
             set_adguard_down(adguard_down);
+
+            // Синхронизация Mihomo config.yaml: не оставляем мёртвый 127.0.0.1:<agh_port> в dns.nameserver
+            if adguard_down && !mihomo_down {
+                if let Ok(yaml) = tokio::fs::read_to_string(&mihomo_config_path).await {
+                    if yaml.contains(crate::routing::AGH_DNS_BEGIN) {
+                        let cleaned = crate::routing::ensure_dns_anti_poison(
+                            &crate::routing::remove_adguard_dns_upstream(&yaml),
+                        );
+                        if cleaned != yaml && tokio::fs::write(&mihomo_config_path, &cleaned).await.is_ok() {
+                            log_w!(
+                                "[WATCHDOG] ⚠️ Удалён недоступный AdGuard DNS (127.0.0.1:{}) из Mihomo config.yaml, перезагружаем Mihomo...",
+                                dns_port
+                            );
+                            let full_cfg = state.config.read().await.clone();
+                            let _ = crate::mihomo::reload_config(&state.http, &full_cfg).await;
+                        }
+                    }
+                }
+            } else if !adguard_down && enabled && listener_ok && !mihomo_down {
+                if let Ok(yaml) = tokio::fs::read_to_string(&mihomo_config_path).await {
+                    if !yaml.contains(crate::routing::AGH_DNS_BEGIN) {
+                        if let Ok(with_agh) = crate::routing::apply_adguard_dns_upstream(&yaml, dns_port, true) {
+                            let updated = crate::routing::ensure_dns_anti_poison(&with_agh);
+                            if updated != yaml && tokio::fs::write(&mihomo_config_path, &updated).await.is_ok() {
+                                log_i!(
+                                    "[WATCHDOG] ✓ AdGuard DNS (127.0.0.1:{}) восстановлен в Mihomo config.yaml, перезагружаем Mihomo...",
+                                    dns_port
+                                );
+                                let full_cfg = state.config.read().await.clone();
+                                let _ = crate::mihomo::reload_config(&state.http, &full_cfg).await;
+                            }
+                        }
+                    }
+                }
+            }
 
             if iptables_active || iptables_temporarily_suspended {
                 if !listener_ok && iptables_active {
@@ -3246,6 +3341,38 @@ mod structural_regression_tests {
             1
         ));
         assert!(super::can_attempt_mihomo_restart(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(120),
+            1
+        ));
+    }
+
+    #[test]
+    fn regression_adguard_restart_cooldown_and_backoff() {
+        assert_eq!(super::adguard_restart_backoff_secs(0), 60);
+        assert_eq!(super::adguard_restart_backoff_secs(1), 120);
+        assert_eq!(super::adguard_restart_backoff_secs(2), 300);
+        assert_eq!(super::adguard_restart_backoff_secs(3), 600);
+        assert_eq!(super::adguard_restart_backoff_secs(10), 600);
+
+        let t0 = std::time::Instant::now();
+        assert!(super::can_attempt_adguard_restart(None, t0, 0));
+        assert!(!super::can_attempt_adguard_restart(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(30),
+            0
+        ));
+        assert!(super::can_attempt_adguard_restart(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(60),
+            0
+        ));
+        assert!(!super::can_attempt_adguard_restart(
+            Some(t0),
+            t0 + std::time::Duration::from_secs(119),
+            1
+        ));
+        assert!(super::can_attempt_adguard_restart(
             Some(t0),
             t0 + std::time::Duration::from_secs(120),
             1

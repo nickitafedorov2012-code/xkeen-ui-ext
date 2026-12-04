@@ -661,6 +661,178 @@ pub fn apply_adguard_dns_upstream(yaml: &str, agh_port: u16, enabled: bool) -> R
     Ok(out.join("\n"))
 }
 
+/// Нормализует адрес plain-UDP зарубежного DNS-резолвера (1.1.1.1, 8.8.8.8, 9.9.9.9)
+/// в защищённый DoH-апстрим через активную прокси-группу (`https://IP/dns-query#<group>`).
+/// Защищает от подмены NXDOMAIN (Status: 3) провайдерским ТСПУ/DPI на открытом UDP/53.
+fn map_poisonable_udp_dns_to_doh(entry: &str, proxy_group: &str) -> Option<String> {
+    let clean = entry.trim().trim_matches('\'').trim_matches('"').trim();
+    let lower = clean.to_ascii_lowercase();
+    let without_scheme = lower.strip_prefix("udp://").unwrap_or(&lower);
+    let host = without_scheme.strip_suffix(":53").unwrap_or(without_scheme);
+    match host {
+        "1.1.1.1" | "1.0.0.1" => Some(format!("'https://1.1.1.1/dns-query#{proxy_group}'")),
+        "8.8.8.8" | "8.8.4.4" => Some(format!("'https://8.8.8.8/dns-query#{proxy_group}'")),
+        "9.9.9.9" => Some(format!("'https://9.9.9.9/dns-query#{proxy_group}'")),
+        _ => None,
+    }
+}
+
+/// Защита секции `dns.nameserver` от DNS-подмены (NXDOMAIN на UDP/53 для YouTube и др.):
+/// - Заменяет открытые UDP/53 зарубежные резолверы (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`) на DoH через прокси-группу.
+/// - При замене гарантирует наличие `default-nameserver` и `proxy-server-nameserver` (`127.0.0.1:53`, `77.88.8.8`),
+///   чтобы исключить циклическую зависимость при резолве доменов самих VPS-серверов.
+/// - Идемпотентна; не затрагивает блок режима белых списков (`WHITELIST_DNS_UPSTREAM_BEGIN`) и кастомные DoH/DoT/локальные записи.
+pub fn ensure_dns_anti_poison(yaml: &str) -> String {
+    if yaml.contains("# --- AUTO-WHITELIST-DNS-UPSTREAM-BEGIN ---") {
+        return yaml.to_string();
+    }
+
+    let lines: Vec<&str> = yaml.lines().collect();
+    let Some(dns_pos) = lines.iter().position(|l| {
+        !l.starts_with(' ') && !l.starts_with('\t') && l.trim() == "dns:"
+    }) else {
+        return yaml.to_string();
+    };
+
+    let mut dns_end = dns_pos + 1;
+    while dns_end < lines.len() {
+        let l = lines[dns_end];
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('#') || l.starts_with(' ') || l.starts_with('\t') {
+            dns_end += 1;
+        } else {
+            break;
+        }
+    }
+
+    let child_indent = lines[dns_pos + 1..dns_end]
+        .iter()
+        .find_map(|l| {
+            let t = l.trim();
+            if t.is_empty() || t.starts_with('#') {
+                None
+            } else {
+                let ind = l.len() - l.trim_start().len();
+                if ind > 0 { Some(ind) } else { None }
+            }
+        })
+        .unwrap_or(2);
+    let pad = " ".repeat(child_indent);
+    let proxy_group = find_proxy_target_group(yaml);
+
+    let mut has_default_ns = false;
+    let mut has_proxy_server_ns = false;
+    for l in &lines[dns_pos + 1..dns_end] {
+        let t = l.trim();
+        let ind = l.len() - l.trim_start().len();
+        if ind == child_indent {
+            if t.starts_with("default-nameserver:") {
+                has_default_ns = true;
+            } else if t.starts_with("proxy-server-nameserver:") {
+                has_proxy_server_ns = true;
+            }
+        }
+    }
+
+    let mut dns_body: Vec<String> = Vec::with_capacity(dns_end - dns_pos + 10);
+    let mut in_nameserver = false;
+    let mut nameserver_insert_pos: Option<usize> = None;
+    let mut rewritten_any = false;
+    let mut seen_doh: Vec<String> = Vec::new();
+
+    for l in &lines[dns_pos + 1..dns_end] {
+        let t = l.trim();
+        let ind = l.len() - l.trim_start().len();
+
+        if !t.is_empty() && !t.starts_with('#') && ind == child_indent && !t.starts_with("- ") && t != "-" {
+            if t.starts_with("nameserver:") {
+                in_nameserver = true;
+                nameserver_insert_pos = Some(dns_body.len());
+                let rest = t["nameserver:".len()..].trim();
+                if rest.starts_with('[') && rest.ends_with(']') {
+                    let inner = &rest[1..rest.len() - 1];
+                    let items: Vec<&str> = inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                    let any_poisonable = items
+                        .iter()
+                        .any(|it| map_poisonable_udp_dns_to_doh(it, &proxy_group).is_some());
+                    if any_poisonable {
+                        rewritten_any = true;
+                        in_nameserver = false;
+                        dns_body.push(format!("{pad}nameserver:"));
+                        for it in items {
+                            if let Some(doh) = map_poisonable_udp_dns_to_doh(it, &proxy_group) {
+                                if !seen_doh.contains(&doh) {
+                                    seen_doh.push(doh.clone());
+                                    dns_body.push(format!("{pad}  - {doh}"));
+                                }
+                            } else {
+                                dns_body.push(format!("{pad}  - {it}"));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                dns_body.push((*l).to_string());
+                continue;
+            } else {
+                in_nameserver = false;
+            }
+        }
+
+        if in_nameserver {
+            if let Some(item) = t.strip_prefix("- ") {
+                if let Some(doh) = map_poisonable_udp_dns_to_doh(item, &proxy_group) {
+                    rewritten_any = true;
+                    if !seen_doh.contains(&doh) {
+                        seen_doh.push(doh.clone());
+                        let item_pad = " ".repeat(ind);
+                        dns_body.push(format!("{item_pad}- {doh}"));
+                    }
+                    continue;
+                } else {
+                    // Учитываем уже существующие DoH-записи, чтобы избежать дублей
+                    let clean_existing = item.trim().to_string();
+                    if clean_existing.contains("/dns-query#") && !seen_doh.contains(&clean_existing) {
+                        seen_doh.push(clean_existing);
+                    }
+                }
+            }
+        }
+
+        dns_body.push((*l).to_string());
+    }
+
+    if !rewritten_any {
+        return yaml.to_string();
+    }
+
+    // Гарантируем наличие default-nameserver и proxy-server-nameserver до nameserver:
+    if let Some(pos) = nameserver_insert_pos {
+        let mut bootstrap_lines = Vec::new();
+        if !has_default_ns {
+            bootstrap_lines.push(format!("{pad}default-nameserver:"));
+            bootstrap_lines.push(format!("{pad}  - 127.0.0.1:53"));
+            bootstrap_lines.push(format!("{pad}  - 77.88.8.8"));
+        }
+        if !has_proxy_server_ns {
+            bootstrap_lines.push(format!("{pad}proxy-server-nameserver:"));
+            bootstrap_lines.push(format!("{pad}  - 127.0.0.1:53"));
+            bootstrap_lines.push(format!("{pad}  - 77.88.8.8"));
+        }
+        if !bootstrap_lines.is_empty() {
+            let tail = dns_body.split_off(pos);
+            dns_body.extend(bootstrap_lines);
+            dns_body.extend(tail);
+        }
+    }
+
+    let mut out = Vec::with_capacity(lines.len() + 8);
+    out.extend(lines[..=dns_pos].iter().map(|s| (*s).to_string()));
+    out.extend(dns_body);
+    out.extend(lines[dns_end..].iter().map(|s| (*s).to_string()));
+    out.join("\n")
+}
+
 
 
 /// Удаление блока правил Zapret Hybrid из YAML.

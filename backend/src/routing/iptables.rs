@@ -93,8 +93,11 @@ pub fn redir_ports(yaml: &str) -> RedirPorts {
     }
     RedirPorts { redir, tproxy, source }
 }
-fn whitelist_local_dns_endpoint(cfg: &crate::config::AppConfig) -> (bool, u16, String) {
-    let agh_enabled = cfg.adguard.enabled || cfg.adblock_enabled;
+pub fn resolve_adguard_dns_endpoint_with_health(
+    cfg: &crate::config::AppConfig,
+    adguard_down: bool,
+) -> (bool, u16, String) {
+    let agh_enabled = (cfg.adguard.enabled || cfg.adblock_enabled) && !adguard_down;
     let agh_port = if cfg.adguard.dns_port > 0 { cfg.adguard.dns_port } else { 5354 };
     let local_dns = if agh_enabled {
         format!("127.0.0.1:{agh_port}")
@@ -102,6 +105,10 @@ fn whitelist_local_dns_endpoint(cfg: &crate::config::AppConfig) -> (bool, u16, S
         "127.0.0.1:53".to_string()
     };
     (agh_enabled, agh_port, local_dns)
+}
+
+fn whitelist_local_dns_endpoint(cfg: &crate::config::AppConfig) -> (bool, u16, String) {
+    resolve_adguard_dns_endpoint_with_health(cfg, crate::watchdog::is_adguard_down())
 }
 
 /// Применение всей сохраненной в AppConfig маршрутизации к сырому YAML Mihomo с сохранением фильтров провайдеров.
@@ -353,10 +360,12 @@ pub fn apply_routing_with_filters_and_default_ips(
         current = with_adblock;
     }
 
-    // 5.4. Интеграция AdGuard Home DNS под прокси (Mihomo nameserver -> 127.0.0.1:5353)
+    // 5.4. Интеграция AdGuard Home DNS под прокси (Mihomo nameserver -> 127.0.0.1:5353/5354)
     if let Ok(with_agh_dns) = apply_adguard_dns_upstream(&current, agh_port, agh_enabled) {
         current = with_agh_dns;
     }
+    // 5.5. Защита от DPI/NXDOMAIN-подмены на plain UDP/53 (1.1.1.1 / 8.8.8.8 -> DoH через PROXY)
+    current = ensure_dns_anti_poison(&current);
 
     // 6. Выделенный маршрут Google Flow & AI (высший приоритет — на самом верху секции rules)
     let flow_target = cfg.flow_server.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("PROXY");
