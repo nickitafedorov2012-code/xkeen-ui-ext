@@ -192,6 +192,10 @@ pub fn decide_after_exit(
             wait: LONG_PAUSE,
             notice: notice_once(phase, "📞 VK-туннель: сервер на VPS отклонил пароль подключения. Проверьте пароль в панели."),
         },
+        VkTurnPhase::AuthRequired => ExitDecision {
+            wait: LONG_PAUSE,
+            notice: notice_once(phase, "📞 VK-туннель: требуется повторный вход в аккаунт VK (вкладка «Авторизация VK»). Трафик БС держится на резервном VPN."),
+        },
         _ => {
             if ran_for <= Duration::from_secs(300) {
                 *backoff = (*backoff * 2).min(Duration::from_secs(120));
@@ -541,7 +545,12 @@ impl VkTurnManager {
             let known_turn = self.rt.read().await.turn_ips.clone();
             apply_exemptions(&cfg.peer, &known_turn).await;
 
-            let is_auto_js = normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js";
+            let hash_mode = if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "auto_js" {
+                "auto_js"
+            } else {
+                normalize_vk_hash_mode(&cfg.vk_hash_mode)
+            };
+            let is_auto_js = hash_mode == "auto_js";
 
             // Завершаем прошлые авто-звонки, если были
             if let Some(tok) = selected_vk_token(&cfg) {
@@ -551,59 +560,45 @@ impl VkTurnManager {
                 }
             }
 
-            // Получаем хеши звонков: в режиме auto_js их создаёт само ядро через VK_JS_BOOTSTRAP,
-            // иначе создаём через API calls.start (с VkRequestPacer) или берём из конфига.
+            // Получаем хеши звонков:
+            // - auto_js: их создаёт само ядро через VK_JS_BOOTSTRAP;
+            // - auto_api: создаём через VkAutoCallsManager (80/202 мс, защита от спама при tokenInvalid);
+            // - manual: берём из cfg.links.
+            let mut batch_needs_redistribution = false;
             let hashes = if is_auto_js {
                 Vec::new()
-            } else if let Some(tok) = selected_vk_token(&cfg) {
-                if !tok.trim().is_empty() {
+            } else if hash_mode == "auto_api" {
+                if let Some(tok) = selected_vk_token(&cfg) {
                     let workers = effective_workers_for_transport(&cfg, active_transport);
-                    let needed = call_count_for_workers(workers);
-                    let mut pacer = VkRequestPacer::new(AUTO_CALL_PACER_MS);
-                    let mut created_ids = Vec::new();
-                    let mut created_hashes = Vec::new();
-                    let mut last_err = None;
-
-                    for _ in 0..needed {
-                        pacer.wait().await;
-                        match start_vk_call(&state.http, tok).await {
-                            Ok((cid, h)) => {
-                                crate::log_i!(
-                                    "[VK-туннель] Авто-звонок {cid} (хеш: {}) успешно создан через API calls.start",
-                                    mask_call_hash(&h)
-                                );
-                                created_ids.push(cid);
-                                created_hashes.push(h);
+                    let mut mgr = VkAutoCallsManager::new();
+                    match mgr.create_for_workers(&state.http, tok, workers).await {
+                        Some(batch) => {
+                            batch_needs_redistribution = batch.needs_worker_redistribution();
+                            auto_call_ids = batch.call_ids;
+                            batch.hashes
+                        }
+                        None => {
+                            let is_invalid = mgr.token_invalid_seen;
+                            let err_msg = mgr.last_error.unwrap_or_else(|| "Не удалось создать звонок через VK API".into());
+                            crate::log_w!("[VK-туннель] Ошибка создания авто-звонка через API: {err_msg}");
+                            {
+                                let mut rt = self.rt.write().await;
+                                rt.phase = if is_invalid { VkTurnPhase::AuthRequired } else { VkTurnPhase::Backoff };
+                                rt.last_error = Some(err_msg);
+                                rt.error_source = Some(if is_invalid { "vk" } else { "network" });
+                                rt.error_reason = Some(if is_invalid { "token_invalid" } else { "call_creation_temporary" });
                             }
-                            Err((is_invalid, e)) => {
-                                last_err = Some((is_invalid, e));
+                            if is_invalid {
+                                crate::log_w!("[VK-туннель] Токен VK недействителен — мгновенная остановка ретраев (AuthRequired).");
                                 break;
                             }
+                            if !sleep_or_stop(&mut stop_rx, backoff).await {
+                                break;
+                            }
+                            backoff = (backoff * 2).min(Duration::from_secs(120));
+                            continue;
                         }
                     }
-
-                    if created_hashes.is_empty() {
-                        let (is_invalid, err_msg) = last_err.unwrap_or((false, "Не удалось создать звонок".into()));
-                        crate::log_w!("[VK-туннель] Ошибка создания авто-звонка через API: {err_msg}");
-                        {
-                            let mut rt = self.rt.write().await;
-                            rt.phase = if is_invalid { VkTurnPhase::AuthFailed } else { VkTurnPhase::Backoff };
-                            rt.last_error = Some(err_msg);
-                            rt.error_source = Some(if is_invalid { "vk" } else { "network" });
-                            rt.error_reason = Some(if is_invalid { "authorization_rejected" } else { "call_creation_temporary" });
-                        }
-                        if is_invalid {
-                            crate::log_w!("[VK-туннель] Токен VK отозван или аккаунт заблокирован. Остановка надзора до повторного входа.");
-                            break;
-                        }
-                        if !sleep_or_stop(&mut stop_rx, backoff).await {
-                            break;
-                        }
-                        backoff = (backoff * 2).min(Duration::from_secs(120));
-                        continue;
-                    }
-                    auto_call_ids = created_ids;
-                    created_hashes
                 } else {
                     call_hashes(&cfg)
                 }
@@ -624,6 +619,9 @@ impl VkTurnManager {
                 active_transport,
                 &session_salt,
             );
+            if batch_needs_redistribution && !args.iter().any(|a| a == "--allow-hash-redistribution") {
+                args.push("--allow-hash-redistribution".into());
+            }
             let wan_spec = self.wan_marks_spec.lock().await.clone();
             let use_wan_marks = !wan_spec.is_empty() && self.core_sha256_matches_expected_async().await;
             self.started_with_wan_marks
@@ -988,7 +986,10 @@ impl VkTurnManager {
             };
             crate::log_w!("[VK-туннель] Перезапуск: {exit_reason}, состояние {phase:?}");
 
-            if fatal_stop || is_fatal_protocol || phase == VkTurnPhase::AuthFailed {
+            if fatal_stop
+                || is_fatal_protocol
+                || matches!(phase, VkTurnPhase::AuthFailed | VkTurnPhase::AuthRequired)
+            {
                 crate::log_w!("[VK-туннель] Неустранимая ошибка ({phase:?}) — остановка без цикла повторных попыток");
                 break;
             }

@@ -652,34 +652,71 @@ pub struct MultiWanConfig {
     pub channels: Vec<MultiWanChannelConfig>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct VkTurnProfile {
+    pub id: String,
+    pub name: String,
+    pub peer: String,
+    /// Пароль подключения к серверу csqtt. СЕКРЕТ.
+    pub password: String,
+    /// Индивидуальная мощность профиля (5 или кратно 10 до 100), ограничивается threads_limit.
+    pub power: u8,
+    /// Верхний предел потоков, заданный сервером/подпиской (threadsLimit).
+    pub threads_limit: Option<u8>,
+    /// Вшитый токен VK из ссылки csqtt:// (если задан провайдером). СЕКРЕТ.
+    pub token: Option<String>,
+    /// Идентификатор узла внутри подписки focsq (subUuid).
+    pub sub_uuid: Option<String>,
+    /// URL подписки, из которой импортирован профиль.
+    pub subscription_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct VkTurnSubscription {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub last_updated: Option<i64>,
+    pub node_count: usize,
+    pub auto_apply_hashes: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VkTurnConfig {
     pub enabled: bool,
-    /// Сервер csqtt на VPS: "host:port" (PEER-порт, по умолчанию 46000)
+    /// Сервер csqtt на VPS: "host:port" (PEER-порт, по умолчанию 46000). Зеркало активного профиля.
     pub peer: String,
-    /// Пароль подключения к серверу csqtt. СЕКРЕТ.
+    /// Пароль подключения к серверу csqtt. СЕКРЕТ. Зеркало активного профиля.
     pub password: String,
     /// Ссылки на звонки ВК по приоритету. Клиент csqtt использует их одновременно (по группе потоков на ссылку).
     pub links: Vec<String>,
-    /// Точное число потоков клиента (3–100), 0 — автоматическое значение.
+    /// Точное число потоков клиента (5..100), 0 — автоматическое значение. Зеркало power активного профиля.
     pub streams: u8,
     /// Транспорт до TURN-серверов: "auto" (UDP с автопереходом на TCP при потерях) | "udp" | "tcp".
     #[serde(default = "default_turn_transport")]
     pub turn_transport: String,
-    /// Режим авторизации: "oauth" | "manual" | "token". По умолчанию "oauth".
+    /// Режим авторизации: "oauth" | "manual" | "profile_token". По умолчанию "oauth".
     pub auth_mode: String,
-    /// Сохранённый VK access_token
+    /// Сохранённый VK access_token. СЕКРЕТ.
     pub vk_token: Option<String>,
-    /// Токен из профиля отделён от личного аккаунта VK. СЕКРЕТ.
+    /// Токен из профиля отделён от личного аккаунта VK. СЕКРЕТ. Зеркало активного профиля.
     pub profile_token: Option<String>,
     /// ID пользователя VK
     pub vk_user_id: Option<u64>,
     /// Имя и фамилия пользователя VK для профиля
     pub vk_user_name: Option<String>,
-    /// Результат последней проверки личного токена через VK API.
+    /// Результат последней проверки личного токена (legacy-поле, больше не требует users.get).
     pub vk_token_verified: bool,
-    /// Режим авторизации ядра VK: "vkcalls" | "legacy" | "auto_js".
+    /// Постоянный UUID v4 устройства для VK JS Calls (--device-id).
+    #[serde(default)]
+    pub device_id: String,
+    /// Подтверждение пользователем предупреждения о риске бана при работе с аккаунтом VK.
+    #[serde(default)]
+    pub ban_disclaimer_accepted: bool,
+    /// Режим авторизации ядра VK: "auto_js" | "vkcalls" | "legacy".
     #[serde(default = "default_vk_auth_mode")]
     pub vk_auth_mode: String,
     /// Режим SRTP: "auto" | "dtls-srtp" | "wrap-srtp".
@@ -691,10 +728,10 @@ pub struct VkTurnConfig {
     /// TLS-отпечаток браузера для VK API: "chrome" | "firefox" | "safari" | "edge" | "opera".
     #[serde(default = "default_vk_fingerprint")]
     pub fingerprint: String,
-    /// Встроенный Gooby для TURN TCP/TLS.
+    /// Legacy-поле Gooby (не используется ядром focsq v2.5.0, сохранено для совместимости конфига).
     #[serde(default)]
     pub gooby_enabled: bool,
-    /// Стратегия Gooby: "current" | "gentle" | "extended".
+    /// Legacy-поле стратегии Gooby.
     #[serde(default = "default_gooby_strategy")]
     pub gooby_strategy: String,
     /// Идентификатор подсети TURN из реестра (пусто — автовыбор от VK).
@@ -706,9 +743,18 @@ pub struct VkTurnConfig {
     /// Монотонная эпоха подключений для сессий csqtt.
     #[serde(default)]
     pub generation_id: u64,
-    /// Режим хэширования VK-звонков: "auto" | "legacy" | "modern".
+    /// Режим получения хешей VK-звонков: "auto_js" | "auto_api" | "manual".
     #[serde(default = "default_vk_hash_mode")]
     pub vk_hash_mode: String,
+    /// Перераспределение воркеров при неполном батче звонков (--allow-hash-redistribution).
+    #[serde(default)]
+    pub allow_hash_redistribution: bool,
+    /// Строгое число воркеров (--exact-workers).
+    #[serde(default)]
+    pub exact_workers: bool,
+    /// Дополнительные потоки runtime (--runtime-threads).
+    #[serde(default)]
+    pub extra_threads: bool,
     /// Список client_id для VK OAuth/Web-API (пусто — встроенный DEFAULT_CLIENT_IDS).
     #[serde(default)]
     pub client_ids: Vec<String>,
@@ -718,10 +764,189 @@ pub struct VkTurnConfig {
     /// JS bootstrap/cookies для режима auto_js. СЕКРЕТ.
     #[serde(default)]
     pub vk_js_bootstrap: String,
+    /// Идентификатор активного профиля сервера.
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+    /// Список профилей серверов VK-туннеля.
+    #[serde(default)]
+    pub profiles: Vec<VkTurnProfile>,
+    /// Список URL-подписок focsq.
+    #[serde(default)]
+    pub subscriptions: Vec<VkTurnSubscription>,
+    /// Разрешить незашифрованный HTTP (и редиректы на HTTP) для загрузки подписок.
+    #[serde(default)]
+    pub allow_insecure_http_sub: bool,
+    /// Внутренняя маршрутизация ядра focsq (по умолчанию ВЫКЛ, чтобы не конфликтовать с Mihomo).
+    #[serde(default)]
+    pub domain_routing: bool,
+    #[serde(default)]
+    pub exclude_ru_zones: bool,
+    #[serde(default)]
+    pub template_domains: bool,
+    #[serde(default)]
+    pub domain_whitelist: bool,
+    #[serde(default)]
+    pub direct_domains: String,
+    #[serde(default)]
+    pub ip_routing: bool,
+    #[serde(default)]
+    pub ip_whitelist: bool,
+    #[serde(default)]
+    pub direct_ips: String,
+}
+
+pub fn generate_uuid_v4() -> String {
+    let hex = crate::auth::random_hex(16);
+    let mut bytes = [0u8; 16];
+    for i in 0..16 {
+        bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Нормализация мощности профиля: 5 или кратно 10 до 100 с учётом верхнего предела `threads_limit`.
+pub fn normalize_vkturn_power(requested: u8, threads_limit: Option<u8>) -> u8 {
+    const ALLOWED: &[u8] = &[5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+    let base = if requested == 0 { 20 } else { requested };
+    let cap = threads_limit.filter(|l| *l > 0).unwrap_or(100);
+    let capped = base.min(cap);
+    if capped <= 5 {
+        return 5;
+    }
+    // Если capped <= 7, выбираем 5; иначе ближайшее допустимое <= cap
+    let mut best = 5u8;
+    let mut best_diff = u8::MAX;
+    for &step in ALLOWED {
+        if step > cap {
+            break;
+        }
+        let diff = step.abs_diff(capped);
+        if diff < best_diff || (diff == best_diff && step > best) {
+            best = step;
+            best_diff = diff;
+        }
+    }
+    best
+}
+
+/// Синхронизирует legacy-поля (`peer`, `password`, `streams`, `profile_token`) из активного профиля.
+pub fn sync_vkturn_active_profile_mirror(cfg: &mut VkTurnConfig) {
+    let active_idx = cfg
+        .active_profile_id
+        .as_deref()
+        .and_then(|id| cfg.profiles.iter().position(|p| p.id == id));
+    let Some(idx) = active_idx else {
+        return;
+    };
+    let p = &mut cfg.profiles[idx];
+    p.power = normalize_vkturn_power(p.power, p.threads_limit);
+    cfg.peer = p.peer.trim().to_string();
+    cfg.password = p.password.clone();
+    cfg.streams = p.power;
+    cfg.profile_token = p.token.clone().filter(|t| !t.trim().is_empty());
+}
+
+/// Безопасная миграция устаревшего `VkTurnConfig` к схеме `focsq` (`profiles[]`, `device_id`, `vk_auth_mode`/`vk_hash_mode`).
+pub fn migrate_legacy_vkturn_config(cfg: &mut VkTurnConfig) {
+    if cfg.device_id.trim().len() < 8 {
+        cfg.device_id = generate_uuid_v4();
+    }
+
+    if cfg.profiles.is_empty() && !cfg.peer.trim().is_empty() {
+        let id = generate_uuid_v4();
+        let power = normalize_vkturn_power(if cfg.streams == 0 { 20 } else { cfg.streams }, None);
+        cfg.profiles.push(VkTurnProfile {
+            id: id.clone(),
+            name: "Основной".to_string(),
+            peer: cfg.peer.trim().to_string(),
+            password: cfg.password.clone(),
+            power,
+            threads_limit: None,
+            token: cfg.profile_token.clone().filter(|t| !t.trim().is_empty()),
+            sub_uuid: None,
+            subscription_url: None,
+        });
+        cfg.active_profile_id = Some(id);
+    }
+
+    for p in &mut cfg.profiles {
+        if p.id.trim().is_empty() {
+            p.id = generate_uuid_v4();
+        }
+        p.power = normalize_vkturn_power(p.power, p.threads_limit);
+    }
+
+    if !cfg.profiles.is_empty() {
+        let valid_active = cfg
+            .active_profile_id
+            .as_deref()
+            .is_some_and(|id| cfg.profiles.iter().any(|p| p.id == id));
+        if !valid_active {
+            cfg.active_profile_id = Some(cfg.profiles[0].id.clone());
+        }
+    } else {
+        cfg.active_profile_id = None;
+    }
+
+    let has_vk_token = cfg
+        .vk_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_profile_token = cfg
+        .profile_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
+        || cfg
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
+            .and_then(|p| p.token.as_deref())
+            .is_some_and(|t| !t.trim().is_empty());
+
+    // Нормализация vk_auth_mode
+    cfg.vk_auth_mode = match cfg.vk_auth_mode.trim().to_ascii_lowercase().as_str() {
+        "auto_js" => "auto_js".to_string(),
+        "legacy" => "legacy".to_string(),
+        "vkcalls" => "vkcalls".to_string(),
+        "" => if has_vk_token { "auto_js" } else { "vkcalls" }.to_string(),
+        _ => "vkcalls".to_string(),
+    };
+
+    // Инвариант связки focsq: если vk_auth_mode == "auto_js", то vk_hash_mode принудительно "auto_js".
+    if cfg.vk_auth_mode == "auto_js" {
+        cfg.vk_hash_mode = "auto_js".to_string();
+    } else {
+        cfg.vk_hash_mode = match cfg.vk_hash_mode.trim().to_ascii_lowercase().as_str() {
+            "auto_js" => "auto_js".to_string(),
+            "auto_api" => "auto_api".to_string(),
+            "manual" | "legacy" | "modern" => "manual".to_string(),
+            "" | "auto" => {
+                if cfg.auth_mode == "manual" && !cfg.links.is_empty() {
+                    "manual".to_string()
+                } else if has_vk_token || has_profile_token {
+                    "auto_api".to_string()
+                } else {
+                    "manual".to_string()
+                }
+            }
+            _ => "manual".to_string(),
+        };
+    }
+
+    sync_vkturn_active_profile_mirror(cfg);
 }
 
 fn default_vk_hash_mode() -> String {
-    "auto".to_string()
+    "auto_api".to_string()
 }
 
 fn default_turn_transport() -> String {
@@ -763,6 +988,8 @@ impl Default for VkTurnConfig {
             vk_user_id: None,
             vk_user_name: None,
             vk_token_verified: false,
+            device_id: String::new(),
+            ban_disclaimer_accepted: false,
             vk_auth_mode: default_vk_auth_mode(),
             srtp_mode: default_srtp_mode(),
             obfs_mode: default_obfs_mode(),
@@ -773,9 +1000,24 @@ impl Default for VkTurnConfig {
             custom_turn_ips: String::new(),
             generation_id: 0,
             vk_hash_mode: default_vk_hash_mode(),
+            allow_hash_redistribution: false,
+            exact_workers: false,
+            extra_threads: false,
             client_ids: Vec::new(),
             server_cert_fingerprint: String::new(),
             vk_js_bootstrap: String::new(),
+            active_profile_id: None,
+            profiles: Vec::new(),
+            subscriptions: Vec::new(),
+            allow_insecure_http_sub: false,
+            domain_routing: false,
+            exclude_ru_zones: false,
+            template_domains: false,
+            domain_whitelist: false,
+            direct_domains: String::new(),
+            ip_routing: false,
+            ip_whitelist: false,
+            direct_ips: String::new(),
         }
     }
 }
@@ -1683,6 +1925,7 @@ pub fn parse_config_strict(content: &str) -> Result<AppConfig, String> {
     cfg.failover.migrate_chains_with_full_whitelist(|s| {
         crate::whitelist_tags::is_whitelist_chain_entry(s, &cfg_snapshot)
     });
+    migrate_legacy_vkturn_config(&mut cfg.vkturn);
     cfg.provider_filters.clear();
     Ok(cfg)
 }
@@ -2511,7 +2754,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(!cfg.server.bind_all, "server.bind_all must default to false");
         assert!(cfg.mobile_provider_hwids.is_empty(), "AUD-39: no hardcoded geodema2 HWID");
-        assert_eq!(cfg.vkturn.vk_hash_mode, "auto");
+        assert_eq!(cfg.vkturn.vk_hash_mode, "auto_api");
         assert!(cfg.vkturn.client_ids.is_empty());
         assert!(cfg.vkturn.server_cert_fingerprint.is_empty());
         assert!(cfg.vkturn.vk_js_bootstrap.is_empty());

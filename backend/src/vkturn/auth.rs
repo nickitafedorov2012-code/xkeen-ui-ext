@@ -162,13 +162,16 @@ fn parse_csqtt_link_depth(raw: &str, depth: usize) -> Option<(String, String)> {
     None
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsqttProfile {
     pub peer: String,
     pub password: String,
     pub links: Vec<String>,
     pub token: Option<String>,
     pub power: Option<u8>,
+    pub threads_limit: Option<u8>,
+    pub sub_uuid: Option<String>,
+    pub name: Option<String>,
 }
 
 /// Полный профиль для сохранения: поля, влияющие на подключение, не отбрасываются.
@@ -185,7 +188,16 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
     if !payload.starts_with("connect?") {
         if payload.contains('@') {
             let (peer, password) = parse_csqtt_link_depth(s, depth)?;
-            return Some(CsqttProfile { peer, password, links: vec![], token: None, power: None });
+            return Some(CsqttProfile {
+                peer,
+                password,
+                links: vec![],
+                token: None,
+                power: None,
+                threads_limit: None,
+                sub_uuid: None,
+                name: None,
+            });
         }
         return parse_csqtt_profile_depth(&decrypt_csqtt_link(s)?, depth + 1);
     }
@@ -196,8 +208,27 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
         if part.is_empty() { continue; }
         let (raw_key, value) = part.split_once('=')?;
         let key = decode_csqtt_component(raw_key)?;
-        if !matches!(key.as_str(), "v" | "host" | "peer" | "password" | "hashes" | "token" | "power" | "workers" | "client")
-            || fields.insert(key, value.to_string()).is_some() { return None; }
+        if !matches!(
+            key.as_str(),
+            "v" | "host"
+                | "peer"
+                | "password"
+                | "hashes"
+                | "links"
+                | "token"
+                | "power"
+                | "workers"
+                | "threadsLimit"
+                | "threads_limit"
+                | "subUuid"
+                | "sub_uuid"
+                | "name"
+                | "title"
+                | "client"
+        ) || fields.insert(key, value.to_string()).is_some()
+        {
+            return None;
+        }
     }
     let field = |key: &str| fields.get(key).and_then(|v| decode_csqtt_component(v));
     if field("v")?.as_str() != "2" || fields.contains_key("power") && fields.contains_key("workers") { return None; }
@@ -210,12 +241,16 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
     if password.chars().any(char::is_whitespace) { return None; }
     validate_password(&password).ok()?;
     let mut links = Vec::new();
-    if let Some(raw_hashes) = fields.get("hashes") {
-        for raw_hash in raw_hashes.split(['+', ',']) {
-            let value = decode_csqtt_component(raw_hash)?;
-            let hash = parse_call_link(&value).ok()?;
-            if hash.len() < 16 || links.len() >= MAX_LINKS || links.iter().any(|h| h == &hash) { return None; }
-            links.push(hash);
+    for key in ["hashes", "links"] {
+        if let Some(raw_hashes) = fields.get(key) {
+            for raw_hash in raw_hashes.split(['+', ',']) {
+                let value = decode_csqtt_component(raw_hash)?;
+                let hash = parse_call_link(&value).ok()?;
+                if hash.len() < 16 || links.len() >= MAX_LINKS || links.iter().any(|h| h == &hash) {
+                    return None;
+                }
+                links.push(hash);
+            }
         }
     }
     let token = if fields.contains_key("token") {
@@ -224,12 +259,34 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
         Some(value)
     } else { None };
     if token.is_some() && !links.is_empty() { return None; }
+    let threads_limit = field("threadsLimit")
+        .or_else(|| field("threads_limit"))
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .map(|n| WorkerLimits::normalize_count(n.min(100) as u8, None));
     let power = if fields.contains_key("power") || fields.contains_key("workers") {
         let raw = field(if fields.contains_key("power") { "power" } else { "workers" })?;
         let value = raw.parse::<u32>().ok().filter(|n| *n > 0)?;
-        Some(value.clamp(10, 100) as u8)
+        Some(WorkerLimits::normalize_count(value.min(100) as u8, threads_limit))
     } else { None };
-    Some(CsqttProfile { peer, password, links, token, power })
+    let sub_uuid = field("subUuid")
+        .or_else(|| field("sub_uuid"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let name = field("name")
+        .or_else(|| field("title"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some(CsqttProfile {
+        peer,
+        password,
+        links,
+        token,
+        power,
+        threads_limit,
+        sub_uuid,
+        name,
+    })
 }
 
 /// Пользователь может ввести только IP/домен — PEER-порт сервера csqtt по умолчанию подставляется сам.
@@ -283,15 +340,40 @@ pub fn read_tun_interface_bytes(iface_name: &str) -> (u64, u64) {
     (0, 0)
 }
 
-/// Число потоков для `-n`: поддерживает точные потоки (3-100) или дефолтные 10 на ссылку (TRN-WRK-01).
+/// Лимиты и нормализация числа потоков (порт WorkerLimits из focsq: 5 или кратно 10 до 100).
+pub struct WorkerLimits;
+
+impl WorkerLimits {
+    pub const ALLOWED_STEPS: &'static [u8] = &[5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+
+    pub fn normalize_count(requested: u8, threads_limit: Option<u8>) -> u8 {
+        crate::config::normalize_vkturn_power(requested, threads_limit)
+    }
+}
+
+/// Возвращает активный профиль сервера, если он задан и существует в `cfg.profiles`.
+pub fn active_profile(cfg: &VkTurnConfig) -> Option<&crate::config::VkTurnProfile> {
+    let id = cfg.active_profile_id.as_deref()?;
+    cfg.profiles.iter().find(|p| p.id == id)
+}
+
+/// Число потоков для `-n` с учётом активного профиля и его `threads_limit`.
 pub fn effective_workers(cfg: &VkTurnConfig) -> u32 {
+    if let Some(prof) = active_profile(cfg) {
+        let base = if cfg.streams > 0 { cfg.streams } else { prof.power };
+        return WorkerLimits::normalize_count(base, prof.threads_limit) as u32;
+    }
     let wanted = if cfg.streams == 0 {
         let links_count = call_hashes(cfg).len().max(1) as u32;
         (links_count * WORKERS_PER_GROUP).clamp(WORKERS_PER_GROUP, DEFAULT_WORKERS)
     } else {
         cfg.streams as u32
     };
-    wanted.clamp(3, MAX_WORKERS)
+    if cfg.exact_workers {
+        wanted.clamp(3, MAX_WORKERS)
+    } else {
+        WorkerLimits::normalize_count(wanted.min(100) as u8, None) as u32
+    }
 }
 
 /// Хеши звонков для `-vk` (без дублей, в порядке приоритета).
@@ -308,42 +390,50 @@ pub fn call_hashes(cfg: &VkTurnConfig) -> Vec<String> {
     out
 }
 
-/// The saved account remains available, but manual mode uses only the supplied call hashes.
+/// Возвращает активный токен VK с учётом вшитого токена активного профиля и личного `vk_token`.
 pub fn selected_vk_token(cfg: &VkTurnConfig) -> Option<&str> {
-    let token = match cfg.auth_mode.as_str() {
+    if normalize_vk_hash_mode(&cfg.vk_hash_mode) == "manual" && cfg.auth_mode == "manual" {
+        return None;
+    }
+    let prof_token = active_profile(cfg)
+        .and_then(|p| p.token.as_deref())
+        .or(cfg.profile_token.as_deref())
+        .filter(|value| !value.trim().is_empty());
+    let personal_token = cfg
+        .vk_token
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    match cfg.auth_mode.as_str() {
         "manual" => None,
-        "profile_token" => cfg.profile_token.as_deref(),
-        _ => cfg.vk_token.as_deref(),
-    };
-    token.filter(|value| !value.trim().is_empty())
+        "profile_token" => prof_token.or(personal_token),
+        _ => prof_token.or(personal_token),
+    }
 }
 
-/// Строгая проверка источника звонков в зависимости от выбранного режима авторизации.
+/// Строгая проверка источника звонков в зависимости от выбранного режима `vk_hash_mode` / `auth_mode`.
 pub fn validate_auth_source(cfg: &VkTurnConfig) -> Result<(), String> {
-    if normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js" {
-        if !cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(cfg).is_some() {
-            return Ok(());
+    match normalize_vk_hash_mode(&cfg.vk_hash_mode) {
+        "auto_js" => {
+            if !cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(cfg).is_some() {
+                return Ok(());
+            }
+            Err("Выбран режим «Авто ВК», но вход в аккаунт VK не выполнен. Авторизуйтесь во вкладке «Авторизация VK».".into())
         }
-        return Err("Выбран режим Auto JS, но не задан vk_js_bootstrap и не выполнен вход в аккаунт VK".into());
-    }
-    match cfg.auth_mode.as_str() {
         "manual" => {
             if call_hashes(cfg).is_empty() {
-                return Err("Выбран режим ручных ссылок, но не указано ни одной ссылки на звонок ВКонтакте".into());
-            }
-            Ok(())
-        }
-        "profile_token" => {
-            if selected_vk_token(cfg).is_none() && call_hashes(cfg).is_empty() {
-                return Err("Профиль csqtt не содержит токена VK или ссылок на звонок".into());
+                return Err("Выбран ручной режим хешей, но не указано ни одной ссылки на звонок ВКонтакте".into());
             }
             Ok(())
         }
         _ => {
-            if selected_vk_token(cfg).is_none() {
-                return Err("Выбран режим «Аккаунт VK», но вход в аккаунт не выполнен. Войдите через VK ID или переключитесь на «Ручные ссылки».".into());
+            // auto_api
+            if selected_vk_token(cfg).is_some() {
+                return Ok(());
             }
-            Ok(())
+            if cfg.auth_mode == "manual" && !call_hashes(cfg).is_empty() {
+                return Ok(());
+            }
+            Err("Выбран режим «Авто API», но вход в аккаунт VK не выполнен. Авторизуйтесь через VK или переключитесь на ручные ссылки.".into())
         }
     }
 }
@@ -370,42 +460,219 @@ pub fn mask_vk_token(token: &str) -> String {
     }
 }
 
-/// Разбор редирект-хеша авторизации VK (#access_token=...&user_id=...) или прямого токена.
-pub fn parse_vk_redirect_hash(fragment_or_url: &str) -> Result<(String, Option<u64>), String> {
-    let input = fragment_or_url.trim();
-    if input.is_empty() {
-        return Err("Пустая строка авторизации".into());
+/// Результат разбора OAuth-редиректа VK (порт `auth_url.dart` из `focsq`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VkAuthCapture {
+    pub host: String,
+    pub path: String,
+    pub keys: Vec<String>,
+    pub access_token: Option<String>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+    pub silent_token: bool,
+    pub expires_in: Option<String>,
+    pub user_id: Option<u64>,
+}
+
+fn unwrap_evaluated_url(raw: &str) -> String {
+    let mut v = raw.trim().to_string();
+    if v.len() >= 2 {
+        let bytes = v.as_bytes();
+        if (bytes[0] == b'"' && bytes[v.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[v.len() - 1] == b'\'')
+        {
+            v = v[1..v.len() - 1].to_string();
+        }
+    }
+    v.replace("\\\"", "\"").replace("\\/", "/")
+}
+
+pub fn is_vk_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "vk.com" || h.ends_with(".vk.com") || h == "vk.ru" || h.ends_with(".vk.ru")
+}
+
+fn read_url_pairs(raw: &str, out: &mut std::collections::BTreeMap<String, String>) {
+    if raw.is_empty() {
+        return;
+    }
+    for part in raw.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        let key = decode_csqtt_component(k).unwrap_or_else(|| k.to_string());
+        if key.is_empty() {
+            continue;
+        }
+        let val = decode_csqtt_component(v).unwrap_or_else(|| v.to_string());
+        out.insert(key, val);
+    }
+}
+
+fn looks_like_silent_token(value: Option<&str>) -> bool {
+    let Some(v) = value else { return false };
+    static SILENT_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let re = SILENT_RE.get_or_init(|| {
+        regex_lite::Regex::new(r#"(?i)\\?["']?type\\?["']?\s*[:=]\s*\\?["']?silent_token"#).unwrap()
+    });
+    re.is_match(v)
+}
+
+/// Разбор URL редиректа OAuth VK (как `parseVkAuthUrl` в `focsq/frontend/lib/service/vk/auth_url.dart`)
+/// или приём чистого токена (`vk1.a.*`).
+/// Поддерживает query и fragment (при совпадении ключей приоритет у fragment),
+/// проверяет принадлежность хоста `vk.com` / `vk.ru` и явно детектирует `silent_token`.
+pub fn parse_vk_auth_url(raw: &str) -> Result<VkAuthCapture, String> {
+    let value = unwrap_evaluated_url(raw);
+    if value.is_empty() {
+        return Err("Вставьте итоговую ссылку из адресной строки браузера после входа в VK или чистый токен".into());
     }
 
-    let mut token: Option<String> = None;
-    let mut user_id: Option<u64> = None;
+    // Если передан URL (начинается со схемы http:// или https://) — строго валидируем хост VK.
+    if value.contains("://") {
+        let parsed = reqwest::Url::parse(&value)
+            .map_err(|_| "Некорректный формат ссылки авторизации VK".to_string())?;
+        let host = parsed.host_str().unwrap_or("");
+        if host.is_empty() || !is_vk_host(host) {
+            return Err(format!(
+                "Ссылка не принадлежит ВКонтакте (получен хост «{host}»). Ожидается адрес на vk.ru или vk.com."
+            ));
+        }
 
-    if let Some(pos) = input.find("access_token=") {
-        let rest = &input[pos + "access_token=".len()..];
-        let tok = rest.split('&').next().unwrap_or("").trim();
-        if !tok.is_empty() {
-            token = Some(tok.to_string());
+        let (before_frag, fragment) = match value.split_once('#') {
+            Some((a, b)) => (a, b),
+            None => (value.as_str(), ""),
+        };
+        let query = before_frag.split_once('?').map(|(_, q)| q).unwrap_or("");
+
+        let mut params = std::collections::BTreeMap::new();
+        read_url_pairs(query, &mut params);
+        // Фрагмент читается вторым: при совпадении имени он приоритетнее.
+        read_url_pairs(fragment, &mut params);
+
+        if params.is_empty() {
+            return Err("В ссылке VK отсутствуют параметры авторизации (access_token). Дождитесь перенаправления на blank.html.".into());
+        }
+
+        let non_empty = |k: &str| {
+            params
+                .get(k)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let text_param = |k: &str| non_empty(k).map(|s| s.replace('+', " "));
+
+        let silent_token = params.contains_key("silent_token")
+            || looks_like_silent_token(params.get("payload").map(String::as_str))
+            || looks_like_silent_token(params.get("type").map(String::as_str))
+            || looks_like_silent_token(Some(fragment));
+
+        let access_token = non_empty("access_token");
+        let error = non_empty("error").or_else(|| non_empty("error_code"));
+        let error_description =
+            text_param("error_description").or_else(|| text_param("error_msg"));
+        let user_id = non_empty("user_id").and_then(|s| s.parse::<u64>().ok());
+
+        let capture = VkAuthCapture {
+            host: host.to_string(),
+            path: parsed.path().to_string(),
+            keys: params.keys().cloned().collect(),
+            access_token,
+            code: non_empty("code"),
+            error,
+            error_description,
+            silent_token,
+            expires_in: non_empty("expires_in"),
+            user_id,
+        };
+
+        if capture.silent_token && capture.access_token.is_none() {
+            return Err(
+                "VK вернул промежуточный silent_token вместо access_token. Повторите вход через кнопку «Войти через VK» (откройте ссылку заново и скопируйте итоговый адрес страницы blank.html)."
+                    .into(),
+            );
+        }
+        if let Some(ref err) = capture.error {
+            if capture.access_token.is_none() {
+                let desc = capture
+                    .error_description
+                    .as_deref()
+                    .unwrap_or("авторизация отклонена");
+                return Err(format!("VK вернул ошибку авторизации ({err}): {desc}"));
+            }
+        }
+        if capture.access_token.is_none() {
+            return Err("В ссылке VK не найден access_token. Убедитесь, что скопировали полный адрес после перенаправления на blank.html.".into());
+        }
+        return Ok(capture);
+    }
+
+    // Фрагмент без схемы (#access_token=...&user_id=...)
+    let stripped = value.trim_start_matches('#').trim_start_matches('?');
+    if stripped.contains("access_token=") || stripped.contains("silent_token") {
+        let mut params = std::collections::BTreeMap::new();
+        read_url_pairs(stripped, &mut params);
+        let silent = params.contains_key("silent_token")
+            || looks_like_silent_token(params.get("payload").map(String::as_str))
+            || looks_like_silent_token(params.get("type").map(String::as_str))
+            || looks_like_silent_token(Some(stripped));
+        let access_token = params
+            .get("access_token")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if silent && access_token.is_none() {
+            return Err(
+                "VK вернул промежуточный silent_token вместо access_token. Повторите вход через кнопку «Войти через VK» и скопируйте итоговый адрес страницы blank.html."
+                    .into(),
+            );
+        }
+        if let Some(tok) = access_token {
+            let user_id = params.get("user_id").and_then(|s| s.trim().parse::<u64>().ok());
+            return Ok(VkAuthCapture {
+                host: "oauth.vk.ru".to_string(),
+                path: "/blank.html".to_string(),
+                keys: params.keys().cloned().collect(),
+                access_token: Some(tok),
+                code: None,
+                error: None,
+                error_description: None,
+                silent_token: silent,
+                expires_in: params.get("expires_in").cloned(),
+                user_id,
+            });
         }
     }
 
-    if let Some(pos) = input.find("user_id=") {
-        let rest = &input[pos + "user_id=".len()..];
-        let uid_str = rest.split('&').next().unwrap_or("").trim();
-        if let Ok(uid) = uid_str.parse::<u64>() {
-            user_id = Some(uid);
-        }
-    }
-
-    if let Some(tok) = token {
-        return Ok((tok, user_id));
-    }
-
-    // Запасной вариант: пользователь вставил чистый токен (например vk1.a....)
-    if input.starts_with("vk1.a.") || (!input.contains('=') && input.len() > 20) {
-        return Ok((input.to_string(), None));
+    // Чистый токен (vk1.a.* или длинная строка без пробелов и '=')
+    if !value.chars().any(char::is_whitespace)
+        && (value.starts_with("vk1.a.") || (!value.contains('=') && value.len() >= 20))
+    {
+        return Ok(VkAuthCapture {
+            host: String::new(),
+            path: String::new(),
+            keys: vec!["access_token".into()],
+            access_token: Some(value),
+            code: None,
+            error: None,
+            error_description: None,
+            silent_token: false,
+            expires_in: None,
+            user_id: None,
+        });
     }
 
     Err("Не удалось найти access_token в предоставленной ссылке или строке".into())
+}
+
+/// Обратная совместимость: обёртка над `parse_vk_auth_url`.
+pub fn parse_vk_redirect_hash(fragment_or_url: &str) -> Result<(String, Option<u64>), String> {
+    let cap = parse_vk_auth_url(fragment_or_url)?;
+    let tok = cap
+        .access_token
+        .ok_or_else(|| "Не удалось найти access_token".to_string())?;
+    Ok((tok, cap.user_id))
 }
 
 /// Формирование строки инициализации csqtt-client в формате VK_JS_BOOTSTRAP:<base64-json>\n
@@ -455,97 +722,131 @@ pub fn format_vk_js_bootstrap_stdin_line(cfg: &VkTurnConfig) -> Option<String> {
     None
 }
 
-/// Запрос профиля пользователя через официальный VK API (users.get v=5.199).
-#[derive(Debug, PartialEq, Eq)]
-pub enum VkProfileError {
-    Rejected,
-    Unavailable,
+/// Коды ошибок VK API, означающие недействительный/отозванный токен (порт focsq + 1116).
+pub const TOKEN_INVALID_CODES: &[i64] = &[4, 5, 27, 28, 1116];
+
+pub fn is_token_invalid_code(code: i64) -> bool {
+    TOKEN_INVALID_CODES.contains(&code)
 }
 
-pub async fn fetch_vk_user_profile(
-    http: &reqwest::Client,
-    token: &str,
-    fallback_id: Option<u64>,
-) -> Result<(u64, String), VkProfileError> {
-    fetch_vk_user_profile_at(http, "https://api.vk.ru", token, fallback_id).await
-}
-
-pub async fn fetch_vk_user_profile_at(
-    http: &reqwest::Client,
-    base_url: &str,
-    token: &str,
-    fallback_id: Option<u64>,
-) -> Result<(u64, String), VkProfileError> {
-    let base = base_url.trim_end_matches('/');
-    // 1. Проверяем валидность аккаунта через account.getAppPermissions
-    let perm_url = format!("{base}/method/account.getAppPermissions");
-    if let Ok(resp) = http
-        .get(&perm_url)
-        .query(&[("access_token", token.trim()), ("v", "5.199")])
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(err) = json.get("error") {
-                let code = err.get("error_code").and_then(|c| c.as_i64()).unwrap_or(0);
-                let msg = err.get("error_msg").and_then(|m| m.as_str()).unwrap_or("Неизвестная ошибка VK");
-                if is_token_invalid_code(code) || msg.contains("blocked") || msg.contains("banned") {
-                    return Err(VkProfileError::Rejected);
-                }
-            }
-        }
-    }
-
-    let url = format!("{base}/method/users.get");
-    let resp = http
-        .get(&url)
-        .query(&[("access_token", token.trim()), ("v", "5.199")])
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-        .map_err(|_| VkProfileError::Unavailable)?;
-
-    if !resp.status().is_success() { return Err(VkProfileError::Unavailable); }
-
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|_| VkProfileError::Unavailable)?;
-
-    if let Some(err) = json.get("error") {
-        let code = err.get("error_code").and_then(|c| c.as_i64()).unwrap_or(0);
-        let msg = err.get("error_msg").and_then(|m| m.as_str()).unwrap_or("");
-        return Err(if is_token_invalid_code(code) || msg.contains("blocked") || msg.contains("banned") {
-            VkProfileError::Rejected
-        } else {
-            VkProfileError::Unavailable
-        });
-    }
-
-    if let Some(user) = json.get("response").and_then(|r| r.as_array()).and_then(|a| a.first()) {
-        let uid = user.get("id").and_then(|i| i.as_u64()).or(fallback_id).unwrap_or(0);
-        let first = user.get("first_name").and_then(|s| s.as_str()).unwrap_or("");
-        let last = user.get("last_name").and_then(|s| s.as_str()).unwrap_or("");
-        let full_name = format!("{first} {last}").trim().to_string();
-        let name = if full_name.is_empty() {
-            format!("Пользователь VK {}", uid)
-        } else {
-            full_name
-        };
-        Ok((uid, name))
-    } else {
-        Err(VkProfileError::Unavailable)
-    }
-}
-
-/// Расчет необходимого числа звонков по числу воркеров: ceil(workers / WORKERS_PER_GROUP), от 1 до MAX_LINKS.
+/// Расчет необходимого числа звонков по числу воркеров: ceil(workers / WORKERS_PER_GROUP), от 1 до MAX_LINKS (6).
 pub fn call_count_for_workers(workers: u32) -> usize {
     let w = workers.max(1);
     w.div_ceil(WORKERS_PER_GROUP).clamp(1, MAX_LINKS as u32) as usize
 }
 
-/// Пейсер запросов к VK API (минимум 380 мс между вызовами calls.start).
+/// Результат создания пакета звонков `VkAutoCallsManager` (порт `auto_calls.dart` из `focsq`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VkCallsBatch {
+    pub call_ids: Vec<String>,
+    pub hashes: Vec<String>,
+    pub requested_calls: usize,
+}
+
+impl VkCallsBatch {
+    pub fn needs_worker_redistribution(&self) -> bool {
+        self.hashes.len() < self.requested_calls
+    }
+}
+
+/// Менеджер автозвонков через VK API `calls.start` / `calls.forceFinish` (порт `VkAutoCallsManager` из `focsq`).
+/// Тайминги: 80 мс при `<= 4` звонков, 202 мс при `> 4`. Мгновенная остановка при `tokenInvalid` (коды 4/5/27/28/1116).
+pub struct VkAutoCallsManager {
+    pub token_invalid_seen: bool,
+    pub last_error: Option<String>,
+}
+
+impl VkAutoCallsManager {
+    pub const SMALL_DELAY_MS: u64 = 80;
+    pub const LARGE_DELAY_MS: u64 = 202;
+    pub const MAX_ATTEMPTS_PER_CALL: usize = 3;
+
+    pub fn new() -> Self {
+        Self {
+            token_invalid_seen: false,
+            last_error: None,
+        }
+    }
+
+    pub async fn create_for_workers(
+        &mut self,
+        http: &reqwest::Client,
+        token: &str,
+        workers: u32,
+    ) -> Option<VkCallsBatch> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        let count = call_count_for_workers(workers);
+        let delay = Duration::from_millis(if count <= 4 {
+            Self::SMALL_DELAY_MS
+        } else {
+            Self::LARGE_DELAY_MS
+        });
+        let mut call_ids = Vec::with_capacity(count);
+        let mut hashes = Vec::with_capacity(count);
+        self.token_invalid_seen = false;
+        self.last_error = None;
+
+        for slot in 0..count {
+            if slot > 0 {
+                tokio::time::sleep(delay).await;
+            }
+            let mut started_slot = None;
+            let mut slot_token_invalid = false;
+            for _attempt in 0..Self::MAX_ATTEMPTS_PER_CALL {
+                match start_vk_call_single(http, tok).await {
+                    VkCallResult::Started { call_id, hash } => {
+                        started_slot = Some((call_id, hash));
+                        break;
+                    }
+                    VkCallResult::TokenInvalid { code, message } => {
+                        self.token_invalid_seen = true;
+                        self.last_error = Some(format!(
+                            "Токен ВКонтакте недействителен (код {code}: {message}). Войдите заново во вкладке «Авторизация VK»."
+                        ));
+                        slot_token_invalid = true;
+                        break;
+                    }
+                    VkCallResult::RateLimited(e) => {
+                        self.last_error = Some(e);
+                        tokio::time::sleep(Duration::from_millis(1000)).await;
+                    }
+                    VkCallResult::TransientError(e) => {
+                        self.last_error = Some(e);
+                    }
+                }
+            }
+            if slot_token_invalid {
+                // Мгновенно прекращаем все попытки (защита от бана)
+                if !call_ids.is_empty() {
+                    finish_vk_calls_batch(http, tok, &call_ids).await;
+                }
+                return None;
+            }
+            if let Some((cid, h)) = started_slot {
+                crate::log_i!(
+                    "[VK-туннель] Авто-звонок {cid} (хеш: {}) создан через API calls.start",
+                    mask_call_hash(&h)
+                );
+                call_ids.push(cid);
+                hashes.push(h);
+            }
+        }
+
+        if hashes.is_empty() {
+            return None;
+        }
+        Some(VkCallsBatch {
+            call_ids,
+            hashes,
+            requested_calls: count,
+        })
+    }
+}
+
+/// Пейсер запросов к VK API (оставлен для обратной совместимости).
 pub struct VkRequestPacer {
     min_interval: Duration,
     last_request: Option<std::time::Instant>,
@@ -568,12 +869,6 @@ impl VkRequestPacer {
         }
         self.last_request = Some(std::time::Instant::now());
     }
-}
-
-pub const TOKEN_INVALID_CODES: &[i64] = &[4, 5, 27, 28];
-
-pub fn is_token_invalid_code(code: i64) -> bool {
-    TOKEN_INVALID_CODES.contains(&code)
 }
 
 #[derive(Debug, Clone)]
@@ -717,7 +1012,7 @@ mod tests {
         cfg.links = vec!["https://vk.com/call/join/abc12345".to_string()];
 
         let err = validate_auth_source(&cfg).unwrap_err();
-        assert!(err.contains("Аккаунт VK"));
+        assert!(err.to_lowercase().contains("аккаунт vk"), "unexpected err: {err}");
 
         cfg.vk_token = Some("vk1.a.test_token".to_string());
         assert!(validate_auth_source(&cfg).is_ok());

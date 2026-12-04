@@ -26,10 +26,10 @@ use tokio::sync::RwLock;
 use crate::config::VkTurnConfig;
 
 /// Тег релиза xkeen-ui-ext, в котором опубликованы бинарники ядра (см. scripts/build-csqtt-core.sh).
-pub const CORE_TAG: &str = "csqtt-core-mw-0e90df2";
+pub const CORE_TAG: &str = "focsq-core-30bcdcb";
 /// Репозиторий и коммит, из которых собрано ядро.
-pub const CORE_UPSTREAM: &str = "Afteroid/csqttr";
-pub const CORE_UPSTREAM_COMMIT: &str = "0e90df237583738741b50e86e4f51f87e96c94da";
+pub const CORE_UPSTREAM: &str = "luminescq/focsq";
+pub const CORE_UPSTREAM_COMMIT: &str = "30bcdcbfd20d26e1436b029d0604c3901fb2eea2";
 pub const CORE_RELEASES: &str = "https://github.com/nickitafedorov2012-code/xkeen-ui-ext/releases/download";
 
 // OAuth параметры официального приложения VK для звонков (CSQTT)
@@ -300,7 +300,7 @@ pub const CAPTCHA_NO_WEBVIEW_REPLY: &str = "CAPTCHA_RESULT|error:webview unavail
 
 /// SHA-256 бинарников CORE_TAG (вывод scripts/build-csqtt-core.sh).
 pub const CORE_SHA256: &[(&str, &str)] = &[
-    ("csqtt-client-linux-arm64", "835410a60aa2c413030260ba80e3efa8255f02326395108321a63c2597a1bef7"),
+    ("csqtt-client-linux-arm64", "f932908445e8ee8441d86966dd6482761cc0f615ebde140aa1f22b4123666220"),
 ];
 
 /// Сопоставление с архитектурами от updater::detect_mihomo_arch().
@@ -427,17 +427,20 @@ pub fn parse_gooby_strategy(raw: &str) -> Result<&'static str, String> {
 pub fn normalize_vk_hash_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto_js" => "auto_js",
-        "manual" => "manual",
-        _ => "auto",
+        "auto_api" | "auto" => "auto_api",
+        "manual" | "legacy" | "modern" => "manual",
+        _ => "auto_api",
     }
 }
 
 pub fn parse_vk_hash_mode(raw: &str) -> Result<&'static str, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => Ok("auto"),
+        "" | "auto_api" | "auto" => Ok("auto_api"),
         "auto_js" => Ok("auto_js"),
         "manual" => Ok("manual"),
-        other => Err(format!("Некорректный режим vk_hash_mode: {other} (ожидается auto, auto_js или manual)")),
+        other => Err(format!(
+            "Некорректный режим vk_hash_mode: {other} (ожидается auto_js, auto_api или manual)"
+        )),
     }
 }
 
@@ -767,10 +770,12 @@ pub fn effective_workers_for_transport(cfg: &VkTurnConfig, transport: &str) -> u
 
 pub mod auth;
 pub mod health;
+pub mod subscriptions;
 pub mod tunnel;
 
 pub use auth::*;
 pub use health::*;
+pub use subscriptions::*;
 pub use tunnel::*;
 
 #[cfg(test)]

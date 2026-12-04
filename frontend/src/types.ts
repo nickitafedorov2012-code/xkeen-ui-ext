@@ -1167,9 +1167,43 @@ export type VkTurnPhase =
   | 'captcha_required'
   | 'link_invalid'
   | 'auth_failed'
+  | 'auth_required'
   | 'server_unreachable'
   | 'crashed'
   | 'backoff'
+
+export interface VkTurnProfile {
+  id: string
+  name: string
+  peer: string
+  has_password: boolean
+  power: number
+  threads_limit?: number | null
+  has_token: boolean
+  sub_uuid?: string | null
+  subscription_url?: string | null
+}
+
+export interface VkTurnSubscription {
+  id: string
+  url: string
+  title: string
+  last_updated?: number | null
+  node_count: number
+  auto_apply_hashes: boolean
+}
+
+export interface VkTurnSubscriptionSummary {
+  subscription_id: string
+  title: string
+  added: number
+  updated: number
+  removed: number
+  skipped: number
+  hashes_applied: boolean
+  active_switched: boolean
+  stopped_no_profiles: boolean
+}
 
 export interface VkTurnStatus {
   installed: boolean
@@ -1196,6 +1230,7 @@ export interface VkTurnStatus {
   auth_mode?: string
   /** Флаг наличия сохранённого токена VK */
   has_token?: boolean
+  vk_token_present?: boolean
   has_profile_token?: boolean
   vk_token_verified?: boolean
   /** Маскированный токен VK (vk1.a.***) */
@@ -1204,6 +1239,36 @@ export interface VkTurnStatus {
   vk_user_id?: number | null
   /** Отображаемое имя пользователя VK */
   vk_user_name?: string | null
+  /** Уникальный UUID v4 устройства для VK API / auto_js */
+  device_id?: string
+  /** Пользователь принял предупреждение о риске ограничений аккаунта VK */
+  ban_disclaimer_accepted?: boolean
+  /** Разрешить перераспределение воркеров при нехватке хешей */
+  allow_hash_redistribution?: boolean
+  /** Строгое соблюдение числа воркеров (--exact-workers) */
+  exact_workers?: boolean
+  /** Дополнительные потоки рантайма (--runtime-threads) */
+  extra_threads?: boolean
+  /** ID текущего активного профиля */
+  active_profile_id?: string | null
+  /** Профили серверов VK-туннеля (пароли и токены маскированы) */
+  profiles?: VkTurnProfile[]
+  /** Подписки focsq */
+  subscriptions?: VkTurnSubscription[]
+  /** Разрешить незашифрованный HTTP для подписок */
+  allow_insecure_http_sub?: boolean
+  /** Внутренняя доменная маршрутизация ядра focsq */
+  domain_routing?: boolean
+  exclude_ru_zones?: boolean
+  template_domains?: boolean
+  domain_whitelist?: boolean
+  direct_domains?: string
+  /** Внутренняя IP-маршрутизация ядра focsq */
+  ip_routing?: boolean
+  ip_whitelist?: boolean
+  direct_ips?: string
+  core_upstream?: string
+  core_upstream_commit?: string
   /** Сервер csqtt выдал адрес туннеля и интерфейс передан клиенту — трафик Mihomo идёт в туннель */
   tunnel_ready: boolean
   /** Адрес роутера внутри туннеля (выдаёт сервер csqtt) */
@@ -1300,6 +1365,19 @@ export interface VkTurnConfigPayload {
   server_cert_fingerprint?: string
   client_ids?: string[]
   vk_js_bootstrap?: string
+  ban_disclaimer_accepted?: boolean
+  allow_hash_redistribution?: boolean
+  exact_workers?: boolean
+  extra_threads?: boolean
+  allow_insecure_http_sub?: boolean
+  domain_routing?: boolean
+  exclude_ru_zones?: boolean
+  template_domains?: boolean
+  domain_whitelist?: boolean
+  direct_domains?: string
+  ip_routing?: boolean
+  ip_whitelist?: boolean
+  direct_ips?: string
 }
 
 export interface VkTurnActionResponse {

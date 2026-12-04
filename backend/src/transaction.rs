@@ -175,6 +175,18 @@ pub fn validate_and_sanitize_config(
     if new_cfg.vkturn.links.iter().any(|l| is_secret_mask(l, false)) {
         new_cfg.vkturn.links = current.vkturn.links.clone();
     }
+    for prof in &mut new_cfg.vkturn.profiles {
+        if let Some(prev) = current.vkturn.profiles.iter().find(|p| p.id == prof.id) {
+            if is_secret_mask(&prof.password, false) {
+                prof.password = prev.password.clone();
+            }
+            if let Some(ref tok) = prof.token {
+                if is_secret_mask(tok, false) {
+                    prof.token = prev.token.clone();
+                }
+            }
+        }
+    }
     if is_secret_mask(&new_cfg.antigravity.own_proxy, false) {
         new_cfg.antigravity.own_proxy = current.antigravity.own_proxy.clone();
     }

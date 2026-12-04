@@ -337,3 +337,87 @@ export async function logoutVkTurnAuth(): Promise<{ success: boolean; message?: 
   return apiPost<{ success: boolean; message?: string }>('vkturn/auth/logout', {})
 }
 
+export async function saveVkTurnProfile(payload: {
+  id?: string
+  name?: string
+  csqtt_link?: string
+  peer?: string
+  password?: string
+  power?: number
+  threads_limit?: number
+  token?: string
+  select?: boolean
+  apply_hashes?: boolean
+}): Promise<{
+  success: boolean
+  profile?: import('./types').VkTurnProfile
+  active_profile_id?: string
+  message?: string
+}> {
+  return apiPost('vkturn/profiles', payload)
+}
+
+export async function selectVkTurnProfile(
+  id: string
+): Promise<{ success: boolean; active_profile_id?: string; message?: string }> {
+  return apiPost('vkturn/profiles/select', { id })
+}
+
+export async function deleteVkTurnProfile(
+  id: string
+): Promise<{ success: boolean; active_switched?: boolean; stopped_no_profiles?: boolean; message?: string }> {
+  return apiDelete(`vkturn/profiles/${encodeURIComponent(id)}`)
+}
+
+export async function importVkTurnSubscription(payload: {
+  url: string
+  auto_apply_hashes?: boolean
+}): Promise<{
+  success: boolean
+  summary?: import('./types').VkTurnSubscriptionSummary
+  message?: string
+}> {
+  return apiPost('vkturn/subscriptions/import', payload)
+}
+
+export async function refreshVkTurnSubscription(
+  id: string
+): Promise<{
+  success: boolean
+  summaries?: import('./types').VkTurnSubscriptionSummary[]
+  errors?: Array<{ id: string; title: string; error: string }>
+  message?: string
+}> {
+  return apiPost(`vkturn/subscriptions/${encodeURIComponent(id)}/refresh`, {})
+}
+
+export async function deleteVkTurnSubscription(
+  id: string
+): Promise<{
+  success: boolean
+  summary?: { removed_nodes: number; active_switched: boolean; stopped_no_profiles: boolean }
+  message?: string
+}> {
+  return apiDelete(`vkturn/subscriptions/${encodeURIComponent(id)}`)
+}
+
+export async function resetVkTurnDeviceId(): Promise<{
+  success: boolean
+  device_id?: string
+  message?: string
+}> {
+  return apiPost('vkturn/device-id/reset', {})
+}
+
+export async function checkVkTurnLinks(links?: string[]): Promise<{
+  success: boolean
+  ok: boolean
+  valid_count: number
+  invalid_count: number
+  unavailable_count: number
+  total: number
+  message?: string
+}> {
+  return apiPost('vkturn/check-links', links ? { links } : {})
+}
+

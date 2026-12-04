@@ -259,6 +259,20 @@ pub fn mask_settings_for_api(cfg: &config::AppConfig) -> serde_json::Value {
                 }
             }
         }
+        if let Some(profiles) = vkturn.get_mut("profiles").and_then(|v| v.as_array_mut()) {
+            for prof in profiles.iter_mut() {
+                if let Some(pw) = prof.get_mut("password") {
+                    if !pw.as_str().unwrap_or("").is_empty() {
+                        *pw = serde_json::Value::String("******".into());
+                    }
+                }
+                if let Some(tok) = prof.get_mut("token") {
+                    if tok.as_str().is_some_and(|s| !s.is_empty()) {
+                        *tok = serde_json::Value::String("[REDACTED]".into());
+                    }
+                }
+            }
+        }
     }
     if let Some(urls) = val.get_mut("mobile_provider_urls").and_then(|v| v.as_object_mut()) {
         for (_, v) in urls.iter_mut() {

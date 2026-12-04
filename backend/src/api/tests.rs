@@ -3526,14 +3526,14 @@ mod core_tests {
         let parsed_empty = crate::api::vkturn::parse_hash_check_stdout("", "", vec![]);
         assert_eq!(parsed_empty["ok"], false, "пустой stdout при проверке ссылок не должен считаться валидным");
 
-        // 2. build_probe_args включает -vk, -salt, -n 3 и --exact-workers
+        // 2. build_probe_args включает -vk, -salt, -n 5 и --exact-workers
         let mut cfg = config::VkTurnConfig::default();
         cfg.peer = "1.2.3.4:46000".into();
         cfg.password = "pw".into();
         let probe_args = crate::api::vkturn::build_probe_args(&cfg, &["probeHash123".into()], "probe_uds", "salt123");
         assert!(probe_args.windows(2).any(|w| w == ["-vk", "probeHash123"]));
         assert!(probe_args.windows(2).any(|w| w == ["-salt", "salt123"]));
-        assert!(probe_args.windows(2).any(|w| w == ["-n", "3"]));
+        assert!(probe_args.windows(2).any(|w| w == ["-n", "5"]));
         assert!(probe_args.contains(&"--exact-workers".to_string()));
 
         // 3. SaveVkTurnConfigReq валидация: отклонение невалидных enum/custom_turn_ips/turn_subnet и приём валидных

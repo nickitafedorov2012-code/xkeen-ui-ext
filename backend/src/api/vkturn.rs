@@ -1,4 +1,4 @@
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::{Json, Response};
 use serde::Deserialize;
 use serde_json::json;
@@ -7,7 +7,7 @@ use super::{api_err, api_ok, is_secret_mask};
 use crate::AppState;
 
 // =====================================================================
-// VK-туннель (ядро csqtt)
+// VK-туннель (ядро focsq / csqtt)
 // =====================================================================
 
 /// Ссылка для показа в панели без полного хеша звонка (по нему любой может зайти в звонок).
@@ -15,6 +15,29 @@ fn mask_call_link(link: &str) -> String {
     match crate::vkturn::parse_call_link(link) {
         Ok(h) => format!("https://vk.com/call/join/{}…", h.chars().take(4).collect::<String>()),
         Err(_) => "—".into(),
+    }
+}
+
+fn masked_profile_json(p: &crate::config::VkTurnProfile) -> serde_json::Value {
+    json!({
+        "id": p.id,
+        "name": p.name,
+        "peer": p.peer,
+        "has_password": !p.password.is_empty(),
+        "power": p.power,
+        "threads_limit": p.threads_limit,
+        "has_token": p.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+        "sub_uuid": p.sub_uuid,
+        "subscription_url": p.subscription_url,
+    })
+}
+
+fn sanitize_multiline_list(raw: &str, max_len: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() > max_len {
+        trimmed.chars().take(max_len).collect()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -73,6 +96,7 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
         "dtls_fallback_streams": rt.dtls_fallback_streams,
         "wan_streams": rt.wan_streams,
         "has_token": v.vk_token.as_ref().map(|t| !t.trim().is_empty()).unwrap_or(false),
+        "vk_token_present": v.vk_token.as_ref().map(|t| !t.trim().is_empty()).unwrap_or(false),
         "has_profile_token": v.profile_token.as_ref().map(|t| !t.trim().is_empty()).unwrap_or(false),
         "vk_token": v.vk_token.as_ref().map(|t| crate::vkturn::mask_vk_token(t)),
         "vk_user_id": v.vk_user_id,
@@ -80,6 +104,25 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
         "vk_token_verified": v.vk_token_verified,
         "vk_auth_mode": v.vk_auth_mode,
         "vk_hash_mode": v.vk_hash_mode,
+        "device_id": v.device_id,
+        "ban_disclaimer_accepted": v.ban_disclaimer_accepted,
+        "allow_hash_redistribution": v.allow_hash_redistribution,
+        "exact_workers": v.exact_workers,
+        "extra_threads": v.extra_threads,
+        "active_profile_id": v.active_profile_id,
+        "profiles": v.profiles.iter().map(masked_profile_json).collect::<Vec<_>>(),
+        "subscriptions": v.subscriptions,
+        "allow_insecure_http_sub": v.allow_insecure_http_sub,
+        "domain_routing": v.domain_routing,
+        "exclude_ru_zones": v.exclude_ru_zones,
+        "template_domains": v.template_domains,
+        "domain_whitelist": v.domain_whitelist,
+        "direct_domains": v.direct_domains,
+        "ip_routing": v.ip_routing,
+        "ip_whitelist": v.ip_whitelist,
+        "direct_ips": v.direct_ips,
+        "core_upstream": crate::vkturn::CORE_UPSTREAM,
+        "core_upstream_commit": crate::vkturn::CORE_UPSTREAM_COMMIT,
         "srtp_mode": v.srtp_mode,
         "obfs_mode": v.obfs_mode,
         "fingerprint": v.fingerprint,
@@ -162,6 +205,19 @@ pub struct SaveVkTurnConfigReq {
     pub custom_turn_ips: Option<String>,
     pub server_cert_fingerprint: Option<String>,
     pub vk_js_bootstrap: Option<String>,
+    pub ban_disclaimer_accepted: Option<bool>,
+    pub allow_hash_redistribution: Option<bool>,
+    pub exact_workers: Option<bool>,
+    pub extra_threads: Option<bool>,
+    pub allow_insecure_http_sub: Option<bool>,
+    pub domain_routing: Option<bool>,
+    pub exclude_ru_zones: Option<bool>,
+    pub template_domains: Option<bool>,
+    pub domain_whitelist: Option<bool>,
+    pub direct_domains: Option<String>,
+    pub ip_routing: Option<bool>,
+    pub ip_whitelist: Option<bool>,
+    pub direct_ips: Option<String>,
 }
 
 /// POST /api/vkturn/config
@@ -176,7 +232,10 @@ pub async fn save_vkturn_config(
     // Держим блокировку до конца перезапуска: иначе поздно завершившийся запрос мог бы
     // остановить более новый процесс и запустить клиент с уже устаревшими настройками.
     let _update_guard = state.vkturn.config_update_lock.lock().await;
-    let mut new_cfg = state.config.read().await.vkturn.clone();
+    let mut new_cfg = state.cfg_snapshot().await.vkturn.clone();
+    if new_cfg.device_id.trim().is_empty() {
+        new_cfg.device_id = crate::config::generate_uuid_v4();
+    }
 
     if let Some(en) = body.enabled {
         new_cfg.enabled = en;
@@ -247,7 +306,21 @@ pub async fn save_vkturn_config(
         if s != 0 && !(3..=100).contains(&s) {
             return api_err("Число потоков должно находиться в диапазоне 3–100 (или 0 для автовыбора)");
         }
-        new_cfg.streams = s;
+        if let Some(active_id) = new_cfg.active_profile_id.clone() {
+            if let Some(prof) = new_cfg.profiles.iter_mut().find(|p| p.id == active_id) {
+                if s > 0 {
+                    let norm = crate::config::normalize_vkturn_power(s, prof.threads_limit);
+                    prof.power = norm;
+                    new_cfg.streams = norm;
+                } else {
+                    new_cfg.streams = 0;
+                }
+            } else {
+                new_cfg.streams = s;
+            }
+        } else {
+            new_cfg.streams = s;
+        }
     }
     if let Some(ref tr) = body.turn_transport {
         match crate::vkturn::normalize_turn_transport(tr) {
@@ -293,6 +366,8 @@ pub async fn save_vkturn_config(
     if let Some(ref name) = body.vk_user_name {
         new_cfg.vk_user_name = Some(name.trim().to_string());
     }
+    let explicit_auth_mode = body.vk_auth_mode.is_some();
+    let explicit_hash_mode = body.vk_hash_mode.is_some();
     if let Some(ref mode) = body.vk_auth_mode {
         match crate::vkturn::parse_vk_auth_mode(mode) {
             Ok(norm) => new_cfg.vk_auth_mode = norm.to_string(),
@@ -303,6 +378,95 @@ pub async fn save_vkturn_config(
         match crate::vkturn::parse_vk_hash_mode(hm) {
             Ok(norm) => new_cfg.vk_hash_mode = norm.to_string(),
             Err(e) => return api_err(e),
+        }
+    }
+    // Согласованная синхронизация auto_js <-> auto_js
+    if explicit_auth_mode && !explicit_hash_mode {
+        if new_cfg.vk_auth_mode == "auto_js" {
+            new_cfg.vk_hash_mode = "auto_js".to_string();
+        } else if new_cfg.vk_hash_mode == "auto_js" {
+            new_cfg.vk_hash_mode = "auto_api".to_string();
+        }
+    } else if explicit_hash_mode && !explicit_auth_mode {
+        if new_cfg.vk_hash_mode == "auto_js" {
+            new_cfg.vk_auth_mode = "auto_js".to_string();
+        } else if new_cfg.vk_auth_mode == "auto_js" {
+            new_cfg.vk_auth_mode = "vkcalls".to_string();
+        }
+    } else if new_cfg.vk_auth_mode == "auto_js" {
+        new_cfg.vk_hash_mode = "auto_js".to_string();
+    }
+    if let Some(acc) = body.ban_disclaimer_accepted {
+        new_cfg.ban_disclaimer_accepted = acc;
+    }
+    if let Some(red) = body.allow_hash_redistribution {
+        new_cfg.allow_hash_redistribution = red;
+    }
+    if let Some(ew) = body.exact_workers {
+        new_cfg.exact_workers = ew;
+    }
+    if let Some(et) = body.extra_threads {
+        new_cfg.extra_threads = et;
+    }
+    if let Some(allow_http) = body.allow_insecure_http_sub {
+        new_cfg.allow_insecure_http_sub = allow_http;
+    }
+    if let Some(dr) = body.domain_routing {
+        new_cfg.domain_routing = dr;
+    }
+    if let Some(erz) = body.exclude_ru_zones {
+        new_cfg.exclude_ru_zones = erz;
+    }
+    if let Some(td) = body.template_domains {
+        new_cfg.template_domains = td;
+    }
+    if let Some(dw) = body.domain_whitelist {
+        new_cfg.domain_whitelist = dw;
+    }
+    if let Some(ref dd) = body.direct_domains {
+        new_cfg.direct_domains = sanitize_multiline_list(dd, 16384);
+    }
+    if let Some(ir) = body.ip_routing {
+        new_cfg.ip_routing = ir;
+    }
+    if let Some(iw) = body.ip_whitelist {
+        new_cfg.ip_whitelist = iw;
+    }
+    if let Some(ref di) = body.direct_ips {
+        new_cfg.direct_ips = sanitize_multiline_list(di, 16384);
+    }
+    // Синхронизируем legacy peer/password в активный профиль, если их меняли напрямую
+    if body.peer.is_some() || body.password.is_some() {
+        if let Some(active_id) = new_cfg.active_profile_id.clone() {
+            if let Some(prof) = new_cfg.profiles.iter_mut().find(|p| p.id == active_id) {
+                if !new_cfg.peer.is_empty() {
+                    prof.peer = new_cfg.peer.clone();
+                }
+                if !new_cfg.password.is_empty() {
+                    prof.password = new_cfg.password.clone();
+                }
+                if new_cfg.profile_token.is_some() {
+                    prof.token = new_cfg.profile_token.clone();
+                }
+            }
+        } else if !new_cfg.peer.is_empty() {
+            let id = crate::config::generate_uuid_v4();
+            let power = crate::config::normalize_vkturn_power(
+                if new_cfg.streams == 0 { 20 } else { new_cfg.streams },
+                None,
+            );
+            new_cfg.profiles.push(crate::config::VkTurnProfile {
+                id: id.clone(),
+                name: new_cfg.peer.clone(),
+                peer: new_cfg.peer.clone(),
+                password: new_cfg.password.clone(),
+                power,
+                threads_limit: None,
+                token: new_cfg.profile_token.clone(),
+                sub_uuid: None,
+                subscription_url: None,
+            });
+            new_cfg.active_profile_id = Some(id);
         }
     }
     if let Some(ref sm) = body.srtp_mode {
@@ -442,7 +606,7 @@ pub async fn vkturn_action(
             save_vkturn_config(State(state), Json(req)).await
         }
         "restart" => {
-            let cfg = state.config.read().await.vkturn.clone();
+            let cfg = state.cfg_snapshot().await.vkturn.clone();
             state.vkturn.restart(cfg, state.clone()).await;
             api_ok(json!({
                 "success": true,
@@ -460,7 +624,10 @@ pub async fn vkturn_action(
                 v.auth_mode = "oauth".to_string();
                 v.streams = 0;
                 v.vk_js_bootstrap.clear();
-                v.vk_hash_mode = "auto".to_string();
+                v.vk_hash_mode = "auto_api".to_string();
+                v.active_profile_id = None;
+                v.profiles.clear();
+                v.subscriptions.clear();
                 Ok(())
             })
             .await
@@ -499,7 +666,7 @@ pub async fn vkturn_action(
                     }
                     if result.is_ok() {
                         // Если туннель уже включён и ждал ядро — запускаем его сразу.
-                        let cfg = st.config.read().await.vkturn.clone();
+                        let cfg = st.cfg_snapshot().await.vkturn.clone();
                         if cfg.enabled {
                             st.vkturn.restart(cfg, st.clone()).await;
                         }
@@ -514,7 +681,7 @@ pub async fn vkturn_action(
             }))
         }
         "test" => {
-            let cfg = state.config.read().await.clone();
+            let cfg = state.cfg_snapshot().await;
             if !state.vkturn.rt.read().await.tunnel_ready() {
                 return api_err("Туннель ещё не подключился к серверу csqtt — проверка будет доступна после подключения");
             }
@@ -551,7 +718,7 @@ pub struct VkTurnAuthSaveReq {
     pub auth_mode: Option<String>,
 }
 
-/// POST /api/vkturn/auth/save — сохранение токена VK и информации о пользователе
+/// POST /api/vkturn/auth/save — локальный разбор и сохранение токена VK БЕЗ сетевых вызовов `users.get` / `account.getAppPermissions`.
 pub async fn save_vkturn_auth(
     State(state): State<AppState>,
     Json(body): Json<VkTurnAuthSaveReq>,
@@ -570,24 +737,20 @@ pub async fn save_vkturn_auth(
         return api_err("Токен или ссылка авторизации не переданы");
     }
 
-    let (parsed_token, parsed_uid) = match crate::vkturn::parse_vk_redirect_hash(input_raw) {
-        Ok((t, u)) => (t, u),
-        Err(e) => return api_err(format!("Ошибка разбора данных авторизации: {e}")),
+    let capture = match crate::vkturn::parse_vk_auth_url(input_raw) {
+        Ok(c) => c,
+        Err(e) => return api_err(e),
     };
 
-    let target_uid = body.user_id.or(parsed_uid);
+    let Some(parsed_token) = capture.access_token.clone().filter(|t| !t.trim().is_empty()) else {
+        return api_err("В переданной строке не найден access_token VK");
+    };
 
-    // Запрос профиля пользователя через VK API
-    let (real_uid, user_name, verified) = match crate::vkturn::fetch_vk_user_profile(&state.http, &parsed_token, target_uid).await {
-        Ok((uid, name)) => (uid, name, true),
-        Err(crate::vkturn::VkProfileError::Rejected) => return api_err("VK отклонил токен. Проверьте авторизацию аккаунта."),
-        Err(crate::vkturn::VkProfileError::Unavailable) => {
-            if state.config.read().await.vkturn.vk_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-                return api_err("Не удалось проверить новый токен VK. Текущий аккаунт сохранён; попробуйте позже.");
-            }
-            let uid = target_uid.unwrap_or(0);
-            (uid, if uid == 0 { "Профиль VK не проверен".to_string() } else { format!("Пользователь VK {uid}") }, false)
-        }
+    let real_uid = body.user_id.or(capture.user_id).unwrap_or(0);
+    let user_name = if real_uid > 0 {
+        format!("VK ID {real_uid}")
+    } else {
+        "Аккаунт VK подключён".to_string()
     };
 
     let auth_mode = body.auth_mode.unwrap_or_else(|| "oauth".to_string());
@@ -599,9 +762,12 @@ pub async fn save_vkturn_auth(
             v.auth_mode = auth_mode;
         }
         v.vk_token = Some(token_for_save);
-        v.vk_token_verified = verified;
+        v.vk_token_verified = true;
         v.vk_user_id = if real_uid > 0 { Some(real_uid) } else { None };
         v.vk_user_name = Some(name_for_save);
+        if v.device_id.trim().is_empty() {
+            v.device_id = crate::config::generate_uuid_v4();
+        }
         Ok(())
     })
     .await
@@ -610,7 +776,8 @@ pub async fn save_vkturn_auth(
         Err(e) => return api_err(e),
     };
 
-    if saved.enabled && verified && saved.auth_mode != "manual" && saved.auth_mode != "profile_token" {
+    // Если туннель включён (включая ждущий статус auth_required) — автоматически запускаем без лишних кликов.
+    if saved.enabled {
         state.vkturn.restart(saved, state.clone()).await;
     }
 
@@ -618,8 +785,8 @@ pub async fn save_vkturn_auth(
         "success": true,
         "user_id": real_uid,
         "user_name": user_name,
-        "verified": verified,
-        "message": if verified { "Учётная запись VK проверена и подключена" } else { "Токен сохранён, но VK недоступен: проверить аккаунт пока не удалось" }
+        "verified": true,
+        "message": "Токен VK сохранён (без лишних запросов к API VK)"
     }))
 }
 
@@ -816,7 +983,8 @@ pub(crate) fn build_probe_args(
     salt: &str,
 ) -> Vec<String> {
     let mut probe_cfg = cfg.clone();
-    probe_cfg.streams = 3;
+    probe_cfg.streams = 5;
+    probe_cfg.exact_workers = true;
     let transport = if cfg.turn_transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
     crate::vkturn::build_client_args_for_uds_with_transport_and_salt(
         &probe_cfg,
@@ -980,4 +1148,514 @@ pub async fn probe_vkturn(State(state): State<AppState>) -> Response {
         let _ = cfg;
         api_err("Изолированная проба поддерживается только на Unix")
     }
+}
+
+
+// =====================================================================
+// Профили, подписки focsq и device_id
+// =====================================================================
+
+#[derive(Deserialize, Default)]
+pub struct SaveVkTurnProfileReq {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub csqtt_link: Option<String>,
+    pub peer: Option<String>,
+    pub password: Option<String>,
+    pub power: Option<u8>,
+    pub threads_limit: Option<u8>,
+    pub token: Option<String>,
+    pub select: Option<bool>,
+    pub apply_hashes: Option<bool>,
+}
+
+/// POST /api/vkturn/profiles — создать или обновить профиль сервера (ручной или из `csqtt://`).
+pub async fn save_vkturn_profile(
+    State(state): State<AppState>,
+    Json(body): Json<SaveVkTurnProfileReq>,
+) -> Response {
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
+    let mut cfg = state.cfg_snapshot().await.vkturn.clone();
+
+    let parsed_link = if let Some(ref raw) = body.csqtt_link {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            match crate::vkturn::parse_csqtt_profile(trimmed) {
+                Some(p) => Some(p),
+                None => return api_err("Не удалось разобрать ссылку csqtt:// — проверьте формат"),
+            }
+        }
+    } else {
+        None
+    };
+
+    let target_id = body
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let existing_idx = target_id
+        .as_deref()
+        .and_then(|id| cfg.profiles.iter().position(|p| p.id == id));
+
+    let (peer, password, threads_limit, power, token, sub_uuid, parsed_name, parsed_hashes) =
+        if let Some(pl) = parsed_link {
+            let tl = body.threads_limit.or(pl.threads_limit);
+            let pwr = crate::config::normalize_vkturn_power(
+                body.power.or(pl.power).unwrap_or(20),
+                tl,
+            );
+            (
+                pl.peer,
+                pl.password,
+                tl,
+                pwr,
+                pl.token,
+                pl.sub_uuid,
+                pl.name,
+                pl.links,
+            )
+        } else {
+            let existing = existing_idx.map(|i| &cfg.profiles[i]);
+            let raw_peer = body
+                .peer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| existing.map(|p| p.peer.clone()))
+                .unwrap_or_default();
+            let norm_peer = match crate::vkturn::normalize_peer(&raw_peer) {
+                Ok(n) => n,
+                Err(e) => return api_err(format!("Некорректный адрес сервера: {e}")),
+            };
+            let pw = match body.password.as_deref().map(str::trim) {
+                Some(s) if !s.is_empty() && s != "******" => s.to_string(),
+                _ => existing.map(|p| p.password.clone()).unwrap_or_default(),
+            };
+            if let Err(e) = crate::vkturn::validate_password(&pw) {
+                return api_err(e);
+            }
+            let tl = body
+                .threads_limit
+                .or_else(|| existing.and_then(|p| p.threads_limit));
+            let base_power = body
+                .power
+                .or_else(|| existing.map(|p| p.power))
+                .unwrap_or(20);
+            let pwr = crate::config::normalize_vkturn_power(base_power, tl);
+            let tok = match body.token.as_deref().map(str::trim) {
+                Some("") => None,
+                Some(t) if t == "******" || t.contains("***") || t == "[REDACTED]" => {
+                    existing.and_then(|p| p.token.clone())
+                }
+                Some(t) => Some(t.to_string()),
+                None => existing.and_then(|p| p.token.clone()),
+            };
+            (norm_peer, pw, tl, pwr, tok, existing.and_then(|p| p.sub_uuid.clone()), None, Vec::new())
+        };
+
+    let final_name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(parsed_name)
+        .or_else(|| existing_idx.map(|i| cfg.profiles[i].name.clone()))
+        .unwrap_or_else(|| peer.clone());
+
+    let profile_id = if let Some(idx) = existing_idx {
+        let p = &mut cfg.profiles[idx];
+        p.name = final_name;
+        p.peer = peer;
+        p.password = password;
+        p.power = power;
+        p.threads_limit = threads_limit;
+        p.token = token;
+        if sub_uuid.is_some() {
+            p.sub_uuid = sub_uuid;
+        }
+        p.id.clone()
+    } else {
+        let id = crate::config::generate_uuid_v4();
+        cfg.profiles.push(crate::config::VkTurnProfile {
+            id: id.clone(),
+            name: final_name,
+            peer,
+            password,
+            power,
+            threads_limit,
+            token,
+            sub_uuid,
+            subscription_url: None,
+        });
+        id
+    };
+
+    if !parsed_hashes.is_empty() && (body.apply_hashes.unwrap_or(false) || cfg.links.is_empty()) {
+        let mut new_links = Vec::new();
+        for h in &parsed_hashes {
+            if let Ok(norm) = crate::vkturn::normalize_call_link(h) {
+                if !new_links.contains(&norm) && new_links.len() < crate::vkturn::MAX_LINKS {
+                    new_links.push(norm);
+                }
+            }
+        }
+        if !new_links.is_empty() {
+            cfg.links = new_links;
+        }
+    }
+
+    let should_select = body.select.unwrap_or(true) || cfg.active_profile_id.is_none();
+    if should_select {
+        cfg.active_profile_id = Some(profile_id.clone());
+    }
+    crate::config::sync_vkturn_active_profile_mirror(&mut cfg);
+
+    let is_active_changed = cfg.active_profile_id.as_deref() == Some(profile_id.as_str());
+    let saved_profile = cfg
+        .profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .map(masked_profile_json);
+
+    let cfg_for_tx = cfg.clone();
+    let saved = match crate::vkturn::commit_vkturn(&state, move |v| {
+        *v = cfg_for_tx;
+        Ok(())
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return api_err(e),
+    };
+
+    if saved.enabled && is_active_changed {
+        state.vkturn.restart(saved, state.clone()).await;
+    }
+
+    api_ok(json!({
+        "success": true,
+        "profile": saved_profile,
+        "active_profile_id": profile_id,
+        "message": "Профиль VK-туннеля сохранён"
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SelectVkTurnProfileReq {
+    pub id: String,
+}
+
+/// POST /api/vkturn/profiles/select — переключить активный профиль.
+pub async fn select_vkturn_profile(
+    State(state): State<AppState>,
+    Json(body): Json<SelectVkTurnProfileReq>,
+) -> Response {
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
+    let id = body.id.trim().to_string();
+    if id.is_empty() {
+        return api_err("Не указан идентификатор профиля");
+    }
+
+    let id_for_tx = id.clone();
+    let saved = match crate::vkturn::commit_vkturn(&state, move |v| {
+        if !v.profiles.iter().any(|p| p.id == id_for_tx) {
+            return Err("Профиль не найден".into());
+        }
+        v.active_profile_id = Some(id_for_tx);
+        crate::config::sync_vkturn_active_profile_mirror(v);
+        Ok(())
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return api_err(e),
+    };
+
+    if saved.enabled {
+        state.vkturn.restart(saved, state.clone()).await;
+    }
+
+    api_ok(json!({
+        "success": true,
+        "active_profile_id": id,
+        "message": "Активный профиль VK-туннеля переключён"
+    }))
+}
+
+/// DELETE /api/vkturn/profiles/{id} — удалить профиль; при необходимости переключить активный или остановить туннель.
+pub async fn delete_vkturn_profile(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
+    let id = id.trim().to_string();
+    let mut active_switched = false;
+    let mut stopped_no_profiles = false;
+
+    let saved = match crate::vkturn::commit_vkturn(&state, |v| {
+        let Some(pos) = v.profiles.iter().position(|p| p.id == id) else {
+            return Err("Профиль не найден".into());
+        };
+        v.profiles.remove(pos);
+        let (switched, stopped) = crate::vkturn::reconcile_active_profile_after_removal(v);
+        active_switched = switched;
+        stopped_no_profiles = stopped;
+        Ok(())
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return api_err(e),
+    };
+
+    if stopped_no_profiles {
+        state.vkturn.stop().await;
+        crate::vkturn::evacuate_vkturn_selectors(&state).await;
+    } else if active_switched && saved.enabled {
+        state.vkturn.restart(saved, state.clone()).await;
+    }
+
+    api_ok(json!({
+        "success": true,
+        "active_switched": active_switched,
+        "stopped_no_profiles": stopped_no_profiles,
+        "message": if stopped_no_profiles {
+            "Последний профиль удалён, VK-туннель остановлен"
+        } else if active_switched {
+            "Профиль удалён, активный профиль переключён на следующий"
+        } else {
+            "Профиль удалён"
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct ImportVkTurnSubscriptionReq {
+    pub url: String,
+    pub auto_apply_hashes: Option<bool>,
+}
+
+/// POST /api/vkturn/subscriptions/import — ручной импорт подписки `focsq` (через Mihomo -> direct fallback).
+pub async fn import_vkturn_subscription(
+    State(state): State<AppState>,
+    Json(body): Json<ImportVkTurnSubscriptionReq>,
+) -> Response {
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
+    let snap = state.cfg_snapshot().await;
+    let allow_http = snap.vkturn.allow_insecure_http_sub;
+    let proxy_url = snap.mihomo_proxy_url();
+    let auto_apply_hashes = body.auto_apply_hashes.unwrap_or(false);
+
+    let parsed = match crate::vkturn::fetch_subscription_with_fallback(
+        &body.url,
+        Some(&proxy_url),
+        allow_http,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return api_err(e),
+    };
+
+    let url_for_tx = body.url.clone();
+    let mut summary_opt = None;
+    let saved = match crate::vkturn::commit_vkturn(&state, |v| {
+        let s = crate::vkturn::merge_subscription_into_config(
+            v,
+            &url_for_tx,
+            &parsed,
+            auto_apply_hashes,
+        );
+        summary_opt = Some(s);
+        Ok(())
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return api_err(e),
+    };
+
+    let summary = summary_opt.expect("summary set in commit_vkturn");
+    if summary.stopped_no_profiles {
+        state.vkturn.stop().await;
+        crate::vkturn::evacuate_vkturn_selectors(&state).await;
+    } else if saved.enabled && (summary.active_switched || summary.updated > 0 || summary.hashes_applied) {
+        state.vkturn.restart(saved, state.clone()).await;
+    }
+
+    api_ok(json!({
+        "success": true,
+        "summary": summary,
+        "message": format!(
+            "Подписка «{}»: добавлено {}, обновлено {}, удалено {}",
+            summary.title, summary.added, summary.updated, summary.removed
+        )
+    }))
+}
+
+/// POST /api/vkturn/subscriptions/{id}/refresh — ручное обновление одной подписки или всех (`id == "all"`).
+pub async fn refresh_vkturn_subscription(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
+    let snap = state.cfg_snapshot().await;
+    let allow_http = snap.vkturn.allow_insecure_http_sub;
+    let proxy_url = snap.mihomo_proxy_url();
+
+    let targets: Vec<crate::config::VkTurnSubscription> = if id.trim().eq_ignore_ascii_case("all") {
+        snap.vkturn.subscriptions.clone()
+    } else {
+        match snap.vkturn.subscriptions.iter().find(|s| s.id == id.trim()) {
+            Some(s) => vec![s.clone()],
+            None => return api_err("Подписка не найдена"),
+        }
+    };
+
+    if targets.is_empty() {
+        return api_err("Список подписок пуст");
+    }
+
+    let mut fetched: Vec<(String, bool, crate::vkturn::ParsedSubscription)> = Vec::new();
+    let mut errors: Vec<serde_json::Value> = Vec::new();
+
+    for sub in &targets {
+        match crate::vkturn::fetch_subscription_with_fallback(
+            &sub.url,
+            Some(&proxy_url),
+            allow_http,
+        )
+        .await
+        {
+            Ok(parsed) => fetched.push((sub.url.clone(), sub.auto_apply_hashes, parsed)),
+            Err(e) => errors.push(json!({
+                "id": sub.id,
+                "title": sub.title,
+                "error": e,
+            })),
+        }
+    }
+
+    if fetched.is_empty() {
+        let first_err = errors
+            .first()
+            .and_then(|e| e.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Не удалось обновить подписки");
+        return api_err(first_err);
+    }
+
+    let mut summaries: Vec<crate::vkturn::SubscriptionMergeSummary> = Vec::new();
+    let saved = match crate::vkturn::commit_vkturn(&state, |v| {
+        for (url, auto_apply, parsed) in &fetched {
+            let s = crate::vkturn::merge_subscription_into_config(v, url, parsed, *auto_apply);
+            summaries.push(s);
+        }
+        Ok(())
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return api_err(e),
+    };
+
+    let stopped_any = summaries.iter().any(|s| s.stopped_no_profiles);
+    let needs_restart = summaries
+        .iter()
+        .any(|s| s.active_switched || s.updated > 0 || s.hashes_applied);
+    if stopped_any {
+        state.vkturn.stop().await;
+        crate::vkturn::evacuate_vkturn_selectors(&state).await;
+    } else if saved.enabled && needs_restart {
+        state.vkturn.restart(saved, state.clone()).await;
+    }
+
+    let total_added: usize = summaries.iter().map(|s| s.added).sum();
+    let total_updated: usize = summaries.iter().map(|s| s.updated).sum();
+    let total_removed: usize = summaries.iter().map(|s| s.removed).sum();
+
+    api_ok(json!({
+        "success": true,
+        "summaries": summaries,
+        "errors": errors,
+        "message": format!(
+            "Обновлено подписок: {} (добавлено {}, обновлено {}, удалено {})",
+            summaries.len(), total_added, total_updated, total_removed
+        )
+    }))
+}
+
+/// DELETE /api/vkturn/subscriptions/{id} — удалить подписку и все её узлы по правилу №5.
+pub async fn delete_vkturn_subscription(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
+    let id = id.trim().to_string();
+    let mut summary_opt = None;
+
+    let saved = match crate::vkturn::commit_vkturn(&state, |v| {
+        let s = crate::vkturn::delete_subscription_from_config(v, &id)?;
+        summary_opt = Some(s);
+        Ok(())
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return api_err(e),
+    };
+
+    let summary = summary_opt.expect("summary set in commit_vkturn");
+    if summary.stopped_no_profiles {
+        state.vkturn.stop().await;
+        crate::vkturn::evacuate_vkturn_selectors(&state).await;
+    } else if summary.active_switched && saved.enabled {
+        state.vkturn.restart(saved, state.clone()).await;
+    }
+
+    api_ok(json!({
+        "success": true,
+        "summary": summary,
+        "message": if summary.stopped_no_profiles {
+            format!("Подписка и {} узлов удалены, VK-туннель остановлен", summary.removed_nodes)
+        } else if summary.active_switched {
+            format!("Подписка и {} узлов удалены, активный профиль переключён", summary.removed_nodes)
+        } else {
+            format!("Подписка и {} узлов удалены", summary.removed_nodes)
+        }
+    }))
+}
+
+/// POST /api/vkturn/device-id/reset — сгенерировать новый UUID v4 `device_id`.
+pub async fn reset_vkturn_device_id(State(state): State<AppState>) -> Response {
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
+    let new_id = crate::config::generate_uuid_v4();
+    let id_for_tx = new_id.clone();
+
+    let saved = match crate::vkturn::commit_vkturn(&state, move |v| {
+        v.device_id = id_for_tx;
+        Ok(())
+    })
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return api_err(e),
+    };
+
+    if saved.enabled && crate::vkturn::normalize_vk_auth_mode(&saved.vk_auth_mode) == "auto_js" {
+        state.vkturn.restart(saved, state.clone()).await;
+    }
+
+    api_ok(json!({
+        "success": true,
+        "device_id": new_id,
+        "message": "Идентификатор устройства (device_id) обновлён"
+    }))
 }

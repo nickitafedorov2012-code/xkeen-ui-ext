@@ -118,7 +118,174 @@ export async function waitForCoreInstall(
 /** Интервал опроса статуса во время установки компонента (в тестах уменьшается). */
 export const vkTurnTiming = { installPollMs: 1500 }
 
-export const badgeStyle = { fontSize: 13, padding: '4px 10px' }
+export const badgeStyle = { fontSize: 13, padding: '4px 10px', whiteSpace: 'nowrap' as const }
+
+export const POWER_STEPS = [5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100] as const
+
+export function normalizePower(requested: number, threadsLimit?: number | null): number {
+  const cap = threadsLimit && threadsLimit >= 5 ? Math.min(100, threadsLimit) : 100
+  const clamped = Math.max(5, Math.min(cap, Math.round(requested)))
+  let best = 5
+  let bestDiff = Math.abs(clamped - 5)
+  for (const step of POWER_STEPS) {
+    if (step > cap) break
+    const diff = Math.abs(clamped - step)
+    if (diff <= bestDiff) {
+      best = step
+      bestDiff = diff
+    }
+  }
+  return best
+}
+
+export function formatSpeed(bps?: number | null): string {
+  const b = Number(bps) || 0
+  if (b < 1024) return `${b} Б/с`
+  if (b < 1024 ** 2) return `${(b / 1024).toFixed(1)} КБ/с`
+  return `${(b / 1024 ** 2).toFixed(2)} МБ/с`
+}
+
+export interface ParsedVkAuthInput {
+  ok: boolean
+  token?: string
+  userId?: number
+  silentToken?: boolean
+  error?: string
+}
+
+/**
+ * Умный клиентский разбор OAuth-редиректа VK или прямого токена:
+ * - проверяет домен vk.ru / vk.com;
+ * - приоритет фрагмента # над query ?;
+ * - распознаёт промежуточный silent_token с понятной подсказкой.
+ */
+export function parseVkAuthInput(raw: string): ParsedVkAuthInput {
+  const input = raw.trim()
+  if (!input) {
+    return { ok: false, error: 'Вставьте итоговую ссылку blank.html или токен доступа VK.' }
+  }
+
+  if (/^https?:\/\//i.test(input)) {
+    let parsed: URL
+    try {
+      parsed = new URL(input)
+    } catch {
+      return { ok: false, error: 'Некорректный формат ссылки.' }
+    }
+    const host = parsed.hostname.toLowerCase()
+    const isVk =
+      host === 'vk.ru' ||
+      host.endsWith('.vk.ru') ||
+      host === 'vk.com' ||
+      host.endsWith('.vk.com')
+    if (!isVk) {
+      return {
+        ok: false,
+        error: `Ссылка не принадлежит ВКонтакте (получен домен ${host}). Ожидается адрес на vk.ru или vk.com.`,
+      }
+    }
+
+    const params = new Map<string, string>()
+    const readPairs = (part: string) => {
+      const clean = part.replace(/^[#?]+/, '')
+      if (!clean) return
+      for (const seg of clean.split('&')) {
+        const eq = seg.indexOf('=')
+        if (eq <= 0) continue
+        const k = seg.slice(0, eq)
+        const v = seg.slice(eq + 1)
+        try {
+          params.set(decodeURIComponent(k), decodeURIComponent(v))
+        } catch {
+          params.set(k, v)
+        }
+      }
+    }
+    readPairs(parsed.search)
+    readPairs(parsed.hash)
+
+    const token = params.get('access_token')?.trim()
+    const uidRaw = params.get('user_id')?.trim()
+    const userId = uidRaw && /^\d+$/.test(uidRaw) ? parseInt(uidRaw, 10) : undefined
+    const hasSilent =
+      params.has('silent_token') ||
+      (params.get('payload') || '').includes('silent_token') ||
+      (params.get('type') || '').includes('silent_token') ||
+      parsed.hash.includes('silent_token')
+
+    if (token) {
+      return { ok: true, token, userId }
+    }
+    if (hasSilent) {
+      return {
+        ok: false,
+        silentToken: true,
+        error:
+          'VK вернул промежуточный silent_token вместо access_token. Откройте ссылку авторизации заново и скопируйте итоговый адрес страницы blank.html.',
+      }
+    }
+    const errCode = params.get('error') || params.get('error_code')
+    if (errCode) {
+      const desc = (params.get('error_description') || params.get('error_msg') || 'авторизация отклонена').replace(/\+/g, ' ')
+      return { ok: false, error: `VK вернул ошибку (${errCode}): ${desc}` }
+    }
+    return {
+      ok: false,
+      error: 'В ссылке не найден access_token. Убедитесь, что скопировали полный адрес после перенаправления на blank.html.',
+    }
+  }
+
+  if (input.includes('silent_token') && !input.includes('access_token=')) {
+    return {
+      ok: false,
+      silentToken: true,
+      error:
+        'Получен промежуточный silent_token вместо access_token. Повторите вход через кнопку «Войти через VK».',
+    }
+  }
+
+  const parsed = parseVkRedirectFragment(input)
+  if (parsed?.token) {
+    return { ok: true, token: parsed.token, userId: parsed.userId }
+  }
+  return {
+    ok: false,
+    error: 'Не удалось найти токен VK. Вставьте полный URL страницы blank.html или сам токен vk1.a.…',
+  }
+}
+
+export function phaseMeta(phase?: string): { label: string; color: string; bg: string } {
+  switch (phase) {
+    case 'connected':
+      return { label: 'Подключён', color: '#22c55e', bg: 'rgba(34,197,94,0.14)' }
+    case 'degraded':
+      return { label: 'Частично', color: '#eab308', bg: 'rgba(234,179,8,0.14)' }
+    case 'starting':
+    case 'connecting':
+    case 'reconnecting':
+    case 'authorizing':
+    case 'solving_captcha':
+      return { label: 'Подключение…', color: '#38bdf8', bg: 'rgba(56,189,248,0.14)' }
+    case 'auth_required':
+      return { label: 'Нужен вход VK', color: '#f59e0b', bg: 'rgba(245,158,11,0.16)' }
+    case 'not_installed':
+      return { label: 'Ядро не установлено', color: '#f97316', bg: 'rgba(249,115,22,0.14)' }
+    case 'captcha_required':
+      return { label: 'Нужна капча VK', color: '#f59e0b', bg: 'rgba(245,158,11,0.16)' }
+    case 'link_invalid':
+      return { label: 'Неверная ссылка', color: '#ef4444', bg: 'rgba(239,68,68,0.14)' }
+    case 'auth_failed':
+      return { label: 'Ошибка пароля', color: '#ef4444', bg: 'rgba(239,68,68,0.14)' }
+    case 'server_unreachable':
+    case 'crashed':
+    case 'backoff':
+      return { label: 'Нет связи', color: '#ef4444', bg: 'rgba(239,68,68,0.14)' }
+    case 'stopping':
+      return { label: 'Остановка…', color: '#94a3b8', bg: 'rgba(148,163,184,0.14)' }
+    default:
+      return { label: 'Выключен', color: '#94a3b8', bg: 'rgba(148,163,184,0.12)' }
+  }
+}
 
 export function errMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback

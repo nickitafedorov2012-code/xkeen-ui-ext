@@ -36,13 +36,21 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
     salt: &str,
 ) -> Vec<String> {
     let tr = if transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
-    let hash_mode = normalize_vk_hash_mode(&cfg.vk_hash_mode);
+    let auth_mode = normalize_vk_auth_mode(&cfg.vk_auth_mode);
+    let hash_mode = if auth_mode == "auto_js" {
+        "auto_js"
+    } else {
+        normalize_vk_hash_mode(&cfg.vk_hash_mode)
+    };
+    let peer = active_profile(cfg)
+        .map(|p| p.peer.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.peer.trim());
     let mut args = vec![
         "-peer".into(),
-        cfg.peer.trim().to_string(),
+        peer.to_string(),
         "-n".into(),
         effective_workers_for_transport(cfg, tr).to_string(),
-        "--exact-workers".into(),
         "-listen".into(),
         "127.0.0.1:0".into(),
         "-tun-uds".into(),
@@ -54,7 +62,7 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
         "-turn-transport".into(),
         tr.into(),
         "-vk-auth-mode".into(),
-        normalize_vk_auth_mode(&cfg.vk_auth_mode).into(),
+        auth_mode.into(),
         "-vk-hash-mode".into(),
         hash_mode.into(),
         "-srtp-mode".into(),
@@ -64,6 +72,20 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
         "-client-ids".into(),
         normalize_client_ids(&cfg.client_ids),
     ];
+    if cfg.exact_workers {
+        args.push("--exact-workers".into());
+    }
+    if cfg.extra_threads {
+        args.push("--runtime-threads".into());
+        args.push("4".into());
+    }
+    if !cfg.device_id.trim().is_empty() {
+        args.push("--device-id".into());
+        args.push(cfg.device_id.trim().to_string());
+    }
+    if cfg.allow_hash_redistribution {
+        args.push("--allow-hash-redistribution".into());
+    }
     if hash_mode != "auto_js" {
         let mut clean_hashes: Vec<String> = Vec::new();
         for h in hashes {
@@ -89,10 +111,36 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
         args.push("-custom-turn-ips".into());
         args.push(custom_ips);
     }
-    args.extend(gooby_cli_args(cfg.gooby_enabled, tr, &cfg.gooby_strategy));
     if cfg.generation_id > 0 {
         args.push("-gen".into());
         args.push(cfg.generation_id.to_string());
+    }
+    // Внутренняя маршрутизация ядра focsq (передаётся ТОЛЬКО если явно включена пользователем)
+    if cfg.domain_routing {
+        args.push("--domain-routing".into());
+        if cfg.exclude_ru_zones {
+            args.push("--exclude-ru-zones".into());
+        }
+        if cfg.template_domains {
+            args.push("--template-domains".into());
+        }
+        if cfg.domain_whitelist {
+            args.push("--domain-whitelist".into());
+        }
+        if !cfg.direct_domains.trim().is_empty() {
+            args.push("--direct-domains".into());
+            args.push(cfg.direct_domains.trim().to_string());
+        }
+    }
+    if cfg.ip_routing {
+        args.push("--ip-routing".into());
+        if cfg.ip_whitelist {
+            args.push("--ip-whitelist".into());
+        }
+        if !cfg.direct_ips.trim().is_empty() {
+            args.push("--direct-ips".into());
+            args.push(cfg.direct_ips.trim().to_string());
+        }
     }
     args
 }
@@ -132,6 +180,8 @@ pub enum VkTurnPhase {
     LinkInvalid,
     /// сервер csqtt отклонил пароль (неверный, истёк, деактивирован)
     AuthFailed,
+    /// требуется вход/переавторизация в аккаунте VK (tokenInvalid 5/28/1116 или error_code=960 в vkcalls)
+    AuthRequired,
     /// рукопожатие с сервером на VPS не проходит
     ServerUnreachable,
     Crashed,
@@ -273,7 +323,11 @@ pub enum LineEffect {
 pub(super) fn is_sticky(phase: VkTurnPhase) -> bool {
     matches!(
         phase,
-        VkTurnPhase::CaptchaRequired | VkTurnPhase::LinkInvalid | VkTurnPhase::AuthFailed | VkTurnPhase::ServerUnreachable
+        VkTurnPhase::CaptchaRequired
+            | VkTurnPhase::LinkInvalid
+            | VkTurnPhase::AuthFailed
+            | VkTurnPhase::AuthRequired
+            | VkTurnPhase::ServerUnreachable
     )
 }
 
@@ -501,11 +555,22 @@ pub fn apply_log_line_with_source(
     } else if line.contains("User authorization failed")
         || line.contains("User was deleted or banned")
         || line.contains("API 5:")
+        || line.contains("error_code=5 ")
+        || line.contains("error_code=28")
+        || line.contains("error_code=1116")
+        || line.contains("tokenInvalid")
     {
-        rt.phase = VkTurnPhase::AuthFailed;
-        rt.last_error = Some("Вход в аккаунт VK отклонён (аккаунт заблокирован или токен отозван). Пожалуйста, войдите с другого аккаунта.".into());
+        rt.phase = VkTurnPhase::AuthRequired;
+        rt.last_error = Some("Токен VK недействителен или отозван. Обновите вход во вкладке «Авторизация VK» — туннель запустится автоматически.".into());
         rt.error_source = Some("vk");
-        rt.error_reason = Some("authorization_rejected");
+        rt.error_reason = Some("token_invalid");
+        return LineEffect::FatalStop;
+    } else if line.contains("error_code=960") {
+        rt.phase = VkTurnPhase::AuthRequired;
+        rt.last_error = Some("VK отклонил анонимный вход (error_code=960). Авторизуйтесь во вкладке «Авторизация VK» и выберите режим «Авто ВК».".into());
+        rt.error_source = Some("vk");
+        rt.error_reason = Some("vkcalls_960");
+        return LineEffect::FatalStop;
     } else if line.contains("WRAP_AUTH_TIMEOUT") {
         if no_streams && rt.phase != VkTurnPhase::AuthFailed {
             rt.phase = VkTurnPhase::ServerUnreachable;

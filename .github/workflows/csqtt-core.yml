@@ -1,14 +1,14 @@
-name: Build csqtt core
+name: Build focsq core
 
-# Ядро VK-туннеля (клиент csqtt из Afteroid/csqttr) для роутеров ARM64.
-# Тег csqtt-core-<короткий коммит> должен совпадать с CORE_TAG в backend/src/vkturn.rs.
+# Ядро VK-туннеля (клиент из luminescq/focsq v2.0.0 / mobile/rust-client v2.5.0) для роутеров ARM64.
+# Тег focsq-core-<короткий коммит> должен совпадать с CORE_TAG в backend/src/vkturn/mod.rs.
 # Релиз ядра не помечается «последним», чтобы автообновление панели его не подхватило.
 
 on:
   workflow_dispatch:
   push:
     tags:
-      - 'csqtt-core-*'
+      - 'focsq-core-*'
 
 permissions:
   contents: read
@@ -33,20 +33,20 @@ jobs:
       - name: Build
         run: |
           chmod +x scripts/build-csqtt-core.sh
-          scripts/build-csqtt-core.sh "$RUNNER_TEMP/csqtt"
-          cp "$RUNNER_TEMP/csqtt/out/"* .
-          ls -la csqtt-client-linux-arm64 SHA256SUMS LICENSE-csqttr.md
+          scripts/build-csqtt-core.sh "$RUNNER_TEMP/focsq"
+          cp "$RUNNER_TEMP/focsq/out/"* .
+          ls -la csqtt-client-linux-arm64 SHA256SUMS LICENSE-focsq.md
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: csqtt-core
+          name: focsq-core
           path: |
             csqtt-client-linux-arm64
             SHA256SUMS
-            LICENSE-csqttr.md
+            LICENSE-focsq.md
 
   publish-release:
     needs: build
@@ -57,7 +57,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: csqtt-core
+          name: focsq-core
           path: artifacts
 
       - name: Publish core release
@@ -67,11 +67,11 @@ jobs:
           name: Ядро VK-туннеля ${{ github.ref_name }}
           make_latest: "false"
           body: |
-            Клиент csqtt из https://github.com/Afteroid/csqttr (CSQTT-Rebirth, © amurcanov),
-            собранный для роутеров Keenetic с процессором ARM64. Лицензия PolyForm Noncommercial 1.0.0
-            (файл LICENSE-csqttr.md). Изменение исходников: Lua-движок Gooby заменён заглушкой
-            (scripts/csqtt-router-patch), сборка — scripts/build-csqtt-core.sh.
+            Клиент VK-туннеля из https://github.com/luminescq/focsq (релиз v2.0.0, mobile/rust-client v2.5.0),
+            собранный для роутеров Keenetic с процессором ARM64. Лицензия в файле LICENSE-focsq.md.
+            Роутерные доработки (Multi-WAN SO_MARK, --device-id, --allow-hash-redistribution):
+            scripts/csqtt-router-patch/focsq-router.patch, сборка — scripts/build-csqtt-core.sh.
           files: |
             artifacts/csqtt-client-linux-arm64
             artifacts/SHA256SUMS
-            artifacts/LICENSE-csqttr.md
+            artifacts/LICENSE-focsq.md
