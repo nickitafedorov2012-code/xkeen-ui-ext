@@ -226,6 +226,10 @@ fn zapret_and_vkturn_routes() -> Router<AppState> {
         .route("/api/multiwan/config", post(api::post_multiwan_config))
         .route("/api/multiwan/reconcile", post(api::post_multiwan_reconcile))
         .route("/api/multiwan/test-probe", post(api::post_multiwan_test_probe))
+        .route("/api/multiwan/autotune/status", get(api::get_multiwan_autotune_status))
+        .route("/api/multiwan/autotune/start", post(api::post_multiwan_autotune_start))
+        .route("/api/multiwan/autotune/cancel", post(api::post_multiwan_autotune_cancel))
+        .route("/api/multiwan/autotune/apply", post(api::post_multiwan_autotune_apply))
 }
 
 fn gaming_and_adguard_routes() -> Router<AppState> {

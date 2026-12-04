@@ -71,3 +71,40 @@ pub async fn post_multiwan_test_probe(State(state): State<AppState>) -> Response
     let st = state.multiwan.run_probe_now(&state).await;
     api_ok(serde_json::json!(st))
 }
+
+/// GET /api/multiwan/autotune/status
+pub async fn get_multiwan_autotune_status(State(state): State<AppState>) -> Response {
+    let st = state.multiwan.autotune.status().await;
+    api_ok(serde_json::json!(st))
+}
+
+/// POST /api/multiwan/autotune/start
+pub async fn post_multiwan_autotune_start(
+    State(state): State<AppState>,
+    body: Option<Json<crate::multiwan::autotune::AutoTuneRequest>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match state.multiwan.autotune.start(state.clone(), req).await {
+        Ok(st) => api_ok(serde_json::json!(st)),
+        Err(e) => api_err(e),
+    }
+}
+
+/// POST /api/multiwan/autotune/cancel
+pub async fn post_multiwan_autotune_cancel(State(state): State<AppState>) -> Response {
+    let st = state.multiwan.autotune.cancel().await;
+    api_ok(serde_json::json!(st))
+}
+
+/// POST /api/multiwan/autotune/apply
+pub async fn post_multiwan_autotune_apply(State(state): State<AppState>) -> Response {
+    match state
+        .multiwan
+        .autotune
+        .apply_last_recommendation(&state)
+        .await
+    {
+        Ok(st) => api_ok(serde_json::json!(st)),
+        Err(e) => api_err(e),
+    }
+}

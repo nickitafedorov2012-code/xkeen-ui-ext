@@ -64,6 +64,25 @@ const sampleStatus = {
   ],
 }
 
+const idleAutoTune = {
+  running: false,
+  generation: 0,
+  stage: 'idle',
+  progress_pct: 0,
+  current_step_label: '',
+  started_ts: 0,
+  finished_ts: null,
+  elapsed_secs: 0,
+  auto_apply: true,
+  applied: false,
+  log_lines: [],
+  per_wan: [],
+  direct_result: null,
+  vk_steps: [],
+  recommendation: null,
+  error: null,
+}
+
 describe('MultiWanCard', () => {
   let container: HTMLDivElement | null = null
   let root: ReturnType<typeof createRoot> | null = null
@@ -73,7 +92,10 @@ describe('MultiWanCard', () => {
     document.body.appendChild(container)
     root = createRoot(container)
     vi.clearAllMocks()
-    vi.mocked(apiGet).mockResolvedValue(sampleStatus as never)
+    vi.mocked(apiGet).mockImplementation(async (path: string) => {
+      if (path === 'multiwan/autotune/status') return idleAutoTune as never
+      return sampleStatus as never
+    })
     vi.mocked(apiPost).mockResolvedValue(sampleStatus as never)
   })
 
@@ -167,5 +189,129 @@ describe('MultiWanCard', () => {
     })
     expect(notify).toHaveBeenCalledWith('save failed', true)
     vi.useRealTimers()
+  })
+
+  it('renders captive portal TLS failure and VK UDP blocked diagnostics', async () => {
+    vi.mocked(apiGet).mockResolvedValueOnce({
+      ...sampleStatus,
+      channels: [
+        {
+          ...sampleStatus.channels[0],
+          state: 'online',
+          vk_excluded: true,
+          vk_streams: 0,
+          probe_reason: 'vk_udp_blocked',
+        },
+        {
+          ...sampleStatus.channels[1],
+          state: 'offline',
+          flapping: false,
+          rtt_ms: null,
+          loss_pct: 100,
+          effective_weight: 0,
+          probe_reason: 'captive_or_tls_reset',
+        },
+      ],
+    } as never)
+
+    await act(async () => {
+      root?.render(<MultiWanCard notify={vi.fn()} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(container?.querySelector('[data-testid="multiwan-vk-excluded-apcli0"]')?.textContent).toContain(
+      'VK-туннель: 0 потоков (UDP заблокирован)'
+    )
+    expect(container?.querySelector('[data-testid="multiwan-state-badge-apcli1"]')?.textContent).toContain(
+      'Заглушка оператора (нет TLS)'
+    )
+  })
+
+  it('starts autotune with auto_apply=true, shows live progress bar and VK ladder results', async () => {
+    const runningState = {
+      ...idleAutoTune,
+      running: true,
+      generation: 1,
+      stage: 'vk_ladder',
+      progress_pct: 64,
+      elapsed_secs: 28,
+      current_step_label: 'VK-туннель: замер 3 ссыл. / 60 потоков (8 с)…',
+      log_lines: ['Этап 1: тест канала Modem-1', 'Этап 3: адаптивный разгон VK-туннеля'],
+      per_wan: [
+        {
+          rci_id: 'WifiMaster0/WifiStation0',
+          name: 'Modem-1',
+          linux_iface: 'apcli0',
+          max_mbps: 30.2,
+          cpu_max_core_pct: 42,
+          recommended_weight: 35,
+        },
+      ],
+      vk_steps: [
+        {
+          label: 'База (1 ссыл. / 40 пот.)',
+          links_count: 1,
+          streams: 40,
+          extra_threads: false,
+          allow_hash_redistribution: false,
+          connected_streams: 40,
+          csq0_mbps: 21.9,
+          wan_sum_mbps: 23.9,
+          per_wan_mbps: {},
+          cpu_avg_pct: 70,
+          cpu_max_core_pct: 71,
+          rx_drops: 0,
+          tx_drops: 0,
+          is_baseline: true,
+          is_best: false,
+        },
+        {
+          label: '3 ссыл. / 60 пот.',
+          links_count: 3,
+          streams: 60,
+          extra_threads: false,
+          allow_hash_redistribution: false,
+          connected_streams: 60,
+          csq0_mbps: 71.9,
+          wan_sum_mbps: 83.8,
+          per_wan_mbps: {},
+          cpu_avg_pct: 97,
+          cpu_max_core_pct: 98,
+          rx_drops: 0,
+          tx_drops: 0,
+          is_baseline: false,
+          is_best: true,
+        },
+      ],
+    }
+
+    vi.mocked(apiPost).mockResolvedValueOnce(runningState as never)
+    const notify = vi.fn()
+    await act(async () => {
+      root?.render(<MultiWanCard notify={notify} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const startBtn = container?.querySelector('[data-testid="multiwan-autotune-start-btn"]') as HTMLButtonElement
+    expect(startBtn).toBeTruthy()
+    await act(async () => {
+      startBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(apiPost).toHaveBeenCalledWith('multiwan/autotune/start', {
+      auto_apply: true,
+      allow_create_vk_links: true,
+      test_direct: true,
+      test_vkturn: true,
+      duration_secs: 8,
+    })
+    expect(container?.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('64')
+    expect(container?.textContent).toContain('64% · ⏱ 28 с')
+    expect(container?.textContent).toContain('71.9 Мбит/с')
+    expect(container?.querySelector('[data-testid="multiwan-autotune-cancel-btn"]')).toBeTruthy()
   })
 })

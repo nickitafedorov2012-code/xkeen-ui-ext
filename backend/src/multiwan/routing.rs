@@ -17,6 +17,7 @@ pub const DEFAULT_MANAGEMENT_PORTS: &[u16] = &[22, 80, 222, 1000, 1001];
 pub const MULTIWAN_NAT_COMMENT: &str = "xkeen-route-multiwan";
 pub const CHAIN_OUT: &str = "XKEEN_MULTIWAN_OUT";
 pub const CHAIN_PRE: &str = "XKEEN_MULTIWAN_PRE";
+pub const CHAIN_NAT: &str = "XKEEN_MULTIWAN_NAT";
 pub const NDM_NETFILTER_HOOK: &str = "/opt/etc/ndm/netfilter.d/070-xkeen-multiwan.sh";
 pub const NDM_IFSTATE_HOOK: &str = "/opt/etc/ndm/ifstatechanged.d/070-xkeen-multiwan.sh";
 
@@ -35,6 +36,7 @@ pub struct RoutingPlan {
     pub use_statistic: bool,
     pub use_ipset: bool,
     pub ecmp_supported: bool,
+    pub main_default_iface: Option<String>,
     pub management_ports: Vec<u16>,
 }
 
@@ -43,6 +45,43 @@ impl RoutingPlan {
         self.ecmp_supported = ecmp_supported;
         self
     }
+
+    pub fn with_main_default_iface(mut self, main_default_iface: Option<String>) -> Self {
+        self.main_default_iface = main_default_iface.filter(|s| !s.trim().is_empty());
+        self
+    }
+}
+
+/// Извлекает имя интерфейса default-маршрута из вывода `ip -4 route show table main`.
+pub fn parse_main_default_iface(ip_route_main_out: &str) -> Option<String> {
+    for line in ip_route_main_out.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("default ") {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        while let Some(tok) = parts.next() {
+            if tok == "dev" {
+                if let Some(iface) = parts.next() {
+                    if !iface.is_empty() {
+                        return Some(iface.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+pub async fn detect_main_default_iface() -> Option<String> {
+    let out = run_cmd_stdout_local("ip", &["-4", "route", "show", "table", "main"]).await;
+    parse_main_default_iface(&out)
+}
+
+#[cfg(not(unix))]
+pub async fn detect_main_default_iface() -> Option<String> {
+    None
 }
 
 pub fn mark_hex(mark: u32) -> String {
@@ -108,8 +147,27 @@ pub fn build_routing_plan_full(
         use_statistic,
         use_ipset,
         ecmp_supported: true,
+        main_default_iface: None,
         management_ports,
     }
+}
+
+/// Генерирует правила `nat` цепочки `XKEEN_MULTIWAN_NAT` (`MASQUERADE` для всех активных WAN).
+pub fn build_iptables_nat_commands(plan: &RoutingPlan) -> Vec<Vec<String>> {
+    let mut cmds: Vec<Vec<String>> = vec![
+        vec!["-t".into(), "nat".into(), "-N".into(), CHAIN_NAT.into()],
+        vec!["-t".into(), "nat".into(), "-F".into(), CHAIN_NAT.into()],
+    ];
+    for item in &plan.active_wans {
+        if !item.wan.linux_iface.is_empty() {
+            cmds.push(vec![
+                "-t".into(), "nat".into(), "-A".into(), CHAIN_NAT.into(),
+                "-o".into(), item.wan.linux_iface.clone(),
+                "-j".into(), "MASQUERADE".into(),
+            ]);
+        }
+    }
+    cmds
 }
 
 pub fn build_iptables_mangle_commands(plan: &RoutingPlan) -> Vec<Vec<String>> {
@@ -203,6 +261,30 @@ pub fn build_iptables_mangle_commands(plan: &RoutingPlan) -> Vec<Vec<String>> {
         .max_by_key(|w| w.weight)
         .unwrap_or(&plan.active_wans[0]);
 
+    // 5b. Локальные сокеты, явно привязанные к IP вторичного WAN (bind(secondary_ip) без SO_MARK):
+    //     маркируем меткой этого WAN и выходим из цепочки, чтобы mangle OUTPUT не перекинул их в чужой WAN.
+    //     Интерфейс default-маршрута таблицы `main` (main_default_iface) НИКОГДА не пиним по `-s`,
+    //     иначе все непривязанные сокеты Mihomo (получающие saddr default-WAN ядром) залипнут на одном модеме.
+    let main_default_iface = plan.main_default_iface.as_deref();
+    for item in &plan.active_wans {
+        let is_main_default = main_default_iface
+            .map(|iface| iface == item.wan.linux_iface)
+            .unwrap_or_else(|| item.wan.slot == primary.wan.slot);
+        if !is_main_default && !item.wan.ipv4.is_empty() {
+            let src_cidr = format!("{}/32", item.wan.ipv4);
+            cmds.push(vec![
+                "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+                "-s".into(), src_cidr.clone(),
+                "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
+            ]);
+            cmds.push(vec![
+                "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+                "-s".into(), src_cidr,
+                "-j".into(), "RETURN".into(),
+            ]);
+        }
+    }
+
     // 6. Защита от бана за 2 IP на платных подписках: пиним dst IP из ipset к primary WAN
     if !plan.single_ip_targets.is_empty() {
         if plan.use_ipset {
@@ -222,76 +304,49 @@ pub fn build_iptables_mangle_commands(plan: &RoutingPlan) -> Vec<Vec<String>> {
         }
     }
 
-    // 7. Балансировка новых прокси-соединений (xkeen_mw_proxies) по весам;
-    //    прямой трафик (Mihomo DIRECT, Zapret) уходит ниже в sticky ECMP-таблицу 189.
+    // 7. Per-flow балансировка новых исходящих соединений из OUTPUT (Mihomo DIRECT, VLESS/VPS, Zapret):
+    //    На ядре KeeneticOS 4.9 `OUTPUT` ECMP (ip_route_me_harder) хэширует только L3 (src_ip, dst_ip),
+    //    поэтому многопоточные загрузки с одного хоста прилипают к одному модему.
+    //    При наличии xt_statistic распределяем каждое новое соединение по весам + фиксируем в CONNMARK.
     if plan.active_wans.len() == 1 {
         cmds.push(vec![
             "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
             "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
             "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(plan.active_wans[0].wan.fwmark),
         ]);
+    } else if plan.use_statistic {
+        let mut remaining: u32 = plan.active_wans.iter().map(|w| u32::from(w.weight)).sum();
+        for (idx, item) in plan.active_wans.iter().enumerate() {
+            if idx + 1 == plan.active_wans.len() || remaining <= u32::from(item.weight) {
+                cmds.push(vec![
+                    "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+                    "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+                    "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
+                ]);
+                break;
+            }
+            let prob = (f64::from(item.weight) / f64::from(remaining)).clamp(0.01, 0.99);
+            remaining = remaining.saturating_sub(u32::from(item.weight));
+            cmds.push(vec![
+                "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+                "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+                "-m".into(), "statistic".into(), "--mode".into(), "random".into(),
+                "--probability".into(), format!("{prob:.4}"),
+                "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
+            ]);
+        }
+    } else if plan.ecmp_supported {
+        cmds.push(vec![
+            "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+            "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+            "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(LAN_DIRECT_MARK),
+        ]);
     } else {
-        if plan.use_statistic && plan.use_ipset && !plan.proxy_server_targets.is_empty() {
-            let mut remaining: u32 = plan.active_wans.iter().map(|w| u32::from(w.weight)).sum();
-            for (idx, item) in plan.active_wans.iter().enumerate() {
-                if idx + 1 == plan.active_wans.len() || remaining <= u32::from(item.weight) {
-                    cmds.push(vec![
-                        "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
-                        "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
-                        "-m".into(), "set".into(), "--match-set".into(), PROXY_SERVERS_SET.into(), "dst".into(),
-                        "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
-                    ]);
-                    break;
-                }
-                let prob = (f64::from(item.weight) / f64::from(remaining)).clamp(0.01, 0.99);
-                remaining = remaining.saturating_sub(u32::from(item.weight));
-                cmds.push(vec![
-                    "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
-                    "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
-                    "-m".into(), "set".into(), "--match-set".into(), PROXY_SERVERS_SET.into(), "dst".into(),
-                    "-m".into(), "statistic".into(), "--mode".into(), "random".into(),
-                    "--probability".into(), format!("{prob:.4}"),
-                    "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
-                ]);
-            }
-        }
-        // Весь неразмеченный прямой трафик из OUTPUT (Mihomo DIRECT, Zapret):
-        // при поддержке ECMP -> таблица 189 (LAN_DIRECT_MARK),
-        // на BusyBox ip без nexthop -> балансировка по весам через xt_statistic + CONNMARK.
-        if plan.ecmp_supported {
-            cmds.push(vec![
-                "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
-                "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
-                "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(LAN_DIRECT_MARK),
-            ]);
-        } else if plan.use_statistic {
-            let mut remaining: u32 = plan.active_wans.iter().map(|w| u32::from(w.weight)).sum();
-            for (idx, item) in plan.active_wans.iter().enumerate() {
-                if idx + 1 == plan.active_wans.len() || remaining <= u32::from(item.weight) {
-                    cmds.push(vec![
-                        "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
-                        "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
-                        "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
-                    ]);
-                    break;
-                }
-                let prob = (f64::from(item.weight) / f64::from(remaining)).clamp(0.01, 0.99);
-                remaining = remaining.saturating_sub(u32::from(item.weight));
-                cmds.push(vec![
-                    "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
-                    "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
-                    "-m".into(), "statistic".into(), "--mode".into(), "random".into(),
-                    "--probability".into(), format!("{prob:.4}"),
-                    "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(item.wan.fwmark),
-                ]);
-            }
-        } else {
-            cmds.push(vec![
-                "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
-                "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
-                "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(plan.active_wans[0].wan.fwmark),
-            ]);
-        }
+        cmds.push(vec![
+            "-t".into(), "mangle".into(), "-A".into(), CHAIN_OUT.into(),
+            "-m".into(), "mark".into(), "--mark".into(), zero_masked.clone(),
+            "-j".into(), "MARK".into(), "--set-xmark".into(), mark_masked(plan.active_wans[0].wan.fwmark),
+        ]);
     }
 
     // 8. Сохраняем только верхний ниббл в conntrack
@@ -437,6 +492,23 @@ async fn remove_jump_rule(chain: &str, target: &str) {
     }
 }
 
+#[cfg(unix)]
+async fn ensure_nat_jump_rule() {
+    let check = ["-t", "nat", "-C", "POSTROUTING", "-j", CHAIN_NAT];
+    if !crate::system::run_iptables_ok(&check) {
+        let _ = crate::system::run_iptables(&["-t", "nat", "-I", "POSTROUTING", "1", "-j", CHAIN_NAT]);
+    }
+}
+
+#[cfg(unix)]
+async fn remove_nat_jump_rule() {
+    for _ in 0..8 {
+        if !crate::system::run_iptables_ok(&["-t", "nat", "-D", "POSTROUTING", "-j", CHAIN_NAT]) {
+            break;
+        }
+    }
+}
+
 /// Атомарная синхронизация ipset через временный набор + `ipset swap` (AUD-15).
 pub(crate) fn build_ipset_swap_commands(set_name: &str, ips: &[String]) -> Vec<Vec<String>> {
     if ips.is_empty() {
@@ -554,17 +626,6 @@ async fn apply_wan_table_and_rules(item: &ActiveWanRoute) -> Result<(), String> 
     {
         return Err(format!("Не удалось добавить ip rule для {} ({mark_str} -> {tbl})", w.linux_iface));
     }
-
-    let nat_check = [
-        "-t", "nat", "-C", "POSTROUTING", "-o", &w.linux_iface,
-        "-m", "comment", "--comment", MULTIWAN_NAT_COMMENT, "-j", "MASQUERADE",
-    ];
-    if !crate::system::run_iptables_ok(&nat_check) {
-        let _ = crate::system::run_iptables(&[
-            "-t", "nat", "-A", "POSTROUTING", "-o", &w.linux_iface,
-            "-m", "comment", "--comment", MULTIWAN_NAT_COMMENT, "-j", "MASQUERADE",
-        ]);
-    }
     Ok(())
 }
 
@@ -644,13 +705,19 @@ pub async fn apply_routing_plan(plan: &RoutingPlan, panel_port: u16) -> Result<(
         sync_ipset(PROXY_SERVERS_SET, &plan.proxy_server_targets).await;
     }
 
-    // 4. Цепочки mangle + jump-правила
+    // 4. Цепочки mangle + NAT MASQUERADE + jump-правила
     for args in build_iptables_mangle_commands(plan) {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let _ = crate::system::run_iptables(&refs);
     }
     ensure_jump_rule("OUTPUT", CHAIN_OUT).await;
     ensure_jump_rule("PREROUTING", CHAIN_PRE).await;
+
+    for args in build_iptables_nat_commands(plan) {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = crate::system::run_iptables(&refs);
+    }
+    ensure_nat_jump_rule().await;
 
     // 5. NDM-хуки
     write_ndm_hooks(panel_port).await;
@@ -671,6 +738,9 @@ pub async fn teardown_routing() {
         let _ = crate::system::run_iptables(&["-t", "mangle", "-F", chain]);
         let _ = crate::system::run_iptables(&["-t", "mangle", "-X", chain]);
     }
+    remove_nat_jump_rule().await;
+    let _ = crate::system::run_iptables(&["-t", "nat", "-F", CHAIN_NAT]);
+    let _ = crate::system::run_iptables(&["-t", "nat", "-X", CHAIN_NAT]);
 
     // Удаляем все NAT MASQUERADE правила с комментарием MULTIWAN_NAT_COMMENT
     if let Ok(out) = tokio::process::Command::new("iptables-save")
@@ -722,6 +792,8 @@ pub struct RoutingIntegrity {
     pub pre_jump_ok: bool,
     pub out_chain_ok: bool,
     pub pre_chain_ok: bool,
+    pub nat_jump_ok: bool,
+    pub nat_chain_ok: bool,
     pub missing_wan_slots: Vec<u8>,
     pub missing_ecmp: bool,
 }
@@ -732,6 +804,8 @@ impl RoutingIntegrity {
             && self.pre_jump_ok
             && self.out_chain_ok
             && self.pre_chain_ok
+            && self.nat_jump_ok
+            && self.nat_chain_ok
             && self.missing_wan_slots.is_empty()
             && !self.missing_ecmp
     }
@@ -747,12 +821,39 @@ pub fn check_routing_integrity(
     ip_rule_out: &str,
     ip_route_all_out: &str,
 ) -> RoutingIntegrity {
+    check_routing_integrity_full(
+        plan,
+        out_jump_ok,
+        pre_jump_ok,
+        out_chain_ok,
+        pre_chain_ok,
+        true,
+        true,
+        ip_rule_out,
+        ip_route_all_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_routing_integrity_full(
+    plan: &RoutingPlan,
+    out_jump_ok: bool,
+    pre_jump_ok: bool,
+    out_chain_ok: bool,
+    pre_chain_ok: bool,
+    nat_jump_ok: bool,
+    nat_chain_ok: bool,
+    ip_rule_out: &str,
+    ip_route_all_out: &str,
+) -> RoutingIntegrity {
     if plan.active_wans.is_empty() {
         return RoutingIntegrity {
             out_jump_ok: true,
             pre_jump_ok: true,
             out_chain_ok: true,
             pre_chain_ok: true,
+            nat_jump_ok: true,
+            nat_chain_ok: true,
             missing_wan_slots: Vec::new(),
             missing_ecmp: false,
         };
@@ -791,6 +892,8 @@ pub fn check_routing_integrity(
         pre_jump_ok,
         out_chain_ok,
         pre_chain_ok,
+        nat_jump_ok,
+        nat_chain_ok,
         missing_wan_slots,
         missing_ecmp,
     }
@@ -809,22 +912,26 @@ async fn run_cmd_stdout_local(cmd: &str, args: &[&str]) -> String {
 #[cfg(unix)]
 pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
     if plan.active_wans.is_empty() {
-        return check_routing_integrity(plan, true, true, true, true, "", "");
+        return check_routing_integrity_full(plan, true, true, true, true, true, true, "", "");
     }
     let out_jump_ok = crate::system::run_iptables_ok(&["-t", "mangle", "-C", "OUTPUT", "-j", CHAIN_OUT]);
     let pre_jump_ok = crate::system::run_iptables_ok(&["-t", "mangle", "-C", "PREROUTING", "-j", CHAIN_PRE]);
     let out_chain_ok = crate::system::run_iptables_ok(&["-t", "mangle", "-L", CHAIN_OUT, "-n"]);
     let pre_chain_ok = crate::system::run_iptables_ok(&["-t", "mangle", "-L", CHAIN_PRE, "-n"]);
+    let nat_jump_ok = crate::system::run_iptables_ok(&["-t", "nat", "-C", "POSTROUTING", "-j", CHAIN_NAT]);
+    let nat_chain_ok = crate::system::run_iptables_ok(&["-t", "nat", "-L", CHAIN_NAT, "-n"]);
     let (ip_rule_out, ip_route_all_out) = tokio::join!(
         run_cmd_stdout_local("ip", &["rule", "show"]),
         run_cmd_stdout_local("ip", &["-4", "route", "show", "table", "all"]),
     );
-    check_routing_integrity(
+    check_routing_integrity_full(
         plan,
         out_jump_ok,
         pre_jump_ok,
         out_chain_ok,
         pre_chain_ok,
+        nat_jump_ok,
+        nat_chain_ok,
         &ip_rule_out,
         &ip_route_all_out,
     )
@@ -832,7 +939,7 @@ pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
 
 #[cfg(not(unix))]
 pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
-    check_routing_integrity(plan, true, true, true, true, "", "")
+    check_routing_integrity_full(plan, true, true, true, true, true, true, "", "")
 }
 
 pub async fn is_routing_intact(plan: &RoutingPlan) -> bool {
@@ -873,6 +980,15 @@ pub async fn repair_routing_in_place(
     }
     if !integrity.pre_jump_ok {
         ensure_jump_rule("PREROUTING", CHAIN_PRE).await;
+    }
+    if !integrity.nat_chain_ok {
+        for args in build_iptables_nat_commands(plan) {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = crate::system::run_iptables(&refs);
+        }
+    }
+    if !integrity.nat_jump_ok {
+        ensure_nat_jump_rule().await;
     }
     write_ndm_hooks(panel_port).await;
     Ok(())

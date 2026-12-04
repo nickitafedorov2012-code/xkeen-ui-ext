@@ -95,14 +95,24 @@ export function MultiWanWidget({ onSwitchTab }: Props) {
           const online = ch.state === 'online'
           const standby = ch.state === 'standby'
           const dot = online ? '🟢' : standby || ch.flapping ? '🟡' : '🔴'
+          const diagNote =
+            ch.state === 'offline' && ch.probe_reason === 'captive_or_tls_reset'
+              ? ' · Заглушка оператора'
+              : ch.state === 'offline' && ch.probe_reason === 'timeout'
+                ? ' · Таймаут'
+                : online && ch.vk_excluded
+                  ? ' · ⚠️ VK: 0 пот.'
+                  : ''
           return (
             <span
               key={ch.rci_id}
+              data-testid={`multiwan-widget-channel-${ch.linux_iface}`}
               className="badge"
               style={{ fontSize: 12, padding: '4px 10px', whiteSpace: 'nowrap' }}
             >
               {dot} {ch.name} ({ch.linux_iface}): {ch.effective_weight}% · ↓ {ch.rx_mbps.toFixed(1)} ↑ {ch.tx_mbps.toFixed(1)} Мбит/с
               {ch.rtt_ms != null ? ` · ${ch.rtt_ms} мс` : ''}
+              {diagNote}
             </span>
           )
         })}

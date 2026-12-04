@@ -1,3 +1,4 @@
+pub mod autotune;
 pub mod discovery;
 pub mod health;
 pub mod routing;
@@ -7,7 +8,7 @@ mod tests;
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,14 +19,15 @@ use crate::{
     multiwan::{
         discovery::{WanKind, detect_gateway_collision, discover_wans},
         health::{
-            ChannelHealthEntry, WanChannelState, WeightedChannelInput, compute_effective_weights,
-            parse_proc_net_dev, probe_wan_canary, should_commit_auto_weights,
+            ChannelHealthEntry, WanChannelState, WanProbeOutcome, WeightedChannelInput,
+            compute_effective_weights, parse_proc_net_dev, probe_wan_canary_detailed,
+            should_commit_auto_weights,
         },
         routing::{
             ActiveWanRoute, DEFAULT_MANAGEMENT_PORTS, RoutingPlan, apply_routing_plan,
-            build_routing_plan_full, flush_conntrack_for_dropped_wan, inspect_routing_integrity,
-            mark_hex, probe_ecmp_nexthop_supported, probe_ipset_available, probe_xt_statistic,
-            repair_routing_in_place, teardown_routing,
+            build_routing_plan_full, detect_main_default_iface, flush_conntrack_for_dropped_wan,
+            inspect_routing_integrity, mark_hex, probe_ecmp_nexthop_supported,
+            probe_ipset_available, probe_xt_statistic, repair_routing_in_place, teardown_routing,
         },
     },
     AppState,
@@ -61,6 +63,12 @@ pub struct MultiWanChannelStatus {
     pub loss_pct: u8,
     pub manual_weight: u8,
     pub effective_weight: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vk_streams: Option<u32>,
+    #[serde(default)]
+    pub vk_excluded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -204,6 +212,129 @@ impl CpuAutoScaleGuard {
     }
 }
 
+pub const VK_ZERO_STREAM_THRESHOLD: Duration = Duration::from_secs(30);
+pub const VK_EXCLUDED_COOLDOWN: Duration = Duration::from_secs(120);
+
+/// Авто-защита VK-туннеля от каналов, где проходит TLS, но оператор режет UDP/TURN:
+/// если `focsq` подключён, другой WAN держит >0 потоков, а на этом WAN 0 потоков >30с,
+/// временно исключаем канал только из `wan_marks_spec` (Direct не трогаем) на 120с.
+#[derive(Debug, Clone, Default)]
+pub struct VkZeroStreamGuard {
+    zero_since: HashMap<String, Instant>,
+    excluded_until: HashMap<String, Instant>,
+}
+
+impl VkZeroStreamGuard {
+    pub fn reset(&mut self) {
+        self.zero_since.clear();
+        self.excluded_until.clear();
+    }
+
+    pub fn evaluate(
+        &mut self,
+        active_wans: &[(String, u32)],
+        vk_connected: bool,
+        wan_streams: &BTreeMap<String, i32>,
+        now: Instant,
+    ) -> HashSet<String> {
+        self.excluded_until.retain(|_, until| now < *until);
+        if !vk_connected || active_wans.len() < 2 {
+            self.zero_since.clear();
+            return HashSet::new();
+        }
+
+        let active_ids: HashSet<&str> = active_wans.iter().map(|(id, _)| id.as_str()).collect();
+        self.zero_since.retain(|id, _| active_ids.contains(id.as_str()));
+
+        let stream_counts: Vec<(&str, u32)> = active_wans
+            .iter()
+            .map(|(id, mark)| {
+                let cnt = wan_streams
+                    .get(&mark_hex(*mark))
+                    .copied()
+                    .unwrap_or(0)
+                    .max(0) as u32;
+                (id.as_str(), cnt)
+            })
+            .collect();
+
+        let any_healthy = stream_counts.iter().any(|(_, cnt)| *cnt > 0);
+        if !any_healthy {
+            self.zero_since.clear();
+            return HashSet::new();
+        }
+
+        let mut newly_excluded: Vec<String> = Vec::new();
+        for &(id, cnt) in &stream_counts {
+            if self.excluded_until.contains_key(id) {
+                continue;
+            }
+            if cnt > 0 {
+                self.zero_since.remove(id);
+            } else {
+                let since = *self.zero_since.entry(id.to_string()).or_insert(now);
+                if now.saturating_duration_since(since) >= VK_ZERO_STREAM_THRESHOLD {
+                    self.excluded_until
+                        .insert(id.to_string(), now + VK_EXCLUDED_COOLDOWN);
+                    self.zero_since.remove(id);
+                    newly_excluded.push(id.to_string());
+                }
+            }
+        }
+
+        let mut excluded: HashSet<String> = active_wans
+            .iter()
+            .filter(|(id, _)| self.excluded_until.contains_key(id))
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        // Инвариант: всегда оставляем минимум один WAN в VK-туннеле
+        if excluded.len() >= active_wans.len() {
+            if let Some((keep_id, _)) = stream_counts
+                .iter()
+                .max_by_key(|(_, cnt)| *cnt)
+            {
+                excluded.remove(*keep_id);
+                self.excluded_until.remove(*keep_id);
+            }
+        }
+        let _ = newly_excluded;
+        excluded
+    }
+}
+
+/// Перенормирует веса маршрутов до суммы 100 (для формирования `wan_marks_spec` после исключения WAN).
+pub fn renormalize_routes_for_vk(
+    routes: &[ActiveWanRoute],
+    excluded_ids: &HashSet<String>,
+) -> Vec<ActiveWanRoute> {
+    let mut kept: Vec<ActiveWanRoute> = routes
+        .iter()
+        .filter(|r| !excluded_ids.contains(&r.wan.rci_id) && r.weight > 0)
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return routes.to_vec();
+    }
+    let sum: u32 = kept.iter().map(|r| u32::from(r.weight)).sum();
+    if sum == 100 || sum == 0 {
+        return kept;
+    }
+    let mut assigned = 0u32;
+    for r in &mut kept {
+        let scaled = ((u32::from(r.weight) * 100) / sum).max(1);
+        r.weight = scaled.min(100) as u8;
+        assigned += u32::from(r.weight);
+    }
+    if assigned != 100 {
+        if let Some(first) = kept.first_mut() {
+            let diff = 100i32 - assigned as i32;
+            first.weight = (i32::from(first.weight) + diff).clamp(1, 100) as u8;
+        }
+    }
+    kept
+}
+
 #[derive(Default)]
 struct SupervisorRuntime {
     health: HashMap<String, ChannelHealthEntry>,
@@ -213,6 +344,8 @@ struct SupervisorRuntime {
     last_auto_workers: Option<usize>,
     last_vkturn_run_generation: u64,
     cpu_guard: CpuAutoScaleGuard,
+    vk_zero_guard: VkZeroStreamGuard,
+    last_vk_excluded: HashSet<String>,
     dns_cache: HashMap<String, (Instant, Vec<String>)>,
     xt_statistic_ok: Option<bool>,
     ipset_ok: Option<bool>,
@@ -228,6 +361,7 @@ pub struct MultiWanManager {
     runtime: Mutex<SupervisorRuntime>,
     reconcile_lock: Mutex<()>,
     reconcile_notify: Notify,
+    pub autotune: Arc<autotune::AutoTuneManager>,
 }
 
 impl MultiWanManager {
@@ -237,6 +371,7 @@ impl MultiWanManager {
             runtime: Mutex::new(SupervisorRuntime::default()),
             reconcile_lock: Mutex::new(()),
             reconcile_notify: Notify::new(),
+            autotune: autotune::AutoTuneManager::new(),
         })
     }
 
@@ -283,24 +418,29 @@ impl MultiWanManager {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let _ = state.multiwan.reconcile_inner(&state, true).await;
+                let _ = state.multiwan.reconcile_inner(&state, true, false).await;
             }
         });
     }
 
     pub async fn reconcile_now(&self, state: &AppState) -> MultiWanStatus {
-        self.reconcile_inner(state, false).await
+        self.reconcile_inner(state, false, false).await
     }
 
     pub async fn run_probe_now(&self, state: &AppState) -> MultiWanStatus {
-        self.reconcile_inner(state, true).await
+        self.reconcile_inner(state, true, true).await
     }
 
     pub async fn shutdown(&self) {
         teardown_routing().await;
     }
 
-    async fn reconcile_inner(&self, state: &AppState, run_probes: bool) -> MultiWanStatus {
+    async fn reconcile_inner(
+        &self,
+        state: &AppState,
+        run_probes: bool,
+        manual_probe: bool,
+    ) -> MultiWanStatus {
         let _guard = self.reconcile_lock.lock().await;
         let cfg = state.cfg_snapshot().await;
         let mw_cfg = &cfg.multiwan;
@@ -344,19 +484,38 @@ impl MultiWanManager {
             (HashMap::new(), HashMap::new())
         };
 
-        // Канарейки запускаем параллельно без удержания runtime lock
-        let probe_results: Vec<(String, (bool, Option<u32>, u8))> = if run_probes && mw_cfg.enabled {
+        // Канарейки запускаем параллельно без удержания runtime lock.
+        // При ручном test-probe пробы идут даже до включения Multi-WAN (через bind(wan.ipv4) + таблицу ndm).
+        let probe_results: Vec<(String, WanProbeOutcome)> = if (run_probes && mw_cfg.enabled) || manual_probe {
             let futs = discovered.iter().map(|w| {
                 let id = w.rci_id.clone();
-                let mark = w.fwmark;
-                async move { (id, probe_wan_canary(mark).await) }
+                let mark = if mw_cfg.enabled { w.fwmark } else { 0 };
+                let ip = w.ipv4.clone();
+                let iface = w.linux_iface.clone();
+                async move {
+                    let res = probe_wan_canary_detailed(
+                        mark,
+                        if ip.is_empty() { None } else { Some(ip.as_str()) },
+                        if iface.is_empty() { None } else { Some(iface.as_str()) },
+                    )
+                    .await;
+                    (id, res)
+                }
             });
             futures_util::future::join_all(futs).await
         } else {
             Vec::new()
         };
-        let probe_map: HashMap<String, (bool, Option<u32>, u8)> =
-            probe_results.into_iter().collect();
+        let probe_map: HashMap<String, WanProbeOutcome> = probe_results.into_iter().collect();
+
+        // Снимок состояния VK-туннеля для авто-защиты от каналов с заблокированным UDP/TURN
+        let (vk_connected, vk_wan_streams) = {
+            let vk_rt = state.vkturn.rt.read().await;
+            (
+                vk_rt.phase == crate::vkturn::VkTurnPhase::Connected,
+                vk_rt.wan_streams.clone(),
+            )
+        };
 
         let (channels_status, active_routes, dropped_wans, plan, wan_marks_spec, prev_spec) = {
             let mut rt = self.runtime.lock().await;
@@ -380,8 +539,8 @@ impl MultiWanManager {
             for wan in &discovered {
                 let entry = rt.health.entry(wan.rci_id.clone()).or_default();
                 entry.update_counters(net_counters.get(&wan.linux_iface), now);
-                if let Some(&(ok, rtt, loss)) = probe_map.get(&wan.rci_id) {
-                    entry.record_probe_outcome(ok, rtt, loss, now);
+                if let Some(outcome) = probe_map.get(&wan.rci_id) {
+                    entry.record_probe_outcome_detailed(outcome, now, manual_probe);
                 }
                 snapshots.push(entry.snapshot());
             }
@@ -447,9 +606,48 @@ impl MultiWanManager {
                 rt.last_auto_weight_commit = None;
             }
 
+            if manual_probe || !mw_cfg.enabled {
+                rt.vk_zero_guard.reset();
+            }
+
             let mut channels_status = Vec::with_capacity(discovered.len());
             let mut active_routes = Vec::new();
             let mut current_active_map: HashMap<String, (String, u32)> = HashMap::new();
+
+            for ((wan, _health), comp) in discovered
+                .iter()
+                .zip(snapshots.iter())
+                .zip(computed.iter())
+            {
+                if mw_cfg.enabled && comp.effective_weight > 0 {
+                    active_routes.push(ActiveWanRoute {
+                        wan: wan.clone(),
+                        weight: comp.effective_weight,
+                    });
+                    current_active_map.insert(wan.rci_id.clone(), (wan.ipv4.clone(), wan.fwmark));
+                }
+            }
+
+            let active_wan_pairs: Vec<(String, u32)> = active_routes
+                .iter()
+                .map(|r| (r.wan.rci_id.clone(), r.wan.fwmark))
+                .collect();
+            let vk_excluded_ids = rt.vk_zero_guard.evaluate(
+                &active_wan_pairs,
+                mw_cfg.enabled && cfg.vkturn.enabled && vk_connected,
+                &vk_wan_streams,
+                now,
+            );
+            for newly_ex in vk_excluded_ids.difference(&rt.last_vk_excluded) {
+                if let Some(w) = discovered.iter().find(|w| &w.rci_id == newly_ex) {
+                    crate::log_w!(
+                        "[MULTI-WAN] Канал {} ({}): 0 потоков VK-туннеля >30с (UDP/TURN недоступен) — перекидываю 100% потоков VK на живые WAN (Direct не затронут)",
+                        w.name,
+                        w.linux_iface
+                    );
+                }
+            }
+            rt.last_vk_excluded = vk_excluded_ids.clone();
 
             for ((wan, health), comp) in discovered
                 .iter()
@@ -460,13 +658,29 @@ impl MultiWanManager {
                     .get(wan.rci_id.as_str())
                     .copied()
                     .unwrap_or((true, 50));
-                if mw_cfg.enabled && comp.effective_weight > 0 {
-                    active_routes.push(ActiveWanRoute {
-                        wan: wan.clone(),
-                        weight: comp.effective_weight,
-                    });
-                    current_active_map.insert(wan.rci_id.clone(), (wan.ipv4.clone(), wan.fwmark));
-                }
+                let fwmark_hex = mark_hex(wan.fwmark);
+                let vk_streams = if mw_cfg.enabled && cfg.vkturn.enabled && vk_connected {
+                    vk_wan_streams
+                        .get(&fwmark_hex)
+                        .map(|&v| v.max(0) as u32)
+                        .or_else(|| {
+                            if comp.effective_weight > 0 {
+                                Some(0)
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+                let vk_excluded = vk_excluded_ids.contains(&wan.rci_id);
+                let probe_reason = if health.probe_reason.is_some() {
+                    health.probe_reason.clone()
+                } else if vk_excluded {
+                    Some("vk_udp_blocked".to_string())
+                } else {
+                    None
+                };
                 channels_status.push(MultiWanChannelStatus {
                     rci_id: wan.rci_id.clone(),
                     name: wan.name.clone(),
@@ -476,7 +690,7 @@ impl MultiWanManager {
                     gateway: wan.gateway.clone(),
                     slot: wan.slot,
                     table_id: wan.table_id,
-                    fwmark_hex: mark_hex(wan.fwmark),
+                    fwmark_hex,
                     enabled,
                     state: comp.display_state,
                     flapping: health.flapping,
@@ -486,6 +700,9 @@ impl MultiWanManager {
                     loss_pct: health.loss_pct,
                     manual_weight,
                     effective_weight: comp.effective_weight,
+                    probe_reason,
+                    vk_streams,
+                    vk_excluded,
                 });
             }
 
@@ -497,8 +714,9 @@ impl MultiWanManager {
                 .collect();
             rt.prev_active_wans = current_active_map;
 
+            let vk_routes = renormalize_routes_for_vk(&active_routes, &vk_excluded_ids);
             let spec = if mw_cfg.enabled {
-                format_wan_marks_spec(&active_routes)
+                format_wan_marks_spec(&vk_routes)
             } else {
                 String::new()
             };
@@ -519,6 +737,12 @@ impl MultiWanManager {
                 mgmt_ports.push(panel_port);
             }
 
+            let main_default_iface = if mw_cfg.enabled {
+                detect_main_default_iface().await
+            } else {
+                None
+            };
+
             let plan = if mw_cfg.enabled {
                 Some(
                     build_routing_plan_full(
@@ -530,7 +754,8 @@ impl MultiWanManager {
                         use_ipset,
                         mgmt_ports,
                     )
-                    .with_ecmp_supported(ecmp_supported),
+                    .with_ecmp_supported(ecmp_supported)
+                    .with_main_default_iface(main_default_iface),
                 )
             } else {
                 None

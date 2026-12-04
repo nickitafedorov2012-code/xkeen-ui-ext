@@ -1412,6 +1412,9 @@ export interface MultiWanChannelStatus {
   loss_pct: number
   manual_weight: number
   effective_weight: number
+  probe_reason?: string | null
+  vk_streams?: number | null
+  vk_excluded?: boolean
 }
 
 export interface MultiWanStatus {
@@ -1439,4 +1442,71 @@ export interface MultiWanConfig {
   mode: MultiWanWeightMode
   single_ip_subscriptions: boolean
   channels: MultiWanChannelConfig[]
+}
+
+export interface WanBenchResult {
+  rci_id: string
+  name: string
+  linux_iface: string
+  max_mbps: number
+  cpu_max_core_pct: number
+  recommended_weight: number
+}
+
+export interface DirectBenchResult {
+  total_mbps: number
+  per_wan_mbps: Record<string, number>
+  sum_of_singles_mbps: number
+  efficiency_pct: number
+  cpu_avg_pct: number
+  cpu_max_core_pct: number
+}
+
+export interface VkStepBenchResult {
+  label: string
+  links_count: number
+  streams: number
+  extra_threads: boolean
+  allow_hash_redistribution: boolean
+  connected_streams: number
+  csq0_mbps: number
+  wan_sum_mbps: number
+  per_wan_mbps: Record<string, number>
+  cpu_avg_pct: number
+  cpu_max_core_pct: number
+  rx_drops: number
+  tx_drops: number
+  is_baseline: boolean
+  is_best: boolean
+}
+
+export interface AutoTuneRecommendation {
+  weights: MultiWanChannelConfig[]
+  vk_links_count?: number | null
+  vk_streams?: number | null
+  vk_extra_threads?: boolean | null
+  vk_allow_hash_redistribution?: boolean | null
+  vk_baseline_mbps?: number | null
+  vk_best_mbps?: number | null
+  direct_total_mbps?: number | null
+  summary: string
+}
+
+export interface AutoTuneStatus {
+  running: boolean
+  generation: number
+  stage: string
+  progress_pct: number
+  current_step_label: string
+  started_ts: number
+  finished_ts?: number | null
+  elapsed_secs: number
+  auto_apply: boolean
+  applied: boolean
+  log_lines: string[]
+  per_wan: WanBenchResult[]
+  direct_result?: DirectBenchResult | null
+  vk_steps: VkStepBenchResult[]
+  recommendation?: AutoTuneRecommendation | null
+  error?: string | null
 }
