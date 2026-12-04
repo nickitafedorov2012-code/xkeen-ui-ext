@@ -3847,6 +3847,7 @@ rules:
 ";
         let mut cfg = crate::config::AppConfig::default();
         assert_eq!(cfg.routing_presets.proxy_mode, "blocked_only");
+        assert_eq!(cfg.routing_presets.torrent_trackers_mode, "proxy");
         assert_eq!(cfg.routing_presets.torrent_mode, "direct");
         assert!(!cfg.zapret.enabled);
 
@@ -3854,7 +3855,7 @@ rules:
         cfg.direct_domains = vec!["custom-direct.example".into()];
         cfg.routing_presets.torrent_client_ports = vec![1569];
 
-        // 1. Дефолтный режим blocked_only (локальный шаблон zxc-rv)
+        // 1. Дефолтный режим blocked_only: трекеры через PROXY, retracker.local и P2P-порты DIRECT
         let (applied, _) = apply_routing(base_yaml, &cfg).expect("apply_routing blocked_only");
         assert!(applied.contains("redir-port: 5000"), "must preserve redir-port");
         assert!(applied.contains("tproxy-port: 5001"), "must preserve tproxy-port");
@@ -3864,7 +3865,9 @@ rules:
         assert!(applied.contains("youtube@domain:"), "must include youtube@domain provider");
         assert!(applied.contains("proxy: PROXY"), "rule-providers must use active proxy group");
         assert!(applied.contains("- RULE-SET,refilter@domain,PROXY"), "must include refilter rule");
-        assert!(applied.contains("- DOMAIN-SUFFIX,t-ru.org,DIRECT"), "must include t-ru.org torrent rule even when zapret is disabled");
+        assert!(applied.contains("- DOMAIN-SUFFIX,rutracker.org,PROXY"), "default trackers mode must route tracker websites via PROXY");
+        assert!(applied.contains("- DOMAIN-SUFFIX,t-ru.org,PROXY"), "default trackers mode must route t-ru.org via PROXY");
+        assert!(applied.contains("- DOMAIN-SUFFIX,retracker.local,DIRECT"), "local retracker must always stay DIRECT");
         assert!(applied.contains("- DST-PORT,6881-6889,DIRECT"), "must include DHT/P2P port rule");
         assert!(applied.contains("- SRC-PORT,1569,DIRECT"), "must include torrent client SRC-PORT");
         assert!(applied.contains("- DST-PORT,1569,DIRECT"), "must include torrent client DST-PORT");
@@ -3880,26 +3883,34 @@ rules:
         let (third, _) = apply_routing(&second, &cfg).expect("third pass blocked_only");
         assert_eq!(second, third, "apply_routing must be idempotent in blocked_only mode");
 
-        // 2. Переключение в all_except_ru + torrent_mode = proxy
+        // 2. Переключение в all_except_ru + torrent_mode = proxy + torrent_trackers_mode = direct
         cfg.routing_presets.proxy_mode = "all_except_ru".into();
         cfg.routing_presets.torrent_mode = "proxy".into();
+        cfg.routing_presets.torrent_trackers_mode = "direct".into();
         let (all_ru, _) = apply_routing(&applied, &cfg).expect("apply_routing all_except_ru");
         assert!(!all_ru.contains(ZXC_PROVIDERS_BEGIN), "all_except_ru must strip zxc rule-providers block");
         assert!(all_ru.contains("- GEOSITE,category-ru,DIRECT"), "all_except_ru must include category-ru");
         assert!(all_ru.contains("- GEOIP,RU,DIRECT"), "all_except_ru must include GEOIP,RU");
         assert!(all_ru.contains("- MATCH,PROXY"), "all_except_ru must end with MATCH,PROXY");
-        assert!(all_ru.contains("- DOMAIN-SUFFIX,t-ru.org,PROXY"), "torrent_mode=proxy must route torrents via PROXY");
+        assert!(all_ru.contains("- DOMAIN-SUFFIX,rutracker.org,DIRECT"), "torrent_trackers_mode=direct must route tracker sites DIRECT independently of torrent_mode");
+        assert!(all_ru.contains("- DOMAIN-SUFFIX,t-ru.org,DIRECT"), "torrent_trackers_mode=direct must route t-ru.org DIRECT");
+        assert!(all_ru.contains("- DST-PORT,6881-6889,PROXY"), "torrent_mode=proxy must route P2P ports via PROXY");
         assert!(all_ru.contains("- SRC-PORT,1569,PROXY"), "torrent_mode=proxy must route client ports via PROXY");
         assert!(all_ru.contains("custom-force.example"), "must preserve force_domains on mode switch");
         assert!(all_ru.contains("custom-direct.example"), "must preserve direct_domains on mode switch");
 
-        // 3. Обратное переключение в blocked_only
+        // 3. Обратное переключение в blocked_only + трекеры обратно в proxy + P2P в direct
         cfg.routing_presets.proxy_mode = "blocked_only".into();
+        cfg.routing_presets.torrent_trackers_mode = "proxy".into();
         cfg.routing_presets.torrent_mode = "direct".into();
         let (back, _) = apply_routing(&all_ru, &cfg).expect("switch back to blocked_only");
         assert!(back.contains("- RULE-SET,refilter@domain,PROXY"));
         assert!(back.contains("- MATCH,DIRECT"));
-        assert!(back.contains("- DOMAIN-SUFFIX,t-ru.org,DIRECT"));
+        assert!(back.contains("- DOMAIN-SUFFIX,rutracker.org,PROXY"));
+        assert!(back.contains("- DOMAIN-SUFFIX,t-ru.org,PROXY"));
+        assert!(back.contains("- DOMAIN-SUFFIX,retracker.local,DIRECT"));
+        assert!(back.contains("- DST-PORT,6881-6889,DIRECT"));
+        assert!(back.contains("- SRC-PORT,1569,DIRECT"));
     }
 
     #[test]

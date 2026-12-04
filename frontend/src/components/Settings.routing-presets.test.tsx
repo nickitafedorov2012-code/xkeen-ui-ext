@@ -17,6 +17,7 @@ function baseSettings(): AppSettings {
     mihomo: { host: '127.0.0.1', port: 9090, secret: '', config_path: '/opt/etc/mihomo/config.yaml', device_providers: [], gomemlimit_mb: 0 },
     routing_presets: {
       proxy_mode: 'blocked_only',
+      torrent_trackers_mode: 'proxy',
       torrent_mode: 'direct',
       torrent_client_ports: [1569],
       ru_tlds_direct: true,
@@ -142,5 +143,65 @@ describe('SystemSettingsCards — Правила маршрутизации (Б�
       applyBtn!.click()
     })
     expect(apiPostMock).toHaveBeenCalledWith('routing/apply-default-presets', {})
+  })
+
+  it('показывает два независимых переключателя: «Трекеры» (Через VPN) и «Торренты и P2P» (Напрямую)', async () => {
+    const settings = baseSettings()
+    const patchMock = vi.fn()
+    await act(async () => {
+      root!.render(
+        <SystemSettingsCards
+          settings={settings}
+          saving={false}
+          patch={patchMock}
+          save={vi.fn()}
+          adblockEnabled={false}
+          adblockBusy={false}
+          handleToggleAdblock={vi.fn()}
+          svc={vi.fn()}
+          svcBusy=""
+          dnsMode="fake-ip"
+          dnsModeBusy={false}
+          handleSetDnsMode={vi.fn()}
+          geoInfo={null}
+          geoUpdating={false}
+          handleUpdateGeo={vi.fn()}
+          backups={[]}
+          backupDir="/opt/backups"
+          backupBusy={false}
+          backupFileRef={createRef<HTMLInputElement>()}
+          createBackup={vi.fn()}
+          handleImportBackup={vi.fn()}
+          restoreBackup={vi.fn()}
+          deleteBackup={vi.fn()}
+          notify={vi.fn()}
+        />
+      )
+    })
+
+    const trackersRow = container!.querySelector('[data-testid="torrent-trackers-row"]')
+    const p2pRow = container!.querySelector('[data-testid="torrent-p2p-row"]')
+    expect(trackersRow).toBeTruthy()
+    expect(p2pRow).toBeTruthy()
+
+    const trackersRadios = Array.from(trackersRow!.querySelectorAll('[role="radio"]'))
+    expect(trackersRadios.find((r) => r.textContent?.includes('Через VPN'))?.getAttribute('aria-checked')).toBe('true')
+    const p2pRadios = Array.from(p2pRow!.querySelectorAll('[role="radio"]'))
+    expect(p2pRadios.find((r) => r.textContent?.includes('Напрямую'))?.getAttribute('aria-checked')).toBe('true')
+
+    const trackersDirectBtn = trackersRadios.find((r) => r.textContent?.includes('Напрямую')) as HTMLButtonElement | undefined
+    expect(trackersDirectBtn).toBeTruthy()
+    await act(async () => {
+      trackersDirectBtn!.click()
+    })
+    expect(apiPostMock).toHaveBeenCalledWith(
+      'settings',
+      expect.objectContaining({
+        routing_presets: expect.objectContaining({
+          torrent_trackers_mode: 'direct',
+          torrent_mode: 'direct',
+        }),
+      })
+    )
   })
 })

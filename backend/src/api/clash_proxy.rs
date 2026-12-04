@@ -635,15 +635,19 @@ pub async fn test_rule_match(
         || domain == "torrent"
         || domain.ends_with(".torrent");
     if is_torrent_tracker {
-        let torrent_proxy = cfg.routing_presets.torrent_mode.trim().eq_ignore_ascii_case("proxy");
-        let (target_group, resolved_server, reason) = if torrent_proxy {
-            ("PROXY", active_srv.clone(), "Торренты и P2P направлены через VPN (настройка «Торренты и P2P»)")
+        let is_local_retracker = domain == "retracker.local" || domain.ends_with(".retracker.local");
+        let trackers_direct = is_local_retracker
+            || cfg.routing_presets.torrent_trackers_mode.trim().eq_ignore_ascii_case("direct");
+        let (target_group, resolved_server, reason) = if is_local_retracker {
+            ("DIRECT", "DIRECT (Напрямую)".to_string(), "Локальный ретрекер провайдера всегда идёт напрямую")
+        } else if !trackers_direct {
+            ("PROXY", active_srv.clone(), "Сайты трекеров направлены через VPN (настройка «Трекеры»)")
         } else {
-            ("DIRECT", "DIRECT (Напрямую)".to_string(), "Торренты и P2P направлены напрямую (анти-DMCA, независимо от Zapret)")
+            ("DIRECT", "DIRECT (Напрямую)".to_string(), "Сайты трекеров направлены напрямую (настройка «Трекеры»)")
         };
         return api_ok(json!({
             "matched_rule": format!("DOMAIN-SUFFIX,{domain},{target_group}"),
-            "rule_type": "ROUTING_PRESET_TORRENT",
+            "rule_type": "ROUTING_PRESET_TORRENT_TRACKER",
             "target_group": target_group,
             "resolved_server": resolved_server,
             "reason": reason,

@@ -99,13 +99,20 @@ fn default_torrent_mode() -> String {
     "direct".into()
 }
 
-/// Настройки базовых пресетов маршрутизации Mihomo (режим проксирования, торренты, QUIC, игровые загрузки).
+fn default_torrent_trackers_mode() -> String {
+    "proxy".into()
+}
+
+/// Настройки базовых пресетов маршрутизации Mihomo (режим проксирования, трекеры, торренты, QUIC, игровые загрузки).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct RoutingPresetsConfig {
     /// Режим проксирования: "blocked_only" (по умолчанию, локальный шаблон zxc-rv refilter+zkeenip) | "all_except_ru".
     #[serde(default = "default_proxy_mode")]
     pub proxy_mode: String,
+    /// Маршрутизация сайтов трекеров (RuTracker, Rutor, Kinozal и др.): "proxy" (по умолчанию, через VPN) | "direct".
+    #[serde(default = "default_torrent_trackers_mode")]
+    pub torrent_trackers_mode: String,
     /// Маршрутизация торрентов и P2P: "direct" (по умолчанию, анти-DMCA) | "proxy".
     #[serde(default = "default_torrent_mode")]
     pub torrent_mode: String,
@@ -127,6 +134,7 @@ impl Default for RoutingPresetsConfig {
     fn default() -> Self {
         Self {
             proxy_mode: default_proxy_mode(),
+            torrent_trackers_mode: default_torrent_trackers_mode(),
             torrent_mode: default_torrent_mode(),
             torrent_client_ports: Vec::new(),
             ru_tlds_direct: true,

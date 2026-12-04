@@ -298,14 +298,24 @@ pub fn apply_routing_presets_rules(yaml: &str, cfg: &crate::config::AppConfig) -
     block.push("  - DOMAIN-SUFFIX,home.arpa,DIRECT".to_string());
     block.push("  - DST-PORT,123,DIRECT".to_string());
 
-    // 2. Торренты и P2P (работают всегда, независимо от zapret.enabled)
+    // 2. Трекеры (сайты) и Торренты (P2P) — два независимых переключателя (работают всегда, независимо от zapret.enabled)
+    let trackers_target = if presets.torrent_trackers_mode.trim().eq_ignore_ascii_case("direct") {
+        "DIRECT"
+    } else {
+        proxy_target.as_str()
+    };
     let torrent_target = if presets.torrent_mode.trim().eq_ignore_ascii_case("proxy") {
         proxy_target.as_str()
     } else {
         "DIRECT"
     };
     for d in TORRENT_DOMAINS {
-        block.push(format!("  - DOMAIN-SUFFIX,{d},{torrent_target}"));
+        let domain_target = if *d == "retracker.local" {
+            "DIRECT"
+        } else {
+            trackers_target
+        };
+        block.push(format!("  - DOMAIN-SUFFIX,{d},{domain_target}"));
     }
     block.push(format!("  - DST-PORT,6881-6889,{torrent_target}"));
     let mut seen_ports = std::collections::BTreeSet::new();

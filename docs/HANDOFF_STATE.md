@@ -1,22 +1,25 @@
 # HANDOFF STATE — XKeen Route
 
-## Последнее обновление: 2026-12-04 16:20 MSK
+## Последнее обновление: 2026-12-04 17:12 MSK
 
-## Статус: [DONE] — Все 3 блока реализованы, покрыты тестами, визуально проверены и собраны под ARM64; ожидается SSH-пароль для стенда `192.168.1.1` или подтверждение коммита/версии (`v1.17.4-beta.3`)
+## Статус: [DONE] — Разделены переключатели «Трекеры» (`torrent_trackers_mode`) и «Торренты и P2P» (`torrent_mode`); проверено на `192.168.1.1`
+
+### Изменённые файлы
+- `backend/src/config.rs`: добавлено поле `RoutingPresetsConfig.torrent_trackers_mode` (`"proxy"` по умолчанию | `"direct"`).
+- `backend/src/routing/presets.rs`: домены трекеров (`TORRENT_DOMAINS`, кроме `retracker.local` → `DIRECT`) управляются `torrent_trackers_mode`, а P2P-порты (`6881-6889` и `torrent_client_ports`) — `torrent_mode`.
+- `backend/src/api/clash_proxy.rs`: проверка маршрута доменов трекеров приведена в соответствие с `torrent_trackers_mode` и `retracker.local`.
+- `frontend/src/types.ts`, `frontend/src/components/settings/SystemSettingsCards.tsx`: добавлен отдельный переключатель **«Трекеры»** (`Через VPN` / `Напрямую`), оставлен **«Торренты и P2P»** (`Напрямую` / `Через VPN`).
+- `backend/src/routing/tests.rs`, `frontend/src/components/Settings.routing-presets.test.tsx`: добавлены анти-регрессионные тесты.
 
 ### Выполненные проверки
-- `frontend`: `npx vitest run` → **54/54 файлов, 446/446 тестов PASSED** ✅
-- `frontend`: `npm run build` (`tsc && vite build`) → **built in 4.21s, 0 ошибок TS** ✅
-- `backend`: `cargo test` → **955/955 тестов PASSED** ✅
-- `backend`: `cargo zigbuild --release --target aarch64-unknown-linux-musl` → собран `backend/target/aarch64-unknown-linux-musl/release/xkeen-route` ✅
-- **Стенд `192.168.1.1`**:
-  - HTTP API `:1001` доступен, сняты базовые метрики до оптимизации (`mihomo` PID 2992: `214.5 МБ RSS` из `486 МБ`, свободно `47 МБ`).
-  - Создан резервный бэкап панели: `xr-20261204-131251-495` (`/opt/backups/xkeen-route/xr-20261204-131251-495`).
-  - SSH `:222` (`root@192.168.1.1`) требует пароль (нет SSH-ключа).
-- **Визуальный аудит скриншотов** (`read_file` лично):
-  - Desktop Dark `1440×900`, Desktop Light `1440×900`, Mobile Light `390×844` — все 3 визуальных дефекта (контраст активного сегмента «Напрямую» в Light Mode, отступы `SegmentedControl` на мобилке, ширина поля портов) устранены и перепроверены на свежих скриншотах.
+- `frontend`: `npx vitest run` → **447/447 PASSED**, `npm run build` (`tsc && vite build`) → **OK (2.47s)**.
+- `backend`: `cargo test` → **955/955 PASSED**.
+- `backend`: `cargo zigbuild --release --target aarch64-unknown-linux-musl` → **OK**.
+- **Тестовый роутер `192.168.1.1`** (бэкап старого бинарника: `/opt/sbin/xkeen-route.bak`):
+  - `GET /api/settings` → `torrent_trackers_mode: "proxy"`, `torrent_mode: "direct"`.
+  - `/opt/etc/mihomo/config.yaml` → `rutracker.org`, `rutor.info`, `kinozal.tv`, `t-ru.org` и др. идут через `PROXY`; `retracker.local` и `DST-PORT,6881-6889` идут через `DIRECT`.
+  - `iptables -t mangle -S XKEEN_P2P_BYPASS` → UDP `6881:6889` обходят TPROXY.
+  - Mihomo PID `24730`: `VmRSS 98.9 MB`, `VmSwap 0 kB`.
 
 ### Следующий шаг [NEXT]
-1. Получить подтверждение пользователя на:
-   - заливку собранного ARM64-бинарника на `192.168.1.1` (нужен SSH-пароль `root` для порта `222`, либо обновление через GitHub Release),
-   - разрешение на коммит, пуш, тег и номер бета-версии (предлагается **`v1.17.4-beta.3`**) с записью «Что нового» в `DEVELOPMENT.md` и обновлением ссылок/сидов.
+- Ожидание разрешения пользователя на коммит/пуш и подтверждения номера версии (`v1.17.4-beta.4`).

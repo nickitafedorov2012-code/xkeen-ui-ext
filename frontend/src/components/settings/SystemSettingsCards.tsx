@@ -9,6 +9,7 @@ import { isLiteEdition } from '../../utils/edition'
 
 const DEFAULT_ROUTING_PRESETS: RoutingPresetsConfig = {
   proxy_mode: 'blocked_only',
+  torrent_trackers_mode: 'proxy',
   torrent_mode: 'direct',
   torrent_client_ports: [],
   ru_tlds_direct: true,
@@ -197,10 +198,31 @@ export function SystemSettingsCards({
               </p>
             </div>
 
-            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 10 }} data-testid="torrent-trackers-row">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                Трекеры
+                <HelpTip text="Маршрут для сайтов трекеров (RuTracker, Rutor, Kinozal, NNM-Club и др.). Режим «Через VPN» открывает заблокированные сайты и HTTP-трекеры, а локальный retracker.local всегда идёт напрямую." />
+              </span>
+              <SegmentedControl
+                size="sm"
+                value={routingPresets.torrent_trackers_mode === 'direct' ? 'direct' : 'proxy'}
+                onChange={(val) =>
+                  saveRoutingPresets(
+                    { ...routingPresets, torrent_trackers_mode: val },
+                    val === 'proxy' ? 'Трекеры направлены через VPN' : 'Трекеры направлены напрямую'
+                  )
+                }
+                options={[
+                  { value: 'proxy', label: 'Через VPN', disabled: presetsBusy },
+                  { value: 'direct', label: 'Напрямую', disabled: presetsBusy },
+                ]}
+              />
+            </div>
+
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 10 }} data-testid="torrent-p2p-row">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 Торренты и P2P
-                <HelpTip text="Работает всегда, независимо от Zapret. Режим «Напрямую» исключает трекеры, DHT/P2P-порты 6881–6889 и порты клиента из VPN (защита от DMCA и обрезки P2P на сервере)." />
+                <HelpTip text="Работает всегда, независимо от Zapret. Режим «Напрямую» пускает DHT/P2P-порты 6881–6889 и порты клиента мимо VPN (защита от DMCA и обрезки P2P на сервере)." />
               </span>
               <SegmentedControl
                 size="sm"

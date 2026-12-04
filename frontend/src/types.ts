@@ -449,6 +449,7 @@ export interface WhitelistDetectorStatus {
 
 export interface RoutingPresetsConfig {
   proxy_mode: 'blocked_only' | 'all_except_ru' | string
+  torrent_trackers_mode?: 'proxy' | 'direct' | string
   torrent_mode: 'direct' | 'proxy' | string
   torrent_client_ports: number[]
   ru_tlds_direct: boolean
