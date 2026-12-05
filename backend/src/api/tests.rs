@@ -1,4 +1,4 @@
-mod settings_and_service_regression_tests {
+﻿mod settings_and_service_regression_tests {
     use super::super::{
         build_gaming_full_tunnel_commands, build_whitelist_full_tunnel_commands, full_tunnel_resync_needed,
         mask_settings_for_api, merge_adguard_config_patch, merge_settings_update, resolve_active_dns_port, resolve_active_dns_port_with_health,
@@ -1970,6 +1970,7 @@ mod core_tests {
                 host: "Выбран: test".into(),
                 port: 0,
                 is_active: true,
+                is_pool_selected: false,
                 is_priority: false,
                 ping_ms: 79,
                 provider: Some("__pool__".into()),
@@ -1984,6 +1985,7 @@ mod core_tests {
                 host: "us.example.com".into(),
                 port: 443,
                 is_active: false,
+                is_pool_selected: false,
                 is_priority: false,
                 ping_ms: 120,
                 provider: Some("sub1".into()),
@@ -2068,6 +2070,7 @@ mod core_tests {
             host: "1.1.1.1".into(),
             port: 443,
             is_active: true,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 50,
             provider: None,
@@ -2087,6 +2090,7 @@ mod core_tests {
             host: "1.1.1.2".into(),
             port: 443,
             is_active: true,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 20,
             provider: None,
@@ -2417,7 +2421,7 @@ mod core_tests {
         cfg.whitelist_providers = vec!["bs-sub".into()];
         let srv = |name: &str, prov: Option<&str>| crate::mihomo::Server {
             id: name.into(), name: name.into(), protocol: "vless".into(), host: "h".into(), port: 443,
-            is_active: true, is_priority: false, ping_ms: 0, provider: prov.map(String::from),
+            is_active: true, is_pool_selected: false, is_priority: false, ping_ms: 0, provider: prov.map(String::from),
             provider_name: None, is_pool: false, resolved_ip: None,
         };
         let bs_srv = srv("RU [БС]", None);

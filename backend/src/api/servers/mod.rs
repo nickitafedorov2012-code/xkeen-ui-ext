@@ -24,13 +24,20 @@ pub async fn get_servers(State(state): State<AppState>) -> Response {
                     let custom_alias = cfg.server_aliases.get(&s.id).cloned();
                     let is_whitelist = crate::failover::is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg);
                     // PING-AUTO: живой замер из кэша панели важнее протухшей истории
-                    // healthcheck-а mihomo (обновляется лишь раз в ~5 минут)
-                    let ping_ms = mihomo::cached_ping(&s.id).unwrap_or(s.ping_ms);
+                    // healthcheck-а mihomo (обновляется лишь раз в ~5 минут), но для пустых
+                    // пулов (COMPATIBLE / 0 серверов) всегда оставляем -1.
+                    let ping_ms = if s.host == mihomo::NO_SERVERS_HOST_LABEL {
+                        -1
+                    } else {
+                        mihomo::cached_ping(&s.id).unwrap_or(s.ping_ms)
+                    };
                     json!({
                         "id": s.id, "name": s.name, "protocol": s.protocol,
                         "host": s.host, "port": s.port,
                         "resolved_ip": s.resolved_ip,
-                        "is_active": s.is_active, "is_priority": s.is_priority,
+                        "is_active": s.is_active,
+                        "is_pool_selected": s.is_pool_selected,
+                        "is_priority": s.is_priority,
                         "is_google_ai": is_google_ai,
                         "flow_status": flow_status,
                         "ping_ms": ping_ms,

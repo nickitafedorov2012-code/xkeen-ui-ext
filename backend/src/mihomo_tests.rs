@@ -2245,3 +2245,82 @@ async fn regression_reload_config_preserves_fastest_and_fallback_selection_witho
         "🛡️ Whitelist must keep its BS target server instead of Fastest: {recorded:?}"
     );
 }
+
+#[tokio::test]
+async fn regression_task4_and_task8_compatible_placeholder_and_single_is_active() {
+    let _lock = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_proxies_cache_for_test();
+
+    // Case 1: Fastest points to COMPATIBLE (0 servers) -> ping_ms = -1, host = "Нет доступных серверов"
+    let mut proxies_empty = BTreeMap::new();
+    proxies_empty.insert(
+        "PROXY".to_string(),
+        json!({ "type": "Selector", "now": "Fastest", "all": ["Fastest", "Fallback", "DIRECT"] }),
+    );
+    proxies_empty.insert(
+        "Fastest".to_string(),
+        json!({ "type": "URLTest", "now": "COMPATIBLE", "history": [{ "delay": 42 }] }),
+    );
+    proxies_empty.insert(
+        "Fallback".to_string(),
+        json!({ "type": "Fallback", "now": "DIRECT", "history": [{ "delay": 15 }] }),
+    );
+    set_proxies_cache_for_test(proxies_empty, std::time::Instant::now());
+    set_provider_proxies_cache_for_test(BTreeMap::new(), std::time::Instant::now());
+
+    let mut cfg = AppConfig::default();
+    cfg.mihomo.config_path = "/nonexistent/test-config.yaml".into();
+    let http = reqwest::Client::new();
+    let servers_empty = get_servers(&http, &cfg, &[]).await.expect("get_servers");
+    let fastest_empty = servers_empty.iter().find(|s| s.id == "Fastest").expect("Fastest");
+    assert_eq!(fastest_empty.ping_ms, -1);
+    assert_eq!(fastest_empty.host, NO_SERVERS_HOST_LABEL);
+    assert!(fastest_empty.is_active);
+    let fallback_empty = servers_empty.iter().find(|s| s.id == "Fallback").expect("Fallback");
+    assert_eq!(fallback_empty.ping_ms, -1);
+    assert_eq!(fallback_empty.host, NO_SERVERS_HOST_LABEL);
+    assert!(!fallback_empty.is_active);
+
+    // Case 2: PROXY -> Fastest -> VK-туннель [БС] -> strictly ONE is_active=true (Fastest),
+    // while VK-туннель [БС] gets is_active=false and is_pool_selected=true.
+    let mut proxies_pool = BTreeMap::new();
+    proxies_pool.insert(
+        "PROXY".to_string(),
+        json!({ "type": "Selector", "now": "Fastest", "all": ["Fastest", "DE-1", crate::vkturn::PROXY_NAME] }),
+    );
+    proxies_pool.insert(
+        "Fastest".to_string(),
+        json!({ "type": "URLTest", "now": crate::vkturn::PROXY_NAME, "history": [{ "delay": 55 }] }),
+    );
+    proxies_pool.insert(
+        "DE-1".to_string(),
+        json!({ "type": "VLESS", "server": "1.2.3.4", "port": 443, "history": [{ "delay": 80 }] }),
+    );
+    proxies_pool.insert(
+        crate::vkturn::PROXY_NAME.to_string(),
+        json!({ "type": "Direct", "history": [{ "delay": 55 }] }),
+    );
+    set_proxies_cache_for_test(proxies_pool, std::time::Instant::now());
+    set_provider_proxies_cache_for_test(BTreeMap::new(), std::time::Instant::now());
+
+    cfg.vkturn.enabled = true;
+    cfg.vkturn.peer = "185.10.20.30:46000".into();
+    let servers_pool = get_servers(&http, &cfg, &[]).await.expect("get_servers pool");
+    let active_cards: Vec<&Server> = servers_pool.iter().filter(|s| s.is_active).collect();
+    assert_eq!(
+        active_cards.len(),
+        1,
+        "Invariant: strictly ONE card may have is_active=true, got: {:?}",
+        active_cards.iter().map(|s| &s.id).collect::<Vec<_>>()
+    );
+    assert_eq!(active_cards[0].id, "Fastest");
+
+    let vk_card = servers_pool
+        .iter()
+        .find(|s| s.id == crate::vkturn::PROXY_NAME)
+        .expect("VK card");
+    assert!(!vk_card.is_active, "Leaf inside Fastest must have is_active=false");
+    assert!(vk_card.is_pool_selected, "Leaf selected by Fastest must have is_pool_selected=true");
+
+    clear_proxies_cache_for_test();
+}

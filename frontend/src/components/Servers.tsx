@@ -29,6 +29,7 @@ export function mergePolledServerInfo(prev: ServerInfo, fresh: ServerInfo): Serv
     host: fresh.host,
     resolved_ip: fresh.resolved_ip,
     is_active: fresh.is_active,
+    is_pool_selected: fresh.is_pool_selected,
     now_node: fresh.now_node,
     ping_ms: fresh.ping_ms,
   }

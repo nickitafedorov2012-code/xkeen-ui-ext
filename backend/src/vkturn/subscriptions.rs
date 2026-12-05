@@ -154,12 +154,23 @@ pub fn build_candidate_urls(url: &reqwest::Url, allow_http: bool) -> Vec<reqwest
     out
 }
 
-fn build_sub_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
+pub(crate) fn is_ip_host(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .is_some_and(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok())
+}
+
+fn build_sub_http_client(
+    proxy_url: Option<&str>,
+    accept_invalid_certs: bool,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(READ_TIMEOUT)
         .user_agent("focsq-client");
+    if accept_invalid_certs {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
     if let Some(proxy) = proxy_url.filter(|p| !p.trim().is_empty()) {
         let p = reqwest::Proxy::all(proxy)
             .map_err(|e| format!("Некорректный адрес прокси Mihomo: {e}"))?;
@@ -254,13 +265,14 @@ pub async fn fetch_subscription_with_fallback(
 
     let mut last_err = "Не удалось загрузить подписку".to_string();
 
+    let accept_invalid_certs = is_ip_host(&parsed_url);
     let mut clients: Vec<(&'static str, reqwest::Client)> = Vec::new();
     if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        if let Ok(c) = build_sub_http_client(Some(p)) {
+        if let Ok(c) = build_sub_http_client(Some(p), accept_invalid_certs) {
             clients.push(("mihomo-proxy", c));
         }
     }
-    if let Ok(c) = build_sub_http_client(None) {
+    if let Ok(c) = build_sub_http_client(None, accept_invalid_certs) {
         clients.push(("direct", c));
     }
 

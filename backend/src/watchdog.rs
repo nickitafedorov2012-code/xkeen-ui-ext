@@ -81,6 +81,78 @@ pub fn is_service_stopped() -> bool {
     SERVICE_MANUALLY_STOPPED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+#[derive(Clone, Debug)]
+struct ServiceTransition {
+    state: String,
+    progress: u8,
+    label: String,
+    updated_at: std::time::Instant,
+}
+
+static SERVICE_TRANSITION: std::sync::LazyLock<std::sync::RwLock<Option<ServiceTransition>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// Максимальное время жизни переходного статуса (защита от залипания при панике/таймауте).
+const SERVICE_TRANSITION_TTL_SECS: u64 = 60;
+
+pub fn set_service_transition(state: &str, progress: u8, label: &str) {
+    if let Ok(mut guard) = SERVICE_TRANSITION.write() {
+        *guard = Some(ServiceTransition {
+            state: state.to_string(),
+            progress: progress.min(100),
+            label: label.to_string(),
+            updated_at: std::time::Instant::now(),
+        });
+    }
+}
+
+pub fn clear_service_transition() {
+    if let Ok(mut guard) = SERVICE_TRANSITION.write() {
+        *guard = None;
+    }
+}
+
+/// RAII-гард: гарантированно сбрасывает переходный статус сервиса при любом выходе из функции.
+pub struct ServiceTransitionGuard;
+
+impl ServiceTransitionGuard {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Drop for ServiceTransitionGuard {
+    fn drop(&mut self) {
+        clear_service_transition();
+    }
+}
+
+/// Вычисляет 7-состоянный статус сервиса для GET /api/status:
+/// running | starting | restarting | applying | stopping | degraded | stopped.
+pub fn compute_service_status(
+    service_stopped: bool,
+    mihomo_available: bool,
+) -> (String, u8, Option<String>) {
+    if let Ok(guard) = SERVICE_TRANSITION.read() {
+        if let Some(ref tr) = *guard {
+            if tr.updated_at.elapsed().as_secs() < SERVICE_TRANSITION_TTL_SECS {
+                return (tr.state.clone(), tr.progress, Some(tr.label.clone()));
+            }
+        }
+    }
+    if service_stopped {
+        return ("stopped".to_string(), 0, None);
+    }
+    if !mihomo_available || is_mihomo_down() {
+        return (
+            "degraded".to_string(),
+            0,
+            Some("Сбой ядра / переподключение…".to_string()),
+        );
+    }
+    ("running".to_string(), 100, None)
+}
+
 static LAST_OWN_YAML_HASH: std::sync::LazyLock<std::sync::RwLock<Option<String>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
 
@@ -837,6 +909,7 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
 
             let cfg = state.config.read().await.clone();
             let policies = rci::get_policies(&state.http, &cfg).await.unwrap_or_default();
+            let _ = rci::auto_register_new_hosts_to_xkeen(&state.http, &cfg, &policies).await;
             let Ok(current_devs) = rci::get_devices(&state.http, &cfg, &policies, "").await else {
                 continue;
             };
@@ -3377,5 +3450,46 @@ mod structural_regression_tests {
             t0 + std::time::Duration::from_secs(120),
             1
         ));
+    }
+
+    #[test]
+    fn regression_task6_service_status_7_states_and_raii_guard() {
+        super::clear_service_transition();
+        super::set_mihomo_down(false);
+
+        let (st, prog, lbl) = super::compute_service_status(false, true);
+        assert_eq!(st, "running");
+        assert_eq!(prog, 100);
+        assert!(lbl.is_none());
+
+        let (st, prog, lbl) = super::compute_service_status(true, false);
+        assert_eq!(st, "stopped");
+        assert_eq!(prog, 0);
+        assert!(lbl.is_none());
+
+        let (st, prog, lbl) = super::compute_service_status(false, false);
+        assert_eq!(st, "degraded");
+        assert_eq!(prog, 0);
+        assert!(lbl.is_some());
+
+        {
+            let _guard = super::ServiceTransitionGuard::new();
+            for (name, p, text) in [
+                ("starting", 20u8, "Запуск ядра…"),
+                ("restarting", 35u8, "Перезапуск служб…"),
+                ("applying", 65u8, "Применение маршрутов…"),
+                ("stopping", 80u8, "Очистка правил iptables…"),
+            ] {
+                super::set_service_transition(name, p, text);
+                let (s, pr, l) = super::compute_service_status(false, true);
+                assert_eq!(s, name);
+                assert_eq!(pr, p);
+                assert_eq!(l.as_deref(), Some(text));
+            }
+        }
+        // Guard dropped — must cleanly return to steady state
+        let (st, prog, _) = super::compute_service_status(false, true);
+        assert_eq!(st, "running");
+        assert_eq!(prog, 100);
     }
 }

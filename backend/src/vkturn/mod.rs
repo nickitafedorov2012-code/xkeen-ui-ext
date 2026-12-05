@@ -300,8 +300,22 @@ pub const CAPTCHA_NO_WEBVIEW_REPLY: &str = "CAPTCHA_RESULT|error:webview unavail
 
 /// SHA-256 бинарников CORE_TAG (вывод scripts/build-csqtt-core.sh).
 pub const CORE_SHA256: &[(&str, &str)] = &[
-    ("csqtt-client-linux-arm64", "f932908445e8ee8441d86966dd6482761cc0f615ebde140aa1f22b4123666220"),
+    ("csqtt-client-linux-arm64", "11016f7e64f9ac34704337a4f749f335675643e1cc1b0dd86e74b511da86470e"),
 ];
+
+/// Встроенный сжатый (gzip) бинарник ядра `csqtt-client` для полной сборки на `aarch64`.
+/// Для `lite`-сборки и прочих архитектур возвращает `None` (используется загрузка из релиза).
+pub fn embedded_core_gz(asset: &str) -> Option<&'static [u8]> {
+    #[cfg(all(not(feature = "lite"), target_arch = "aarch64"))]
+    {
+        if asset == "csqtt-client-linux-arm64" {
+            return Some(include_bytes!("assets/csqtt-client-linux-arm64.gz"));
+        }
+    }
+    #[cfg(not(all(not(feature = "lite"), target_arch = "aarch64")))]
+    let _ = asset;
+    None
+}
 
 /// Сопоставление с архитектурами от updater::detect_mihomo_arch().
 /// Клиент csqtt написан на Rust; для MIPS-роутеров у Rust нет стабильной сборки с musl.

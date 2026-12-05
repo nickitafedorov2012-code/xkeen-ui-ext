@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
-import type { StatusInfo, SystemStats } from '../types'
+import type { ServiceState, StatusInfo, SystemStats } from '../types'
 import { useUpdateCheck } from '../hooks/useUpdateCheck'
 import { isUpdateAvailable } from '../utils/version'
 import { isLiteEdition } from '../utils/edition'
@@ -337,8 +337,86 @@ export default function Header({
     : '—'
 
   const [serviceFeedback, setServiceFeedback] = useState<{ text: string; type: 'info' | 'success' | 'error' } | null>(null)
+  const [liveTransition, setLiveTransition] = useState<{
+    state: ServiceState
+    progress: number
+    label: string | null
+  } | null>(null)
   const [showStopConfirm, setShowStopConfirm] = useState(false)
   const stopWrapRef = useRef<HTMLDivElement | null>(null)
+
+  // Поллинг прогресса переключения сервиса (/api/status каждые 450мс во время операции)
+  useEffect(() => {
+    if (!pending) return
+    let active = true
+    const poll = async () => {
+      try {
+        const st = await apiGet<StatusInfo>('status')
+        if (!active || !st) return
+        if (st.service_state) {
+          setLiveTransition({
+            state: st.service_state,
+            progress: typeof st.service_progress === 'number' ? st.service_progress : 0,
+            label: st.service_phase_label ?? null,
+          })
+        }
+      } catch {
+        /* ignore transient poll error during restart */
+      }
+    }
+    const timer = window.setInterval(() => {
+      void poll()
+    }, 450)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [pending])
+
+  const effectiveServiceState: ServiceState = (() => {
+    if (liveTransition) return liveTransition.state
+    if (status?.service_state) return status.service_state
+    if (!status) return 'stopped'
+    if (status.service_stopped) return 'stopped'
+    if (status.service_running === false || status.mihomo_available === false) return 'degraded'
+    return isRunning ? 'running' : 'stopped'
+  })()
+
+  const isTransitionState =
+    effectiveServiceState === 'starting' ||
+    effectiveServiceState === 'restarting' ||
+    effectiveServiceState === 'applying' ||
+    effectiveServiceState === 'stopping'
+
+  const effectiveProgress = (() => {
+    if (!isTransitionState) return 0
+    const raw = liveTransition?.progress ?? status?.service_progress ?? 0
+    return Math.max(8, Math.min(100, raw))
+  })()
+
+  const effectivePhaseLabel = (() => {
+    if (liveTransition?.label) return liveTransition.label
+    if (serviceFeedback) return serviceFeedback.text
+    if (status?.service_phase_label) return status.service_phase_label
+    if (!status) return 'Проверка...'
+    switch (effectiveServiceState) {
+      case 'running':
+        return 'Сервис запущен'
+      case 'starting':
+        return 'Запуск служб…'
+      case 'restarting':
+        return 'Перезапуск служб…'
+      case 'applying':
+        return 'Применение маршрутов…'
+      case 'stopping':
+        return 'Остановка служб…'
+      case 'degraded':
+        return 'Сбой ядра / переподключение'
+      case 'stopped':
+      default:
+        return 'Сервис остановлен'
+    }
+  })()
 
   useEffect(() => {
     if (!isRunning || pending) {
@@ -372,11 +450,13 @@ export default function Header({
   const handleRestart = async () => {
     if (pending) return
     setPending(true)
+    setLiveTransition({ state: 'restarting', progress: 15, label: 'Перезапуск служб…' })
     setServiceFeedback({ text: 'Перезапуск служб…', type: 'info' })
     try {
       const res = await apiPost<{ message?: string }>('xkeen/service', { action: 'restart_all' })
       const msg = res?.message || 'Все компоненты (XKeen, Mihomo, Zapret, Панель) успешно перезапущены!'
       notify(msg)
+      setLiveTransition(null)
       setServiceFeedback({ text: 'Все службы перезапущены', type: 'success' })
       setTimeout(() => setServiceFeedback(null), 4000)
       await new Promise((r) => setTimeout(r, 1200))
@@ -386,9 +466,11 @@ export default function Header({
     } catch (e) {
       const err = e instanceof Error ? e.message : 'Ошибка перезапуска сервисов'
       notify(err, true)
+      setLiveTransition(null)
       setServiceFeedback({ text: err, type: 'error' })
       setTimeout(() => setServiceFeedback(null), 5000)
     } finally {
+      setLiveTransition(null)
       setPending(false)
     }
   }
@@ -397,6 +479,11 @@ export default function Header({
     if (pending) return
     setPending(true)
     const nextAction = isRunning ? 'stop' : 'start'
+    setLiveTransition({
+      state: nextAction === 'stop' ? 'stopping' : 'starting',
+      progress: 15,
+      label: nextAction === 'stop' ? 'Остановка служб…' : 'Запуск служб…',
+    })
     setServiceFeedback({
       text: nextAction === 'stop' ? 'Остановка служб…' : 'Запуск служб…',
       type: 'info',
@@ -410,6 +497,7 @@ export default function Header({
         ? 'Все службы (XKeen, Mihomo, Zapret) остановлены. Трафик идёт напрямую.'
         : 'Все службы успешно запущены!')
       notify(msg)
+      setLiveTransition(null)
       setServiceFeedback({
         text: nextAction === 'stop' ? 'Службы остановлены (DIRECT)' : 'Все службы запущены',
         type: 'success',
@@ -421,9 +509,11 @@ export default function Header({
     } catch (e) {
       const err = e instanceof Error ? e.message : 'Ошибка переключения сервиса'
       notify(err, true)
+      setLiveTransition(null)
       setServiceFeedback({ text: err, type: 'error' })
       setTimeout(() => setServiceFeedback(null), 5000)
     } finally {
+      setLiveTransition(null)
       setPending(false)
     }
   }
@@ -452,7 +542,8 @@ export default function Header({
       {/* 2. СТАТУС (компактный статус-виджет + выпадающий Apple-style стек сервисов и памяти при наведении) */}
       <div className="header-status-group" data-testid="header-status-group">
         <div
-          className={`status-badge-custom ${!status ? 'status-badge-loading' : isRunning ? 'status-badge-running' : 'status-badge-stopped'}`}
+          className={`status-badge-custom ${!status && !liveTransition ? 'status-badge-loading' : `status-badge-${effectiveServiceState}`}`}
+          data-service-state={!status && !liveTransition ? 'loading' : effectiveServiceState}
           onClick={(e) => {
             if ((e.target as HTMLElement).closest('button')) return
             onSwitchTab('dashboard')
@@ -467,18 +558,27 @@ export default function Header({
           tabIndex={0}
           title="Нажмите для перехода в Дашборд / Диспетчер задач"
         >
+          {isTransitionState && (
+            <div className="status-badge-progress-track" aria-hidden="true">
+              <div
+                className={`status-badge-progress-fill status-progress-${effectiveServiceState}`}
+                data-testid="header-service-progress"
+                style={{ width: `${effectiveProgress}%` }}
+              />
+            </div>
+          )}
           <div className="status-badge-content">
             <div className="status-badge-row1">
-              <span className={`status-dot ${!status ? 'status-dot-loading' : isRunning ? 'status-dot-running' : 'status-dot-stopped'}`} />
+              <span className={`status-dot ${!status && !liveTransition ? 'status-dot-loading' : `status-dot-${effectiveServiceState}`}`} />
               <span
                 className="status-label"
-                style={serviceFeedback ? {
+                style={serviceFeedback && !liveTransition ? {
                   color: serviceFeedback.type === 'error' ? '#ef4444' : serviceFeedback.type === 'success' ? '#22c55e' : '#38bdf8',
                   fontWeight: 600,
                 } : undefined}
                 data-testid="header-status-label"
               >
-                {serviceFeedback ? serviceFeedback.text : !status ? 'Проверка...' : (isRunning ? 'Сервис запущен' : 'Сервис остановлен')}
+                {effectivePhaseLabel}
               </span>
               <HelpTip
                 className="header-inline-helptip"

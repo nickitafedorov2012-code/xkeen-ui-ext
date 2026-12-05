@@ -30,6 +30,7 @@ fn test_server(id: &str) -> Server {
         host: "1.2.3.4".into(),
         port: 443,
         is_active: false,
+        is_pool_selected: false,
         is_priority: false,
         ping_ms: 50,
         provider: None,
@@ -59,7 +60,7 @@ fn regression_bug_5_gaming_enable_blocked_by_bs() {
     cfg.whitelist_providers = vec!["bs-sub".into()];
     let srv = |name: &str, prov: Option<&str>| crate::mihomo::Server {
         id: name.into(), name: name.into(), protocol: "vless".into(), host: "h".into(), port: 443,
-        is_active: true, is_priority: false, ping_ms: 0, provider: prov.map(String::from),
+        is_active: true, is_pool_selected: false, is_priority: false, ping_ms: 0, provider: prov.map(String::from),
         provider_name: None, is_pool: false, resolved_ip: None,
     };
     assert!(gaming_enable_blocked_by_bs(&cfg, Some(&srv("RU [БС]", None))), "тег БС в имени");
@@ -78,7 +79,7 @@ fn regression_bug_4_startup_gaming_restore_decision() {
     cfg.whitelist_providers = vec!["bs-sub".into()];
     let srv = |name: &str, prov: Option<&str>| crate::mihomo::Server {
         id: name.into(), name: name.into(), protocol: "vless".into(), host: "h".into(), port: 443,
-        is_active: true, is_priority: false, ping_ms: 0, provider: prov.map(String::from),
+        is_active: true, is_pool_selected: false, is_priority: false, ping_ms: 0, provider: prov.map(String::from),
         provider_name: None, is_pool: false, resolved_ip: None,
     };
     let plain = srv("Germany", None);
@@ -1176,9 +1177,9 @@ async fn test_failover_chain_skips_zombie_and_continues() {
     let s3 = "node_3_active";
 
     let chain = vec![
-        Server { id: s1.into(), name: "Zombie Node".into(), ping_ms: 70, is_active: false, protocol: "Vless".into(), host: "1.1.1.1".into(), port: 443, is_priority: true, provider: None, provider_name: None, is_pool: false, resolved_ip: None },
-        Server { id: s2.into(), name: "Healthy Node".into(), ping_ms: 80, is_active: false, protocol: "Vless".into(), host: "2.2.2.2".into(), port: 443, is_priority: false, provider: None, provider_name: None, is_pool: false, resolved_ip: None },
-        Server { id: s3.into(), name: "Active Node".into(), ping_ms: 90, is_active: true, protocol: "Vless".into(), host: "3.3.3.3".into(), port: 443, is_priority: false, provider: None, provider_name: None, is_pool: false, resolved_ip: None },
+        Server { id: s1.into(), name: "Zombie Node".into(), ping_ms: 70, is_active: false, protocol: "Vless".into(), host: "1.1.1.1".into(), port: 443, is_priority: true, provider: None, provider_name: None, is_pool: false, is_pool_selected: false, resolved_ip: None },
+        Server { id: s2.into(), name: "Healthy Node".into(), ping_ms: 80, is_active: false, protocol: "Vless".into(), host: "2.2.2.2".into(), port: 443, is_priority: false, provider: None, provider_name: None, is_pool: false, is_pool_selected: false, resolved_ip: None },
+        Server { id: s3.into(), name: "Active Node".into(), ping_ms: 90, is_active: true, protocol: "Vless".into(), host: "3.3.3.3".into(), port: 443, is_priority: false, provider: None, provider_name: None, is_pool: false, is_pool_selected: false, resolved_ip: None },
     ];
 
     let higher = get_higher_priority_candidates(&chain, s3);
@@ -1251,7 +1252,7 @@ async fn test_current_live_status_reporting() {
         is_priority: true,
         provider: None,
         provider_name: None,
-        is_pool: false,
+        is_pool: false, is_pool_selected: false,
         resolved_ip: None,
     };
     let mut cfg = crate::config::AppConfig::default();
@@ -1288,7 +1289,7 @@ fn test_failover_strict_chain_does_not_leak_to_external_servers() {
             is_priority: true,
             provider: None,
             provider_name: None,
-            is_pool: false,
+            is_pool: false, is_pool_selected: false,
             resolved_ip: None,
         },
         Server {
@@ -1302,7 +1303,7 @@ fn test_failover_strict_chain_does_not_leak_to_external_servers() {
             is_priority: true,
             provider: None,
             provider_name: None,
-            is_pool: false,
+            is_pool: false, is_pool_selected: false,
             resolved_ip: None,
         },
         Server {
@@ -1316,7 +1317,7 @@ fn test_failover_strict_chain_does_not_leak_to_external_servers() {
             is_priority: false,
             provider: Some("aeza_sub".into()),
             provider_name: Some("AEZA".into()),
-            is_pool: false,
+            is_pool: false, is_pool_selected: false,
             resolved_ip: None,
         },
         Server {
@@ -1330,7 +1331,7 @@ fn test_failover_strict_chain_does_not_leak_to_external_servers() {
             is_priority: false,
             provider: None,
             provider_name: None,
-            is_pool: true,
+            is_pool: true, is_pool_selected: false,
             resolved_ip: None,
         },
     ];
@@ -1563,7 +1564,7 @@ fn test_fallback_hierarchy_quarantined_when_all_non_q_dead() {
                 is_priority: false,
                 provider: None,
                 provider_name: None,
-                is_pool: false,
+                is_pool: false, is_pool_selected: false,
                 resolved_ip: None,
             },
             Server {
@@ -1577,7 +1578,7 @@ fn test_fallback_hierarchy_quarantined_when_all_non_q_dead() {
                 is_priority: false,
                 provider: None,
                 provider_name: None,
-                is_pool: false,
+                is_pool: false, is_pool_selected: false,
                 resolved_ip: None,
             },
         ],
@@ -1650,6 +1651,7 @@ fn test_stress_4_tier_hierarchy_adversarial() {
             name: format!("Fast Dead {i}"),
             ping_ms: -1,
             is_active: false,
+            is_pool_selected: false,
             protocol: "vless".into(),
             host: "1.1.1.1".into(),
             port: 443,
@@ -1672,6 +1674,7 @@ fn test_stress_4_tier_hierarchy_adversarial() {
             name: format!("Slow Alive {i}"),
             ping_ms: latency,
             is_active: false,
+            is_pool_selected: false,
             protocol: "vless".into(),
             host: "2.2.2.2".into(),
             port: 443,
@@ -1718,7 +1721,7 @@ fn test_stress_4_tier_hierarchy_adversarial() {
             is_priority: false,
             provider: None,
             provider_name: None,
-            is_pool: false,
+            is_pool: false, is_pool_selected: false,
             resolved_ip: None,
         });
     }
@@ -1737,7 +1740,7 @@ fn test_stress_4_tier_hierarchy_adversarial() {
             is_priority: false,
             provider: None,
             provider_name: None,
-            is_pool: false,
+            is_pool: false, is_pool_selected: false,
             resolved_ip: None,
         });
     }
@@ -1777,7 +1780,7 @@ fn test_stress_4_tier_hierarchy_adversarial() {
             is_priority: false,
             provider: None,
             provider_name: None,
-            is_pool: false,
+            is_pool: false, is_pool_selected: false,
             resolved_ip: None,
         });
     }
@@ -1795,7 +1798,7 @@ fn test_stress_4_tier_hierarchy_adversarial() {
             is_priority: false,
             provider: None,
             provider_name: None,
-            is_pool: false,
+            is_pool: false, is_pool_selected: false,
             resolved_ip: None,
         });
     }
@@ -2014,6 +2017,7 @@ fn test_anti_regression_bug_m1_01_no_take_20_truncation_in_best_of_rest() {
             name: format!("Dead Node {i}"),
             ping_ms: -1,
             is_active: false,
+            is_pool_selected: false,
             protocol: "vless".into(),
             host: "10.0.0.1".into(),
             port: 443,
@@ -2038,7 +2042,7 @@ fn test_anti_regression_bug_m1_01_no_take_20_truncation_in_best_of_rest() {
         is_priority: false,
         provider: None,
         provider_name: None,
-        is_pool: false,
+        is_pool: false, is_pool_selected: false,
         resolved_ip: None,
     });
 
@@ -2051,6 +2055,7 @@ fn test_anti_regression_bug_m1_01_no_take_20_truncation_in_best_of_rest() {
             name: format!("Alive Node {i}"),
             ping_ms: 180,
             is_active: false,
+            is_pool_selected: false,
             protocol: "vless".into(),
             host: "10.0.0.3".into(),
             port: 443,
@@ -2115,7 +2120,7 @@ async fn test_smart_failover_tier_subordination_prefers_vps_over_whitelist() {
         is_priority: false,
         provider: None,
         provider_name: None,
-        is_pool: false,
+        is_pool: false, is_pool_selected: false,
         resolved_ip: None,
     };
     let s_vps_2 = Server {
@@ -2129,7 +2134,7 @@ async fn test_smart_failover_tier_subordination_prefers_vps_over_whitelist() {
         is_priority: false,
         provider: None,
         provider_name: None,
-        is_pool: false,
+        is_pool: false, is_pool_selected: false,
         resolved_ip: None,
     };
     let s_whitelist = Server {
@@ -2143,7 +2148,7 @@ async fn test_smart_failover_tier_subordination_prefers_vps_over_whitelist() {
         is_priority: false,
         provider: None,
         provider_name: None,
-        is_pool: false,
+        is_pool: false, is_pool_selected: false,
         resolved_ip: None,
     };
 
@@ -2239,6 +2244,7 @@ async fn test_smart_failover_pure_subordination_fast_bs_ignored() {
             host: "1.1.1.1".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 85,
             provider: None,
@@ -2253,6 +2259,7 @@ async fn test_smart_failover_pure_subordination_fast_bs_ignored() {
             host: "1.1.1.2".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 18,
             provider: None,
@@ -2289,6 +2296,7 @@ async fn test_smart_failover_alive_slow_tier1_over_fast_tier2() {
             host: "1.1.1.1".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 420,
             provider: None,
@@ -2303,6 +2311,7 @@ async fn test_smart_failover_alive_slow_tier1_over_fast_tier2() {
             host: "1.1.1.2".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 20,
             provider: None,
@@ -2342,6 +2351,7 @@ async fn test_smart_failover_quarantined_tier1_over_fast_tier2() {
             host: "1.1.1.1".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 65,
             provider: None,
@@ -2356,6 +2366,7 @@ async fn test_smart_failover_quarantined_tier1_over_fast_tier2() {
             host: "1.1.1.2".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 15,
             provider: None,
@@ -2397,6 +2408,7 @@ async fn test_smart_failover_total_tier1_failure_fallback_to_tier2() {
             host: "1.1.1.1".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 0,
             provider: None,
@@ -2411,6 +2423,7 @@ async fn test_smart_failover_total_tier1_failure_fallback_to_tier2() {
             host: "1.1.1.2".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 0,
             provider: None,
@@ -2425,6 +2438,7 @@ async fn test_smart_failover_total_tier1_failure_fallback_to_tier2() {
             host: "1.1.1.3".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 25,
             provider: None,
@@ -2464,6 +2478,7 @@ async fn test_smart_failover_priority_chain_tier_subordination() {
             host: "1.1.1.1".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 0,
             provider: None,
@@ -2478,6 +2493,7 @@ async fn test_smart_failover_priority_chain_tier_subordination() {
             host: "1.1.1.2".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 15,
             provider: None,
@@ -2492,6 +2508,7 @@ async fn test_smart_failover_priority_chain_tier_subordination() {
             host: "1.1.1.3".into(),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 75,
             provider: None,
@@ -3094,6 +3111,7 @@ fn mock_server(id: &str, name: &str) -> Server {
         host: "1.1.1.1".to_string(),
         port: 443,
         is_active: false,
+        is_pool_selected: false,
         is_priority: false,
         ping_ms: -1,
         provider: None,
@@ -3847,6 +3865,7 @@ fn test_classify_server_whitelist_suitability() {
         host: "msk.selectel.ru".to_string(),
         port: 443,
         is_active: false,
+        is_pool_selected: false,
         is_priority: false,
         ping_ms: 15,
         provider: Some("Sub_BS".to_string()),
@@ -3876,6 +3895,7 @@ client-fingerprint: chrome
         host: "ams.vps-provider.com".to_string(),
         port: 8443,
         is_active: false,
+        is_pool_selected: false,
         is_priority: false,
         ping_ms: 50,
         provider: Some("Foreign_VPS".to_string()),
@@ -3900,6 +3920,7 @@ fn test_whitelist_detector_sample_size_logic() {
             host: format!("{}.example.com", i),
             port: 443,
             is_active: false,
+            is_pool_selected: false,
             is_priority: false,
             ping_ms: 50,
             provider: Some("ProviderA".to_string()),

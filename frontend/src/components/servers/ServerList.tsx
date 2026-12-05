@@ -314,6 +314,16 @@ export function ServerList({
                       🟣 Белый список
                     </span>
                   )}
+                  {!s.is_active && s.is_pool_selected && (
+                    <span
+                      className="badge"
+                      data-testid={`pool-selected-badge-${s.id}`}
+                      style={{ background: 'rgba(56, 189, 248, 0.14)', color: '#7dd3fc', border: '1px solid rgba(56, 189, 248, 0.35)', fontSize: 10, whiteSpace: 'nowrap', flexShrink: 0 }}
+                      title="Узел автоматически выбран активным авто-пулом (Fastest / Fallback). Нажмите «Подключить» для ручного закрепления."
+                    >
+                      Выбран в авто-пуле
+                    </span>
+                  )}
                   {ignored.has(s.id) && (
                     <span className="tag ignored" title="Сервер исключён из авто-выбора (Fastest / Fallback)">
                       🚫 Исключён
@@ -394,6 +404,30 @@ export function ServerList({
                     )}
                   </div>
                 )}
+                {(() => {
+                  const hostTrim = (s.host || '').trim()
+                  const hostUpper = hostTrim.toUpperCase()
+                  const isEmptyPoolHost =
+                    !hostTrim ||
+                    hostTrim === 'Нет доступных серверов' ||
+                    hostUpper === 'COMPATIBLE' ||
+                    hostUpper === 'DIRECT' ||
+                    hostUpper === 'REJECT' ||
+                    hostTrim === '—' ||
+                    hostTrim === '-'
+                  if (!isEmptyPoolHost || (!isFreeSub && !isPool)) return null
+                  return (
+                    <div
+                      className="muted small"
+                      data-testid={`empty-pool-caption-${s.id}`}
+                      style={{ fontSize: 11, color: '#fbbf24', marginTop: 2 }}
+                    >
+                      {isFreeSub
+                        ? 'Пул пуст — нажмите «Подключить» для автоподбора узлов'
+                        : 'Нет доступных серверов (DIRECT)'}
+                    </div>
+                  )
+                })()}
               </div>
 
               {/* 3. Нижняя строка: Кнопки действий без разрыва строк */}
@@ -712,6 +746,16 @@ export function ServerList({
                       ✕
                     </button>
                   )}
+                </span>
+              )}
+              {!s.is_active && s.is_pool_selected && (
+                <span
+                  className="badge"
+                  data-testid={`pool-selected-badge-${s.id}`}
+                  style={{ background: 'rgba(56, 189, 248, 0.14)', color: '#7dd3fc', border: '1px solid rgba(56, 189, 248, 0.35)', fontSize: 9.5, padding: '1px 5px', whiteSpace: 'nowrap', flexShrink: 0 }}
+                  title="Выбран в активном авто-пуле"
+                >
+                  Выбран в авто-пуле
                 </span>
               )}
               {ignored.has(s.id) && (

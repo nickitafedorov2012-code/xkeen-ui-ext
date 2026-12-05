@@ -857,6 +857,152 @@ pub async fn set_device_speed(
     Ok("Ограничение скорости применено".into())
 }
 
+static HOME_POLICY_SYNCED: AtomicBool = AtomicBool::new(false);
+
+/// Возвращает MAC-адреса новых (незарегистрированных) активных клиентов из `/rci/show/ip/hotspot`,
+/// которых нет в `/rci/ip/hotspot` (`host`).
+/// Инвариант: уже зарегистрированные устройства (в т.ч. вручную переведённые пользователем
+/// в `default` или `block`) НЕ затрагиваются.
+pub fn find_unregistered_hosts_for_xkeen(
+    hotspot_cfg: Option<&Value>,
+    runtime_val: &Value,
+) -> Vec<String> {
+    let mut registered_macs = std::collections::HashSet::new();
+    if let Some(hosts) = hotspot_cfg
+        .and_then(|v| v.get("host"))
+        .and_then(|h| h.as_array())
+    {
+        for item in hosts {
+            if let Some(mac) = item.get("mac").and_then(|m| m.as_str()) {
+                let m = mac.trim().to_lowercase();
+                if !m.is_empty() {
+                    registered_macs.insert(m);
+                }
+            }
+        }
+    }
+
+    let runtime_hosts = if let Some(hosts) = runtime_val.get("host").and_then(|h| h.as_array()) {
+        hosts.as_slice()
+    } else if let Some(hosts) = runtime_val.as_array() {
+        hosts.as_slice()
+    } else {
+        &[]
+    };
+
+    let mut out = Vec::new();
+    for h in runtime_hosts {
+        let mac = h
+            .get("mac")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if mac.is_empty() || registered_macs.contains(&mac) {
+            continue;
+        }
+        if h.get("registered").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let cur_policy = h.get("policy").and_then(|p| p.as_str()).unwrap_or("").trim();
+        if cur_policy.eq_ignore_ascii_case("xkeen") {
+            continue;
+        }
+        let active = h
+            .get("active")
+            .and_then(|a| a.as_bool())
+            .unwrap_or_else(|| {
+                h.get("link")
+                    .and_then(|l| l.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+            });
+        let has_ip = h
+            .get("ip")
+            .and_then(|ip| ip.as_str())
+            .map(|s| !s.trim().is_empty() && s.trim() != "0.0.0.0")
+            .unwrap_or(false);
+        if (active || has_ip) && !out.contains(&mac) {
+            out.push(mac);
+        }
+    }
+    out
+}
+
+/// Фоновая авторегистрация новых хостов в политику `xkeen` и однократная привязка сегмента `Home` -> `xkeen`.
+pub async fn auto_register_new_hosts_to_xkeen(
+    http: &reqwest::Client,
+    cfg: &AppConfig,
+    policies: &[Policy],
+) -> Result<usize, String> {
+    let Some(xkeen_policy) = policies
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case("xkeen") || p.name.to_lowercase().contains("xkeen"))
+    else {
+        return Ok(0);
+    };
+    let xkeen_id = xkeen_policy.id.clone();
+    let token = ensure_auth(http, cfg).await?;
+
+    let mut need_save = false;
+    if !HOME_POLICY_SYNCED.load(Ordering::Acquire) {
+        if rci_post(
+            http,
+            cfg,
+            &token,
+            "/rci/ip/hotspot/policy",
+            json!({ "interface": "Home", "policy": xkeen_id }),
+        )
+        .await
+        .is_ok()
+        {
+            need_save = true;
+        }
+        let _ = rci_post(
+            http,
+            cfg,
+            &token,
+            "/rci/ip/hotspot",
+            json!({ "auto-register": true }),
+        )
+        .await;
+        HOME_POLICY_SYNCED.store(true, Ordering::Release);
+    }
+
+    let hotspot_cfg = rci_get(http, cfg, &token, "/rci/ip/hotspot").await.ok();
+    let runtime = rci_get(http, cfg, &token, "/rci/show/ip/hotspot").await?;
+    let to_register = find_unregistered_hosts_for_xkeen(hotspot_cfg.as_ref(), &runtime);
+
+    let mut registered_count = 0usize;
+    for mac in &to_register {
+        if rci_post(
+            http,
+            cfg,
+            &token,
+            "/rci/ip/hotspot/host",
+            json!({ "mac": mac, "access": "permit", "policy": xkeen_id }),
+        )
+        .await
+        .is_ok()
+        {
+            registered_count += 1;
+            need_save = true;
+        }
+    }
+
+    if need_save {
+        let _ = save_config(http, cfg).await;
+    }
+    if registered_count > 0 {
+        crate::log_i!(
+            "[HOTSPOT-AUTO] Зарегистрировано новых устройств в политику '{}': {}",
+            xkeen_id,
+            registered_count
+        );
+    }
+    Ok(registered_count)
+}
+
 /// Сохранение running-config в startup-config.
 pub async fn save_config(http: &reqwest::Client, cfg: &AppConfig) -> Result<(), String> {
     let token = ensure_auth(http, cfg).await?;
@@ -1137,6 +1283,27 @@ mod tests {
 
         let all_empty = json!({ "name": "", "hostname": "", "ip": "" });
         assert_eq!(resolve_device_name(&all_empty), "Устройство");
+    }
+
+    #[test]
+    fn regression_find_unregistered_hosts_for_xkeen_preserves_registered_choices() {
+        let hotspot_cfg = json!({
+            "host": [
+                { "mac": "aa:bb:cc:dd:ee:01", "policy": "", "access": "permit" },
+                { "mac": "aa:bb:cc:dd:ee:02", "policy": "", "access": "deny" }
+            ]
+        });
+        let runtime = json!({
+            "host": [
+                { "mac": "AA:BB:CC:DD:EE:01", "ip": "192.168.1.10", "active": true, "registered": true },
+                { "mac": "aa:bb:cc:dd:ee:02", "ip": "192.168.1.11", "active": true, "registered": true },
+                { "mac": "aa:bb:cc:dd:ee:03", "ip": "192.168.1.12", "active": true, "registered": false },
+                { "mac": "aa:bb:cc:dd:ee:04", "ip": "192.168.1.13", "active": false, "registered": false, "policy": "xkeen" },
+                { "mac": "aa:bb:cc:dd:ee:05", "ip": "192.168.1.14", "active": false, "registered": false }
+            ]
+        });
+        let found = find_unregistered_hosts_for_xkeen(Some(&hotspot_cfg), &runtime);
+        assert_eq!(found, vec!["aa:bb:cc:dd:ee:03".to_string(), "aa:bb:cc:dd:ee:05".to_string()]);
     }
 }
 

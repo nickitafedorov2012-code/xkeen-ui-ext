@@ -348,10 +348,13 @@ export async function saveVkTurnProfile(payload: {
   token?: string
   select?: boolean
   apply_hashes?: boolean
+  auto_connect?: boolean
 }): Promise<{
   success: boolean
   profile?: import('./types').VkTurnProfile
   active_profile_id?: string
+  auto_started?: boolean
+  auto_start_hint?: string | null
   message?: string
 }> {
   return apiPost('vkturn/profiles', payload)
@@ -372,9 +375,12 @@ export async function deleteVkTurnProfile(
 export async function importVkTurnSubscription(payload: {
   url: string
   auto_apply_hashes?: boolean
+  auto_connect?: boolean
 }): Promise<{
   success: boolean
   summary?: import('./types').VkTurnSubscriptionSummary
+  auto_started?: boolean
+  auto_start_hint?: string | null
   message?: string
 }> {
   return apiPost('vkturn/subscriptions/import', payload)

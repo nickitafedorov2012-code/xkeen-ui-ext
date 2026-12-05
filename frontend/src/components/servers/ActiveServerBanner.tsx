@@ -46,6 +46,30 @@ export interface ActiveServerBannerProps {
   addToFailover: (serverId: string, position: 'start' | 'end') => void
 }
 
+export function isEmptyOrCompatibleServer(s: ServerInfo | null | undefined): boolean {
+  if (!s) return false
+  const idUp = (s.id || '').trim().toUpperCase()
+  const host = (s.host || '').trim()
+  const hostUp = host.toUpperCase()
+  const nowUp = (s.now_node || '').trim().toUpperCase()
+  if (
+    host === 'Нет доступных серверов' ||
+    idUp === 'COMPATIBLE' ||
+    idUp === 'DIRECT' ||
+    idUp === 'REJECT' ||
+    nowUp === 'COMPATIBLE' ||
+    nowUp === 'DIRECT' ||
+    nowUp === 'REJECT' ||
+    hostUp.includes('COMPATIBLE')
+  ) {
+    return true
+  }
+  if ((s.protocol === 'FREE-VPN' || s.protocol === 'FREE-WL') && s.ping_ms < 0 && (!s.port || s.port <= 0)) {
+    return true
+  }
+  return false
+}
+
 export function ActiveServerBanner({
   activeServer,
   status,
@@ -81,15 +105,26 @@ export function ActiveServerBanner({
   addToFailover,
 }: ActiveServerBannerProps) {
   const isMihomoStopped = Boolean(status?.service_stopped || status?.mihomo_available === false)
+  const isEmptyOrCompatible = isEmptyOrCompatibleServer(activeServer)
   return (
   <div className={`servers-active-deck-card${activeServer ? '' : ' is-empty'}`}>
     {activeServer ? (
       <>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <span className="pinned-header-tag" style={{ background: '#22c55e', color: '#0f172a', fontWeight: 700, padding: '2px 8px', borderRadius: 4, fontSize: 10 }}>
-              🟢 АКТИВНЫЙ УЗЕЛ
-            </span>
+            {isEmptyOrCompatible ? (
+              <span
+                className="pinned-header-tag"
+                data-testid="active-server-empty-pool-badge"
+                style={{ background: 'rgba(245, 158, 11, 0.22)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.5)', fontWeight: 700, padding: '2px 8px', borderRadius: 4, fontSize: 10 }}
+              >
+                ⚠️ НЕТ СЕРВЕРОВ (DIRECT)
+              </span>
+            ) : (
+              <span className="pinned-header-tag" style={{ background: '#22c55e', color: '#0f172a', fontWeight: 700, padding: '2px 8px', borderRadius: 4, fontSize: 10 }}>
+                🟢 АКТИВНЫЙ УЗЕЛ
+              </span>
+            )}
             <span className="badge protocol-badge">{activeServer.protocol}</span>
             {activeServer.provider && (
               <span className="tag-provider" onClick={openProvidersModal} style={{ cursor: 'pointer' }}>
@@ -104,17 +139,19 @@ export function ActiveServerBanner({
             )}
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {speedResults[activeServer.id] && (
-              <span className="badge badge-speed" style={{ fontSize: 10, padding: '1px 5px' }}>
-                ⚡ {speedResults[activeServer.id].speed_mbps.toFixed(1)} М
+          {!isEmptyOrCompatible && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {speedResults[activeServer.id] && (
+                <span className="badge badge-speed" style={{ fontSize: 10, padding: '1px 5px' }}>
+                  ⚡ {speedResults[activeServer.id].speed_mbps.toFixed(1)} М
+                </span>
+              )}
+              <span className={'ping ' + pingClass(activeServer.ping_ms)}>
+                {activeServer.ping_ms > 0 ? `${activeServer.ping_ms} мс` : '—'}
               </span>
-            )}
-            <span className={'ping ' + pingClass(activeServer.ping_ms)}>
-              {activeServer.ping_ms > 0 ? `${activeServer.ping_ms} мс` : '—'}
-            </span>
-            <Sparkline ping={activeServer.ping_ms} />
-          </div>
+              <Sparkline ping={activeServer.ping_ms} />
+            </div>
+          )}
         </div>
 
         {/* Название и псевдоним */}
@@ -293,7 +330,7 @@ export function ActiveServerBanner({
               )
             })()}
 
-            {activeServer && (
+            {activeServer && !isEmptyOrCompatible && (
               <div
                 onClick={measureLiveJitter}
                 style={{
@@ -350,10 +387,19 @@ export function ActiveServerBanner({
 
         {/* Действия */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className="tag current-active-badge" style={{ fontSize: 11, padding: '2px 8px' }}>
-            <span className="dot on" style={{ width: 6, height: 6, marginRight: 4, display: 'inline-block' }} />
-            Активен
-          </span>
+          {isEmptyOrCompatible ? (
+            <span
+              className="tag"
+              style={{ fontSize: 11, padding: '2px 8px', background: 'rgba(245, 158, 11, 0.16)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.4)' }}
+            >
+              ⚠️ Нет доступных серверов · DIRECT
+            </span>
+          ) : (
+            <span className="tag current-active-badge" style={{ fontSize: 11, padding: '2px 8px' }}>
+              <span className="dot on" style={{ width: 6, height: 6, marginRight: 4, display: 'inline-block' }} />
+              Активен
+            </span>
+          )}
           {/* FE-MOBILE: перенос кнопок на новую строку вместо распирания карточки на мобильных */}
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button

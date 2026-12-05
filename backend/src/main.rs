@@ -539,8 +539,14 @@ async fn main() {
         }
     };
     if let Some(cfg) = startup_vkturn {
+        vkturn::ensure_embedded_core_installed(&state).await;
         let synced = vkturn::commit_vkturn(&state, |_| Ok(())).await.unwrap_or(cfg);
         state.vkturn.restart(synced, state.clone()).await;
+    } else {
+        let st_vk_init = state.clone();
+        tokio::spawn(async move {
+            vkturn::ensure_embedded_core_installed(&st_vk_init).await;
+        });
     }
 
     failover::spawn(state.clone());
@@ -877,41 +883,11 @@ async fn main() {
             }
         }
 
-        // Автовосстановление пула бесплатных БС (`free_wl`) после холодного ребута:
-        // если до перезагрузки был включён режим БС с провайдером `free_wl`,
-        // убеждаемся, что `free_wl.yaml` не пуст (иначе поднимаем из seed) и запускаем фоновый добор.
-        let free_wl_configured = {
-            let cfg = wl_sync_state.cfg_snapshot().await;
-            let yaml = tokio::fs::read_to_string(&cfg.mihomo.config_path).await.unwrap_or_default();
-            let has_free_wl_provider = crate::routing::parse_provider_names(&yaml)
-                .iter()
-                .any(|p| p == crate::free_sub::FREE_WL_PROVIDER_ID);
-            let target_is_free_wl = cfg.whitelist.target_server.as_deref() == Some(crate::free_sub::FREE_WL_PROVIDER_ID)
-                || active_srv.as_ref().is_some_and(|s| s.provider.as_deref() == Some(crate::free_sub::FREE_WL_PROVIDER_ID) || s.id == crate::free_sub::FREE_WL_PROVIDER_ID);
-            cfg.whitelist.enabled && (has_free_wl_provider || target_is_free_wl)
-        };
-        if free_wl_configured {
-            let cfg = wl_sync_state.cfg_snapshot().await;
-            let prov_path = std::path::Path::new(&cfg.mihomo.config_path)
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("/opt/etc/mihomo"))
-                .join("providers")
-                .join("free_wl.yaml");
-            let needs_bootstrap = tokio::fs::metadata(&prov_path)
-                .await
-                .map(|m| m.len() < 16)
-                .unwrap_or(true);
-            if needs_bootstrap {
-                log_i!("[STARTUP] Провайдер free_wl.yaml пуст или отсутствует — запускаем автовосстановление БС-пула...");
-                let _ = free_sub::spawn_one_click_connect(wl_sync_state.clone(), free_sub::FreeSubMode::Whitelist).await;
-            } else {
-                let bg_state = wl_sync_state.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                    let _ = free_sub::spawn_background_refill(bg_state, free_sub::FreeSubMode::Whitelist).await;
-                });
-            }
-        }
+        // Автозаполнение бесплатных пулов (`free_wl` / `free_vpn`) при чистом старте:
+        // если провайдер зарегистрирован в config.yaml, но его файл providers/<id>.yaml отсутствует
+        // или пуст (< 16 байт), засеиваем из встроенного офлайн-seed (без привязки к cfg.whitelist.enabled),
+        // перезагружаем провайдер в Mihomo и запускаем фоновый добор.
+        let _ = free_sub::bootstrap_empty_free_providers_from_seed(&wl_sync_state).await;
     });
 
     // Авто-миграция и плановое авто-обновление мобильных подписок (чистые имена серверов)

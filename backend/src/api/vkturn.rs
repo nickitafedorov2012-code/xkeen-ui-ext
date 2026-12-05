@@ -688,10 +688,17 @@ pub async fn vkturn_action(
                     st.vkturn.finish_install(&result);
                 });
             }
+            let using_embedded = crate::vkturn::core_asset_for_arch(std::env::consts::ARCH)
+                .and_then(crate::vkturn::embedded_core_gz)
+                .is_some();
             api_ok(json!({
                 "success": true,
                 "started": true,
-                "message": "Скачиваю компонент VK-туннеля"
+                "message": if using_embedded {
+                    "Распаковываю встроенный компонент VK-туннеля"
+                } else {
+                    "Скачиваю компонент VK-туннеля"
+                }
             }))
         }
         "test" => {
@@ -1179,6 +1186,34 @@ pub struct SaveVkTurnProfileReq {
     pub token: Option<String>,
     pub select: Option<bool>,
     pub apply_hashes: Option<bool>,
+    pub auto_connect: Option<bool>,
+}
+
+/// Проверяет, можно ли автоматически запустить VK-туннель после сохранения профиля / импорта подписки.
+/// Возвращает `(true, None)` при готовности, либо `(false, Some(подсказка))`.
+pub(crate) fn evaluate_vkturn_auto_connect(
+    cfg: &crate::config::VkTurnConfig,
+    core_installed: bool,
+) -> (bool, Option<String>) {
+    if !core_installed {
+        return (
+            false,
+            Some("Ядро csqtt-client не установлено — установите его во вкладке «Обзор» для запуска туннеля".into()),
+        );
+    }
+    if cfg.peer.trim().is_empty() || crate::vkturn::validate_password(&cfg.password).is_err() {
+        return (
+            false,
+            Some("Для автозапуска не хватает адреса сервера или пароля в активном профиле".into()),
+        );
+    }
+    if crate::vkturn::validate_auth_source(cfg).is_err() {
+        return (
+            false,
+            Some("Для запуска VK-туннеля авторизуйтесь в VK (вкладка «Авторизация VK») или добавьте ссылку на звонок".into()),
+        );
+    }
+    (true, None)
 }
 
 /// POST /api/vkturn/profiles — создать или обновить профиль сервера (ручной или из `csqtt://`).
@@ -1214,6 +1249,7 @@ pub async fn save_vkturn_profile(
         .as_deref()
         .and_then(|id| cfg.profiles.iter().position(|p| p.id == id));
 
+    let parsed_link_present = parsed_link.is_some();
     let (peer, password, threads_limit, power, token, sub_uuid, parsed_name, parsed_hashes) =
         if let Some(pl) = parsed_link {
             let tl = body.threads_limit.or(pl.threads_limit);
@@ -1320,6 +1356,9 @@ pub async fn save_vkturn_profile(
         }
         if !new_links.is_empty() {
             cfg.links = new_links;
+            if crate::vkturn::selected_vk_token(&cfg).is_none() && cfg.auth_mode == "oauth" {
+                cfg.auth_mode = "manual".to_string();
+            }
         }
     }
 
@@ -1328,6 +1367,22 @@ pub async fn save_vkturn_profile(
         cfg.active_profile_id = Some(profile_id.clone());
     }
     crate::config::sync_vkturn_active_profile_mirror(&mut cfg);
+
+    let want_auto_connect = body
+        .auto_connect
+        .unwrap_or(parsed_link_present && existing_idx.is_none());
+    let mut auto_started = false;
+    let mut auto_start_hint: Option<String> = None;
+    if want_auto_connect {
+        let core_installed = crate::vkturn::VkTurnManager::core_installed();
+        let (can_start, hint) = evaluate_vkturn_auto_connect(&cfg, core_installed);
+        if can_start {
+            cfg.enabled = true;
+            auto_started = true;
+        } else {
+            auto_start_hint = hint;
+        }
+    }
 
     let is_active_changed = cfg.active_profile_id.as_deref() == Some(profile_id.as_str());
     let saved_profile = cfg
@@ -1347,15 +1402,25 @@ pub async fn save_vkturn_profile(
         Err(e) => return api_err(e),
     };
 
-    if saved.enabled && is_active_changed {
+    if saved.enabled && (is_active_changed || auto_started) {
         state.vkturn.restart(saved, state.clone()).await;
     }
+
+    let message = if auto_started {
+        "Профиль VK-туннеля сохранён, подключение запущено".to_string()
+    } else if let Some(ref hint) = auto_start_hint {
+        format!("Профиль сохранён. {hint}")
+    } else {
+        "Профиль VK-туннеля сохранён".to_string()
+    };
 
     api_ok(json!({
         "success": true,
         "profile": saved_profile,
         "active_profile_id": profile_id,
-        "message": "Профиль VK-туннеля сохранён"
+        "auto_started": auto_started,
+        "auto_start_hint": auto_start_hint,
+        "message": message
     }))
 }
 
@@ -1452,6 +1517,7 @@ pub async fn delete_vkturn_profile(
 pub struct ImportVkTurnSubscriptionReq {
     pub url: String,
     pub auto_apply_hashes: Option<bool>,
+    pub auto_connect: Option<bool>,
 }
 
 /// POST /api/vkturn/subscriptions/import — ручной импорт подписки `focsq` (через Mihomo -> direct fallback).
@@ -1464,6 +1530,7 @@ pub async fn import_vkturn_subscription(
     let allow_http = snap.vkturn.allow_insecure_http_sub;
     let proxy_url = snap.mihomo_proxy_url();
     let auto_apply_hashes = body.auto_apply_hashes.unwrap_or(false);
+    let want_auto_connect = body.auto_connect.unwrap_or(true);
 
     let parsed = match crate::vkturn::fetch_subscription_with_fallback(
         &body.url,
@@ -1477,7 +1544,10 @@ pub async fn import_vkturn_subscription(
     };
 
     let url_for_tx = body.url.clone();
+    let core_installed = crate::vkturn::VkTurnManager::core_installed();
     let mut summary_opt = None;
+    let mut auto_started = false;
+    let mut auto_start_hint: Option<String> = None;
     let saved = match crate::vkturn::commit_vkturn(&state, |v| {
         let s = crate::vkturn::merge_subscription_into_config(
             v,
@@ -1485,6 +1555,18 @@ pub async fn import_vkturn_subscription(
             &parsed,
             auto_apply_hashes,
         );
+        if !v.links.is_empty() && crate::vkturn::selected_vk_token(v).is_none() && v.auth_mode == "oauth" {
+            v.auth_mode = "manual".to_string();
+        }
+        if want_auto_connect && !s.stopped_no_profiles {
+            let (can_start, hint) = evaluate_vkturn_auto_connect(v, core_installed);
+            if can_start {
+                v.enabled = true;
+                auto_started = true;
+            } else {
+                auto_start_hint = hint;
+            }
+        }
         summary_opt = Some(s);
         Ok(())
     })
@@ -1498,17 +1580,28 @@ pub async fn import_vkturn_subscription(
     if summary.stopped_no_profiles {
         state.vkturn.stop().await;
         crate::vkturn::evacuate_vkturn_selectors(&state).await;
-    } else if saved.enabled && (summary.active_switched || summary.updated > 0 || summary.hashes_applied) {
+    } else if saved.enabled && (auto_started || summary.active_switched || summary.updated > 0 || summary.hashes_applied) {
         state.vkturn.restart(saved, state.clone()).await;
     }
+
+    let base_msg = format!(
+        "Подписка «{}»: добавлено {}, обновлено {}, удалено {}",
+        summary.title, summary.added, summary.updated, summary.removed
+    );
+    let message = if auto_started {
+        format!("{base_msg} · VK-туннель запущен")
+    } else if let Some(ref hint) = auto_start_hint {
+        format!("{base_msg}. {hint}")
+    } else {
+        base_msg
+    };
 
     api_ok(json!({
         "success": true,
         "summary": summary,
-        "message": format!(
-            "Подписка «{}»: добавлено {}, обновлено {}, удалено {}",
-            summary.title, summary.added, summary.updated, summary.removed
-        )
+        "auto_started": auto_started,
+        "auto_start_hint": auto_start_hint,
+        "message": message
     }))
 }
 
@@ -1670,4 +1763,55 @@ pub async fn reset_vkturn_device_id(State(state): State<AppState>) -> Response {
         "device_id": new_id,
         "message": "Идентификатор устройства (device_id) обновлён"
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_task7_evaluate_vkturn_auto_connect_checks_core_and_auth() {
+        let mut cfg = crate::config::VkTurnConfig::default();
+        cfg.peer = "185.10.20.30:46000".into();
+        cfg.password = "secret123456".into();
+        cfg.auth_mode = "manual".into();
+        cfg.links = vec!["https://vk.com/call/join/ABCDEF123456".into()];
+
+        let (ok, hint) = evaluate_vkturn_auto_connect(&cfg, false);
+        assert!(!ok);
+        assert!(hint.unwrap_or_default().contains("Ядро"));
+
+        let (ok, hint) = evaluate_vkturn_auto_connect(&cfg, true);
+        assert!(ok, "valid peer+password+links with core installed must auto-start");
+        assert!(hint.is_none());
+
+        // Without links and without VK token -> cannot auto-start, returns hint
+        cfg.links.clear();
+        cfg.auth_mode = "oauth".into();
+        cfg.vk_token = None;
+        cfg.vk_auth_mode = "vkcalls".into();
+        let (ok, hint) = evaluate_vkturn_auto_connect(&cfg, true);
+        assert!(!ok);
+        assert!(hint.unwrap_or_default().contains("VK"));
+
+        // With VK token -> can auto-start
+        cfg.vk_token = Some("vk1.a.test_token_1234567890".into());
+        let (ok, hint) = evaluate_vkturn_auto_connect(&cfg, true);
+        assert!(ok);
+        assert!(hint.is_none());
+
+        // With auto_js without bootstrap/token -> cannot auto-start
+        cfg.vk_token = None;
+        cfg.vk_auth_mode = "auto_js".into();
+        cfg.vk_hash_mode = "auto_js".into();
+        let (ok, hint) = evaluate_vkturn_auto_connect(&cfg, true);
+        assert!(!ok);
+        assert!(hint.is_some());
+
+        // With auto_js + vk_js_bootstrap -> can auto-start
+        cfg.vk_js_bootstrap = "VK_JS_BOOTSTRAP:test".into();
+        let (ok, hint) = evaluate_vkturn_auto_connect(&cfg, true);
+        assert!(ok);
+        assert!(hint.is_none());
+    }
 }

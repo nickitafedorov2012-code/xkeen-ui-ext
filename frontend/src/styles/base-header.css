@@ -27,7 +27,7 @@
   scrollbar-color: #2b3548 transparent;
 }
 
-/* Стилизация скроллбаров (Dark Theme) */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ (Dark Theme) */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -48,7 +48,7 @@
   background: transparent;
 }
 
-/* Стилизация скроллбаров (Light Theme) */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ (Light Theme) */
 [data-theme="light"] * {
   scrollbar-color: #cbd5e1 transparent;
 }
@@ -67,9 +67,9 @@ html, body {
   margin: 0;
   padding: 0;
   max-width: 100vw;
-  /* FE-MOBILE: clip вместо hidden — hidden превращает body в scroll-контейнер
-     и ломает position: sticky у таб-навигации; clip так же запрещает
-     горизонтальный скролл, но sticky продолжает работать */
+  /* FE-MOBILE: clip пїЅпїЅпїЅпїЅпїЅпїЅ hidden пїЅ hidden пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ body пїЅ scroll-пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+     пїЅ пїЅпїЅпїЅпїЅпїЅпїЅ position: sticky пїЅ пїЅпїЅпїЅ-пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ; clip пїЅпїЅпїЅ пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ
+     пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ, пїЅпїЅ sticky пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ */
   overflow-x: clip;
   background: var(--bg);
   color: var(--text);
@@ -79,7 +79,7 @@ html, body {
 
 .app { max-width: 1180px; margin: 0 auto; padding: 16px 20px 40px; box-sizing: border-box; }
 
-/* Верхняя панель в стиле XKeen UI: 5 групп в одну горизонтальную строку */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅ XKeen UI: 5 пїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ */
 .header-bar,
 .toolbar.header-bar {
   display: grid;
@@ -102,7 +102,7 @@ html, body {
   width: 100%;
 }
 
-/* 1. Группа логотипа */
+/* 1. пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ */
 .header-brand-group {
   grid-area: logo;
   display: flex;
@@ -147,7 +147,7 @@ html, body {
   -webkit-text-fill-color: transparent;
 }
 
-/* 2. Группа статуса: компактный бейдж со встроенным поповером стека процессов */
+/* 2. пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ: пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ */
 .header-status-group {
   grid-area: status;
   display: flex;
@@ -186,13 +186,82 @@ html, body {
 }
 
 .status-badge-stopped {
-  border-color: rgba(239, 68, 68, 0.45);
-  box-shadow: 0 0 10px rgba(239, 68, 68, 0.15), inset 0 0 6px rgba(239, 68, 68, 0.05);
+  border-color: rgba(148, 163, 184, 0.42);
+  box-shadow: 0 0 8px rgba(148, 163, 184, 0.12), inset 0 0 6px rgba(148, 163, 184, 0.05);
 }
 
 .status-badge-stopped:hover {
-  border-color: rgba(239, 68, 68, 0.75);
-  box-shadow: 0 0 14px rgba(239, 68, 68, 0.3);
+  border-color: rgba(148, 163, 184, 0.72);
+  box-shadow: 0 0 12px rgba(148, 163, 184, 0.25);
+}
+
+.status-badge-starting {
+  border-color: rgba(234, 179, 8, 0.55);
+  box-shadow: 0 0 10px rgba(234, 179, 8, 0.2), inset 0 0 6px rgba(234, 179, 8, 0.08);
+}
+
+.status-badge-restarting {
+  border-color: rgba(245, 158, 11, 0.55);
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.2), inset 0 0 6px rgba(245, 158, 11, 0.08);
+}
+
+.status-badge-applying {
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.2), inset 0 0 6px rgba(56, 189, 248, 0.08);
+}
+
+.status-badge-stopping {
+  border-color: rgba(251, 146, 60, 0.5);
+  box-shadow: 0 0 10px rgba(251, 146, 60, 0.18), inset 0 0 6px rgba(148, 163, 184, 0.08);
+}
+
+@keyframes status-pulse-degraded {
+  0%, 100% {
+    border-color: rgba(239, 68, 68, 0.45);
+    box-shadow: 0 0 8px rgba(239, 68, 68, 0.18), inset 0 0 6px rgba(239, 68, 68, 0.08);
+  }
+  50% {
+    border-color: rgba(239, 68, 68, 0.92);
+    box-shadow: 0 0 16px rgba(239, 68, 68, 0.45), inset 0 0 10px rgba(239, 68, 68, 0.18);
+  }
+}
+
+.status-badge-degraded {
+  border-color: rgba(239, 68, 68, 0.65);
+  animation: status-pulse-degraded 1.5s ease-in-out infinite;
+}
+
+.status-badge-progress-track {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.status-badge-progress-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  transition: width 0.35s ease;
+}
+
+.status-progress-starting {
+  background: linear-gradient(90deg, rgba(234, 179, 8, 0.18), rgba(234, 179, 8, 0.34));
+}
+
+.status-progress-restarting {
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.18), rgba(245, 158, 11, 0.34));
+}
+
+.status-progress-applying {
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.18), rgba(56, 189, 248, 0.34));
+}
+
+.status-progress-stopping {
+  background: linear-gradient(90deg, rgba(251, 146, 60, 0.18), rgba(148, 163, 184, 0.3));
 }
 
 .status-badge-content {
@@ -234,8 +303,33 @@ html, body {
 }
 
 .status-dot-stopped {
+  background-color: #94a3b8;
+  box-shadow: 0 0 6px rgba(148, 163, 184, 0.55);
+}
+
+.status-dot-starting {
+  background-color: #eab308;
+  box-shadow: 0 0 6px #eab308;
+}
+
+.status-dot-restarting {
+  background-color: #f59e0b;
+  box-shadow: 0 0 6px #f59e0b;
+}
+
+.status-dot-applying {
+  background-color: #38bdf8;
+  box-shadow: 0 0 6px #38bdf8;
+}
+
+.status-dot-stopping {
+  background-color: #fb923c;
+  box-shadow: 0 0 6px #fb923c;
+}
+
+.status-dot-degraded {
   background-color: var(--accent-red);
-  box-shadow: 0 0 6px var(--accent-red);
+  box-shadow: 0 0 8px var(--accent-red);
 }
 
 .status-label {
@@ -280,7 +374,7 @@ html, body {
   letter-spacing: 0.2px;
 }
 
-/* Всплывающее Apple-style окно информации о службах XKeen и ресурсах роутера */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ Apple-style пїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ XKeen пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ */
 .header-status-popover {
   display: none;
   position: absolute;
@@ -374,7 +468,7 @@ html, body {
   opacity: 0.85;
 }
 
-/* 3. Группа версий: без жесткого min-width: 380px */
+/* 3. пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ: пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ min-width: 380px */
 .header-versions-group {
   grid-area: versions;
   display: flex;
@@ -529,7 +623,7 @@ html, body {
 .jitter-dot.warn { background-color: #eab308; box-shadow: 0 0 4px #eab308; }
 .jitter-dot.bad { background-color: var(--accent-red); box-shadow: 0 0 4px var(--accent-red); }
 
-/* 4. Группа запуск/остановка: 82 px (кнопки высотой 38 px, промежуток 6 px) */
+/* 4. пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ/пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ: 82 px (пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ 38 px, пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ 6 px) */
 .header-service-actions {
   grid-area: service;
   min-width: 82px;
@@ -587,7 +681,7 @@ html, body {
   height: 38px;
 }
 
-/* Общие стили служебных кнопок тулбара */
+/* пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ */
 .header-action-btn {
   width: 38px;
   height: 38px;
@@ -616,7 +710,7 @@ html, body {
   cursor: default;
 }
 
-/* Красным выделить только остановку */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ */
 .header-action-btn.header-action-btn-stop {
   border-color: rgba(239, 68, 68, 0.5);
   background: rgba(239, 68, 68, 0.12);
@@ -640,7 +734,7 @@ html, body {
   background: rgba(34, 197, 94, 0.22);
 }
 
-/* 5. Четыре служебные кнопки: 159 px (высота 38 px, промежуток 5 px) */
+/* 5. пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ: 159 px (пїЅпїЅпїЅпїЅпїЅпїЅ 38 px, пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ 5 px) */
 .header-utility-actions {
   grid-area: utility;
   width: 159px;
@@ -665,7 +759,7 @@ html, body {
   color: #fff;
 }
 
-/* Синим выделить активную настройку, а не все иконки сразу */
+/* пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ, пїЅ пїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ */
 .header-utility-actions .header-action-btn.active,
 .header-action-btn.active,
 [data-theme="light"] .header-utility-actions .header-action-btn.active {
@@ -763,7 +857,7 @@ html, body {
   stroke: var(--accent-blue);
 }
 
-/* Зеленая индикация обновления (для ядра Mihomo и Запрета) */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ (пїЅпїЅпїЅ пїЅпїЅпїЅпїЅ Mihomo пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ) */
 .header-pill-btn.header-pill-update-green {
   position: relative;
   border-color: rgba(34, 197, 94, 0.7);
@@ -795,7 +889,7 @@ html, body {
   stroke: var(--accent-green);
 }
 
-/* Красная индикация (сохранена для ошибок / предупреждений) */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ (пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ / пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ) */
 .header-pill-btn.header-pill-update-red {
   position: relative;
   border-color: rgba(239, 68, 68, 0.7);
@@ -827,7 +921,7 @@ html, body {
   stroke: var(--accent-red);
 }
 
-/* Скрытие дублирующегося подзаголовка при наличии бейджа обновления для предотвращения наложения */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ */
 .header-pill-btn.header-pill-update .header-pill-subtitle,
 .header-pill-btn.header-pill-update-blue .header-pill-subtitle,
 .header-pill-btn.header-pill-update-green .header-pill-subtitle,
@@ -909,9 +1003,9 @@ html, body {
   to { transform: rotate(360deg); }
 }
 
-/* Адаптивность: при ширине окна меньше 1140 px переключаем панель на две строки:
-   В первой строке — логотип слева и четыре служебные кнопки справа;
-   Во второй строке — статус, версии и кнопки перезапуска/остановки. */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ: пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ 1140 px пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ:
+   пїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ;
+   пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅ, пїЅпїЅпїЅпїЅпїЅпїЅ пїЅ пїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ/пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ. */
 @media (max-width: 1139.98px) {
   .header-bar,
   .toolbar.header-bar {
@@ -952,7 +1046,7 @@ html, body {
   }
 }
 
-/* Мобильный экран / планшет < 820px */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ / пїЅпїЅпїЅпїЅпїЅпїЅпїЅ < 820px */
 @media (max-width: 819.98px) {
   .header-bar,
   .toolbar.header-bar {
@@ -991,7 +1085,7 @@ html, body {
   }
 }
 
-/* Компактный мобильный заголовок для узких экранов 390x844 (AUDIT-123) */
+/* пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅ 390x844 (AUDIT-123) */
 @media (max-width: 560px) {
   .header-bar,
   .toolbar.header-bar {

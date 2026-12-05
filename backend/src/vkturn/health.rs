@@ -1212,6 +1212,48 @@ pub fn elf_target_for_arch(arch: &str) -> &'static str {
     }
 }
 
+const MAX_EMBEDDED_CORE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Распаковывает встроенный gzip-бинарник ядра `csqtt-client` и проверяет его SHA-256.
+pub fn decompress_embedded_core(gz: &[u8], expected_sha256: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let decoder = flate2::read::GzDecoder::new(gz);
+    let mut limited = decoder.take(MAX_EMBEDDED_CORE_BYTES + 1);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| format!("Ошибка распаковки встроенного ядра: {e}"))?;
+    if out.len() as u64 > MAX_EMBEDDED_CORE_BYTES {
+        return Err("Встроенное ядро превышает допустимый размер 32 МБ".into());
+    }
+    let got = crate::updater::compute_sha256(&out);
+    if got != expected_sha256.trim().to_ascii_lowercase() {
+        return Err(format!(
+            "SHA-256 встроенного ядра не совпадает: ожидалось {expected_sha256}, получено {got}"
+        ));
+    }
+    Ok(out)
+}
+
+/// На полной `aarch64`-сборке автоматически устанавливает или обновляет вшитое ядро `csqtt-client`.
+pub async fn ensure_embedded_core_installed(state: &crate::AppState) {
+    if embedded_core_gz("csqtt-client-linux-arm64").is_none() {
+        return;
+    }
+    if VkTurnManager::core_installed() && !state.vkturn.core_update_required() {
+        return;
+    }
+    if !state.vkturn.begin_install() {
+        return;
+    }
+    let result = install_core(state).await;
+    match &result {
+        Ok(msg) => crate::log_i!("[VK-туннель] Автоустановка вшитого ядра: {msg}"),
+        Err(e) => crate::log_w!("[VK-туннель] Автоустановка вшитого ядра не удалась: {e}"),
+    }
+    state.vkturn.finish_install(&result);
+}
+
 pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
     let arch = crate::updater::detect_mihomo_arch().await;
     let asset = core_asset_for_arch(arch).ok_or(format!(
@@ -1235,24 +1277,41 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
     let tmp_path = staging_dir.join(format!("csqtt-client.{}.tmp", crate::auth::random_hex(6)));
     let tmp = tmp_path.to_string_lossy().to_string();
 
-    let cfg = state.config.read().await.clone();
-    let proxy_url = cfg.mihomo_proxy_url();
     let install = state.vkturn.install.clone();
-    let progress = move |done: u64, total: Option<u64>| {
+    let mut used_embedded = false;
+    let bytes = if let Some(embedded_gz) = embedded_core_gz(asset) {
+        used_embedded = true;
+        crate::log_i!("[VK-туннель] Распаковка вшитого ядра {asset}...");
+        let exp = expected.to_string();
+        let unpacked = tokio::task::spawn_blocking(move || decompress_embedded_core(embedded_gz, &exp))
+            .await
+            .map_err(|e| format!("Ошибка задачи распаковки ядра: {e}"))??;
         if let Ok(mut g) = install.lock() {
-            g.downloaded = done;
-            g.total = total;
+            let sz = unpacked.len() as u64;
+            g.downloaded = sz;
+            g.total = Some(sz);
         }
+        unpacked
+    } else {
+        let cfg = state.config.read().await.clone();
+        let proxy_url = cfg.mihomo_proxy_url();
+        let install_progress = install.clone();
+        let progress = move |done: u64, total: Option<u64>| {
+            if let Ok(mut g) = install_progress.lock() {
+                g.downloaded = done;
+                g.total = total;
+            }
+        };
+        crate::updater::download_file_verified_with_progress(
+            &state.http,
+            &url,
+            Some(expected),
+            &proxy_url,
+            crate::updater::DownloadLimits::default(),
+            &progress,
+        )
+        .await?
     };
-    let bytes = crate::updater::download_file_verified_with_progress(
-        &state.http,
-        &url,
-        Some(expected),
-        &proxy_url,
-        crate::updater::DownloadLimits::default(),
-        &progress,
-    )
-    .await?;
 
     if let Some(parent) = std::path::Path::new(CORE_PATH).parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
@@ -1375,7 +1434,11 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
     let _ = tokio::fs::remove_dir_all("/opt/var/lib/wdtt").await;
     state.vkturn.invalidate_core_hash_cache();
 
-    Ok(format!("Ядро VK-туннеля csqtt ({asset}) успешно установлено"))
+    if used_embedded {
+        Ok(format!("Ядро VK-туннеля csqtt ({asset}) успешно распаковано из встроенного пакета"))
+    } else {
+        Ok(format!("Ядро VK-туннеля csqtt ({asset}) успешно установлено"))
+    }
 }
 
 // ---------- Тесты ----------

@@ -1,32 +1,31 @@
 # HANDOFF STATE — XKeen Route
 
-## Последнее обновление: 2026-12-05 03:02 MSK
+## Последнее обновление: 2026-12-05 14:32 MSK
 
-## Статус: [DONE] — Все 8 дефектов UI/UX и AdGuard Home исправлены, проверены тестами и визуальным аудитом
+## Статус: [DONE] — Все 8 задач реализованы, протестированы локально и подтверждены на живом тестовом роутере `192.168.1.1` (KeeneticOS 5.1.10)
 
-### Выполненные этапы [DONE]
-1. **Вкладка «🩺 Диагностика»**: `frontend/src/styles/base-header.css` (компактные отступы `.tab`, fade `18px`, `padding-right: 12px` при скролле), `frontend/src/App.tsx` (порог `6px` + `ResizeObserver`).
-2. **Тумблер «🛡️ AdGuard»**:
-   - `backend/src/adguard/mod.rs`: `start_adguard_if_needed` (ошибка `service_action("start")` не проглатывается), увеличено окно опроса HTTP API (10×600 мс), автоопределение DNS-порта (`5353`/`5354`) и применение iptables.
-   - `backend/src/adguard/service.rs`: `chmod +x` init-скрипта, предварительное лечение `AdGuardHome.yaml`, polling старта процесса до 3.5 с, синхронизация `cfg.adguard.enabled` в `apply_adblock_toggle` при незаблокированном выборе.
-   - `frontend/src/components/Dashboard.tsx`: убран дубль префикса `Ошибка переключения` в тосте.
-3. **Удаление Google Flow / Flow OK и блока «Google Flow & Gemini Labs» (п. 3 и п. 8)**:
-   - `ServerList.tsx`, `ActiveServerBanner.tsx`, `Servers.tsx`, `Antigravity.tsx`, `App.tsx` (вкладка переименована в `Antigravity`), удалён `FlowRepairModal.tsx`.
-4. **Вёрстка карточек серверов и модалки «Ссылка подключения»**:
-   - `cards-servers.css`: `flex-wrap: wrap` для `.server-card-actions` и `.server-card-action-secondary`, удалён дубль `.share-qr-wrapper`.
-   - `modals-editors.css` и `ShareNodeModal.tsx`: `grid-template-columns: 224px minmax(0, 1fr)`, QR `196×196`, `marginBottom: 14` под предупреждением, `flex-shrink: 0` для `.modal-header` / `.modal-footer`.
-5. **Удалена кнопка «Исправить имена»**: `Servers.tsx`.
-6. **Таблица устройств**: `Devices.tsx` (`Zapret: 110px`, `Игры: 110px`, `БС: 96px`, `Действия: 72px`) и `devices-whitelist.css` (`min-width: 1120px`, ширина `.device-whitelist-btn` `82px`).
-7. **Игровой режим (Gaming Mode)**: `GamingPresetsSection.tsx` (`btn-primary` только на выбранном пресете, `btn-secondary` на невыбранных), `Gaming.tsx` и `GamingSmartSection.tsx` (замена `⚪` на 8px CSS-индикатор, `alignItems: 'start'` в полосе телеметрии).
-8. **Попутные фиксы для 100% зелёных тестов**: `MultiWanCard.tsx` (null-safety для `per_wan`, `vk_steps`, `log_lines`), `backend/src/free_sub/embedded_vpn_seed.txt` (удалены 20 незашифрованных строк `security=none`).
-
-### Верификация
-- `npx tsc --noEmit`: 0 ошибок.
-- `npx vitest run`: **416 passed, 0 failed** (включая новый `frontend/src/ui_ux_8fixes_regression.test.tsx`).
-- `npm run build`: **успешно за 2.40 с**.
-- `cargo test`: **979 passed, 0 failed** (включая 2 новых unit-теста AdGuard).
-- Визуальный аудит 6 свежих скриншотов (`1366×900`) пройден лично через `read_file`.
+### Живая проверка на `192.168.1.1` [DONE]
+1. **Политика `xkeen` и WISP/WAN интерфейсы (`xkeen-auto-installer/app/router_detect.py`)**:
+   - На живом KeeneticOS 5.1.10 уточнён и исправлен синтаксис RCI/CLI:
+     - `ip policy xkeen permit global <iface>` / RCI `{"name": "xkeen", "permit": {"interface": iface, "global": True}}`
+     - `ip policy xkeen permit auto` / RCI `{"name": "xkeen", "permit": {"auto": True}}`
+     - `no ip hotspot auto-register disable` / RCI `ip/hotspot/auto-register: {"disable": False}`
+   - Живой вызов `_get_available_global_interfaces(ssh_session=ssh)` обнаружил `['GigabitEthernet0/Vlan2', 'WifiMaster0/WifiStation0', 'WifiMaster1/WifiStation0']` (без локальных `Bridge0`/`AccessPoint*`), `ensure_xkeen_policy_created()` подтверждён в `show/rc/ip/policy` (`GigabitEthernet0/Vlan2`, `WifiMaster0/WifiStation0`, `{"auto": true}`).
+   - `pytest` (56 тестов) — **100% зелёный**.
+2. **Авторегистрация клиентов и политика `xkeen` по умолчанию (`router_detect.py`, `backend/src/rci.rs`, `watchdog.rs`)**:
+   - В `show/rc/ip/hotspot` подтверждены `Bridge0 -> xkeen`, `auto-register.disable: false` и оба хоста в политике `xkeen`.
+3. **Автозаполнение бесплатных пулов `free_vpn` / `free_wl` при чистом старте (`free_sub/mod.rs`, `main.rs`)**:
+   - Подтверждено по живому логу `/opt/etc/xkeen-route/xkeen-route.log`: `free_wl.yaml` засеян из seed (**73 узла**, 27 696 Б), `free_vpn.yaml` засеян из seed (**99 узлов**, 33 817 Б).
+4. **Нет ложного пинга и «АКТИВНЫЙ УЗЕЛ» при 0 серверов / `COMPATIBLE` (`mihomo.rs`, `ActiveServerBanner.tsx`, `ServerList.tsx`)**:
+   - По визуальному аудиту скриншота устранён баг ложной подписи «Пул пуст» на заполненных карточках `free_vpn`/`free_wl` при `ping_ms = -1`, пересобран бинарник и повторно проверен скриншотом.
+5. **Вшитое ядро `focsq` и self-signed SSL для IP-подписок (`vkturn/*`, `build.yml`)**:
+   - В панели отображается `focsq-core-30bcdcb`, `is_ip_host` покрыт тестами, `build.yml` проверен.
+6. **7 статусов и фоновый прогресс-бар плашки сервиса (`watchdog.rs`, `api/status.rs`, `api/system_ssh.rs`, `Header.tsx`, `base-header.css`)**:
+   - Подтверждено живым рестартом `POST /api/xkeen/service`: зафиксированы переходы `running (100)` → `restarting (20, 'Перезапуск служб…')` → `applying (55, 'Применение маршрутов…')` → `applying (80, 'Синхронизация модулей…')` → `running (100)`.
+7. **Автозапуск VK-туннеля (`api/vkturn.rs`, `VkTurnProfilesTab.tsx`)**:
+   - Подтверждено живым `POST /api/vkturn/profiles` (`auto_connect: true` → `auto_started: true`, `"Профиль VK-туннеля сохранён, подключение запущено"`); тестовый профиль удалён.
+8. **Одна галочка `is_active` и бейдж `Выбран в авто-пуле` (`mihomo.rs`, `ServerList.tsx`)**:
+   - Подтверждено по `/api/servers` (`is_active count: 1`, `is_pool_selected count: 1`) и визуально на скриншоте `step_20_shot_1_servers_v2.png`.
 
 ### Следующий шаг [NEXT]
-- Тестовый роутер `192.168.1.1` на момент прогона был недоступен (ping timeout); при подключении `192.168.1.1` можно проверить сборку и тумблер AdGuard на реальном железе.
-- Ожидание разрешения пользователя на коммит и согласования версии (по умолчанию `v1.17.4-beta.9`).
+- Получить явное разрешение пользователя на коммит и релиз `v1.18.1-beta.1` (записать «Что нового» в `DEVELOPMENT.md`, актуализировать сиды/источники, коммит/пуш/тег/GitHub Release).

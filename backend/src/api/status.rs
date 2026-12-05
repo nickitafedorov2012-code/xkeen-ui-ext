@@ -43,12 +43,18 @@ pub async fn status(State(state): State<AppState>) -> Response {
             Ok(servers) => {
                 let act = servers
                     .iter()
-                    .find(|s| s.is_active && s.id != "Fastest" && s.id != "Fallback")
+                    .find(|s| s.is_pool_selected && !s.is_pool)
+                    .or_else(|| servers.iter().find(|s| s.is_active && s.id != "Fastest" && s.id != "Fallback"))
                     .or_else(|| servers.iter().find(|s| s.is_active))
                     .cloned()
                     .map(|s| {
-                        // PING-AUTO: живой замер из кэша панели важнее протухшей истории mihomo
-                        let ping_ms = mihomo::cached_ping(&s.id).unwrap_or(s.ping_ms);
+                        // PING-AUTO: живой замер из кэша панели важнее протухшей истории mihomo,
+                        // но для пустых пулов (COMPATIBLE / 0 серверов) всегда оставляем -1.
+                        let ping_ms = if s.host == mihomo::NO_SERVERS_HOST_LABEL {
+                            -1
+                        } else {
+                            mihomo::cached_ping(&s.id).unwrap_or(s.ping_ms)
+                        };
                         json!({
                             "id": s.id, "name": s.name, "ping_ms": ping_ms,
                             "protocol": s.protocol, "host": s.host, "port": s.port,
@@ -94,6 +100,8 @@ pub async fn status(State(state): State<AppState>) -> Response {
     let zapret_pid_alive = zapret_installed && crate::zapret::find_our_zapret_pid().await.is_some();
     let service_stopped = crate::watchdog::is_service_stopped();
     let service_running = !service_stopped && mihomo_ver.is_some();
+    let (service_state, service_progress, service_phase_label) =
+        crate::watchdog::compute_service_status(service_stopped, mihomo_available);
     let stack_memory = crate::system::get_stack_memory_info();
     let active_id = active.as_ref().and_then(|a| a.get("id")).and_then(|v| v.as_str()).unwrap_or("");
     let active_prov = active.as_ref().and_then(|a| a.get("provider")).and_then(|v| v.as_str()).unwrap_or("");
@@ -188,6 +196,9 @@ pub async fn status(State(state): State<AppState>) -> Response {
         "mihomo_version": mihomo_ver,
         "service_running": service_running,
         "service_stopped": service_stopped,
+        "service_state": service_state,
+        "service_progress": service_progress,
+        "service_phase_label": service_phase_label,
         "active_server": active,
         "stack_memory": stack_memory,
         "whitelist_mode_active": whitelist_mode_active,

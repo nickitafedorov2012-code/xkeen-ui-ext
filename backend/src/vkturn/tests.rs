@@ -2163,3 +2163,37 @@ fn regression_focsq_plain_text_getconf_timeout_triggers_server_unreachable() {
     assert_eq!(rt2.phase, VkTurnPhase::ServerUnreachable);
     assert_eq!(rt2.error_reason, Some("server_timeout"));
 }
+
+#[test]
+fn regression_embedded_core_decompresses_and_verifies_sha256() {
+    let gz: &[u8] = include_bytes!("assets/csqtt-client-linux-arm64.gz");
+    let expected = CORE_SHA256
+        .iter()
+        .find(|(a, _)| *a == "csqtt-client-linux-arm64")
+        .map(|(_, h)| *h)
+        .expect("CORE_SHA256 must include csqtt-client-linux-arm64");
+
+    let raw = decompress_embedded_core(gz, expected)
+        .expect("embedded csqtt-client-linux-arm64.gz must decompress and match CORE_SHA256");
+    assert!(raw.len() > 1_000_000, "embedded ELF must not be empty");
+    assert_eq!(&raw[0..4], b"\x7fELF", "must be valid ELF");
+
+    let err = decompress_embedded_core(gz, "0000000000000000000000000000000000000000000000000000000000000000")
+        .expect_err("wrong SHA-256 must be rejected");
+    assert!(err.contains("SHA-256"), "err={err}");
+}
+
+#[test]
+fn regression_is_ip_host_ipv4_ipv6_and_domain() {
+    let ipv4 = reqwest::Url::parse("https://185.10.20.30:8443/sub").unwrap();
+    assert!(subscriptions::is_ip_host(&ipv4), "IPv4 host must be detected as IP");
+
+    let ipv6 = reqwest::Url::parse("https://[2001:db8::1]:8443/sub").unwrap();
+    assert!(subscriptions::is_ip_host(&ipv6), "IPv6 host must be detected as IP");
+
+    let domain = reqwest::Url::parse("https://sub.example.com/sub").unwrap();
+    assert!(!subscriptions::is_ip_host(&domain), "Domain must not be treated as IP");
+
+    let nip_domain = reqwest::Url::parse("https://1.2.3.4.nip.io/sub").unwrap();
+    assert!(!subscriptions::is_ip_host(&nip_domain), "Domain starting with digits must not be treated as IP");
+}

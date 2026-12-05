@@ -2559,6 +2559,81 @@ async fn fetch_sources_or_cache_with(
 }
 
 /// Асинхронный запуск с синхронным захватом `run_lock(mode)` и выставлением `running: true` ДО возврата HTTP-ответа (убирает гонку с GET status).
+pub fn build_embedded_seed_yaml(mode: FreeSubMode) -> Result<(String, usize), String> {
+    let raw = match mode {
+        FreeSubMode::Vpn => EMBEDDED_VPN_SEED,
+        FreeSubMode::Whitelist => EMBEDDED_WHITELIST_SEED,
+    };
+    let (nodes, _) = parse_free_subscription_nodes_bounded(raw, MAX_PARSED_NODES);
+    if nodes.is_empty() {
+        return Err(format!("Встроенный seed для {} не содержит валидных узлов", mode.provider_id()));
+    }
+    let yaml = proxies_to_mihomo_yaml(&nodes)?;
+    Ok((yaml, nodes.len()))
+}
+
+pub fn provider_file_needs_seed(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.len() < 16).unwrap_or(true)
+}
+
+/// Автозаполнение пустых/отсутствующих файлов `providers/free_wl.yaml` и `providers/free_vpn.yaml`
+/// из встроенного офлайн-seed при чистом старте (без привязки к `cfg.whitelist.enabled`),
+/// перезагрузка провайдера в Mihomo и запуск фонового добора.
+pub async fn bootstrap_empty_free_providers_from_seed(state: &AppState) -> Vec<FreeSubMode> {
+    let cfg = state.cfg_snapshot().await;
+    let yaml = tokio::fs::read_to_string(&cfg.mihomo.config_path)
+        .await
+        .unwrap_or_default();
+    let registered = crate::routing::parse_provider_names(&yaml);
+    let providers_dir = Path::new(&cfg.mihomo.config_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("/opt/etc/mihomo"))
+        .join("providers");
+
+    let mut seeded = Vec::new();
+    for mode in [FreeSubMode::Whitelist, FreeSubMode::Vpn] {
+        let pid = mode.provider_id();
+        let is_registered = registered.iter().any(|p| p.eq_ignore_ascii_case(pid));
+        if !is_registered {
+            continue;
+        }
+        let prov_path = providers_dir.join(format!("{pid}.yaml"));
+        let needs_seed = tokio::fs::metadata(&prov_path)
+            .await
+            .map(|m| m.len() < 16)
+            .unwrap_or(true);
+        if needs_seed {
+            match build_embedded_seed_yaml(mode) {
+                Ok((seed_yaml, count)) => {
+                    if let Err(e) = crate::api::atomic_write_file(&prov_path, &seed_yaml).await {
+                        log_w!("[STARTUP] Не удалось засеять {pid}.yaml из seed: {e}");
+                        continue;
+                    }
+                    log_i!("[STARTUP] Провайдер {pid}.yaml пуст или отсутствует — засеян из встроенного seed ({count} узлов)");
+                    let _ = mihomo::force_update_provider(&state.http, &cfg, pid).await;
+                    mihomo::invalidate_proxies_cache();
+                    seeded.push(mode);
+                    let bg_state = state.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let _ = spawn_background_refill(bg_state, mode).await;
+                    });
+                }
+                Err(e) => {
+                    log_w!("[STARTUP] Ошибка сборки seed для {pid}: {e}");
+                }
+            }
+        } else if mode == FreeSubMode::Whitelist && cfg.whitelist.enabled {
+            let bg_state = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let _ = spawn_background_refill(bg_state, FreeSubMode::Whitelist).await;
+            });
+        }
+    }
+    seeded
+}
+
 pub async fn spawn_one_click_connect(state: AppState, mode: FreeSubMode) -> Result<FreeSubStatus, String> {
     spawn_free_sub_job(state, mode, true).await
 }
@@ -7464,5 +7539,29 @@ proxies:
                 idx + 1
             );
         }
+    }
+
+    #[test]
+    fn regression_task3_embedded_seed_yaml_and_needs_seed() {
+        let (wl_yaml, wl_cnt) = build_embedded_seed_yaml(FreeSubMode::Whitelist)
+            .expect("embedded whitelist seed must build valid YAML");
+        assert!(wl_cnt > 0);
+        assert!(wl_yaml.contains("proxies:"));
+
+        let (vpn_yaml, vpn_cnt) = build_embedded_seed_yaml(FreeSubMode::Vpn)
+            .expect("embedded vpn seed must build valid YAML");
+        assert!(vpn_cnt > 0);
+        assert!(vpn_yaml.contains("proxies:"));
+
+        let tmp = std::env::temp_dir().join(format!("xkeen_seed_test_{}.yaml", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(provider_file_needs_seed(&tmp), "missing file must need seed");
+
+        std::fs::write(&tmp, "proxies: []\n").unwrap();
+        assert!(provider_file_needs_seed(&tmp), "< 16 bytes file must need seed");
+
+        std::fs::write(&tmp, &vpn_yaml).unwrap();
+        assert!(!provider_file_needs_seed(&tmp), "seeded YAML must not need seed");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

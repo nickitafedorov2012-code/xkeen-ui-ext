@@ -599,6 +599,8 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
     }
 
     if action == "stop" {
+        let _transition_guard = crate::watchdog::ServiceTransitionGuard::new();
+        crate::watchdog::set_service_transition("stopping", 20, "Остановка служб…");
         crate::watchdog::set_service_stopped(true);
         let stop_cmd = format!(
             r#"
@@ -649,10 +651,13 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
             std::time::Duration::from_secs(15),
             tokio::process::Command::new("sh").arg("-c").arg(&stop_cmd).output(),
         ).await;
+        crate::watchdog::set_service_transition("stopping", 70, "Очистка правил iptables…");
         // Скрипт выше снимает только XKEEN_GAMING. Цепочки XKEEN_BS (режим БС StrictXKeen)
         // и NDM-хук 061-xkeen-bs.sh оставались: весь трафик LAN уходил в мёртвые порты
         // остановленного Mihomo, а сторож при остановленной службе молчит → блэкаут сети.
         emergency_cleanup_full_tunnel_rules().await;
+        crate::watchdog::set_service_transition("stopping", 95, "Завершение…");
+        drop(_transition_guard);
         log_i!("Сервисы остановлены пользователем (прямой выход в интернет активирован)");
         let (code, stdout, stderr) = match out {
             Ok(Ok(o)) => (
@@ -669,9 +674,21 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
             "stderr": stderr,
             "service_running": false,
             "service_stopped": true,
+            "service_state": "stopped",
+            "service_progress": 0,
+            "service_phase_label": serde_json::Value::Null,
             "message": "Все службы остановлены. Трафик переведён на прямой выход (DIRECT)."
         }));
     }
+
+    let _transition_guard = if matches!(action.as_str(), "start" | "restart" | "restart_all") {
+        let st = if action == "start" { "starting" } else { "restarting" };
+        let lbl = if action == "start" { "Запуск ядра…" } else { "Перезапуск служб…" };
+        crate::watchdog::set_service_transition(st, 20, lbl);
+        Some(crate::watchdog::ServiceTransitionGuard::new())
+    } else {
+        None
+    };
 
     if action == "start" || action == "restart" || action == "restart_all" {
         crate::watchdog::set_service_stopped(false);
@@ -754,6 +771,7 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
                 o.status.code().unwrap_or(-1)
             );
             if action == "start" || action == "restart" || action == "restart_all" {
+                crate::watchdog::set_service_transition("applying", 55, "Применение маршрутов…");
                 // Восстанавливаем правила маршрутизации в config.yaml через ConfigTx и перезапускаем Zapret (если он включен)
                 let path = std::path::Path::new(&cfg.mihomo.config_path);
                 if path.exists() {
@@ -782,6 +800,7 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
                         return api_err(format!("Ошибка обновления или перезагрузки конфигурации Mihomo: {}", e));
                     }
                 }
+                crate::watchdog::set_service_transition("applying", 80, "Синхронизация модулей…");
                 if cfg.zapret.enabled && std::path::Path::new("/opt/etc/init.d/S51zapret").exists() {
                     let _ = sync_zapret_files(&cfg.zapret).await;
                     let _ = tokio::time::timeout(
@@ -821,6 +840,8 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
                 return api_err(format!("Команда '{}' завершилась с ошибкой: {}", action, err_msg));
             }
             if is_start_action {
+                let wait_st = if action == "start" { "starting" } else { "restarting" };
+                crate::watchdog::set_service_transition(wait_st, 92, "Проверка готовности…");
                 let mut started = false;
                 for _ in 0..10 {
                     if crate::system::is_process_running("mihomo") {
@@ -881,12 +902,23 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
                 "stop" => "Все службы остановлены. Трафик переведён на прямой выход (DIRECT).",
                 _ => "Команда успешно выполнена.",
             };
+            drop(_transition_guard);
+            let final_state = if action == "stop" {
+                "stopped"
+            } else if running_now {
+                "running"
+            } else {
+                "degraded"
+            };
             api_ok(json!({
                 "code": o.status.code(),
                 "stdout": String::from_utf8_lossy(&o.stdout),
                 "stderr": String::from_utf8_lossy(&o.stderr),
                 "service_running": running_now,
                 "service_stopped": action == "stop",
+                "service_state": final_state,
+                "service_progress": if running_now { 100 } else { 0 },
+                "service_phase_label": serde_json::Value::Null,
                 "message": msg,
             }))
         }

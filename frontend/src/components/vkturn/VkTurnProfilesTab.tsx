@@ -81,6 +81,7 @@ export function VkTurnProfilesTab({
           name: profName.trim() || undefined,
           apply_hashes: applyLinkHashes,
           select: true,
+          auto_connect: true,
         })
         notify(res.message || 'Профиль добавлен')
       } else {
@@ -132,6 +133,7 @@ export function VkTurnProfilesTab({
       const res = await importVkTurnSubscription({
         url: subUrl.trim(),
         auto_apply_hashes: subAutoHashes,
+        auto_connect: true,
       })
       notify(res.message || 'Подписка импортирована')
       setSubUrl('')

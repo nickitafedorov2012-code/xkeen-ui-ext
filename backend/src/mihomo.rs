@@ -57,6 +57,21 @@ pub fn cached_ping(id: &str) -> Option<i64> {
     }
 }
 
+/// Плейсхолдер хоста, когда в пуле/группе нет реальных серверов (COMPATIBLE/DIRECT/пусто).
+pub const NO_SERVERS_HOST_LABEL: &str = "Нет доступных серверов";
+
+/// Проверяет, является ли целевой узел пула заглушкой (COMPATIBLE, DIRECT, REJECT, пусто).
+pub fn is_placeholder_proxy_target(name: &str) -> bool {
+    let t = name.trim();
+    t.is_empty()
+        || t == "—"
+        || t.eq_ignore_ascii_case("COMPATIBLE")
+        || t.eq_ignore_ascii_case("DIRECT")
+        || t.eq_ignore_ascii_case("REJECT")
+        || t.eq_ignore_ascii_case("REJECT-DROP")
+        || t.eq_ignore_ascii_case("PASS")
+}
+
 #[derive(Clone, Debug)]
 pub struct Server {
     pub id: String,
@@ -65,6 +80,7 @@ pub struct Server {
     pub host: String,
     pub port: u16,
     pub is_active: bool,
+    pub is_pool_selected: bool,
     pub is_priority: bool,
     pub ping_ms: i64,
     pub provider: Option<String>,
@@ -1585,6 +1601,12 @@ pub async fn get_servers(
         .unwrap_or("")
         .to_string();
 
+    let proxy_now_is_pool = matches!(proxy_now.as_str(), "Fastest" | "Fallback")
+        || proxies.get(&proxy_now).is_some_and(|p| {
+            let typ = p.get("type").and_then(|t| t.as_str()).unwrap_or("").to_lowercase();
+            ["selector", "urltest", "fallback", "load"].contains(&typ.as_str())
+        });
+
     let mut servers: Vec<Server> = Vec::new();
     let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -1592,8 +1614,11 @@ pub async fn get_servers(
         if let Some(p) = proxies.get(id) {
             seen_names.insert(id.to_string());
             let now_node = p.get("now").and_then(|n| n.as_str()).unwrap_or("");
+            let is_placeholder = is_placeholder_proxy_target(now_node);
             let group_ping = last_delay(p);
-            let effective_ping = if group_ping > 0 {
+            let effective_ping = if is_placeholder {
+                -1
+            } else if group_ping > 0 {
                 group_ping
             } else if !now_node.is_empty() {
                 proxies.get(now_node).map(last_delay).unwrap_or(0)
@@ -1604,9 +1629,14 @@ pub async fn get_servers(
                 id: id.into(),
                 name: format!("{icon} {id} (Авто)"),
                 protocol: label.into(),
-                host: format!("Авто: {}", if now_node.is_empty() { "—" } else { now_node }),
+                host: if is_placeholder {
+                    NO_SERVERS_HOST_LABEL.to_string()
+                } else {
+                    format!("Авто: {now_node}")
+                },
                 port: 0,
                 is_active: proxy_now == id,
+                is_pool_selected: false,
                 is_priority: priority_chain.iter().any(|p| p == id),
                 ping_ms: effective_ping,
                 provider: Some("__pool__".into()),
@@ -1627,6 +1657,7 @@ pub async fn get_servers(
             }
             seen_names.insert(name.clone());
             let now_target = p.get("now").and_then(|n| n.as_str()).unwrap_or("—");
+            let is_placeholder = is_placeholder_proxy_target(now_target);
             let icon = match name.as_str() {
                 "PROXY" => "🌐",
                 "Google AI" => "🤖",
@@ -1639,7 +1670,9 @@ pub async fn get_servers(
                 _ => "🔀",
             };
             let group_delay = last_delay(p);
-            let effective_delay = if group_delay > 0 {
+            let effective_delay = if is_placeholder {
+                -1
+            } else if group_delay > 0 {
                 group_delay
             } else if !now_target.is_empty() && now_target != "—" {
                 proxies.get(now_target).map(last_delay).unwrap_or(0)
@@ -1650,9 +1683,14 @@ pub async fn get_servers(
                 id: name.clone(),
                 name: format!("{icon} {name}"),
                 protocol: format!("POOL ({})", typ.to_uppercase()),
-                host: format!("Выбран: {now_target}"),
+                host: if is_placeholder {
+                    NO_SERVERS_HOST_LABEL.to_string()
+                } else {
+                    format!("Выбран: {now_target}")
+                },
                 port: 0,
-                is_active: *name == active || proxy_now == *name,
+                is_active: proxy_now == *name,
+                is_pool_selected: false,
                 is_priority: priority_chain.iter().any(|p| p == name),
                 ping_ms: effective_delay,
                 provider: Some("__pool__".into()),
@@ -1672,13 +1710,17 @@ pub async fn get_servers(
         seen_names.insert(name.clone());
         let host_str = p.get("server").and_then(|s| s.as_str()).unwrap_or(name).to_string();
         let initial_ip = if host_str.parse::<std::net::IpAddr>().is_ok() { Some(host_str.clone()) } else { None };
+        let is_leaf_match = !active.is_empty() && *name == active;
+        let is_active = !proxy_now_is_pool && (*name == proxy_now || is_leaf_match);
+        let is_pool_selected = proxy_now_is_pool && is_leaf_match;
         servers.push(Server {
             id: name.clone(),
             name: display_name(name),
             protocol: typ.to_uppercase(),
             host: host_str,
             port: p.get("port").and_then(|s| s.as_u64()).unwrap_or(0) as u16,
-            is_active: *name == active,
+            is_active,
+            is_pool_selected,
             is_priority: priority_chain.iter().any(|p| p == name),
             ping_ms: last_delay(p),
             provider: None,
@@ -1739,13 +1781,17 @@ pub async fn get_servers(
             seen_names.insert(name.clone());
             let final_host = if !real_host.is_empty() { real_host } else { name.clone() };
             let initial_ip = if final_host.parse::<std::net::IpAddr>().is_ok() { Some(final_host.clone()) } else { None };
+            let is_leaf_match = !active.is_empty() && *name == active;
+            let is_active = !proxy_now_is_pool && (*name == proxy_now || is_leaf_match);
+            let is_pool_selected = proxy_now_is_pool && is_leaf_match;
             servers.push(Server {
                 id: name.clone(),
                 name: display_name(name),
                 protocol: typ.to_uppercase(),
                 host: final_host,
                 port: real_port,
-                is_active: *name == active,
+                is_active,
+                is_pool_selected,
                 is_priority: priority_chain.iter().any(|p| p == name),
                 ping_ms: last_delay(p),
                 provider: provider_id,
@@ -1764,7 +1810,9 @@ pub async fn get_servers(
         let vk_proxy = proxies.get(crate::vkturn::PROXY_NAME).or_else(|| {
             provider_proxies.as_ref().ok()?.get(crate::vkturn::PROXY_NAME)
         });
-        let is_active = active == crate::vkturn::PROXY_NAME || proxy_now == crate::vkturn::PROXY_NAME;
+        let vk_is_leaf = active == crate::vkturn::PROXY_NAME;
+        let is_active = !proxy_now_is_pool && (proxy_now == crate::vkturn::PROXY_NAME || vk_is_leaf);
+        let is_pool_selected = proxy_now_is_pool && vk_is_leaf;
         let (peer_host, peer_port) = cfg
             .vkturn
             .peer
@@ -1787,6 +1835,7 @@ pub async fn get_servers(
             existing.host = peer_host;
             existing.port = peer_port;
             existing.is_active = is_active;
+            existing.is_pool_selected = is_pool_selected;
             existing.provider = Some(crate::vkturn::PROVIDER_ID.into());
             existing.provider_name = Some("Звонки ВКонтакте".into());
         } else {
@@ -1798,6 +1847,7 @@ pub async fn get_servers(
                 host: peer_host,
                 port: peer_port,
                 is_active,
+                is_pool_selected,
                 is_priority: priority_chain.iter().any(|id| id == crate::vkturn::PROXY_NAME),
                 ping_ms: ping,
                 provider: Some(crate::vkturn::PROVIDER_ID.into()),
@@ -1828,15 +1878,25 @@ pub async fn get_servers(
 
         if is_registered || !pool_nodes.is_empty() {
             let active_leaf = pool_nodes.iter().find(|s| s.is_active);
-            let best_leaf = active_leaf.or_else(|| pool_nodes.first());
-            let card_host = best_leaf
-                .map(|s| s.host.clone())
-                .filter(|h| !h.is_empty())
-                .unwrap_or_else(|| default_host.to_string());
+            let pool_selected_leaf = pool_nodes.iter().find(|s| s.is_pool_selected);
+            let best_leaf = active_leaf.or(pool_selected_leaf).or_else(|| pool_nodes.first());
+            let card_host = if pool_nodes.is_empty() {
+                NO_SERVERS_HOST_LABEL.to_string()
+            } else {
+                best_leaf
+                    .map(|s| s.host.clone())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| default_host.to_string())
+            };
             let card_port = best_leaf.map(|s| s.port).unwrap_or(0);
-            let card_ping = best_leaf.map(|s| s.ping_ms).unwrap_or(-1);
+            let card_ping = if pool_nodes.is_empty() {
+                -1
+            } else {
+                best_leaf.map(|s| s.ping_ms).unwrap_or(-1)
+            };
             let card_ip = best_leaf.and_then(|s| s.resolved_ip.clone());
-            let is_active = active_leaf.is_some();
+            let is_active = !proxy_now_is_pool && active_leaf.is_some();
+            let is_pool_selected = proxy_now_is_pool && pool_selected_leaf.is_some();
 
             servers.push(Server {
                 id: pid.to_string(),
@@ -1845,6 +1905,7 @@ pub async fn get_servers(
                 host: card_host,
                 port: card_port,
                 is_active,
+                is_pool_selected,
                 is_priority: priority_chain.iter().any(|id| id == pid),
                 ping_ms: card_ping,
                 provider: Some(pid.to_string()),
@@ -1857,20 +1918,23 @@ pub async fn get_servers(
 
     // Разрешаем DNS для активного узла, если он задан доменным именем
     for s in &mut servers {
-        if s.is_active && s.resolved_ip.is_none() && !s.is_pool && s.protocol != "VK-CALL" {
+        if (s.is_active || s.is_pool_selected) && s.resolved_ip.is_none() && !s.is_pool && s.protocol != "VK-CALL" {
             s.resolved_ip = resolve_host_ip(&s.host).await;
         }
     }
 
     servers.sort_by(|a, b| {
-        b.is_active.cmp(&a.is_active).then_with(|| {
-            // -1/0 = пинг не измерен/недоступен → в конец списка
-            match (a.ping_ms > 0, b.ping_ms > 0) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                _ => a.ping_ms.cmp(&b.ping_ms),
-            }
-        })
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| b.is_pool_selected.cmp(&a.is_pool_selected))
+            .then_with(|| {
+                // -1/0 = пинг не измерен/недоступен → в конец списка
+                match (a.ping_ms > 0, b.ping_ms > 0) {
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    _ => a.ping_ms.cmp(&b.ping_ms),
+                }
+            })
     });
     Ok(servers)
 }
@@ -1903,7 +1967,8 @@ pub async fn get_active_server(
     let servers = get_servers(http, cfg, &cfg.failover.priority_chain).await?;
     let act = servers
         .iter()
-        .find(|s| s.is_active && !s.is_pool)
+        .find(|s| s.is_pool_selected && !s.is_pool)
+        .or_else(|| servers.iter().find(|s| s.is_active && !s.is_pool))
         .or_else(|| servers.iter().find(|s| s.is_active))
         .cloned();
     Ok(act)

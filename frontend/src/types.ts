@@ -72,6 +72,15 @@ export interface FailoverConfig {
   current_status?: string
 }
 
+export type ServiceState =
+  | 'running'
+  | 'starting'
+  | 'restarting'
+  | 'applying'
+  | 'stopping'
+  | 'degraded'
+  | 'stopped'
+
 export interface StatusInfo {
   version: string
   edition?: 'lite' | 'full'
@@ -82,6 +91,9 @@ export interface StatusInfo {
   config_path: string
   service_running?: boolean
   service_stopped?: boolean
+  service_state?: ServiceState
+  service_progress?: number
+  service_phase_label?: string | null
   router: { model?: string; version?: string; hostname?: string; uptime?: string } | null
   router_ip?: string | null
   system?: SystemStats | null
@@ -159,6 +171,7 @@ export interface ServerInfo {
   port: number
   resolved_ip?: string | null
   is_active: boolean
+  is_pool_selected?: boolean
   is_priority: boolean
   is_google_ai?: boolean
   flow_status?: 'ok' | 'blocked' | 'unknown'
