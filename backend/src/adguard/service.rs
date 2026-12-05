@@ -8,8 +8,8 @@ use super::iptables::is_adguard_iptables_active;
 use super::yaml::{detect_agh_loop_risk, ensure_default_adguard_config, find_adguard_config};
 #[cfg(target_os = "linux")]
 use super::{
-    apply_adguard_iptables_async, detect_adguard_dns_port, remove_adguard_iptables_async,
-    sanitize_and_heal_adguard_yaml,
+    apply_adguard_iptables_async, detect_adguard_dns_port, get_adguard_port_from_yaml,
+    remove_adguard_iptables_async, sanitize_and_heal_adguard_yaml,
 };
 
 /// Тестирование локального UDP DNS слушателя AdGuard Home
