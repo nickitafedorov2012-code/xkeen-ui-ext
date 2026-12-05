@@ -156,6 +156,7 @@ export default function ShareNodeModal({
                     border: '1px solid rgba(234, 179, 8, 0.25)',
                     borderRadius: 8,
                     padding: '8px 12px',
+                    marginBottom: 14,
                     fontSize: 11.5,
                     color: '#eab308',
                     lineHeight: 1.4,
@@ -173,8 +174,8 @@ export default function ShareNodeModal({
                       src={qrImageUrl}
                       alt="QR Code"
                       className="share-qr-img"
-                      width={200}
-                      height={200}
+                      width={196}
+                      height={196}
                     />
                   </div>
                   <p className="muted small" style={{ textAlign: 'center', margin: '8px 0 0', fontSize: 11 }}>

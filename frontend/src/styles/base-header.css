@@ -1056,7 +1056,7 @@ html, body {
   position: absolute;
   top: 0;
   bottom: 1px;
-  width: 28px;
+  width: 18px;
   pointer-events: none;
   z-index: 2;
 }
@@ -1069,6 +1069,10 @@ html, body {
 .tabs-scroll-wrap.can-scroll-right::after {
   right: 0;
   background: linear-gradient(270deg, var(--bg-canvas, var(--bg, #0f1115)) 18%, transparent);
+}
+
+.tabs-scroll-wrap.can-scroll-right .tabs {
+  padding-right: 12px;
 }
 
 .tabs {
@@ -1091,12 +1095,12 @@ html, body {
 .tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   background: var(--bg-surface, var(--panel));
   color: var(--text-secondary, var(--muted));
   border: 1px solid var(--separator, var(--border));
   border-radius: var(--radius-sm, 8px);
-  padding: 6px 11px;
+  padding: 6px 9px;
   cursor: pointer;
   font-size: 12.5px;
   font-weight: 500;
@@ -1104,6 +1108,17 @@ html, body {
   user-select: none;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+@media (max-width: 1400px) {
+  .tabs {
+    gap: 3px;
+  }
+  .tab {
+    padding: 6px 8px;
+    gap: 4px;
+    font-size: 12px;
+  }
 }
 
 .tab:hover {

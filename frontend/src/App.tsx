@@ -63,7 +63,7 @@ const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: 'whitelist', label: 'Белые списки', icon: <IconRoute size={16} /> },
   { id: 'zapret', label: 'Zapret', icon: <IconZap size={16} /> },
   { id: 'gaming', label: 'Игры', icon: <IconGamepad size={16} /> },
-  { id: 'google-ai', label: 'Google AI', icon: <IconSparkles size={16} /> },
+  { id: 'google-ai', label: 'Antigravity', icon: <IconSparkles size={16} /> },
   { id: 'adguard', label: 'AdGuard', icon: <IconShield size={16} /> },
   { id: 'connections', label: 'Соединения', icon: <IconGlobe /> },
   { id: 'rules', label: 'Правила', icon: <IconSliders size={16} /> },
@@ -138,8 +138,8 @@ export default function App() {
   const updateTabScrollHints = useCallback(() => {
     const el = tabsRef.current
     if (!el) return
-    const left = el.scrollLeft > 4
-    const right = el.scrollWidth - el.clientWidth - el.scrollLeft > 4
+    const left = el.scrollLeft > 6
+    const right = el.scrollWidth - el.clientWidth - el.scrollLeft > 6
     setCanScrollLeft(left)
     setCanScrollRight(right)
   }, [])
@@ -147,7 +147,16 @@ export default function App() {
   useEffect(() => {
     updateTabScrollHints()
     window.addEventListener('resize', updateTabScrollHints)
-    return () => window.removeEventListener('resize', updateTabScrollHints)
+    const el = tabsRef.current
+    let ro: ResizeObserver | null = null
+    if (el && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => updateTabScrollHints())
+      ro.observe(el)
+    }
+    return () => {
+      window.removeEventListener('resize', updateTabScrollHints)
+      ro?.disconnect()
+    }
   }, [updateTabScrollHints, visibleTabs.length])
 
   useEffect(() => {

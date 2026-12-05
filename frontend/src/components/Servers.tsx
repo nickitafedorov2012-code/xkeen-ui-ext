@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../api'
-import { getFlowStatus, type ProviderInfo, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../types'
+import { type ProviderInfo, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../types'
 import OutboundGeneratorModal from './OutboundGeneratorModal'
 import ShareNodeModal from './ShareNodeModal'
-import FlowRepairModal from './FlowRepairModal'
 import { copyToClipboard } from '../utils/clipboard'
 import { loadServersColumns, saveServersColumns } from '../utils/serversLayout'
 import { calcJitter, loadServerPingHistory, saveServerPingHistory } from '../utils/jitter'
@@ -50,8 +49,7 @@ export default function Servers({ notify, status, refresh }: Props) {
   const [columns, setColumns] = useState<number>(loadServersColumns)
 
   const [filter, setFilter] = useState('')
-  const [flowOnly, setFlowOnly] = useState(false)
-  const [poolOnly, setPoolOnly] = useState(false)
+  const [poolOnly] = useState(false)
   const [showPools, setShowPools] = useState(false)
   const [lastPingTime, setLastPingTime] = useState<string | null>(() => {
     try {
@@ -60,7 +58,6 @@ export default function Servers({ notify, status, refresh }: Props) {
       return null
     }
   })
-  const [flowRepairOpen, setFlowRepairOpen] = useState(false)
   const [limit, setLimit] = useState(PAGE)
   const [loading, setLoading] = useState(true)
   const [pinging, setPinging] = useState(false)
@@ -319,10 +316,6 @@ export default function Servers({ notify, status, refresh }: Props) {
     }
   }, [])
 
-  const flowCount = useMemo(() => {
-    return servers.filter((s) => getFlowStatus(s) === 'ok').length
-  }, [servers])
-
   const poolsCount = useMemo(() => {
     return servers.filter(isPoolServer).length
   }, [servers])
@@ -392,9 +385,6 @@ export default function Servers({ notify, status, refresh }: Props) {
       if (!poolOnly && !showPools && isPool && !isFreeSubCard && !isAutoGroupCard && !selectedProviders.has('__pool__')) {
         return false
       }
-      if (flowOnly && getFlowStatus(s) !== 'ok') {
-        return false
-      }
       if (hideOffline && !isFreeSubCard && !isAutoGroupCard && !s.is_active && (s.ping_ms <= 0 || s.ping_ms >= 9999)) {
         return false
       }
@@ -451,7 +441,7 @@ export default function Servers({ notify, status, refresh }: Props) {
       })
     }
     return sorted
-  }, [servers, filter, selectedProviders, flowOnly, poolOnly, showPools, hideOffline, sortMode, ignored])
+  }, [servers, filter, selectedProviders, poolOnly, showPools, hideOffline, sortMode, ignored])
 
   // Активный сервер (из списка или глобального статуса)
   const activeServer = useMemo(() => {
@@ -642,26 +632,6 @@ export default function Servers({ notify, status, refresh }: Props) {
       filteredIgnoreCandidates.forEach((s) => next.delete(s.id))
       return next
     })
-  }
-
-  // --- Исправление mojibake ---
-  const [fixing, setFixing] = useState(false)
-  const fixNames = async () => {
-    setFixing(true)
-    try {
-      const data = await apiPost<{ fixed: number; names: string[] }>('servers/fix-names', {})
-      notify(
-        data?.fixed > 0
-          ? `Исправлено имён: ${data.fixed}${Array.isArray(data?.names) && data.names.length ? ` — ${data.names.join('; ')}` : ''}`
-          : 'Битых (mojibake) имён не найдено',
-      )
-      load()
-    } catch (e) {
-      notify(e instanceof Error ? e.message : 'Ошибка исправления имён', true)
-    } finally {
-      setFixing(false)
-      setMoreMenuOpen(false)
-    }
   }
 
   // --- Управление подписками ---
@@ -1151,21 +1121,6 @@ export default function Servers({ notify, status, refresh }: Props) {
             <button className="btn sm" onClick={openIgnore} title="Игнор-лист">
               🚫 Игнор{ignored.size > 0 ? ` (${ignored.size})` : ''}
             </button>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <button
-                type="button"
-                className={`btn sm ${flowOnly ? 'primary' : ''}`}
-                onClick={() => {
-                  setFlowOnly((prev) => !prev)
-                  if (!flowOnly) setPoolOnly(false)
-                  setLimit(PAGE)
-                }}
-                title="Google Flow совместимые"
-              >
-                ✨ Flow ({flowCount})
-              </button>
-              <HelpTip text="Фильтр узлов, проверенных для Google Flow, Gemini и Cloud Code" label="О фильтре Flow" />
-            </div>
             {poolsCount > 0 && (
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                 <button
@@ -1182,31 +1137,6 @@ export default function Servers({ notify, status, refresh }: Props) {
                 <HelpTip text="Логические группы маршрутизации Mihomo (GLOBAL, PROXY), объединяющие серверы" label="О пулах серверов" />
               </div>
             )}
-            {flowOnly && (
-              <button
-                type="button"
-                className="btn sm"
-                style={{
-                  background: 'linear-gradient(135deg, #ec4899 0%, #8b5cf6 100%)',
-                  border: 'none',
-                  color: '#fff',
-                  fontWeight: 600,
-                }}
-                onClick={() => setFlowRepairOpen(true)}
-              >
-                Разблокировка Flow
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="btn sm ghost"
-              onClick={fixNames}
-              disabled={fixing}
-              title="Исправить битые имена серверов"
-            >
-              {fixing ? 'Исправление…' : 'Исправить имена'}
-            </button>
           </div>
         </div>
       </div>
@@ -1343,14 +1273,6 @@ export default function Servers({ notify, status, refresh }: Props) {
         isOpen={!!shareServer}
         onClose={() => setShareServer(null)}
         notify={notify}
-      />
-
-      {/* Модальное окно починки Google Flow */}
-      <FlowRepairModal
-        isOpen={flowRepairOpen}
-        onClose={() => setFlowRepairOpen(false)}
-        notify={notify}
-        onRepaired={() => load()}
       />
     </section>
   )

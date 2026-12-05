@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../../api'
-import { pingClass, getFlowStatus, type FreeSubMode, type FreeSubStatus, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../../types'
+import { pingClass, type FreeSubMode, type FreeSubStatus, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../../types'
 import { Sparkline, isPoolServer } from './serversHelpers'
 import { FreeSubPoolSubmenu } from './FreeSubPoolSubmenu'
 
@@ -322,15 +322,6 @@ export function ServerList({
                 </div>
 
                 <div className="server-card-metrics">
-                  {getFlowStatus(s) === 'ok' ? (
-                    <span className="badge badge-flow-ok" title="Сервер подходит для Google Flow и Gemini Labs">
-                      🟢 Flow OK
-                    </span>
-                  ) : getFlowStatus(s) === 'blocked' ? (
-                    <span className="badge badge-flow-blocked" title="Заблокирован для Google Flow">
-                      🔴 Flow Блок
-                    </span>
-                  ) : null}
                   {speedResults[s.id] && (
                     <span
                       className="badge badge-speed"
@@ -723,15 +714,6 @@ export function ServerList({
                   )}
                 </span>
               )}
-              {getFlowStatus(s) === 'ok' ? (
-                <span className="badge badge-flow-ok" style={{ fontSize: 10, padding: '1px 5px' }} title="Подходит для Google Flow">
-                  🟢 Flow
-                </span>
-              ) : getFlowStatus(s) === 'blocked' ? (
-                <span className="badge badge-flow-blocked" style={{ fontSize: 10, padding: '1px 5px' }} title="Заблокирован для Flow">
-                  🔴 Блок
-                </span>
-              ) : null}
               {ignored.has(s.id) && (
                 <span className="tag ignored" style={{ fontSize: 10, padding: '1px 5px' }} title="Исключён из авто-выбора">
                   🚫 Исключён

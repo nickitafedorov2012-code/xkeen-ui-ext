@@ -1,5 +1,5 @@
 import React from 'react'
-import { pingClass, getFlowStatus, type ProviderInfo, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../../types'
+import { pingClass, type ProviderInfo, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../../types'
 import { getJitterColor } from '../../utils/jitter'
 import { Sparkline, formatSpeed, formatBytes, formatQuotaBytes, isPoolServer } from './serversHelpers'
 
@@ -105,9 +105,6 @@ export function ActiveServerBanner({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {getFlowStatus(activeServer) === 'ok' && (
-              <span className="badge badge-flow-ok" style={{ fontSize: 10, padding: '1px 5px' }}>🟢 Flow</span>
-            )}
             {speedResults[activeServer.id] && (
               <span className="badge badge-speed" style={{ fontSize: 10, padding: '1px 5px' }}>
                 ⚡ {speedResults[activeServer.id].speed_mbps.toFixed(1)} М

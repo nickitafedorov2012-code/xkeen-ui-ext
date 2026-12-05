@@ -716,6 +716,30 @@ pub async fn service_action(action: &str) -> Result<String, String> {
 
         if act == "start" || act == "restart" {
             let _ = set_init_script_enabled(&script_path, true);
+            // Гарантируем права +x на init-скрипт перед запуском
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&script_path) {
+                let mut perms = meta.permissions();
+                if perms.mode() & 0o111 == 0 {
+                    perms.set_mode(perms.mode() | 0o755);
+                    let _ = std::fs::set_permissions(&script_path, perms);
+                }
+            }
+            // Перед стартом лечим очевидный DNS-луп / невалидный порт 53 в AdGuardHome.yaml
+            if let Some(conf_path) = find_adguard_config() {
+                if let Ok(conf_str) = tokio::fs::read_to_string(&conf_path).await {
+                    let current_port = get_adguard_port_from_yaml(&conf_str);
+                    let safe_target_port = if current_port == 53 || current_port == 0 {
+                        DEFAULT_ADGUARD_PORT
+                    } else {
+                        current_port
+                    };
+                    let (patched, changed) = sanitize_and_heal_adguard_yaml(&conf_str, safe_target_port);
+                    if changed {
+                        let _ = crate::api::atomic_write_file(&conf_path, &patched).await;
+                    }
+                }
+            }
         }
 
         let script = script_path.to_string_lossy().to_string();
@@ -751,9 +775,15 @@ pub async fn service_action(action: &str) -> Result<String, String> {
             });
         }
 
-        // Для start и restart: верифицируем фактический запуск процесса
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        let mut is_running = crate::system::is_process_running("AdGuardHome");
+        // Для start и restart: верифицируем фактический запуск процесса (до 3.5 сек на ARM/MIPS)
+        let mut is_running = false;
+        for _ in 0..7 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if crate::system::is_process_running("AdGuardHome") {
+                is_running = true;
+                break;
+            }
+        }
 
         // Если процесс не запустился из-за конфликта порта 53 (ndnproxy на Keenetic) или 5353 (avahi-daemon), автоматически переключаем на 5354
         if !is_running && (act == "start" || act == "restart") {
@@ -768,8 +798,13 @@ pub async fn service_action(action: &str) -> Result<String, String> {
                             let mut retry_cmd = tokio::process::Command::new("sh");
                             retry_cmd.arg("-c").arg(&cmd_retry).kill_on_drop(true);
                             let _ = tokio::time::timeout(Duration::from_secs(15), retry_cmd.status()).await;
-                            tokio::time::sleep(Duration::from_millis(1000)).await;
-                            is_running = crate::system::is_process_running("AdGuardHome");
+                            for _ in 0..6 {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                if crate::system::is_process_running("AdGuardHome") {
+                                    is_running = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -816,9 +851,13 @@ pub async fn service_action(action: &str) -> Result<String, String> {
     }
 }
 
-/// Переключение AdBlock независимо от интеграции AdGuard в Mihomo (баг 116).
+/// Переключение AdBlock с синхронным включением интеграции AdGuard при старте (Zero-Touch),
+/// сохраняя ручной выбор пользователя (integration_choice_locked) и не выключая интеграцию при паузе AdBlock (баг 116).
 pub fn apply_adblock_toggle(cfg: &mut crate::config::AppConfig, target: bool) {
     cfg.adblock_enabled = target;
+    if target && !cfg.adguard.integration_choice_locked {
+        cfg.adguard.enabled = true;
+    }
 }
 
 /// Переключение интеграции AdGuard в Mihomo независимо от AdBlock (баг 116).

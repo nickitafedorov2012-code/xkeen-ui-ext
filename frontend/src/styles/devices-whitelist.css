@@ -202,6 +202,7 @@
   table.devices-main-table {
     table-layout: fixed;
     width: 100%;
+    min-width: 1120px;
   }
   table.devices-main-table th,
   table.devices-main-table td {
@@ -797,9 +798,9 @@ table.devices-table td {
   justify-content: center;
   gap: 4px;
   height: 26px;
-  width: 74px;
-  min-width: 74px;
-  max-width: 74px;
+  width: 82px;
+  min-width: 82px;
+  max-width: 82px;
   padding: 0 6px;
   border-radius: 6px;
   font-size: 11px;

@@ -20,7 +20,7 @@ const mockAntigravityStatus = {
   events: [],
 }
 
-describe('Antigravity Flow selector (Bug 100)', () => {
+describe('Antigravity page (Google Flow removed)', () => {
   let container: HTMLDivElement
   let root: ReturnType<typeof createRoot>
 
@@ -40,22 +40,9 @@ describe('Antigravity Flow selector (Bug 100)', () => {
     localStorage.clear()
   })
 
-  it('bug 100: flow selector shows backend value only', async () => {
-    localStorage.setItem('xr_flow_server', 'stale_local_node')
-
+  it('renders Antigravity bypass section and completely omits Google Flow & Gemini Labs', async () => {
     vi.spyOn(api, 'apiGet').mockImplementation(async (path: string) => {
       if (path === 'antigravity/status') return mockAntigravityStatus as any
-      if (path === 'servers') {
-        return {
-          servers: [
-            { id: 'us_node_1', name: '🇺🇸 US Node 1', ping_ms: 42, is_pool: false },
-            { id: 'de_node_2', name: '🇩🇪 DE Node 2', ping_ms: 55, is_pool: false },
-          ],
-        } as any
-      }
-      if (path === 'flow/status') {
-        return { flow_server: '', flow_auto_select: false } as any
-      }
       return {} as any
     })
 
@@ -67,10 +54,10 @@ describe('Antigravity Flow selector (Bug 100)', () => {
       await Promise.resolve()
     })
 
-    const select = container.querySelector('select') as HTMLSelectElement | null
-    expect(select).not.toBeNull()
-    expect(select!.value).toBe('')
-    const emptyOpt = select!.querySelector('option[value=""]')
-    expect(emptyOpt?.textContent).toContain('не выбрано')
+    const text = container.textContent || ''
+    expect(text).toContain('Google Antigravity & Cloud Code Bypass')
+    expect(text).not.toContain('Google Flow & Gemini Labs')
+    expect(text).not.toContain('Починка Flow')
+    expect(text).not.toContain('flow.google.com')
   })
 })

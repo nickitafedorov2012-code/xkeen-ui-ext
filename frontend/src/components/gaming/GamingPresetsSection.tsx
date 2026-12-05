@@ -50,7 +50,7 @@ export function GamingPresetsSection({
         }}
       >
         <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <input type="radio" checked={cfg.mode === 'bypass_ru'} onChange={() => {}} />
               <b style={{ fontSize: 13.5, color: '#e2e8f0' }}>Все в прокси кроме RU</b>
@@ -66,7 +66,7 @@ export function GamingPresetsSection({
         <div style={{ marginTop: 14 }}>
           <button
             type="button"
-            className={`btn sm ${cfg.enabled && cfg.mode === 'bypass_ru' ? 'btn-danger' : 'btn-primary'}`}
+            className={`btn sm ${cfg.enabled && cfg.mode === 'bypass_ru' ? 'btn-danger' : cfg.mode === 'bypass_ru' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={(e) => {
               e.stopPropagation()
               if (cfg.enabled && cfg.mode === 'bypass_ru') {
@@ -100,7 +100,7 @@ export function GamingPresetsSection({
         }}
       >
         <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <input type="radio" checked={cfg.mode === 'known_services'} onChange={() => {}} />
               <b style={{ fontSize: 13.5, color: '#e2e8f0' }}>Все напрямую кроме игр</b>
@@ -129,7 +129,7 @@ export function GamingPresetsSection({
         <div style={{ marginTop: 14 }}>
           <button
             type="button"
-            className={`btn sm ${cfg.enabled && cfg.mode === 'known_services' ? 'btn-danger' : 'btn-secondary'}`}
+            className={`btn sm ${cfg.enabled && cfg.mode === 'known_services' ? 'btn-danger' : cfg.mode === 'known_services' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={(e) => {
               e.stopPropagation()
               if (cfg.enabled && cfg.mode === 'known_services') {
@@ -163,7 +163,7 @@ export function GamingPresetsSection({
         }}
       >
         <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <input type="radio" checked={cfg.mode === 'compatibility'} onChange={() => {}} />
               <b style={{ fontSize: 13.5, color: '#e2e8f0' }}>100% Всё в прокси</b>
@@ -179,7 +179,7 @@ export function GamingPresetsSection({
         <div style={{ marginTop: 14 }}>
           <button
             type="button"
-            className={`btn sm ${cfg.enabled && cfg.mode === 'compatibility' ? 'btn-danger' : 'btn-primary'}`}
+            className={`btn sm ${cfg.enabled && cfg.mode === 'compatibility' ? 'btn-danger' : cfg.mode === 'compatibility' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={(e) => {
               e.stopPropagation()
               if (cfg.enabled && cfg.mode === 'compatibility') {

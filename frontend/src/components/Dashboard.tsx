@@ -343,7 +343,11 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
       notify(effectiveState ? 'Защита AdGuard Home включена' : 'Защита AdGuard Home отключена')
       refresh?.()
     } catch (e: any) {
-      notify('Ошибка переключения AdGuard: ' + (e.message || e), true)
+      const rawMsg = String(e?.message || e || 'Неизвестная ошибка')
+      const cleanMsg = /^Ошибка переключения/i.test(rawMsg)
+        ? rawMsg
+        : 'Ошибка переключения AdGuard: ' + rawMsg
+      notify(cleanMsg, true)
     } finally {
       setAdguardToggling(false)
     }

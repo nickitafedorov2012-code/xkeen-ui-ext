@@ -534,9 +534,9 @@ export function MultiWanCard({ notify }: Props) {
               </div>
             )}
 
-            {autoTune.per_wan.length > 0 && (
+            {(autoTune.per_wan?.length ?? 0) > 0 && (
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {autoTune.per_wan.map((w) => (
+                {(autoTune.per_wan || []).map((w) => (
                   <div
                     key={w.rci_id}
                     style={{
@@ -572,7 +572,7 @@ export function MultiWanCard({ notify }: Props) {
               </div>
             )}
 
-            {autoTune.vk_steps.length > 0 && (
+            {(autoTune.vk_steps?.length ?? 0) > 0 && (
               <div style={{ overflowX: 'auto' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                   <thead>
@@ -646,7 +646,7 @@ export function MultiWanCard({ notify }: Props) {
               </div>
             )}
 
-            {autoTune.log_lines.length > 0 && (
+            {(autoTune.log_lines?.length ?? 0) > 0 && (
               <div
                 className="muted"
                 style={{

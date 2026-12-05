@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import Diagnostics from './Diagnostics'
-import FlowRepairModal from './FlowRepairModal'
 import * as api from '../api'
 
 // @ts-ignore
@@ -113,47 +112,6 @@ describe('Diagnostics & FlowRepair Truthfulness Components (Milestone 5)', () =>
     expect(container!.textContent).toContain('Ошибка DNS-теста: Таймаут DNS резолвера')
     expect(container!.textContent).not.toContain('Анализ: good-site.com')
     expect(container!.textContent).not.toContain('Прямой доступ OK')
-  })
-
-  it('DIAG-04: FlowRepairModal displays error banner when repair fails and does not claim verified success', async () => {
-    vi.spyOn(api, 'apiPost').mockRejectedValue(new Error('Маршрут Google AI в ядре Mihomo не подтвердил выбор узла в runtime'))
-
-    await act(async () => {
-      root!.render(<FlowRepairModal isOpen={true} onClose={vi.fn()} notify={vi.fn()} />)
-    })
-
-    const btn = container!.querySelector('[data-testid="flow-repair-btn"]') as HTMLButtonElement
-    expect(btn).not.toBeNull()
-    await act(async () => {
-      btn.click()
-    })
-
-    expect(container!.textContent).toContain('Не удалось подтвердить маршрут Flow')
-    expect(container!.textContent).toContain('Маршрут Google AI в ядре Mihomo не подтвердил выбор узла в runtime')
-    expect(container!.textContent).not.toContain('Маршрут подтвержден и активен')
-  })
-
-  it('DIAG-04: FlowRepairModal displays verified status only when verified: true is returned', async () => {
-    vi.spyOn(api, 'apiPost').mockResolvedValue({
-      success: true,
-      flow_server: '🇺🇸 US Chicago',
-      verified: true,
-      message: 'Маршрут подтвержден',
-    } as any)
-
-    await act(async () => {
-      root!.render(<FlowRepairModal isOpen={true} onClose={vi.fn()} notify={vi.fn()} />)
-    })
-
-    const btn = container!.querySelector('[data-testid="flow-repair-btn"]') as HTMLButtonElement
-    expect(btn).not.toBeNull()
-    await act(async () => {
-      btn.click()
-    })
-
-    expect(container!.textContent).toContain('Маршрут подтвержден и активен')
-    expect(container!.textContent).toContain('🇺🇸 US Chicago')
-    expect(container!.textContent).toContain('Проверен в рантайме ядра')
   })
 
   it('shortens long /tmp/mnt/<uuid> mount path, mounts SelfDiagnosticsCard, shows RCI card and DNS fail hint', async () => {

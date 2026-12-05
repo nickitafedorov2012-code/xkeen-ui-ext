@@ -26,8 +26,25 @@ export function GamingSmartSection({
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <b style={{ fontSize: 14 }}>Умный игровой режим (Smart Auto-Gaming)</b>
-            <span className="badge" style={{ background: cfg.smart_mode ? 'rgba(34, 197, 94, 0.2)' : 'rgba(255, 255, 255, 0.08)', color: cfg.smart_mode ? '#4ade80' : 'var(--muted)' }}>
-              {cfg.smart_mode ? '🟢 Активен' : '⚪ Выключен'}
+            <span className="badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: cfg.smart_mode ? 'rgba(34, 197, 94, 0.2)' : 'rgba(255, 255, 255, 0.08)', color: cfg.smart_mode ? '#4ade80' : 'var(--muted)' }}>
+              {cfg.smart_mode ? (
+                '🟢 Активен'
+              ) : (
+                <>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      display: 'inline-block',
+                      width: 8,
+                      height: 8,
+                      borderRadius: '50%',
+                      background: '#94a3b8',
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span>Выключен</span>
+                </>
+              )}
             </span>
             {status?.recent_gaming_conns && status.recent_gaming_conns.length > 0 && (
               <span className="badge" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', fontSize: 11 }}>

@@ -811,10 +811,10 @@ export default function Devices({ notify }: Props) {
               <col style={{ width: '76px' }} />
               <col style={{ width: '74px' }} />
               <col style={{ width: '155px' }} />
-              <col style={{ width: '98px' }} />
-              <col style={{ width: '88px' }} />
-              <col style={{ width: '74px' }} />
-              <col style={{ width: '62px' }} />
+              <col style={{ width: '110px' }} />
+              <col style={{ width: '110px' }} />
+              <col style={{ width: '96px' }} />
+              <col style={{ width: '72px' }} />
             </colgroup>
             <thead>
               <tr>

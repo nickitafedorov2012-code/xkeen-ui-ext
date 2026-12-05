@@ -554,6 +554,9 @@ export default function Gaming({ notify }: GamingProps) {
                 <span
                   className="badge"
                   style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
                     background: loading
                       ? 'rgba(148, 163, 184, 0.2)'
                       : isActuallyActive
@@ -565,7 +568,28 @@ export default function Gaming({ notify }: GamingProps) {
                     fontWeight: 600,
                   }}
                 >
-                  {loading ? '⏳ ПРОВЕРКА...' : isActuallyActive ? '🟢 АКТИВЕН' : cfg.enabled ? '⚠️ МАРШРУТ НЕ ПОДТВЕРЖДЕН' : '⚪ ОТКЛЮЧЕН'}
+                  {loading ? (
+                    '⏳ ПРОВЕРКА...'
+                  ) : isActuallyActive ? (
+                    '🟢 АКТИВЕН'
+                  ) : cfg.enabled ? (
+                    '⚠️ МАРШРУТ НЕ ПОДТВЕРЖДЕН'
+                  ) : (
+                    <>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          display: 'inline-block',
+                          width: 8,
+                          height: 8,
+                          borderRadius: '50%',
+                          background: '#94a3b8',
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span>ОТКЛЮЧЕН</span>
+                    </>
+                  )}
                 </span>
                 <span
                   className="badge"
@@ -659,6 +683,7 @@ export default function Gaming({ notify }: GamingProps) {
           style={{
             display: 'grid',
             gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+            alignItems: 'start',
             gap: 10,
             marginTop: 16,
             padding: '12px 14px',
@@ -742,7 +767,20 @@ export default function Gaming({ notify }: GamingProps) {
               {status?.ipv6_status?.active ? (
                 <span style={{ color: '#4ade80' }}>🟢 Активен</span>
               ) : (
-                <span className="muted">⚪ Не используется</span>
+                <span className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      display: 'inline-block',
+                      width: 8,
+                      height: 8,
+                      borderRadius: '50%',
+                      background: '#94a3b8',
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span>Не используется</span>
+                </span>
               )}
             </div>
             <div className="muted small" style={{ fontSize: 11 }}>

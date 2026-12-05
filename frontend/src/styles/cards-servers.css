@@ -408,11 +408,17 @@ select option, .select option, .editor-select option {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  row-gap: 6px;
   margin-top: 2px;
   padding-top: 8px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
   min-width: 0;
+}
+.server-card-actions .btn.sm {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .server-card-action-primary {
   flex-shrink: 0;
@@ -420,8 +426,11 @@ select option, .select option, .editor-select option {
 .server-card-action-secondary {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 5px;
-  flex-shrink: 0;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .current-active-badge {
   display: inline-flex;
@@ -1118,20 +1127,6 @@ table.devices tr.me { background: rgba(79, 140, 255, 0.05); }
   align-items: center;
   gap: 8px;
   flex: 1;
-}
-/* Мягкая рамка QR-кода для комфортного просмотра в тёмной теме */
-.share-qr-wrapper {
-  background: #e9eef5;
-  padding: 12px;
-  border-radius: 14px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
-}
-
-[data-theme="light"] .share-qr-wrapper {
-  background: #ffffff;
-  border-color: var(--separator, #cbd5e1);
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
 }
 
 /* Компактное пустое состояние карточки активного узла */

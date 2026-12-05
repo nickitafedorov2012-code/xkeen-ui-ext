@@ -541,6 +541,19 @@ fn urlencoding_lite(s: &str) -> String {
     out
 }
 
+/// Гарантирует запуск службы AdGuard Home, если процесс остановлен.
+/// Не проглатывает ошибку запуска — сразу возвращает точную диагностическую причину.
+pub(crate) async fn start_adguard_if_needed<F, Fut>(is_running: bool, starter: F) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    if is_running {
+        return Ok(());
+    }
+    starter().await.map(|_| ())
+}
+
 /// Включение/выключение защиты AdGuard Home с обязательной пост-валидацией
 /// При выключении защиты останавливаем процесс AdGuardHome и удаляем правила iptables для экономии памяти роутера.
 /// При включении проверяем работу процесса, запускаем службу при необходимости, включаем защиту и настраиваем iptables.
@@ -575,13 +588,12 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
         }
     };
 
-    // 2. Если служба остановлена, запускаем её через init-скрипт
+    // 2. Если служба остановлена, запускаем её через init-скрипт (ошибку старта не проглатываем!)
     if !is_running {
         crate::log_i!("AdGuard Home не запущен. Выполняется автоматический запуск службы...");
-        let _ = service_action("start").await;
+        start_adguard_if_needed(is_running, || service_action("start")).await?;
         // Даём службе время подняться
         for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
             #[cfg(target_os = "linux")]
             {
                 is_running = crate::system::is_process_running("AdGuardHome");
@@ -593,6 +605,7 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
             if is_running {
                 break;
             }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
@@ -601,9 +614,9 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
         "protection_enabled": true,
         "enabled": true
     });
-    // Делаем несколько попыток с небольшой паузой, так как демон мог только что стартовать
+    // Делаем несколько попыток с небольшой паузой, так как Go-демон на ARM/MIPS может инициализировать HTTP API 2–5 сек
     let mut api_success = false;
-    for _ in 0..5 {
+    for _ in 0..10 {
         if agh_request(http, cfg, reqwest::Method::POST, "/control/protection", Some(body.clone()), 3).await.is_ok() {
             api_success = true;
             break;
@@ -1536,6 +1549,47 @@ http:
         assert!(cfg.adguard.integration_choice_locked);
         assert!(!cfg.adblock_enabled, "автоподхват не должен включать adblock_enabled");
         assert!(!crate::watchdog::should_auto_integrate_adguard(true, cfg.adguard.enabled, cfg.adguard.integration_choice_locked));
+    }
+
+    #[test]
+    fn regression_adblock_toggle_syncs_adguard_enabled_when_unlocked() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.adblock_enabled = false;
+        cfg.adguard.enabled = false;
+        cfg.adguard.integration_choice_locked = false;
+
+        // Включение AdBlock при незаблокированном выборе синхронно включает интеграцию AdGuard
+        apply_adblock_toggle(&mut cfg, true);
+        assert!(cfg.adblock_enabled);
+        assert!(cfg.adguard.enabled, "apply_adblock_toggle(true) должен включать adguard.enabled");
+
+        // Если пользователь явно заблокировал выбор интеграции (выключил вручную), не перезатираем его
+        cfg.adblock_enabled = false;
+        cfg.adguard.enabled = false;
+        cfg.adguard.integration_choice_locked = true;
+        apply_adblock_toggle(&mut cfg, true);
+        assert!(cfg.adblock_enabled);
+        assert!(!cfg.adguard.enabled, "при integration_choice_locked=true не перезатираем ручной выбор");
+    }
+
+    #[tokio::test]
+    async fn regression_adguard_start_error_is_not_swallowed() {
+        // Если процесс уже запущен — стартер не вызывается
+        let ok_res = start_adguard_if_needed(true, || async {
+            Err("не должен вызываться".to_string())
+        })
+        .await;
+        assert!(ok_res.is_ok());
+
+        // Если процесс остановлен и service_action("start") вернул ошибку — она пробрасывается наружу
+        let err_res = start_adguard_if_needed(false, || async {
+            Err("Порт DNS (5353) занят другой службой".to_string())
+        })
+        .await;
+        assert_eq!(
+            err_res,
+            Err("Порт DNS (5353) занят другой службой".to_string())
+        );
     }
 
     #[test]
