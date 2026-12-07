@@ -10,6 +10,7 @@ import type {
   AghFilterSubscription,
   AghRewriteEntry,
   AghDiagnostics,
+  AghInstallStatus,
 } from '../types'
 import { HelpTip } from './ui/HelpTip'
 import { IconRefresh } from './ui/Icons'
@@ -24,6 +25,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
   const [activeSubTab, setActiveSubTab] = useState<SubTab>('overview')
   const [loading, setLoading] = useState(true)
   const [actionPending, setActionPending] = useState(false)
+  const [installStatus, setInstallStatus] = useState<AghInstallStatus | null>(null)
 
   // Данные AdGuard Home
   const [status, setStatus] = useState<AghStatus | null>(null)
@@ -95,12 +97,55 @@ export default function AdGuard({ notify }: AdGuardProps) {
 
   useEffect(() => {
     loadData()
+    apiGet<AghInstallStatus>('/adguard/install/status')
+      .then((inst) => {
+        if (inst && typeof inst.stage === 'string' && inst.stage !== 'idle') {
+          setInstallStatus(inst)
+        }
+      })
+      .catch(() => {})
     const timer = setInterval(loadData, 10000)
     return () => clearInterval(timer)
   }, [loadData])
 
-  // Загрузка журнала запросов
+  useEffect(() => {
+    if (!installStatus?.running) return
+    let active = true
+    let inFlight = false
+    const timer = window.setInterval(async () => {
+      if (inFlight) return
+      inFlight = true
+      try {
+        const next = await apiGet<AghInstallStatus>('/adguard/install/status')
+        if (!active || !next || typeof next.stage !== 'string') return
+        setInstallStatus(next)
+        if (!next.running) {
+          window.clearInterval(timer)
+          setActionPending(false)
+          if (next.stage === 'done') {
+            notify(`Установка завершена: ${next.output || 'успешно'}`)
+            await apiPost('/adguard/service', { action: 'start' }).catch(() => {})
+            await loadData()
+          } else if (next.stage === 'error') {
+            notify(`Ошибка установки AdGuard Home: ${next.error || next.stage_label}`, true)
+          }
+        }
+      } catch {
+        // transient poll error
+      } finally {
+        inFlight = false
+      }
+    }, 500)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [installStatus?.running, loadData, notify])
+
+  // Загрузка журнала запросов (M-17: защита от гонки устаревших ответов)
+  const queryLogReqIdRef = useRef(0)
   const loadQueryLog = useCallback(async () => {
+    const reqId = ++queryLogReqIdRef.current
     setLogLoading(true)
     try {
       const params = new URLSearchParams()
@@ -109,19 +154,29 @@ export default function AdGuard({ notify }: AdGuardProps) {
       if (logStatusFilter) params.set('response_status', logStatusFilter)
 
       const res = await apiGet<{ data: AghQueryLogItem[] }>(`/adguard/query-log?${params.toString()}`)
+      if (reqId !== queryLogReqIdRef.current) return
       setQueryLog(res?.data || [])
     } catch (e: any) {
+      if (reqId !== queryLogReqIdRef.current) return
       notify(`Не удалось загрузить журнал запросов: ${e.message || e}`, true)
     } finally {
-      setLogLoading(false)
+      if (reqId === queryLogReqIdRef.current) {
+        setLogLoading(false)
+      }
     }
   }, [logSearch, logStatusFilter, notify])
 
   useEffect(() => {
-    if (activeSubTab === 'querylog' && status?.running) {
+    if (activeSubTab !== 'querylog' || !status?.running) return
+    if (!logSearch.trim()) {
       loadQueryLog()
+      return
     }
-  }, [activeSubTab, loadQueryLog, status?.running])
+    const t = window.setTimeout(() => {
+      loadQueryLog()
+    }, 250)
+    return () => window.clearTimeout(t)
+  }, [activeSubTab, loadQueryLog, logSearch, status?.running])
 
   // Загрузка фильтрации
   const loadFiltering = useCallback(async () => {
@@ -161,10 +216,11 @@ export default function AdGuard({ notify }: AdGuardProps) {
     return () => window.removeEventListener('xr:adguard-protection-changed', handleSync)
   }, [])
 
-  // Переключение защиты (Protection Toggle)
+  // Переключение защиты (Protection Toggle, H-07: учитываем iptables_redirect_active)
   const handleToggleProtection = async () => {
     if (!status || actionPending) return
-    const nextState = !status.protection_enabled
+    const effectiveActive = Boolean(status.protection_enabled && status.iptables_redirect_active !== false)
+    const nextState = !effectiveActive
     setActionPending(true)
     try {
       const res = await apiPost<{ enabled: boolean }>('/adguard/protection', { enabled: nextState })
@@ -206,18 +262,31 @@ export default function AdGuard({ notify }: AdGuardProps) {
     }
   }
 
-  // Автоматическая загрузка с официального CDN AdGuard и установка
+  // Автоматическая фоновая загрузка с официального CDN AdGuard и установка с прогресс-баром
   const handleInstallAdGuard = async () => {
     setActionPending(true)
     try {
-      notify('Скачивание AdGuard Home и установка на роутер (ожидайте 1–2 мин)...')
-      const res = await apiPost<{ output: string }>('/adguard/install', undefined, undefined, 240_000)
-      notify(`Установка завершена: ${res.output || 'успешно'}`)
-      await handleServiceAction('start')
+      const res = await apiPost<AghInstallStatus & { output?: string }>('/adguard/install')
+      if (res && typeof res.stage === 'string') {
+        setInstallStatus(res)
+        if (!res.running && res.stage === 'done') {
+          notify(`Установка завершена: ${res.output || 'успешно'}`)
+          setActionPending(false)
+          await handleServiceAction('start')
+        } else if (!res.running && res.stage === 'error') {
+          setActionPending(false)
+          notify(`Ошибка установки AdGuard Home: ${res.error || res.stage_label}`, true)
+        } else {
+          notify('Запущена загрузка и установка AdGuard Home…')
+        }
+      } else {
+        notify(`Установка завершена: ${res?.output || 'успешно'}`)
+        setActionPending(false)
+        await handleServiceAction('start')
+      }
     } catch (e: any) {
-      notify(`Ошибка установки AdGuard Home: ${e.message || e}`, true)
-    } finally {
       setActionPending(false)
+      notify(`Ошибка установки AdGuard Home: ${e.message || e}`, true)
     }
   }
 
@@ -514,7 +583,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
               <button
                 type="button"
                 onClick={handleInstallAdGuard}
-                disabled={actionPending}
+                disabled={actionPending || Boolean(installStatus?.running)}
                 data-testid="adguard-install-btn"
                 className="btn btn-sm btn-primary"
                 style={{
@@ -524,7 +593,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                 }}
                 title="Автоматическая установка AdGuard Home"
               >
-                {actionPending ? '⏳ Установка…' : '📦 Установить AGH'}
+                {actionPending || installStatus?.running ? '⏳ Установка…' : '📦 Установить AGH'}
               </button>
             )}
 
@@ -551,6 +620,71 @@ export default function AdGuard({ notify }: AdGuardProps) {
             )}
           </div>
         </div>
+
+        {/* Прогресс-бар установки AdGuard Home */}
+        {installStatus && installStatus.stage !== 'idle' && (installStatus.running || installStatus.stage === 'error') && (
+          <div
+            data-testid="adguard-install-progress"
+            style={{
+              marginTop: 12,
+              padding: '10px 12px',
+              borderRadius: 8,
+              border: `1px solid ${
+                installStatus.stage === 'error' ? 'rgba(239, 68, 68, 0.45)' : 'rgba(56, 189, 248, 0.38)'
+              }`,
+              background:
+                installStatus.stage === 'error' ? 'rgba(239, 68, 68, 0.08)' : 'rgba(56, 189, 248, 0.08)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>
+                {installStatus.running ? '📦 ' : '⚠️ '}
+                {installStatus.stage === 'error' && installStatus.error
+                  ? installStatus.error
+                  : installStatus.stage_label || 'Установка AdGuard Home…'}
+              </span>
+              <span style={{ fontSize: 12, fontWeight: 700, color: installStatus.stage === 'error' ? '#f87171' : '#38bdf8' }}>
+                {installStatus.stage === 'error' ? 'Ошибка' : `${installStatus.percent}%`}
+              </span>
+            </div>
+            <div
+              className="progress-bar"
+              role="progressbar"
+              aria-valuenow={installStatus.percent}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                className="progress-fill"
+                data-testid="adguard-install-progress-fill"
+                style={{
+                  width: `${installStatus.stage === 'error' ? 100 : Math.max(2, installStatus.percent)}%`,
+                  background:
+                    installStatus.stage === 'error'
+                      ? '#ef4444'
+                      : 'linear-gradient(90deg, #38bdf8 0%, #22c55e 100%)',
+                }}
+              />
+            </div>
+            {(installStatus.source_label || installStatus.route || installStatus.downloaded_bytes > 0) && (
+              <div className="muted small" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span>
+                  {[installStatus.source_label, installStatus.route].filter(Boolean).join(' · ') || 'Подготовка…'}
+                </span>
+                {installStatus.downloaded_bytes > 0 && (
+                  <span>
+                    {(installStatus.downloaded_bytes / (1024 * 1024)).toFixed(1)}
+                    {installStatus.total_bytes ? ` / ${(installStatus.total_bytes / (1024 * 1024)).toFixed(1)}` : ''} МБ
+                    {installStatus.speed_bps > 0 ? ` · ${Math.round(installStatus.speed_bps / 1024)} КБ/с` : ''}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Предупреждение о циклической пересылке (Loop Warning) */}
         {health?.loop_warning && (

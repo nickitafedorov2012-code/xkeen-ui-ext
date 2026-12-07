@@ -960,12 +960,20 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
                     p_changed = cfg.gaming.devices.iter().any(|dev| {
                         crate::config::is_gaming_device_active(dev, true)
                             && current_devs.iter().any(|rci_dev| {
-                                rci_dev.mac.eq_ignore_ascii_case(&dev.mac)
-                                    && ((is_valid_dhcp_ipv4(&rci_dev.ip) && rci_dev.ip != dev.ip)
-                                        || rci_dev.ipv6.iter().any(|v6| {
-                                            let l = v6.trim().to_lowercase();
-                                            !l.is_empty() && !l.starts_with("fe80:") && !l.starts_with("::1")
-                                        }))
+                                if !rci_dev.mac.eq_ignore_ascii_case(&dev.mac) {
+                                    return false;
+                                }
+                                let ip_changed = is_valid_dhcp_ipv4(&rci_dev.ip) && rci_dev.ip != dev.ip;
+                                let filtered_v6: Vec<String> = rci_dev
+                                    .ipv6
+                                    .iter()
+                                    .map(|v6| v6.trim().to_string())
+                                    .filter(|v6| {
+                                        let l = v6.to_lowercase();
+                                        !l.is_empty() && !l.starts_with("fe80:") && !l.starts_with("::1")
+                                    })
+                                    .collect();
+                                ip_changed || filtered_v6 != dev.ipv6
                             })
                     });
                 }
@@ -1234,7 +1242,10 @@ pub fn spawn_zapret_monitor(state: AppState) {
                 } else {
                     // Баг 31.2: Zapret включён, но его DNS-правила пропали (например сброс NDM или перезапуск Mihomo).
                     // Если резолвер отвечает и AdGuard не активен — восстанавливаем правила Zapret.
-                    let adguard_active = crate::adguard::detect_adguard_dns_port().is_some() || state.config.read().await.adguard.enabled;
+                    let adguard_active = !is_adguard_down()
+                        && tokio::task::spawn_blocking(crate::adguard::is_adguard_process_alive)
+                            .await
+                            .unwrap_or(false);
                     if !adguard_active && crate::zapret::check_dns_resolver_ready(dns_port).await {
                         log_i!("[WATCHDOG] ℹ️ Zapret включён, но правила DNS-редиректа на {dns_port} отсутствуют, а резолвер готов. Восстановление правил...");
                         let restore_cmd = crate::zapret::build_zapret_dns_restore_cmd(dns_port);
@@ -1531,33 +1542,39 @@ pub fn spawn_adguard_monitor(state: AppState) {
 
             // Синхронизация Mihomo config.yaml: не оставляем мёртвый 127.0.0.1:<agh_port> в dns.nameserver
             if adguard_down && !mihomo_down {
-                if let Ok(yaml) = tokio::fs::read_to_string(&mihomo_config_path).await {
-                    if yaml.contains(crate::routing::AGH_DNS_BEGIN) {
-                        let cleaned = crate::routing::ensure_dns_anti_poison(
-                            &crate::routing::remove_adguard_dns_upstream(&yaml),
-                        );
-                        if cleaned != yaml && tokio::fs::write(&mihomo_config_path, &cleaned).await.is_ok() {
-                            log_w!(
-                                "[WATCHDOG] ⚠️ Удалён недоступный AdGuard DNS (127.0.0.1:{}) из Mihomo config.yaml, перезагружаем Mihomo...",
-                                dns_port
+                if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&state).await {
+                    if let Ok(yaml) = tx.read_yaml().await {
+                        if yaml.contains(crate::routing::AGH_DNS_BEGIN) {
+                            let cleaned = crate::routing::ensure_dns_anti_poison(
+                                &crate::routing::remove_adguard_dns_upstream(&yaml),
                             );
-                            let full_cfg = state.config.read().await.clone();
-                            let _ = crate::mihomo::reload_config(&state.http, &full_cfg).await;
+                            if cleaned != yaml && tx.set_yaml(cleaned).is_ok() {
+                                log_w!(
+                                    "[WATCHDOG] ⚠️ Удалён недоступный AdGuard DNS (127.0.0.1:{}) из Mihomo config.yaml, перезагружаем Mihomo...",
+                                    dns_port
+                                );
+                                if let Err(e) = tx.commit().await {
+                                    log_w!("[WATCHDOG] Не удалось атомарно удалить AdGuard DNS из config.yaml: {}", e);
+                                }
+                            }
                         }
                     }
                 }
             } else if !adguard_down && enabled && listener_ok && !mihomo_down {
-                if let Ok(yaml) = tokio::fs::read_to_string(&mihomo_config_path).await {
-                    if !yaml.contains(crate::routing::AGH_DNS_BEGIN) {
-                        if let Ok(with_agh) = crate::routing::apply_adguard_dns_upstream(&yaml, dns_port, true) {
-                            let updated = crate::routing::ensure_dns_anti_poison(&with_agh);
-                            if updated != yaml && tokio::fs::write(&mihomo_config_path, &updated).await.is_ok() {
-                                log_i!(
-                                    "[WATCHDOG] ✓ AdGuard DNS (127.0.0.1:{}) восстановлен в Mihomo config.yaml, перезагружаем Mihomo...",
-                                    dns_port
-                                );
-                                let full_cfg = state.config.read().await.clone();
-                                let _ = crate::mihomo::reload_config(&state.http, &full_cfg).await;
+                if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&state).await {
+                    if let Ok(yaml) = tx.read_yaml().await {
+                        if !yaml.contains(crate::routing::AGH_DNS_BEGIN) {
+                            if let Ok(with_agh) = crate::routing::apply_adguard_dns_upstream(&yaml, dns_port, true) {
+                                let updated = crate::routing::ensure_dns_anti_poison(&with_agh);
+                                if updated != yaml && tx.set_yaml(updated).is_ok() {
+                                    log_i!(
+                                        "[WATCHDOG] ✓ AdGuard DNS (127.0.0.1:{}) восстановлен в Mihomo config.yaml, перезагружаем Mihomo...",
+                                        dns_port
+                                    );
+                                    if let Err(e) = tx.commit().await {
+                                        log_w!("[WATCHDOG] Не удалось атомарно восстановить AdGuard DNS в config.yaml: {}", e);
+                                    }
+                                }
                             }
                         }
                     }

@@ -293,8 +293,17 @@ impl AutoTuneManager {
 
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
-            let fut = mgr.run_pipeline(state, req, gen);
-            let _ = tokio::time::timeout(Duration::from_secs(MAX_AUTOTUNE_TOTAL_SECS), fut).await;
+            let orig_cfg = state.cfg_snapshot().await;
+            let orig_mw = orig_cfg.multiwan.clone();
+            let orig_vk = orig_cfg.vkturn.clone();
+            let fut = mgr.run_pipeline(state.clone(), req, gen);
+            let timed_out = tokio::time::timeout(Duration::from_secs(MAX_AUTOTUNE_TOTAL_SECS), fut)
+                .await
+                .is_err();
+            if timed_out {
+                log_w!("[MULTIWAN-AUTOTUNE] Превышен общий лимит времени авто-теста, откатываем конфигурации...");
+                rollback_configs(&state, &orig_mw, &orig_vk).await;
+            }
             // Гарантированно снимаем флаг running даже при таймауте
             if mgr.running.swap(false, Ordering::SeqCst) {
                 let mut st = mgr.status.write().await;
@@ -1213,7 +1222,7 @@ async fn apply_vkturn_step(
     let l = links.to_vec();
     let saved = crate::vkturn::commit_vkturn(state, move |v| {
         v.links = l;
-        v.streams = streams;
+        crate::config::set_vkturn_streams(v, streams);
         v.extra_threads = extra_threads;
         v.allow_hash_redistribution = allow_hash_redistribution;
         Ok(())

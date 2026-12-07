@@ -3159,7 +3159,7 @@ rules:
         );
 
         // 3. Присутствуют только vkturn, QUIC REJECT, пользовательский custom_domains, excluded_devices и MATCH,🛡️ Whitelist
-        assert!(rules_sec.contains("203.0.113.10/32,DIRECT"), "vkturn peer bypass must remain");
+        assert!(rules_sec.contains("203.0.113.10/32,no-resolve),(DST-PORT,"), "vkturn peer bypass must remain");
         assert!(rules_sec.contains(QUIC_REJECT_RULE), "QUIC reject must remain");
         assert!(rules_sec.contains("DOMAIN-SUFFIX,seller-auth.wildberries.ru,DIRECT"), "user custom_domains must remain");
         assert!(rules_sec.contains("SRC-IP-CIDR,192.168.2.99/32,DIRECT"), "excluded_devices must remain");

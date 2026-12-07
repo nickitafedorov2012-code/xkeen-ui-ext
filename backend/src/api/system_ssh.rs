@@ -977,7 +977,7 @@ pub async fn set_antigravity_settings(
     let proxy_port = tx.config().antigravity.proxy_port;
     let proxy_active = tx.config().antigravity.enabled && tx.config().antigravity.proxy_enabled;
 
-    if let Err(e) = tx.commit().await {
+    if let Err(e) = tx.commit_without_reload().await {
         return api_err(format!("Ошибка сохранения: {e}")).into_response();
     }
 

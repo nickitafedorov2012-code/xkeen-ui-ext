@@ -2324,3 +2324,134 @@ async fn regression_task4_and_task8_compatible_placeholder_and_single_is_active(
 
     clear_proxies_cache_for_test();
 }
+
+#[tokio::test]
+async fn regression_virtual_pool_ping_falls_back_to_cloudflare_without_false_minus_one() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _cache_guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_proxies_cache_for_test();
+
+    let cf_hits = Arc::new(AtomicUsize::new(0));
+    let cf_hits_srv = cf_hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let cf_hits_req = cf_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /proxies ") {
+                    let json_body = serde_json::json!({
+                        "proxies": {
+                            "PROXY": { "type": "Selector", "now": "wl-leaf-slow", "all": ["wl-leaf-slow"] },
+                            crate::routing::WHITELIST_GROUP_NAME: { "type": "Selector", "now": "wl-leaf-slow", "all": ["wl-leaf-slow"] },
+                            "wl-leaf-slow": { "type": "Vless", "server": "1.1.1.1", "history": [] }
+                        }
+                    }).to_string();
+                    ("200 OK", json_body)
+                } else if first_line.starts_with("GET /providers/proxies ") {
+                    let json_body = serde_json::json!({
+                        "providers": {
+                            "free_wl": {
+                                "vehicleType": "File",
+                                "proxies": [{ "name": "wl-leaf-slow", "alive": true, "history": [] }]
+                            }
+                        }
+                    }).to_string();
+                    ("200 OK", json_body)
+                } else if first_line.starts_with("GET /providers/proxies/free_wl/wl-leaf-slow/healthcheck") {
+                    if first_line.contains("gstatic.com") {
+                        cf_hits_req.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", "{\"delay\":436}".to_string())
+                    } else {
+                        ("504 Gateway Timeout", "{\"message\":\"timeout\"}".to_string())
+                    }
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.mihomo.host = "127.0.0.1".into();
+    cfg.mihomo.port = port;
+    let client = reqwest::Client::new();
+    let ids = vec![
+        "free_wl".to_string(),
+        "PROXY".to_string(),
+        crate::routing::WHITELIST_GROUP_NAME.to_string(),
+    ];
+    let res = ping_all_url(&client, &cfg, &ids, 4500, None).await;
+    assert!(cf_hits.load(Ordering::SeqCst) >= 1, "must fall back to secondary L7 check URL");
+    assert_eq!(res.get("free_wl"), Some(&436));
+    assert_eq!(res.get("PROXY"), Some(&436));
+    assert_eq!(res.get(crate::routing::WHITELIST_GROUP_NAME), Some(&436));
+    clear_proxies_cache_for_test();
+}
+
+#[tokio::test]
+async fn regression_reload_config_retries_once_on_transient_transport_error() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _cache_guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_proxies_cache_for_test();
+
+    let put_hits = Arc::new(AtomicUsize::new(0));
+    let put_hits_srv = put_hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let put_hits_req = put_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("PUT /configs?force=true") {
+                    let attempt = put_hits_req.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        drop(socket);
+                        return;
+                    }
+                    let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+                let json_body = serde_json::json!({ "proxies": {} }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                    json_body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.mihomo.host = "127.0.0.1".into();
+    cfg.mihomo.port = port;
+    let res = reload_config(&reqwest::Client::new(), &cfg).await;
+    assert!(res.is_ok(), "reload_config should recover after single retry: {res:?}");
+    assert_eq!(put_hits.load(Ordering::SeqCst), 2);
+    clear_proxies_cache_for_test();
+}

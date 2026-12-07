@@ -256,5 +256,6 @@ fn gaming_and_adguard_routes() -> Router<AppState> {
         .route("/api/adguard/service", post(api::adguard_service))
         .route("/api/adguard/sync-firewall", post(api::adguard_sync_firewall))
         .route("/api/adguard/install", post(api::adguard_install))
+        .route("/api/adguard/install/status", get(api::adguard_install_status))
         .route("/api/adguard/config", get(api::adguard_get_config).post(api::adguard_set_config))
 }

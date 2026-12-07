@@ -496,6 +496,24 @@ pub fn redact_route_config_json(raw: &str) -> String {
                 }
             }
         }
+        if let Some(profiles) = vk.get_mut("profiles").and_then(|v| v.as_array_mut()) {
+            for prof in profiles.iter_mut() {
+                if let Some(obj) = prof.as_object_mut() {
+                    for k in ["password", "token"] {
+                        if obj.get(k).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                            obj.insert(k.to_string(), json!("******"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(wg) = vk.get_mut("wg").and_then(|v| v.as_object_mut()) {
+            for k in ["private_key", "preshared_key"] {
+                if wg.get(k).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                    wg.insert(k.to_string(), json!("******"));
+                }
+            }
+        }
     }
     if let Some(mh) = val.get_mut("mihomo").and_then(|v| v.as_object_mut()) {
         if mh.get("secret").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {

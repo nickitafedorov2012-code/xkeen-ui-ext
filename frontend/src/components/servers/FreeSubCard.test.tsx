@@ -119,10 +119,59 @@ describe('FreeSubCard', () => {
 
       expect(container.querySelector('[data-testid="free-sub-ttff"]')?.textContent).toContain('412 мс')
       expect(container.querySelector('[data-testid="free-sub-stage-label"]')?.textContent).toContain('Активная сессия сохранена')
+      expect(container.querySelector('[data-testid="free-sub-card-progress-bar"]')).not.toBeNull()
       const diag = container.querySelector('[data-testid="free-sub-diagnostics"]')?.textContent ?? ''
       expect(diag).toContain('Отсеяно DNS/IP: 3')
       expect(diag).toContain('TCP: 18/40')
       expect(diag).toContain('L7: 1/6')
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+    }
+  })
+
+  it('renders visual progress bar percentage during L7 scan', async () => {
+    const mockGet = vi.mocked(api.apiGet)
+    mockGet.mockResolvedValue({
+      status: {
+        running: true,
+        mode: 'vpn',
+        stage: 'l7',
+        stage_label: 'Точечная L7-проверка (32 кандидатов)…',
+        progress: 74,
+        ttff_ms: null,
+        stats: {
+          total_raw: 240,
+          rejected_invalid: 2,
+          rejected_dns: 5,
+          deduplicated: 10,
+          tcp_checked: 100,
+          tcp_passed: 32,
+          tcp_retried: 0,
+          l7_checked: 16,
+          l7_passed: 0,
+          l7_target: 32,
+          working_count: 0,
+        },
+        active_node: null,
+        preserved_active: false,
+        source_used: 'VLESS/Reality CDN Mirror',
+        error: null,
+        updated_at: 1700000001,
+      },
+    })
+
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(<FreeSubCard notify={vi.fn()} />)
+      })
+
+      const bar = container.querySelector('[data-testid="free-sub-card-progress-bar"]') as HTMLElement
+      expect(bar).not.toBeNull()
+      expect(bar.style.width).toBe('74%')
+      expect(container.querySelector('[data-testid="free-sub-stage-label"]')?.textContent).toContain('74%')
     } finally {
       await act(async () => {
         root.unmount()

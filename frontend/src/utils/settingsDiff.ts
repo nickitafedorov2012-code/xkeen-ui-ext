@@ -21,6 +21,11 @@ export function diffSettings(base: unknown, edited: unknown): unknown {
       const d = diffSettings(base[key], edited[key])
       if (d !== undefined) out[key] = d
     }
+    for (const key of Object.keys(base)) {
+      if (!(key in edited) && base[key] !== undefined) {
+        out[key] = null
+      }
+    }
     return Object.keys(out).length > 0 ? out : undefined
   }
 

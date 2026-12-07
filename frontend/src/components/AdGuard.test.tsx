@@ -298,7 +298,7 @@ describe('AdGuard Component — Dashboard, Query Log, Filtering & Rewrites', () 
       installBtn.click()
     })
 
-    expect(api.apiPost).toHaveBeenCalledWith('/adguard/install', undefined, undefined, 240_000)
+    expect(api.apiPost).toHaveBeenCalledWith('/adguard/install')
   })
   it('bug 133: saving integration settings sends only changed fields, never enabled/dns_port snapshot', async () => {
     await act(async () => {
@@ -492,5 +492,53 @@ describe('AdGuard Component — Dashboard, Query Log, Filtering & Rewrites', () 
     expect(container?.querySelector('[data-testid="adguard-duplicated-btn"]')).toBeNull()
     expect(container?.textContent).not.toContain('Веб-панель AGH')
     expect(container?.querySelector('[data-testid="adguard-install-btn"]')).not.toBeNull()
+  })
+
+  it('renders AdGuard install progress bar with percentage and byte stats while running', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path.includes('/adguard/install/status')) {
+        return Promise.resolve({
+          running: true,
+          stage: 'downloading',
+          stage_label: 'Скачивание (CDN static.adguard.com, Прокси :7890): 7.5 / 15.0 МБ · 512 КБ/с',
+          percent: 42,
+          downloaded_bytes: 7_864_320,
+          total_bytes: 15_728_640,
+          speed_bps: 524_288,
+          source_label: 'CDN static.adguard.com',
+          route: 'Прокси :7890',
+          output: null,
+          error: null,
+        })
+      }
+      if (path.includes('/adguard/status')) {
+        return Promise.resolve({ running: false, protection_enabled: false })
+      }
+      if (path.includes('/adguard/health')) return Promise.resolve({ ok: true })
+      if (path.includes('/adguard/overview')) return Promise.resolve(mockOverview)
+      if (path.includes('/adguard/config')) return Promise.resolve(mockConfig)
+      if (path.includes('/adguard/diagnostics')) {
+        return Promise.resolve({
+          ...mockDiagnostics,
+          detected_service_path: '',
+          detected_config_path: '',
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.render(<AdGuard notify={notifyMock} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const box = container?.querySelector('[data-testid="adguard-install-progress"]')
+    expect(box).not.toBeNull()
+    expect(box?.textContent).toContain('42%')
+    expect(box?.textContent).toContain('CDN static.adguard.com')
+    const fill = container?.querySelector('[data-testid="adguard-install-progress-fill"]') as HTMLElement
+    expect(fill).not.toBeNull()
+    expect(fill.style.width).toBe('42%')
   })
 })

@@ -53,11 +53,11 @@ pub const TCP_SLOW_TIMEOUT_MS: u64 = 1800;
 pub const TCP_PHASE_BUDGET_SECS: u64 = 6;
 pub const L7_MAX_CONCURRENT: usize = 8;
 pub const L7_BATCH_SIZE: usize = 8;
-pub const L7_TIMEOUT_MS: u64 = 3500;
+pub const L7_TIMEOUT_MS: u64 = 4200;
 pub const L7_FAST_ACCEPT_SCORE_MS: i64 = 1200;
 pub const L7_PENALIZED_GRACE_MS: u64 = 650;
 pub const FOREGROUND_L7_MAX_CANDIDATES: usize = 32;
-pub const FOREGROUND_L7_BUDGET_SECS: u64 = 20;
+pub const FOREGROUND_L7_BUDGET_SECS: u64 = 24;
 pub const BG_L7_MAX_CANDIDATES: usize = 96;
 pub const BG_L7_BUDGET_SECS: u64 = 60;
 pub const L7_RECENT_FAIL_TTL_SECS: i64 = 600;
@@ -128,6 +128,8 @@ pub struct FreeSubStats {
     pub tcp_retried: usize,
     pub l7_checked: usize,
     pub l7_passed: usize,
+    #[serde(default)]
+    pub l7_target: usize,
     pub working_count: usize,
 }
 
@@ -137,6 +139,8 @@ pub struct FreeSubStatus {
     pub mode: FreeSubMode,
     pub stage: FreeSubStage,
     pub stage_label: String,
+    #[serde(default)]
+    pub progress: u8,
     pub ttff_ms: Option<u64>,
     pub stats: FreeSubStats,
     pub active_node: Option<String>,
@@ -406,10 +410,51 @@ pub async fn get_status() -> FreeSubStatus {
     pick_primary_status(&vpn, &wl)
 }
 
+pub fn compute_free_sub_progress(st: &FreeSubStatus) -> u8 {
+    match st.stage {
+        FreeSubStage::Idle => 0,
+        FreeSubStage::Sources => {
+            if st.stats.total_raw > 0 {
+                24
+            } else {
+                10
+            }
+        }
+        FreeSubStage::Prefilter => {
+            let extra = if st.stats.tcp_checked > 0 {
+                ((st.stats.tcp_checked.min(200) * 26) / 200) as u8
+            } else {
+                0
+            };
+            (28 + extra).min(54)
+        }
+        FreeSubStage::L7 => {
+            let target = st.stats.l7_target.max(st.stats.tcp_passed.min(FOREGROUND_L7_MAX_CANDIDATES)).max(1);
+            let done = st.stats.l7_checked.min(target);
+            (56 + ((done * 37) / target) as u8).clamp(56, 93)
+        }
+        FreeSubStage::Publishing => 96,
+        FreeSubStage::Connected => 100,
+        FreeSubStage::Error => {
+            if st.active_node.is_some() {
+                100
+            } else {
+                0
+            }
+        }
+    }
+}
+
 async fn update_status(mode: FreeSubMode, f: impl FnOnce(&mut FreeSubStatus)) {
     let mut guard = status_lock(mode).write().await;
     f(&mut guard);
     guard.mode = mode;
+    let computed = compute_free_sub_progress(&guard);
+    guard.progress = if guard.running {
+        computed.max(guard.progress)
+    } else {
+        computed
+    };
 }
 
 /// Компактные курируемые источники (с CDN-зеркалами jsDelivr и прямыми raw-ссылками).
@@ -422,6 +467,8 @@ const VPN_SOURCES: &[CuratedSource] = &[
     CuratedSource {
         label: "VLESS/Reality CDN Mirror",
         urls: &[
+            "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Sub1.txt",
+            "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
             "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
             "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
         ],
@@ -574,26 +621,24 @@ pub fn validate_yandex_disk_download_href(href: &str) -> Result<String, String> 
 }
 
 async fn fetch_bounded_bytes(
-    _client: &reqwest::Client,
+    proxy_url: Option<&str>,
     url: &str,
     max_bytes: usize,
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
-    let is_docx = url.to_ascii_lowercase().contains(".docx")
-        || is_yandex_disk_public_url(url);
-    let cap = if is_docx { max_bytes } else { max_bytes.min(512 * 1024) };
-    crate::safe_http::fetch_bytes_bounded(
+    crate::safe_http::fetch_bytes_bounded_with_proxy(
         url,
-        cap,
+        max_bytes,
         timeout_secs,
         false,
         &[("User-Agent", "v2rayNG/1.8.23")],
+        proxy_url,
     )
     .await
 }
 
 async fn resolve_yandex_disk_download_url(
-    _client: &reqwest::Client,
+    proxy_url: Option<&str>,
     public_url: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
@@ -603,15 +648,17 @@ async fn resolve_yandex_disk_download_url(
     )
     .map_err(|e| format!("Yandex Disk URL: {e}"))?;
 
-    let body = crate::safe_http::fetch_text_bounded(
+    let bytes = crate::safe_http::fetch_bytes_bounded_with_proxy(
         api_url.as_str(),
         64 * 1024,
         timeout_secs,
         false,
         &[("User-Agent", "v2rayNG/1.8.23")],
+        proxy_url,
     )
     .await
     .map_err(|e| format!("Yandex Disk API: {e}"))?;
+    let body = String::from_utf8_lossy(&bytes);
 
     let val: Value = serde_json::from_str(&body)
         .map_err(|e| format!("Yandex Disk JSON: {e}"))?;
@@ -811,19 +858,29 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> String {
 }
 
 /// Потоковая загрузка текста (поддерживает прямые URL, публичные ссылки Яндекс Диска и `.docx` / `.txt`).
-pub async fn fetch_bounded_text(
-    client: &reqwest::Client,
+pub async fn fetch_bounded_text_with_proxy(
+    proxy_url: Option<&str>,
     url: &str,
     max_bytes: usize,
     timeout_secs: u64,
 ) -> Result<String, String> {
     let target_url = if is_yandex_disk_public_url(url) {
-        resolve_yandex_disk_download_url(client, url, timeout_secs).await?
+        resolve_yandex_disk_download_url(proxy_url, url, timeout_secs).await?
     } else {
         url.to_string()
     };
-    let buf = fetch_bounded_bytes(client, &target_url, max_bytes, timeout_secs).await?;
+    let buf = fetch_bounded_bytes(proxy_url, &target_url, max_bytes, timeout_secs).await?;
     Ok(decode_subscription_bytes(&buf))
+}
+
+#[allow(dead_code)]
+pub async fn fetch_bounded_text(
+    _client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    fetch_bounded_text_with_proxy(None, url, max_bytes, timeout_secs).await
 }
 
 #[derive(Clone, Debug)]
@@ -2442,39 +2499,69 @@ async fn fetch_sources_or_cache_with(
     let has_live_tunnel = !active_leaf.is_empty()
         && !active_leaf.eq_ignore_ascii_case("DIRECT")
         && !active_leaf.eq_ignore_ascii_case("REJECT");
-    let proxied = if has_live_tunnel {
-        crate::updater::proxied_client(&cfg.mihomo_proxy_url())
+    let proxy_url: Option<String> = if has_live_tunnel {
+        Some(cfg.mihomo_proxy_url())
     } else {
         None
     };
 
-    let source_timeout_secs: u64 = if wait_all { 10 } else { 6 };
+    let source_timeout_secs: u64 = if wait_all { 12 } else { 8 };
 
     // Параллельно запрашиваем каждый источник с сохранением его приоритетного индекса:
-    // при wait_all=false как только первый источник вернул >= 20 узлов, даём остальным 2.5с добора;
-    // при wait_all=true ждём все источники (до 15с) для полного наполнения пула в фоне.
+    // при наличии активного туннеля запускаем staggered-гонку direct vs proxy (800мс фора direct для Яндекс.Диска),
+    // чтобы не сжигать 6–10с на зависание заблокированных CDN перед прокси.
     let mut futs: futures_util::stream::FuturesUnordered<_> = sources
         .iter()
         .enumerate()
         .map(|(src_idx, src)| {
-            let http = state.http.clone();
-            let proxied_ref = proxied.clone();
+            let px_opt = proxy_url.clone();
             async move {
                 for url in src.urls {
-                    let mut body_res =
-                        fetch_bounded_text(&http, url, MAX_RESPONSE_BYTES, source_timeout_secs)
-                            .await;
-                    if body_res.is_err() {
-                        if let Some(ref p_client) = proxied_ref {
-                            body_res = fetch_bounded_text(
-                                p_client,
+                    let body_res = if let Some(ref px) = px_opt {
+                        let direct_fut = fetch_bounded_text_with_proxy(
+                            None,
+                            url,
+                            MAX_RESPONSE_BYTES,
+                            source_timeout_secs,
+                        );
+                        let px_str = px.as_str();
+                        let proxy_fut = async move {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            fetch_bounded_text_with_proxy(
+                                Some(px_str),
                                 url,
                                 MAX_RESPONSE_BYTES,
                                 source_timeout_secs,
                             )
-                            .await;
+                            .await
+                        };
+                        tokio::pin!(direct_fut);
+                        tokio::pin!(proxy_fut);
+                        tokio::select! {
+                            d = &mut direct_fut => {
+                                if d.is_ok() {
+                                    d
+                                } else {
+                                    proxy_fut.await
+                                }
+                            }
+                            p = &mut proxy_fut => {
+                                if p.is_ok() {
+                                    p
+                                } else {
+                                    direct_fut.await
+                                }
+                            }
                         }
-                    }
+                    } else {
+                        fetch_bounded_text_with_proxy(
+                            None,
+                            url,
+                            MAX_RESPONSE_BYTES,
+                            source_timeout_secs,
+                        )
+                        .await
+                    };
                     if let Ok(text) = body_res {
                         let (nodes, rejected) =
                             parse_free_subscription_nodes_bounded(&text, MAX_PARSED_NODES_PER_SOURCE);
@@ -2491,7 +2578,7 @@ async fn fetch_sources_or_cache_with(
     let mut per_source: Vec<(usize, String, Vec<Value>)> = Vec::new();
     let mut total_collected = 0usize;
     let mut rejected_invalid = 0usize;
-    let total_deadline = tokio::time::Instant::now() + Duration::from_secs(if wait_all { 15 } else { 8 });
+    let total_deadline = tokio::time::Instant::now() + Duration::from_secs(if wait_all { 16 } else { 10 });
     let mut grace_deadline: Option<tokio::time::Instant> = None;
 
     loop {
@@ -2503,11 +2590,8 @@ async fn fetch_sources_or_cache_with(
                 total_collected = total_collected.saturating_add(nodes.len());
                 per_source.push((src_idx, label, nodes));
                 if !wait_all && total_collected >= 20 && grace_deadline.is_none() {
-                    let grace_ms = if crate::system::is_flash_safe_mode()
-                        && mode == FreeSubMode::Whitelist
-                        && src_idx == 0
-                    {
-                        1000
+                    let grace_ms = if mode == FreeSubMode::Whitelist && src_idx == 0 {
+                        4000
                     } else {
                         2500
                     };
@@ -3258,17 +3342,6 @@ async fn run_free_sub_job_inner(
     })
     .await;
 
-    // Шаг C: L7-проверка партиями до первого рабочего узла (с бюджетом 32 узла / 20с для быстрого TTFF,
-    // и расширенным бюджетом 96 узлов / 60с для фонового добора)
-    update_status(mode, |st| {
-        st.stage = FreeSubStage::L7;
-        st.stage_label = format!("Точечная L7-проверка ({} кандидатов)…", l7_ready_proxies.len());
-    })
-    .await;
-
-    let mut verified_nodes: Vec<(Value, mihomo::L7ProbeMetrics)> = Vec::new();
-    let mut remaining_for_bg: Vec<Value> = Vec::new();
-    let fg_l7_started = Instant::now();
     let max_l7_cands = if auto_connect {
         FOREGROUND_L7_MAX_CANDIDATES
     } else {
@@ -3280,6 +3353,16 @@ async fn run_free_sub_job_inner(
         BG_L7_BUDGET_SECS
     };
     let fg_limit = l7_ready_proxies.len().min(max_l7_cands);
+    update_status(mode, |st| {
+        st.stage = FreeSubStage::L7;
+        st.stats.l7_target = fg_limit.max(1);
+        st.stage_label = format!("Точечная L7-проверка ({} кандидатов)…", l7_ready_proxies.len());
+    })
+    .await;
+
+    let mut verified_nodes: Vec<(Value, mihomo::L7ProbeMetrics)> = Vec::new();
+    let mut remaining_for_bg: Vec<Value> = Vec::new();
+    let fg_l7_started = Instant::now();
 
     for (batch_idx, chunk) in l7_ready_proxies[..fg_limit].chunks(L7_BATCH_SIZE).enumerate() {
         if current_mode_generation(mode) != my_gen {
@@ -3967,15 +4050,20 @@ pub async fn enable_both_free_subs(state: &AppState) -> Result<(), String> {
     let prov_dir = providers_dir(&cfg);
     let _ = tokio::fs::create_dir_all(&prov_dir).await;
 
+    let mut seeded_modes = Vec::new();
     for mode in [FreeSubMode::Vpn, FreeSubMode::Whitelist] {
         let pid = mode.provider_id();
         let prov_path = prov_dir.join(format!("{pid}.yaml"));
-        if !prov_path.exists() {
+        if !prov_path.exists() || provider_file_needs_seed(&prov_path) {
+            let content = build_embedded_seed_yaml(mode)
+                .map(|(y, _)| y)
+                .unwrap_or_else(|_| "proxies: []\n".to_string());
             let _ = crate::api::servers::subscriptions::write_mobile_provider_yaml_atomic(
                 &prov_path,
-                "proxies: []\n",
+                &content,
             )
             .await;
+            seeded_modes.push(mode);
         }
     }
     let probe_path = prov_dir.join(format!("{FREE_SUB_PROBE_PROVIDER_ID}.yaml"));
@@ -4029,6 +4117,11 @@ pub async fn enable_both_free_subs(state: &AppState) -> Result<(), String> {
     let (routed, _) = crate::routing::apply_routing(&y, tx.config())?;
     tx.set_yaml(routed)?;
     tx.commit_and_reload().await?;
+    let reloaded_cfg = state.cfg_snapshot().await;
+    for m in &seeded_modes {
+        let _ = mihomo::force_update_provider(&state.http, &reloaded_cfg, m.provider_id()).await;
+    }
+    mihomo::invalidate_proxies_cache();
     for mode in [FreeSubMode::Vpn, FreeSubMode::Whitelist] {
         bump_mode_generation(mode);
         clear_bg_refill_failure(mode);
@@ -6506,6 +6599,8 @@ proxies:
         assert!(names.iter().any(|p| p == FREE_WL_PROVIDER_ID), "names={names:?}");
         assert!(names.iter().any(|p| p == FREE_VPN_PROVIDER_ID), "names={names:?}");
         assert!(dir.join("providers").join(format!("{FREE_SUB_PROBE_PROVIDER_ID}.yaml")).exists());
+        assert!(!provider_file_needs_seed(&dir.join("providers").join(format!("{FREE_WL_PROVIDER_ID}.yaml"))));
+        assert!(!provider_file_needs_seed(&dir.join("providers").join(format!("{FREE_VPN_PROVIDER_ID}.yaml"))));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7563,5 +7658,32 @@ proxies:
         std::fs::write(&tmp, &vpn_yaml).unwrap();
         assert!(!provider_file_needs_seed(&tmp), "seeded YAML must not need seed");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn regression_free_sub_progress_computes_monotonic_percentage() {
+        let mut st = FreeSubStatus {
+            running: true,
+            mode: FreeSubMode::Vpn,
+            stage: FreeSubStage::Sources,
+            ..Default::default()
+        };
+        assert_eq!(compute_free_sub_progress(&st), 10);
+        st.stats.total_raw = 240;
+        assert_eq!(compute_free_sub_progress(&st), 24);
+        st.stage = FreeSubStage::Prefilter;
+        st.stats.tcp_checked = 100;
+        let p_pre = compute_free_sub_progress(&st);
+        assert!(p_pre > 24 && p_pre <= 54, "p_pre={p_pre}");
+        st.stage = FreeSubStage::L7;
+        st.stats.l7_target = 32;
+        st.stats.l7_checked = 16;
+        let p_l7 = compute_free_sub_progress(&st);
+        assert!(p_l7 >= 70 && p_l7 <= 93, "p_l7={p_l7}");
+        st.stage = FreeSubStage::Publishing;
+        assert_eq!(compute_free_sub_progress(&st), 96);
+        st.stage = FreeSubStage::Connected;
+        st.running = false;
+        assert_eq!(compute_free_sub_progress(&st), 100);
     }
 }

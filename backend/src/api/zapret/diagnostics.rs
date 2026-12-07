@@ -1733,6 +1733,14 @@ pub fn verify_sha256_manifest(
     use sha2::{Digest, Sha256};
 
     let actual_hex = hex::encode(Sha256::digest(archive_bytes));
+    verify_sha256_digest_manifest(&actual_hex, expected_filename, manifest_text)
+}
+
+pub fn verify_sha256_digest_manifest(
+    actual_hex: &str,
+    expected_filename: &str,
+    manifest_text: &str,
+) -> Result<String, String> {
     let mut matched_hash: Option<String> = None;
     let trimmed = manifest_text.trim();
     if trimmed.is_empty() {
@@ -1761,12 +1769,12 @@ pub fn verify_sha256_manifest(
     let expected_hex = matched_hash.ok_or_else(|| {
         format!("В манифесте SHA-256 не найдена запись для '{expected_filename}'")
     })?;
-    if actual_hex != expected_hex {
+    if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
         return Err(format!(
             "Несовпадение SHA-256 для '{expected_filename}': ожидалось {expected_hex}, получено {actual_hex}"
         ));
     }
-    Ok(actual_hex)
+    Ok(actual_hex.to_ascii_lowercase())
 }
 
 /// Проверка относительного пути записи tar-архива на Tar Slip (AUD-02).
@@ -1822,12 +1830,19 @@ pub fn safe_extract_targz_to_dir(
     archive_bytes: &[u8],
     dest_dir: &std::path::Path,
 ) -> Result<usize, String> {
+    safe_extract_targz_reader_to_dir(std::io::Cursor::new(archive_bytes), dest_dir)
+}
+
+pub fn safe_extract_targz_reader_to_dir<R: std::io::Read>(
+    raw_reader: R,
+    dest_dir: &std::path::Path,
+) -> Result<usize, String> {
     use std::io::Read;
 
     const MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
     const MAX_ENTRIES: usize = 4096;
 
-    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
+    let gz = flate2::read::GzDecoder::new(raw_reader);
     let mut reader = gz.take(MAX_DECOMPRESSED_BYTES + 1);
     let mut total_read = 0u64;
     let mut extracted_files = 0usize;

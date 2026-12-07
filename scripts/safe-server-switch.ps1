@@ -36,14 +36,28 @@ param(
     [int]$SshPort = 222,
 
     [Parameter(Mandatory = $false)]
+    [string]$AuthHeader = "",
+
+    [Parameter(Mandatory = $false)]
     [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
 $BaseUrl = "http://${RouterIp}:${ApiPort}"
 
+function Get-ApiHeaders {
+    $h = @{ "X-Requested-With" = "XMLHttpRequest" }
+    if (-not [string]::IsNullOrWhiteSpace($AuthHeader)) {
+        $parts = $AuthHeader.Split(":", 2)
+        if ($parts.Length -eq 2) {
+            $h[$parts[0].Trim()] = $parts[1].Trim()
+        }
+    }
+    return $h
+}
+
 function Get-ActiveServer {
-    $resp = Invoke-RestMethod -Uri "${BaseUrl}/api/status" -Method Get -TimeoutSec 8
+    $resp = Invoke-RestMethod -Uri "${BaseUrl}/api/status" -Method Get -Headers (Get-ApiHeaders) -TimeoutSec 8
     if ($resp.active_server) { return [string]$resp.active_server }
     if ($resp.data -and $resp.data.active_server) { return [string]$resp.data.active_server }
     return ""
@@ -52,14 +66,14 @@ function Get-ActiveServer {
 function Switch-RouterServer([string]$ServerId) {
     $body = @{ server_id = $ServerId } | ConvertTo-Json -Compress
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
-    return Invoke-RestMethod -Uri "${BaseUrl}/api/servers/switch" -Method Post -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 15
+    return Invoke-RestMethod -Uri "${BaseUrl}/api/servers/switch" -Method Post -Headers (Get-ApiHeaders) -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 15
 }
 
 function Test-InternetOk {
     for ($i = 1; $i -le 2; $i++) {
         try {
-            $r = Invoke-WebRequest -Uri $ProbeUrl -Method Get -TimeoutSec 8 -UseBasicParsing
-            if ($r.StatusCode -ge 200 -and $r.StatusCode -lt 400) {
+            $r = Invoke-WebRequest -Uri $ProbeUrl -Method Get -TimeoutSec 8 -UseBasicParsing -MaximumRedirection 0
+            if ($r.StatusCode -eq 204) {
                 return $true
             }
         } catch {
@@ -76,9 +90,11 @@ function Arm-RouterDeadman([string]$PrevServer) {
         Write-Warning "Deadman script not found: $deadmanScript"
         return $false
     }
-    $escapedPrev = $PrevServer.Replace("'", "'\\''")
+    $escapedPrev = $PrevServer.Replace("'", "'\''")
+    $escapedAuth = $AuthHeader.Replace("'", "'\''")
+    $scriptLf = (Get-Content -Raw -Path $deadmanScript) -replace "`r`n", "`n"
     try {
-        Get-Content -Raw -Path $deadmanScript | ssh -p $SshPort -o ConnectTimeout=5 -o BatchMode=yes "${SshUser}@${RouterIp}" "cat > /tmp/router-deadman-switch.sh && chmod +x /tmp/router-deadman-switch.sh && nohup sh /tmp/router-deadman-switch.sh '${escapedPrev}' ${TimeoutSec} ${ApiPort} >/dev/null 2>&1 &"
+        $scriptLf | ssh -p $SshPort -o ConnectTimeout=5 -o BatchMode=yes "${SshUser}@${RouterIp}" "cat > /tmp/router-deadman-switch.sh && chmod +x /tmp/router-deadman-switch.sh && nohup sh /tmp/router-deadman-switch.sh '${escapedPrev}' ${TimeoutSec} ${ApiPort} '${escapedAuth}' >/dev/null 2>&1 &"
         return ($LASTEXITCODE -eq 0)
     } catch {
         Write-Warning "Failed to arm router Dead-Man's Switch via SSH: $_"

@@ -259,6 +259,12 @@ pub fn build_zapret_pid_check_fn_with_qnum(qnum: u16) -> String {
   [ -d \"/proc/$p\" ] || return 1\n\
   if [ -r \"/proc/$p/cmdline\" ]; then\n\
     local cmdline=$(tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null)\n\
+    local argv0=\"${{cmdline%% *}}\"\n\
+    local bin=\"${{argv0##*/}}\"\n\
+    case \"$bin\" in\n\
+      nfqws|nfqws2|tpws) ;;\n\
+      *) return 1 ;;\n\
+    esac\n\
     case \"$cmdline\" in\n\
       {patterns}) return 0 ;;\n\
     esac\n\
@@ -268,14 +274,20 @@ pub fn build_zapret_pid_check_fn_with_qnum(qnum: u16) -> String {
     )
 }
 
-/// Проверка, принадлежит ли командная строка процесса нашему экземпляру Zapret (баг 36)
+/// Проверка, принадлежит ли командная строка процесса нашему экземпляру Zapret (баг 36, H-05)
 pub fn is_zapret_cmdline_ours(cmdline: &str) -> bool {
     is_zapret_cmdline_ours_with_qnum(cmdline, None)
 }
 
-/// Проверка принадлежности процесса с учётом кастомного `--qnum` (баг 34 / баг 36)
+/// Проверка принадлежности процесса с учётом кастомного `--qnum` (баг 34 / баг 36 / H-05)
 pub fn is_zapret_cmdline_ours_with_qnum(cmdline: &str, expected_qnum: Option<u16>) -> bool {
-    let cl = cmdline.to_lowercase();
+    let normalized = cmdline.replace('\0', " ");
+    let cl = normalized.to_lowercase();
+    let argv0 = cl.split_whitespace().next().unwrap_or("");
+    let bin = argv0.rsplit('/').next().unwrap_or(argv0);
+    if !matches!(bin, "nfqws" | "nfqws2" | "tpws") {
+        return false;
+    }
     if ZAPRET_CMDLINE_MARKERS.iter().any(|m| cl.contains(m)) {
         return true;
     }
@@ -288,7 +300,7 @@ pub fn is_zapret_cmdline_ours_with_qnum(cmdline: &str, expected_qnum: Option<u16
     }
     false
 }
-/// Проверка соответствия PID процессу Zapret (nfqws / nfqws2 / tpws) (Z-08)
+/// Проверка соответствия PID процессу Zapret (nfqws / nfqws2 / tpws) (Z-08, H-05)
 pub fn is_zapret_pid_valid(pid: u32) -> bool {
     if !is_pid_alive(pid) {
         return false;
@@ -296,7 +308,11 @@ pub fn is_zapret_pid_valid(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         if let Ok(cmdline_raw) = std::fs::read(format!("/proc/{}/cmdline", pid)) {
-            let cmdline = String::from_utf8_lossy(&cmdline_raw);
+            let replaced: Vec<u8> = cmdline_raw
+                .into_iter()
+                .map(|b| if b == 0 { b' ' } else { b })
+                .collect();
+            let cmdline = String::from_utf8_lossy(&replaced);
             if is_zapret_cmdline_ours(&cmdline) {
                 return true;
             }

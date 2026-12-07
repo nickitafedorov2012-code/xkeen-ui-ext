@@ -306,21 +306,7 @@ pub async fn save_vkturn_config(
         if s != 0 && !(3..=100).contains(&s) {
             return api_err("Число потоков должно находиться в диапазоне 3–100 (или 0 для автовыбора)");
         }
-        if let Some(active_id) = new_cfg.active_profile_id.clone() {
-            if let Some(prof) = new_cfg.profiles.iter_mut().find(|p| p.id == active_id) {
-                if s > 0 {
-                    let norm = crate::config::normalize_vkturn_power(s, prof.threads_limit);
-                    prof.power = norm;
-                    new_cfg.streams = norm;
-                } else {
-                    new_cfg.streams = 0;
-                }
-            } else {
-                new_cfg.streams = s;
-            }
-        } else {
-            new_cfg.streams = s;
-        }
+        crate::config::set_vkturn_streams(&mut new_cfg, s);
     }
     if let Some(ref tr) = body.turn_transport {
         match crate::vkturn::normalize_turn_transport(tr) {
@@ -461,6 +447,11 @@ pub async fn save_vkturn_config(
                 }
                 if new_cfg.profile_token.is_some() {
                     prof.token = new_cfg.profile_token.clone();
+                }
+                if new_cfg.streams > 0 {
+                    let norm = crate::config::normalize_vkturn_power(new_cfg.streams, prof.threads_limit);
+                    prof.power = norm;
+                    new_cfg.streams = norm;
                 }
             }
         } else if !new_cfg.peer.is_empty() {

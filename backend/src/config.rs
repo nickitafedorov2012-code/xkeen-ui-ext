@@ -855,6 +855,23 @@ pub fn sync_vkturn_active_profile_mirror(cfg: &mut VkTurnConfig) {
     cfg.profile_token = p.token.clone().filter(|t| !t.trim().is_empty());
 }
 
+/// Синхронно обновляет число потоков и мощность активного профиля (`streams` ↔ `active_profile.power`).
+pub fn set_vkturn_streams(cfg: &mut VkTurnConfig, streams: u8) {
+    if let Some(active_id) = cfg.active_profile_id.clone() {
+        if let Some(prof) = cfg.profiles.iter_mut().find(|p| p.id == active_id) {
+            if streams > 0 {
+                let norm = normalize_vkturn_power(streams, prof.threads_limit);
+                prof.power = norm;
+                cfg.streams = norm;
+            } else {
+                cfg.streams = 0;
+            }
+            return;
+        }
+    }
+    cfg.streams = streams;
+}
+
 /// Безопасная миграция устаревшего `VkTurnConfig` к схеме `focsq` (`profiles[]`, `device_id`, `vk_auth_mode`/`vk_hash_mode`).
 pub fn migrate_legacy_vkturn_config(cfg: &mut VkTurnConfig) {
     if cfg.device_id.trim().len() < 8 {
@@ -895,6 +912,13 @@ pub fn migrate_legacy_vkturn_config(cfg: &mut VkTurnConfig) {
         }
     } else {
         cfg.active_profile_id = None;
+    }
+
+    // Самолечение рассинхрона (например, после Multi-WAN autotune до фикса):
+    // effective_workers() при cfg.streams > 0 запускает ядро именно с cfg.streams,
+    // поэтому при расхождении выравниваем power активного профиля под фактические потоки.
+    if cfg.streams > 0 {
+        set_vkturn_streams(cfg, cfg.streams);
     }
 
     let has_vk_token = cfg
@@ -2671,6 +2695,54 @@ mod tests {
         assert_eq!(cfg.vkturn.links, vec!["https://vk.com/call/join/abcdEFGH1234"]);
         let back = serde_json::to_string(&cfg.vkturn).unwrap();
         assert!(!back.contains("SECRET_WG_KEY"), "ключ WireGuard от WDTT не переносится в новый конфиг");
+    }
+
+    #[test]
+    fn regression_vkturn_set_streams_syncs_active_profile_power_and_respects_limit() {
+        let mut vk = crate::config::VkTurnConfig::default();
+        vk.profiles.push(crate::config::VkTurnProfile {
+            id: "p1".to_string(),
+            name: "144.31.78.99:46000".to_string(),
+            peer: "144.31.78.99:46000".to_string(),
+            password: "secret".to_string(),
+            power: 20,
+            threads_limit: None,
+            token: None,
+            sub_uuid: None,
+            subscription_url: None,
+        });
+        vk.active_profile_id = Some("p1".to_string());
+
+        crate::config::set_vkturn_streams(&mut vk, 80);
+        assert_eq!(vk.streams, 80);
+        assert_eq!(vk.profiles[0].power, 80);
+
+        vk.profiles[0].threads_limit = Some(50);
+        crate::config::set_vkturn_streams(&mut vk, 80);
+        assert_eq!(vk.streams, 50);
+        assert_eq!(vk.profiles[0].power, 50);
+    }
+
+    #[test]
+    fn regression_vkturn_migration_heals_streams_and_profile_power_desync() {
+        let mut vk = crate::config::VkTurnConfig::default();
+        vk.streams = 80;
+        vk.profiles.push(crate::config::VkTurnProfile {
+            id: "p1".to_string(),
+            name: "144.31.78.99:46000".to_string(),
+            peer: "144.31.78.99:46000".to_string(),
+            password: "secret".to_string(),
+            power: 20,
+            threads_limit: None,
+            token: None,
+            sub_uuid: None,
+            subscription_url: None,
+        });
+        vk.active_profile_id = Some("p1".to_string());
+
+        crate::config::migrate_legacy_vkturn_config(&mut vk);
+        assert_eq!(vk.streams, 80);
+        assert_eq!(vk.profiles[0].power, 80);
     }
 
     #[test]

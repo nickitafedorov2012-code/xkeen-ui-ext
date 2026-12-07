@@ -4,20 +4,21 @@
 # автоматически переключает панель XKeen Route обратно на предыдущий рабочий сервер по localhost.
 #
 # Использование:
-#   sh /tmp/router-deadman-switch.sh "<PREV_SERVER_ID>" [TIMEOUT_SEC] [API_PORT]
+#   sh /tmp/router-deadman-switch.sh "<PREV_SERVER_ID>" [TIMEOUT_SEC] [API_PORT] [AUTH_HEADER]
 
 set -u
 
 PREV_SERVER="${1:-}"
 TIMEOUT_SEC="${2:-60}"
 API_PORT="${3:-1001}"
+AUTH_HEADER="${4:-}"
 
 PID_FILE="/tmp/xkeen_deadman.pid"
 CANCEL_FILE="/tmp/xkeen_deadman.cancel"
 LOG_FILE="/tmp/xkeen_deadman.log"
 
 if [ -z "$PREV_SERVER" ]; then
-    echo "Usage: $0 <PREV_SERVER_ID> [TIMEOUT_SEC] [API_PORT]" >&2
+    echo "Usage: $0 <PREV_SERVER_ID> [TIMEOUT_SEC] [API_PORT] [AUTH_HEADER]" >&2
     exit 2
 fi
 
@@ -58,9 +59,36 @@ URL="http://127.0.0.1:${API_PORT}/api/servers/switch"
 echo "$(date '+%Y-%m-%d %H:%M:%S') [DEADMAN] Timeout reached! Rolling back to ${PREV_SERVER}" >> "$LOG_FILE"
 
 if command -v curl >/dev/null 2>&1; then
-    curl -sS -m 10 -X POST "$URL" -H "Content-Type: application/json" -d "$PAYLOAD" >> "$LOG_FILE" 2>&1 || true
+    if [ -n "$AUTH_HEADER" ]; then
+        HTTP_OUT=$(curl -sS -m 10 -w "\nHTTP_CODE:%{http_code}" -X POST "$URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Requested-With: XMLHttpRequest" \
+            -H "$AUTH_HEADER" \
+            -d "$PAYLOAD" 2>&1)
+    else
+        HTTP_OUT=$(curl -sS -m 10 -w "\nHTTP_CODE:%{http_code}" -X POST "$URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Requested-With: XMLHttpRequest" \
+            -d "$PAYLOAD" 2>&1)
+    fi
+    CURL_RC=$?
+    HTTP_CODE=$(printf '%s\n' "$HTTP_OUT" | sed -n 's/^HTTP_CODE://p' | tail -n 1)
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [DEADMAN] curl rc=${CURL_RC} http_code=${HTTP_CODE:-unknown} resp=${HTTP_OUT}" >> "$LOG_FILE"
 elif command -v wget >/dev/null 2>&1; then
-    wget -q -T 10 -O - --post-data="$PAYLOAD" --header="Content-Type: application/json" "$URL" >> "$LOG_FILE" 2>&1 || true
+    if [ -n "$AUTH_HEADER" ]; then
+        WGET_OUT=$(wget -S -T 10 -O - --post-data="$PAYLOAD" \
+            --header="Content-Type: application/json" \
+            --header="X-Requested-With: XMLHttpRequest" \
+            --header="$AUTH_HEADER" \
+            "$URL" 2>&1)
+    else
+        WGET_OUT=$(wget -S -T 10 -O - --post-data="$PAYLOAD" \
+            --header="Content-Type: application/json" \
+            --header="X-Requested-With: XMLHttpRequest" \
+            "$URL" 2>&1)
+    fi
+    WGET_RC=$?
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [DEADMAN] wget rc=${WGET_RC} resp=${WGET_OUT}" >> "$LOG_FILE"
 else
     echo "$(date '+%Y-%m-%d %H:%M:%S') [DEADMAN] ERROR: neither curl nor wget found" >> "$LOG_FILE"
 fi

@@ -30,6 +30,100 @@ function stageOrder(stage: FreeSubStage): number {
   }
 }
 
+export function computeFreeSubProgress(status: FreeSubStatus): number {
+  if (typeof status.progress === 'number' && status.progress >= 0) {
+    return Math.min(100, Math.max(0, status.progress))
+  }
+  switch (status.stage) {
+    case 'idle':
+      return 0
+    case 'sources':
+      return status.stats?.total_raw > 0 ? 24 : 10
+    case 'prefilter':
+      return Math.min(54, 28 + Math.round((Math.min(status.stats?.tcp_checked ?? 0, 200) / 200) * 26))
+    case 'l7': {
+      const target = Math.max(1, status.stats?.l7_target ?? status.stats?.tcp_passed ?? 32)
+      const done = Math.min(status.stats?.l7_checked ?? 0, target)
+      return Math.min(93, Math.max(56, 56 + Math.round((done / target) * 37)))
+    }
+    case 'publishing':
+      return 96
+    case 'connected':
+      return 100
+    case 'error':
+      return status.active_node ? 100 : 0
+    default:
+      return 0
+  }
+}
+
+export function FreeSubProgressBox({
+  status,
+  testId,
+  compact = false,
+}: {
+  status: FreeSubStatus
+  testId?: string
+  compact?: boolean
+}) {
+  const isError = status.stage === 'error'
+  const pct = isError ? 100 : computeFreeSubProgress(status)
+  const barColor = isError
+    ? '#ef4444'
+    : status.stage === 'connected'
+    ? '#22c55e'
+    : status.mode === 'whitelist'
+    ? '#a855f7'
+    : '#38bdf8'
+  const stats = status.stats
+
+  return (
+    <div
+      data-testid={testId}
+      style={{
+        marginTop: compact ? 0 : 8,
+        padding: '7px 10px',
+        borderRadius: 8,
+        fontSize: 11,
+        background: isError ? 'rgba(239, 68, 68, 0.12)' : 'rgba(56, 189, 248, 0.08)',
+        border: `1px solid ${isError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.25)'}`,
+        color: isError ? '#fca5a5' : 'var(--text)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 5,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <span style={{ fontWeight: 600 }}>
+          {status.running ? '⏳ ' : isError ? '⚠️ ' : '✓ '}
+          {isError && status.error ? status.error : status.stage_label || 'Поиск рабочих узлов…'}
+        </span>
+        <span style={{ fontWeight: 700, fontSize: 11, color: barColor, whiteSpace: 'nowrap' }}>
+          {isError ? 'Ошибка' : `${pct}%`}
+        </span>
+      </div>
+      <div className="progress-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+        <div
+          className="progress-fill"
+          data-testid={testId ? `${testId}-bar` : 'free-sub-progress-bar'}
+          style={{
+            width: `${pct}%`,
+            background: barColor,
+          }}
+        />
+      </div>
+      {stats && (stats.total_raw > 0 || stats.tcp_checked > 0 || stats.l7_checked > 0 || status.running) && (
+        <div className="muted" style={{ fontSize: 10, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+          <span>{status.source_used ? `Источник: ${status.source_used}` : 'Подготовка источников…'}</span>
+          <span>
+            TCP: {stats.tcp_passed}/{stats.tcp_checked} · L7: {stats.l7_passed}/{stats.l7_checked} · Рабочих: {stats.working_count}
+          </span>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function FreeSubCard({ notify, onConnected }: FreeSubCardProps) {
   const [mode, setMode] = useState<FreeSubMode>('vpn')
   const [status, setStatus] = useState<FreeSubStatus | null>(null)
@@ -212,6 +306,25 @@ export function FreeSubCard({ notify, onConnected }: FreeSubCardProps) {
             })}
           </div>
 
+          {/* Визуальный прогресс-бар */}
+          {(status.running || status.stage === 'publishing' || status.stage === 'connected') && (
+            <div className="progress-bar" role="progressbar" aria-valuenow={computeFreeSubProgress(status)} aria-valuemin={0} aria-valuemax={100}>
+              <div
+                className="progress-fill"
+                data-testid="free-sub-card-progress-bar"
+                style={{
+                  width: `${computeFreeSubProgress(status)}%`,
+                  background:
+                    status.stage === 'connected'
+                      ? '#22c55e'
+                      : status.mode === 'whitelist'
+                      ? '#a855f7'
+                      : '#38bdf8',
+                }}
+              />
+            </div>
+          )}
+
           {/* Текущий статус и диагностика */}
           <div
             style={{
@@ -229,6 +342,7 @@ export function FreeSubCard({ notify, onConnected }: FreeSubCardProps) {
             >
               {status.error ? `⚠️ ${status.error}` : status.stage_label}
               {status.preserved_active ? ' · Активная сессия сохранена' : ''}
+              {status.stage !== 'error' ? ` · ${computeFreeSubProgress(status)}%` : ''}
             </span>
 
             {stats && (stats.total_raw > 0 || stats.l7_checked > 0) && (

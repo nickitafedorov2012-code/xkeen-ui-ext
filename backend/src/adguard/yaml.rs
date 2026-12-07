@@ -327,6 +327,7 @@ dns:
   fallback_dns:
     - 77.88.8.8
   all_servers: false
+  upstream_mode: parallel
   fastest_addr: true
   fastest_timeout: 1s
   use_http3_upstreams: false

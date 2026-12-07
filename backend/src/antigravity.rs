@@ -41,7 +41,9 @@ pub struct AntigravityStatus {
     pub active_ip: Option<String>,
     pub latency_ms: Option<u64>,
     pub proxy_port: u16,
+    pub proxy_enabled: bool,
     pub proxy_running: bool,
+    pub health_check_interval: u64,
     pub mode: String,
     pub providers: Vec<DnsProviderStatus>,
     pub events: Vec<AntigravityEvent>,
@@ -780,6 +782,8 @@ impl AntigravityManager {
         let cfg_snapshot = self.config.read().await.clone();
         let enabled = cfg_snapshot.antigravity.enabled;
         let proxy_port = cfg_snapshot.antigravity.proxy_port;
+        let proxy_enabled = cfg_snapshot.antigravity.proxy_enabled;
+        let health_check_interval = cfg_snapshot.antigravity.health_check_interval;
         let targets = cfg_snapshot.antigravity.targets.clone();
         let own_proxy = mask_proxy_credentials(&cfg_snapshot.antigravity.own_proxy);
         let mode = cfg_snapshot.antigravity.mode.clone();
@@ -797,7 +801,9 @@ impl AntigravityManager {
             active_ip: st.active_ip.map(|ip| ip.to_string()),
             latency_ms: st.latency_ms,
             proxy_port,
+            proxy_enabled,
             proxy_running: st.proxy_running,
+            health_check_interval,
             mode,
             providers: st.providers.clone(),
             events: st.events.iter().cloned().collect(),

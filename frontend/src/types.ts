@@ -215,6 +215,7 @@ export interface FreeSubStats {
   tcp_retried: number
   l7_checked: number
   l7_passed: number
+  l7_target?: number
   working_count: number
 }
 
@@ -223,6 +224,7 @@ export interface FreeSubStatus {
   mode: FreeSubMode
   stage: FreeSubStage
   stage_label: string
+  progress?: number
   ttff_ms: number | null
   stats: FreeSubStats
   active_node: string | null
@@ -599,6 +601,7 @@ export interface AntigravityStatus {
   active_ip?: string
   latency_ms?: number
   proxy_port: number
+  proxy_enabled?: boolean
   proxy_running: boolean
   mode: string
   providers: DnsProviderStatus[]
@@ -860,6 +863,7 @@ export interface AghStatus {
   http_port: number
   language: string
   start_time?: number
+  iptables_redirect_active?: boolean
 }
 
 export interface AghCapabilities {
@@ -972,6 +976,21 @@ export interface AghDiagnostics {
   detected_config_path?: string
   loop_risk: boolean
   recommendations: string[]
+}
+
+export interface AghInstallStatus {
+  running: boolean
+  stage: string
+  stage_label: string
+  percent: number
+  downloaded_bytes: number
+  total_bytes?: number | null
+  speed_bps: number
+  source_label?: string | null
+  route?: string | null
+  output?: string | null
+  error?: string | null
+  updated_at?: number | null
 }
 
 // ==================== Xbox DNS & SmartDNS Types ====================

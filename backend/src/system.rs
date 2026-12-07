@@ -486,7 +486,7 @@ pub fn run_ip6tables_ok(args: &[&str]) -> bool {
         cmd.arg("-w");
     }
     cmd.args(args);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2390,5 +2390,17 @@ mod diagnostics_tests {
     fn test_private_runtime_dir_exists() {
         let dir = private_runtime_dir();
         assert!(dir.is_dir(), "private_runtime_dir {:?} should exist", dir);
+    }
+
+    #[test]
+    fn regression_ip6tables_ok_captures_output_no_log_noise() {
+        let src = include_str!("system.rs");
+        let start = src.find("pub fn run_ip6tables_ok(").expect("run_ip6tables_ok");
+        let end = src[start..].find("pub struct ProcessInfo").map(|i| start + i).unwrap_or(src.len());
+        let body = &src[start..end];
+        assert!(
+            body.contains(".output()"),
+            "run_ip6tables_ok must capture stderr via .output() so missing chains/rules do not spam logs"
+        );
     }
 }

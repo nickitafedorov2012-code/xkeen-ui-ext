@@ -142,6 +142,7 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
             args.push(cfg.direct_ips.trim().to_string());
         }
     }
+    args.extend(gooby_cli_args(cfg.gooby_enabled, tr, &cfg.gooby_strategy));
     args
 }
 
@@ -980,7 +981,44 @@ fn is_valid_rule_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
-/// Правила DIRECT в начало `rules:`, чтобы трафик к TURN, VK API и к VPS никогда не ушёл в туннель или петлю.
+/// Извлекает `(host, port)` из `cfg.peer` с поддержкой схем (`csqtt://host:port/path`), IPv4, доменов и `[IPv6]:port`.
+pub fn parse_peer_host_port(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = match trimmed.split_once("://") {
+        Some((_, rest)) => rest,
+        None => trimmed,
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let authority = match authority.rsplit_once('@') {
+        Some((_, hostport)) => hostport,
+        None => authority,
+    };
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let (ipv6, after) = rest.split_once(']')?;
+        let port_str = after.strip_prefix(':')?;
+        (ipv6, port_str)
+    } else {
+        authority.rsplit_once(':')?
+    };
+    let port: u16 = port_str.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let clean_host = host.trim();
+    if clean_host.is_empty() {
+        return None;
+    }
+    Some((clean_host.to_string(), port))
+}
+
+/// Правила DIRECT в начало `rules:`, чтобы трафик к TURN, VK API и к порту VPS никогда не ушёл в туннель или петлю.
 pub fn rules_block(cfg: &VkTurnConfig) -> String {
     let mut lines = vec![format!("  {RULES_BEGIN}")];
     for c in VK_TURN_CIDRS {
@@ -989,14 +1027,19 @@ pub fn rules_block(cfg: &VkTurnConfig) -> String {
     for host in VK_API_HOSTS {
         lines.push(format!("  - DOMAIN,{host},DIRECT"));
     }
-    if let Some((host, _)) = cfg.peer.trim().rsplit_once(':') {
-        let clean_host = host.trim_matches(['[', ']']);
-        if is_valid_rule_host(clean_host) {
-            if is_ipv4(clean_host) {
-                lines.push(format!("  - IP-CIDR,{clean_host}/32,DIRECT,no-resolve"));
-            } else {
-                lines.push(format!("  - DOMAIN,{clean_host},DIRECT"));
-            }
+    if let Some((clean_host, port)) = parse_peer_host_port(&cfg.peer) {
+        if is_ipv4(&clean_host) {
+            lines.push(format!(
+                "  - AND,((IP-CIDR,{clean_host}/32,no-resolve),(DST-PORT,{port})),DIRECT"
+            ));
+        } else if clean_host.parse::<std::net::Ipv6Addr>().is_ok() {
+            lines.push(format!(
+                "  - AND,((IP-CIDR6,{clean_host}/128,no-resolve),(DST-PORT,{port})),DIRECT"
+            ));
+        } else if is_valid_rule_host(&clean_host) {
+            lines.push(format!(
+                "  - AND,((DOMAIN,{clean_host}),(DST-PORT,{port})),DIRECT"
+            ));
         }
     }
     lines.push(format!("  {RULES_END}"));
@@ -1110,8 +1153,12 @@ pub fn iptables_apply_script(dsts: &[String]) -> String {
     iptables -w -t "$tbl" -C "$ch" -i {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
       || iptables -w -t "$tbl" -I "$ch" 1 -i {TUN_IFACE} -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
     for dst in {list}; do
-      iptables -w -t "$tbl" -C "$ch" -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
-        || iptables -w -t "$tbl" -I "$ch" 1 -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+      case "$ch" in
+        xkeen_mask|zapret)
+          iptables -w -t "$tbl" -C "$ch" -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null \
+            || iptables -w -t "$tbl" -I "$ch" 1 -d "$dst" -m comment --comment {IPT_COMMENT} -j RETURN 2>/dev/null || true
+          ;;
+      esac
     done
   done
   iptables -w -t "$tbl" -F {VKTURN_CHAIN} 2>/dev/null || true

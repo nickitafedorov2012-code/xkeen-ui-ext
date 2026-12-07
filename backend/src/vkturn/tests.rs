@@ -747,7 +747,7 @@ fn test_apply_and_remove_rules() {
     let applied = apply_rules(yaml, &cfg).expect("apply rules");
     assert!(applied.contains(RULES_BEGIN));
     assert!(applied.contains("IP-CIDR,155.212.192.0/20,DIRECT,no-resolve"));
-    assert!(applied.contains("IP-CIDR,1.2.3.4/32,DIRECT,no-resolve"));
+    assert!(applied.contains("AND,((IP-CIDR,1.2.3.4/32,no-resolve),(DST-PORT,46000)),DIRECT"));
     assert_eq!(applied, apply_rules(&applied, &cfg).unwrap(), "идемпотентно");
 
     cfg.enabled = false;
@@ -1356,7 +1356,19 @@ fn regression_narrow_direct_rules_and_router_exemptions() {
     let cfg = cfg_with(&["https://vk.com/call/join/abcdEFGH1234"]);
     let block = rules_block(&cfg);
     assert!(block.contains("IP-CIDR,155.212.192.0/20,DIRECT,no-resolve"));
-    assert!(block.contains("IP-CIDR,1.2.3.4/32,DIRECT,no-resolve"));
+    assert!(block.contains("AND,((IP-CIDR,1.2.3.4/32,no-resolve),(DST-PORT,46000)),DIRECT"));
+    assert!(!block.contains("  - IP-CIDR,1.2.3.4/32,DIRECT,no-resolve"));
+
+    // csqtt:// схема и IPv6 должны корректно разбираться и ограничиваться портом
+    let mut cfg_csqtt = cfg_with(&["https://vk.com/call/join/abcdEFGH1234"]);
+    cfg_csqtt.peer = "csqtt://1.2.3.4:46000/test".into();
+    let block_csqtt = rules_block(&cfg_csqtt);
+    assert!(block_csqtt.contains("AND,((IP-CIDR,1.2.3.4/32,no-resolve),(DST-PORT,46000)),DIRECT"));
+
+    let mut cfg_v6 = cfg_with(&["https://vk.com/call/join/abcdEFGH1234"]);
+    cfg_v6.peer = "[2001:db8::1]:46000".into();
+    let block_v6 = rules_block(&cfg_v6);
+    assert!(block_v6.contains("AND,((IP-CIDR6,2001:db8::1/128,no-resolve),(DST-PORT,46000)),DIRECT"));
     assert!(block.contains("DOMAIN,api.vk.com,DIRECT"));
     assert!(block.contains("DOMAIN,oauth.vk.ru,DIRECT"));
     assert!(!block.contains("DOMAIN,vk.com,DIRECT"));
@@ -1376,6 +1388,8 @@ fn regression_narrow_direct_rules_and_router_exemptions() {
 
     let apply = iptables_apply_script(&dsts);
     assert!(apply.contains("for ch in xkeen xkeen_mask XKEEN_BS zapret"));
+    assert!(apply.contains("case \"$ch\" in"));
+    assert!(apply.contains("xkeen_mask|zapret)"));
     let remove = iptables_remove_script();
     assert!(remove.contains("for ch in xkeen xkeen_mask XKEEN_BS zapret"));
 }
@@ -1602,8 +1616,8 @@ fn regression_aud04_parity_args_and_env() {
     assert!(args.windows(2).any(|w| w == ["-fingerprint", "chrome"]));
     assert!(args.windows(2).any(|w| w == ["-client-ids", "11111,22222"]));
     assert!(args.windows(2).any(|w| w == ["-salt", "rand-salt"]));
-    assert!(!args.contains(&"--gooby".to_string()), "focsq v2.5.0 does not use --gooby");
-    assert!(!args.iter().any(|a| a == "--gooby-strategy"));
+    assert!(args.contains(&"--gooby".to_string()), "H-09: gooby_cli_args must be passed on TCP when enabled");
+    assert!(args.windows(2).any(|w| w[0] == "--gooby-strategy"));
     assert!(args.windows(2).any(|w| w == ["-gen", "42"]));
     assert!(args.windows(2).any(|w| w[0] == "-custom-turn-ips" && w[1].contains("95.163.34.48")));
 

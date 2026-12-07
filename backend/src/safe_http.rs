@@ -1,6 +1,9 @@
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 /// Проверка, является ли IP-адрес внутренним, зарезервированным или небезопасным для публичных HTTP-запросов.
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
@@ -124,32 +127,21 @@ pub fn build_safe_client(timeout_secs: u64, allow_private: bool) -> Result<reqwe
     });
 
     reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(timeout_secs.min(5).max(1)))
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .redirect(policy)
         .build()
         .map_err(|e| format!("Ошибка инициализации HTTP-клиента: {e}"))
 }
 
-/// Скачать тело ответа в байтах со строгим ограничением `max_bytes` и санитизацией ошибок (`without_url`).
-pub async fn fetch_bytes_bounded(
-    url: &str,
-    max_bytes: usize,
-    timeout_secs: u64,
-    allow_private: bool,
-    headers: &[(&str, &str)],
-) -> Result<Vec<u8>, String> {
-    fetch_bytes_bounded_with_proxy(url, max_bytes, timeout_secs, allow_private, headers, None).await
-}
-
-/// Скачать тело ответа в байтах с опциональным локальным HTTP-прокси (fallback при блокировках CDN).
-pub async fn fetch_bytes_bounded_with_proxy(
+async fn send_safe_get_with_proxy(
     url: &str,
     max_bytes: usize,
     timeout_secs: u64,
     allow_private: bool,
     headers: &[(&str, &str)],
     proxy_url: Option<&str>,
-) -> Result<Vec<u8>, String> {
+) -> Result<reqwest::Response, String> {
     let parsed = if allow_private {
         let u = reqwest::Url::parse(url.trim())
             .map_err(|e| format!("Некорректный URL: {e}"))?;
@@ -167,11 +159,14 @@ pub async fn fetch_bytes_bounded_with_proxy(
                 .trim_end_matches(']')
                 .to_string();
             let port = u.port_or_known_default().unwrap_or(80);
-            // Предварительная DNS-проверка перед подключением (защита от SSRF через публичный домен -> 127.0.0.1/RFC1918)
             if host.parse::<IpAddr>().is_err() {
-                let addrs = tokio::net::lookup_host((host.as_str(), port))
-                    .await
-                    .map_err(|e| format!("Ошибка DNS-резолва: {e}"))?;
+                let dns_res = tokio::time::timeout(
+                    Duration::from_secs(timeout_secs.min(5).max(1)),
+                    tokio::net::lookup_host((host.as_str(), port)),
+                )
+                .await
+                .map_err(|_| "Таймаут DNS-резолва".to_string())?;
+                let addrs = dns_res.map_err(|e| format!("Ошибка DNS-резолва: {e}"))?;
                 let mut count = 0usize;
                 for addr in addrs {
                     count += 1;
@@ -207,6 +202,7 @@ pub async fn fetch_bytes_bounded_with_proxy(
             attempt.follow()
         });
         reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(timeout_secs.min(8).max(1)))
             .timeout(Duration::from_secs(timeout_secs.max(1)))
             .redirect(policy)
             .proxy(proxy)
@@ -237,6 +233,39 @@ pub async fn fetch_bytes_bounded_with_proxy(
         }
     }
 
+    Ok(resp)
+}
+
+/// Скачать тело ответа в байтах со строгим ограничением `max_bytes` и санитизацией ошибок (`without_url`).
+pub async fn fetch_bytes_bounded(
+    url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    allow_private: bool,
+    headers: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
+    fetch_bytes_bounded_with_proxy(url, max_bytes, timeout_secs, allow_private, headers, None).await
+}
+
+/// Скачать тело ответа в байтах с опциональным локальным HTTP-прокси (fallback при блокировках CDN).
+pub async fn fetch_bytes_bounded_with_proxy(
+    url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    allow_private: bool,
+    headers: &[(&str, &str)],
+    proxy_url: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let resp = send_safe_get_with_proxy(
+        url,
+        max_bytes,
+        timeout_secs,
+        allow_private,
+        headers,
+        proxy_url,
+    )
+    .await?;
+
     let mut buf = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -248,6 +277,70 @@ pub async fn fetch_bytes_bounded_with_proxy(
     }
 
     Ok(buf)
+}
+
+/// Потоково скачать ответ в файл на диске без удержания тела в ОЗУ, с подсчётом SHA-256 и коллбэком прогресса.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_to_file_bounded_with_proxy<F>(
+    url: &str,
+    dest_path: &Path,
+    max_bytes: usize,
+    timeout_secs: u64,
+    allow_private: bool,
+    headers: &[(&str, &str)],
+    proxy_url: Option<&str>,
+    mut on_progress: F,
+) -> Result<(u64, Option<u64>, String), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let resp = send_safe_get_with_proxy(
+        url,
+        max_bytes,
+        timeout_secs,
+        allow_private,
+        headers,
+        proxy_url,
+    )
+    .await?;
+
+    let total_bytes = resp.content_length();
+    let file = tokio::fs::File::create(dest_path)
+        .await
+        .map_err(|e| format!("Не удалось создать файл {}: {e}", dest_path.display()))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    on_progress(0, total_bytes);
+
+    let mut stream = resp.bytes_stream();
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(20), stream.next())
+            .await
+            .map_err(|_| "Таймаут чтения HTTP-потока (нет данных 20 с)".to_string())?;
+        let Some(chunk_res) = next else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| format!("Ошибка чтения HTTP-потока: {}", e.without_url()))?;
+        if downloaded.saturating_add(chunk.len() as u64) > max_bytes as u64 {
+            let _ = tokio::fs::remove_file(dest_path).await;
+            return Err(format!("Размер ответа превышает лимит {max_bytes} байт"));
+        }
+        hasher.update(&chunk);
+        writer
+            .write_all(&chunk)
+            .await
+            .map_err(|e| format!("Ошибка записи на диск: {e}"))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        on_progress(downloaded, total_bytes);
+    }
+
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("Ошибка завершения записи файла: {e}"))?;
+    let hex_digest = hex::encode(hasher.finalize());
+    Ok((downloaded, total_bytes, hex_digest))
 }
 
 /// Скачать тело ответа в байтах со строгим ограничением `max_bytes` (SSRF-защита: только публичные URL + проверка каждого редиректа).

@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::sync::RwLock;
 use crate::config::AdGuardConfig;
 use super::{agh_request, get_status};
 use super::iptables::is_adguard_iptables_active;
@@ -453,109 +456,183 @@ pub fn verify_adguard_checksums_txt(
     crate::api::zapret::diagnostics::verify_sha256_manifest(archive_bytes, filename, checksums_txt)
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AdGuardInstallStatus {
+    pub running: bool,
+    pub stage: String,
+    pub stage_label: String,
+    pub percent: u8,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+    pub source_label: Option<String>,
+    pub route: Option<String>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub updated_at: Option<i64>,
+}
+
+static ADGUARD_INSTALL_STATUS: LazyLock<RwLock<AdGuardInstallStatus>> =
+    LazyLock::new(|| RwLock::new(AdGuardInstallStatus::default()));
+static ADGUARD_INSTALL_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub async fn get_adguard_install_status() -> AdGuardInstallStatus {
+    ADGUARD_INSTALL_STATUS.read().await.clone()
+}
+
+async fn update_install_status(f: impl FnOnce(&mut AdGuardInstallStatus)) {
+    let mut guard = ADGUARD_INSTALL_STATUS.write().await;
+    f(&mut guard);
+    guard.updated_at = Some(chrono::Utc::now().timestamp());
+}
+
+/// Запустить фоновую установку AdGuard Home (single-flight) без блокировки HTTP-запроса.
+pub async fn start_adguard_install(state: crate::AppState) -> Result<AdGuardInstallStatus, String> {
+    if ADGUARD_INSTALL_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(get_adguard_install_status().await);
+    }
+
+    update_install_status(|st| {
+        *st = AdGuardInstallStatus {
+            running: true,
+            stage: "downloading".to_string(),
+            stage_label: "Подготовка загрузки AdGuard Home…".to_string(),
+            percent: 2,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            source_label: None,
+            route: None,
+            output: None,
+            error: None,
+            updated_at: Some(chrono::Utc::now().timestamp()),
+        };
+    })
+    .await;
+
+    let initial = get_adguard_install_status().await;
+    tokio::spawn(async move {
+        let proxy_url = {
+            let cfg = state.cfg_snapshot().await;
+            let live = crate::mihomo::get_active_server(&state.http, &cfg)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| !s.id.eq_ignore_ascii_case("DIRECT") && !s.id.eq_ignore_ascii_case("REJECT"))
+                .unwrap_or(false);
+            if live {
+                Some(cfg.mihomo_proxy_url())
+            } else {
+                None
+            }
+        };
+        let res = install_adguard_package_with_proxy(proxy_url.as_deref()).await;
+        match res {
+            Ok(out) => {
+                update_install_status(|st| {
+                    st.running = false;
+                    st.stage = "done".to_string();
+                    st.stage_label = "AdGuard Home успешно установлен".to_string();
+                    st.percent = 100;
+                    st.speed_bps = 0;
+                    st.output = Some(out);
+                    st.error = None;
+                })
+                .await;
+            }
+            Err(err) => {
+                crate::log_e!("Ошибка установки AdGuard Home: {err}");
+                update_install_status(|st| {
+                    st.running = false;
+                    st.stage = "error".to_string();
+                    st.stage_label = format!("Ошибка установки: {err}");
+                    st.speed_bps = 0;
+                    st.error = Some(err);
+                })
+                .await;
+            }
+        }
+        ADGUARD_INSTALL_RUNNING.store(false, Ordering::Release);
+    });
+
+    Ok(initial)
+}
+
+#[cfg(target_os = "linux")]
+fn build_adguard_download_plan<'a>(
+    urls: &'a [String],
+    preferred_proxy: Option<&'a str>,
+) -> Vec<(&'static str, Option<&'a str>, &'a str)> {
+    // Собираем уникальные локальные прокси (настроенный Mihomo + стандартные 7890/7892).
+    let mut proxies: Vec<&'a str> = Vec::new();
+    if let Some(px) = preferred_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        proxies.push(px);
+    }
+    for def_px in ["http://127.0.0.1:7890", "http://127.0.0.1:7892"] {
+        if !proxies.contains(&def_px) {
+            proxies.push(def_px);
+        }
+    }
+
+    let mut plan: Vec<(&'static str, Option<&'a str>, &'a str)> = Vec::new();
+    // 1. Сначала пробуем только основной прямой CDN (static.adguard.com, быстрый connect_timeout 5с),
+    //    не сжигая 2×90с на заведомо заблокированные прямые попытки (особенно GitHub).
+    if let Some(first) = urls.first() {
+        plan.push(("Прямой канал", None, first.as_str()));
+    }
+    // 2. Если прямой не прошёл (БС/блокировка), идём через локальный прокси в прямом порядке: static.adguard.com -> github.
+    for px in proxies {
+        let route_label = if px.ends_with(":7890") {
+            "Прокси :7890"
+        } else if px.ends_with(":7892") {
+            "Прокси :7892"
+        } else {
+            "Прокси Mihomo"
+        };
+        for url in urls {
+            plan.push((route_label, Some(px), url.as_str()));
+        }
+    }
+    // 3. Резерв: прямой GitHub на случай отсутствия прокси
+    for url in urls.iter().skip(1) {
+        plan.push(("Прямой канал (резерв)", None, url.as_str()));
+    }
+    plan
+}
+
 /// Автоматическая загрузка официального бинарника AdGuard Home с CDN и установка
 pub async fn install_adguard_package() -> Result<String, String> {
+    install_adguard_package_with_proxy(None).await
+}
+
+async fn install_adguard_package_with_proxy(preferred_proxy: Option<&str>) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
         let arch = detect_adguard_arch();
         crate::log_i!("Запуск загрузки и установки AdGuard Home для архитектуры '{}'...", arch);
 
         let filename = format!("AdGuardHome_linux_{arch}.tar.gz");
-        let archive_urls = [
+        let archive_urls = vec![
             format!("https://static.adguard.com/adguardhome/release/{filename}"),
             format!("https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/{filename}"),
         ];
-        let checksum_urls = [
-            "https://static.adguard.com/adguardhome/release/checksums.txt",
-            "https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/checksums.txt",
+        let checksum_urls = vec![
+            "https://static.adguard.com/adguardhome/release/checksums.txt".to_string(),
+            "https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/checksums.txt".to_string(),
         ];
 
         for dir in ["/opt/var/log", "/opt/var/run", "/opt/etc/AdGuardHome", "/opt/bin", "/opt/AdGuardHome"] {
             let _ = tokio::fs::create_dir_all(dir).await;
         }
 
-        let mut downloaded_bytes: Option<Vec<u8>> = None;
-        for url in &archive_urls {
-            if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded(url, 64 * 1024 * 1024, 90, false, &[]).await {
-                if bytes.len() > 1_000_000 {
-                    downloaded_bytes = Some(bytes);
-                    break;
-                }
-            }
-        }
-        if downloaded_bytes.is_none() {
-            for px in ["http://127.0.0.1:7890", "http://127.0.0.1:7892"] {
-                for url in archive_urls.iter().rev() {
-                    if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded_with_proxy(
-                        url,
-                        64 * 1024 * 1024,
-                        120,
-                        false,
-                        &[],
-                        Some(px),
-                    )
-                    .await
-                    {
-                        if bytes.len() > 1_000_000 {
-                            downloaded_bytes = Some(bytes);
-                            break;
-                        }
-                    }
-                }
-                if downloaded_bytes.is_some() {
-                    break;
-                }
-            }
-        }
-        let archive_bytes = downloaded_bytes.ok_or_else(|| {
-            format!("Ошибка: не удалось скачать архив {filename} с CDN static.adguard.com и GitHub.")
-        })?;
-
-        let mut checksums_txt: Option<String> = None;
-        for c_url in &checksum_urls {
-            if let Ok(txt) = crate::safe_http::fetch_text_bounded(c_url, 512 * 1024, 30, false, &[]).await {
-                if !txt.trim().is_empty() {
-                    checksums_txt = Some(txt);
-                    break;
-                }
-            }
-        }
-        if checksums_txt.is_none() {
-            for px in ["http://127.0.0.1:7890", "http://127.0.0.1:7892"] {
-                for c_url in checksum_urls.iter().rev() {
-                    if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded_with_proxy(
-                        c_url,
-                        512 * 1024,
-                        30,
-                        false,
-                        &[],
-                        Some(px),
-                    )
-                    .await
-                    {
-                        let txt = String::from_utf8_lossy(&bytes).to_string();
-                        if !txt.trim().is_empty() {
-                            checksums_txt = Some(txt);
-                            break;
-                        }
-                    }
-                }
-                if checksums_txt.is_some() {
-                    break;
-                }
-            }
-        }
-        let checksums_txt = checksums_txt.ok_or_else(|| {
-            "SHA-256 проверка AdGuard Home обязательна (fail-closed): не удалось загрузить checksums.txt".to_string()
-        })?;
-        verify_adguard_checksums_txt(&archive_bytes, &filename, &checksums_txt)?;
-
         let stage_dir = crate::system::private_runtime_dir().join(format!(
             "agh_stage_{}_{}",
             std::process::id(),
             chrono::Utc::now().timestamp_millis()
         ));
-        #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
@@ -564,16 +641,195 @@ pub async fn install_adguard_package() -> Result<String, String> {
                 .create(&stage_dir)
                 .map_err(|e| format!("Не удалось создать приватный каталог {stage_dir:?}: {e}"))?;
         }
+        let archive_path = stage_dir.join(&filename);
+        let dl_started_all = std::time::Instant::now();
+        let _ = dl_started_all;
+
+        let download_plan = build_adguard_download_plan(&archive_urls, preferred_proxy);
+        let mut downloaded_ok: Option<(u64, String, &'static str, &'static str)> = None;
+        for (route_label, px_opt, url) in download_plan {
+            let source_label = if url.contains("static.adguard.com") {
+                "CDN static.adguard.com"
+            } else {
+                "GitHub Releases"
+            };
+            crate::log_i!("[AGH] Попытка загрузки {filename} ({source_label}, {route_label})...");
+            update_install_status(|st| {
+                st.stage = "downloading".to_string();
+                st.source_label = Some(source_label.to_string());
+                st.route = Some(route_label.to_string());
+                st.stage_label = format!("Подключение: {source_label} ({route_label})…");
+                st.downloaded_bytes = 0;
+                st.total_bytes = None;
+                st.speed_bps = 0;
+                st.percent = st.percent.max(5);
+            })
+            .await;
+
+            let started = std::time::Instant::now();
+            let mut last_ui_emit = std::time::Instant::now();
+            let (tx, mut rx) = tokio::sync::watch::channel((0u64, None::<u64>));
+            let progress_task = tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let (dl, total) = *rx.borrow();
+                    let elapsed = started.elapsed().as_secs_f64().max(0.1);
+                    let speed = (dl as f64 / elapsed) as u64;
+                    let pct = match total {
+                        Some(tot) if tot > 0 => {
+                            let ratio = (dl as f64 / tot as f64).clamp(0.0, 1.0);
+                            (8.0 + ratio * 67.0).round() as u8
+                        }
+                        _ => {
+                            let mb = dl as f64 / (1024.0 * 1024.0);
+                            (8.0 + (mb * 3.5).min(60.0)).round() as u8
+                        }
+                    };
+                    let mb_done = dl as f64 / (1024.0 * 1024.0);
+                    let mb_total = total.map(|t| format!(" / {:.1} МБ", t as f64 / (1024.0 * 1024.0))).unwrap_or_default();
+                    let spd_kb = speed / 1024;
+                    update_install_status(|st| {
+                        st.downloaded_bytes = dl;
+                        st.total_bytes = total;
+                        st.speed_bps = speed;
+                        st.percent = pct.clamp(5, 75);
+                        st.stage_label = format!(
+                            "Скачивание ({source_label}, {route_label}): {mb_done:.1}{mb_total} МБ · {spd_kb} КБ/с"
+                        );
+                    })
+                    .await;
+                }
+            });
+
+            let timeout_secs = if px_opt.is_some() { 120 } else { 45 };
+            let dl_res = crate::safe_http::fetch_to_file_bounded_with_proxy(
+                url,
+                &archive_path,
+                64 * 1024 * 1024,
+                timeout_secs,
+                false,
+                &[],
+                px_opt,
+                |dl, tot| {
+                    if dl == 0 || Some(dl) == tot || last_ui_emit.elapsed() >= Duration::from_millis(250) {
+                        last_ui_emit = std::time::Instant::now();
+                        let _ = tx.send((dl, tot));
+                    }
+                },
+            )
+            .await;
+            drop(tx);
+            let _ = progress_task.await;
+
+            match dl_res {
+                Ok((bytes_len, _, sha_hex)) if bytes_len > 1_000_000 => {
+                    crate::log_i!(
+                        "[AGH] ✓ Архив загружен ({:.2} МБ) с {source_label} ({route_label}) за {:.1} с",
+                        bytes_len as f64 / (1024.0 * 1024.0),
+                        started.elapsed().as_secs_f64()
+                    );
+                    downloaded_ok = Some((bytes_len, sha_hex, source_label, route_label));
+                    break;
+                }
+                Ok((bytes_len, _, _)) => {
+                    crate::log_w!("[AGH] Ответ слишком мал ({bytes_len} байт) с {source_label} ({route_label})");
+                    let _ = tokio::fs::remove_file(&archive_path).await;
+                }
+                Err(e) => {
+                    crate::log_w!("[AGH] Ошибка загрузки с {source_label} ({route_label}): {e}");
+                    let _ = tokio::fs::remove_file(&archive_path).await;
+                }
+            }
+        }
+
+        let (_, archive_sha_hex, _, _) = match downloaded_ok {
+            Some(v) => v,
+            None => {
+                let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+                return Err(format!(
+                    "Ошибка: не удалось скачать архив {filename} с CDN static.adguard.com и GitHub."
+                ));
+            }
+        };
+
+        update_install_status(|st| {
+            st.stage = "verifying".to_string();
+            st.percent = 78;
+            st.speed_bps = 0;
+            st.stage_label = "Загрузка checksums.txt и проверка SHA-256…".to_string();
+        })
+        .await;
+
+        let mut checksums_txt: Option<String> = None;
+        for (route_label, px_opt, c_url) in build_adguard_download_plan(&checksum_urls, preferred_proxy) {
+            let timeout_secs = if px_opt.is_some() { 20 } else { 10 };
+            match crate::safe_http::fetch_bytes_bounded_with_proxy(
+                c_url,
+                512 * 1024,
+                timeout_secs,
+                false,
+                &[],
+                px_opt,
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    let txt = String::from_utf8_lossy(&bytes).to_string();
+                    if !txt.trim().is_empty() {
+                        crate::log_i!("[AGH] ✓ Загружен checksums.txt ({route_label})");
+                        checksums_txt = Some(txt);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    crate::log_w!("[AGH] Не удалось загрузить checksums.txt ({route_label}): {e}");
+                }
+            }
+        }
+        let checksums_txt = match checksums_txt {
+            Some(txt) => txt,
+            None => {
+                let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+                return Err("SHA-256 проверка AdGuard Home обязательна (fail-closed): не удалось загрузить checksums.txt".to_string());
+            }
+        };
+        if let Err(e) = crate::api::zapret::diagnostics::verify_sha256_digest_manifest(
+            &archive_sha_hex,
+            &filename,
+            &checksums_txt,
+        ) {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            return Err(e);
+        }
+
+        update_install_status(|st| {
+            st.stage = "extracting".to_string();
+            st.percent = 84;
+            st.stage_label = "Распаковка бинарного файла AdGuard Home…".to_string();
+        })
+        .await;
+
+        let archive_clone = archive_path.clone();
         let stage_clone = stage_dir.clone();
         let extract_res = tokio::task::spawn_blocking(move || {
-            crate::api::zapret::diagnostics::safe_extract_targz_to_dir(&archive_bytes, &stage_clone)
+            let file = std::fs::File::open(&archive_clone)
+                .map_err(|e| format!("Не удалось открыть архив для распаковки: {e}"))?;
+            let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+            crate::api::zapret::diagnostics::safe_extract_targz_reader_to_dir(reader, &stage_clone)
         })
         .await
         .map_err(|e| format!("Ошибка задачи распаковки AdGuard Home: {e}"))?;
+        let _ = tokio::fs::remove_file(&archive_path).await;
         if let Err(e) = extract_res {
             let _ = tokio::fs::remove_dir_all(&stage_dir).await;
             return Err(e);
         }
+
+        update_install_status(|st| {
+            st.stage = "configuring".to_string();
+            st.percent = 92;
+            st.stage_label = "Установка бинарника и создание службы AdGuard Home…".to_string();
+        })
+        .await;
 
         let extracted_bin = if stage_dir.join("AdGuardHome/AdGuardHome").is_file() {
             stage_dir.join("AdGuardHome/AdGuardHome")
@@ -589,7 +845,6 @@ pub async fn install_adguard_package() -> Result<String, String> {
         tokio::fs::copy(&extracted_bin, tmp_bin)
             .await
             .map_err(|e| format!("Ошибка копирования бинарника AdGuardHome: {e}"))?;
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(tmp_bin, std::fs::Permissions::from_mode(0o755));
@@ -597,7 +852,6 @@ pub async fn install_adguard_package() -> Result<String, String> {
         tokio::fs::rename(tmp_bin, target_bin)
             .await
             .map_err(|e| format!("Ошибка установки бинарника AdGuardHome: {e}"))?;
-        #[cfg(unix)]
         {
             let _ = tokio::fs::remove_file("/opt/bin/AdGuardHome").await;
             let _ = std::os::unix::fs::symlink(target_bin, "/opt/bin/AdGuardHome");
@@ -628,6 +882,7 @@ pub async fn install_adguard_package() -> Result<String, String> {
 
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = preferred_proxy;
         Ok("[dev/win] Пакет AdGuard Home успешно установлен (эмуляция)".to_string())
     }
 }

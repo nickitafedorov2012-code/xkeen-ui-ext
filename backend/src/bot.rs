@@ -1335,60 +1335,15 @@ async fn handle_domain_analysis(
     let _ = send_msg(http, token, chat_id, &text, Some(json!(kb))).await;
 }
 
-/// Очистка чувствительных данных и секретов из конфигурации перед отправкой бэкапа в Telegram (баг 61)
+/// Очистка чувствительных данных и секретов из конфигурации перед отправкой бэкапа в Telegram (баг 61, H-04)
 pub fn sanitize_config_for_backup(raw_json: &[u8]) -> Result<Vec<u8>, String> {
-    let mut val: serde_json::Value = serde_json::from_slice(raw_json)
+    let raw_str = std::str::from_utf8(raw_json)
+        .map_err(|e| format!("Некорректный UTF-8 конфигурации: {e}"))?;
+    // Проверка валидности JSON до редактирования
+    let _: serde_json::Value = serde_json::from_str(raw_str)
         .map_err(|e| format!("Некорректный JSON конфигурации: {e}"))?;
-
-    // Маскируем auth
-    if let Some(auth) = val.get_mut("auth") {
-        if let Some(h) = auth.get_mut("password_hash") {
-            *h = serde_json::Value::String("******".into());
-        }
-        if let Some(s) = auth.get_mut("salt") {
-            *s = serde_json::Value::String("******".into());
-        }
-        if let Some(sec) = auth.get_mut("session_secret") {
-            *sec = serde_json::Value::String("******".into());
-        }
-    }
-
-    // Маскируем по единому перечню секретов (баг 141 и баг 61)
-    for field_path in crate::api::SECRET_FIELDS {
-        let parts: Vec<&str> = field_path.split('.').collect();
-        if parts.len() == 2 {
-            if let Some(sec) = val.get_mut(parts[0]) {
-                if let Some(target) = sec.get_mut(parts[1]) {
-                    if !target.is_null() {
-                        *target = serde_json::Value::String("******".into());
-                    }
-                }
-            }
-        }
-    }
-
-    // Маскируем mobile_provider_urls (URL подписок могут содержать секретные токены)
-    if let Some(mpu) = val.get_mut("mobile_provider_urls").and_then(|v| v.as_object_mut()) {
-        for (_, url_val) in mpu.iter_mut() {
-            *url_val = serde_json::Value::String("******".into());
-        }
-    }
-
-    // Маскируем vkturn wireguard секреты
-    if let Some(vkturn) = val.get_mut("vkturn") {
-        if let Some(wg) = vkturn.get_mut("wg") {
-            if let Some(pk) = wg.get_mut("private_key") {
-                *pk = serde_json::Value::String("******".into());
-            }
-            if let Some(psk) = wg.get_mut("preshared_key") {
-                if !psk.is_null() {
-                    *psk = serde_json::Value::String("******".into());
-                }
-            }
-        }
-    }
-
-    serde_json::to_vec_pretty(&val).map_err(|e| format!("Ошибка сериализации санитизированного конфига: {e}"))
+    let redacted = crate::api::backups::redact_route_config_json(raw_str);
+    Ok(redacted.into_bytes())
 }
 
 /// Отправка резервной копии config.json в виде файла в Telegram

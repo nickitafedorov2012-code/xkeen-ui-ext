@@ -2428,20 +2428,31 @@ pub async fn ping_server_url_expected_range(
         if let Some((leaf, _)) = resolve_virtual_pool_active_leaf(http, cfg, server_id).await {
             let prov_enc = urlencoding_lite(server_id);
             let leaf_enc = urlencoding_lite(&leaf);
-            let node_hc_url = format!(
-                "{}/providers/proxies/{prov_enc}/{leaf_enc}/healthcheck?timeout={timeout_ms}&url={check_url}{exp_param}",
-                cfg.mihomo_url()
-            );
-            let mut hc_req = http.get(&node_hc_url).timeout(req_timeout);
-            if let Some((k, v)) = auth_header(&cfg.mihomo.secret) {
-                hc_req = hc_req.header(k, v);
+            let mut probe_urls = vec![check_url.clone()];
+            if test_url.is_none() {
+                for alt in [PRIMARY_L7_CHECK_URL, SECONDARY_L7_CHECK_URL] {
+                    let alt_enc = urlencoding_lite(alt);
+                    if !probe_urls.contains(&alt_enc) {
+                        probe_urls.push(alt_enc);
+                    }
+                }
             }
-            if let Ok(resp) = hc_req.send().await {
-                if resp.status().is_success() {
-                    if let Ok(v) = resp.json::<Value>().await {
-                        if let Some(d) = v.get("delay").and_then(|d| d.as_i64()) {
-                            if d > 0 {
-                                return d;
+            for target_enc in probe_urls {
+                let node_hc_url = format!(
+                    "{}/providers/proxies/{prov_enc}/{leaf_enc}/healthcheck?timeout={timeout_ms}&url={target_enc}{exp_param}",
+                    cfg.mihomo_url()
+                );
+                let mut hc_req = http.get(&node_hc_url).timeout(req_timeout);
+                if let Some((k, v)) = auth_header(&cfg.mihomo.secret) {
+                    hc_req = hc_req.header(k, v);
+                }
+                if let Ok(resp) = hc_req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(v) = resp.json::<Value>().await {
+                            if let Some(d) = v.get("delay").and_then(|d| d.as_i64()) {
+                                if d > 0 {
+                                    return d;
+                                }
                             }
                         }
                     }
@@ -2977,7 +2988,7 @@ pub async fn ping_all_url(
 
     // Не более 12 активных запросов. Остальные узлы остаются в исходном списке,
     // без выделения отдельной задачи и копии настроек на каждый узел подписки.
-    let effective_timeout = std::cmp::min(timeout_ms, 2500);
+    let effective_timeout = std::cmp::min(timeout_ms, 4500);
     let mut pings = stream::iter(leaf_ids.iter().cloned())
         .map(|id| async move {
             let ms = ping_server_url(http, cfg, &id, effective_timeout, test_url).await;
@@ -3481,7 +3492,16 @@ pub async fn reload_config(http: &reqwest::Client, cfg: &AppConfig) -> Result<()
             .and_then(|v| v.as_str())
             .map(str::to_string)
     });
-    let res = m_put(http, cfg, "/configs?force=true", json!({ "path": cfg.mihomo.config_path }), 15).await;
+    let body = json!({ "path": cfg.mihomo.config_path });
+    let mut res = m_put(http, cfg, "/configs?force=true", body.clone(), 35).await;
+    if let Err(ref err) = res {
+        // При старте роутера / тяжёлом reload контроллер Mihomo может кратковременно сбросить/не принять соединение.
+        // HTTP 4xx/5xx ("статус ...") при невалидном YAML не ретраим, а транспортный сбой повторяем один раз.
+        if !err.contains("статус ") {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            res = m_put(http, cfg, "/configs?force=true", body, 35).await;
+        }
+    }
     invalidate_proxies_cache();
     auto_heal_proxy_selectors(http, cfg).await;
     if res.is_ok() {

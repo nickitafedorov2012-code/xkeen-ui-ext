@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../../api'
 import { pingClass, type FreeSubMode, type FreeSubStatus, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../../types'
 import { Sparkline, isPoolServer } from './serversHelpers'
+import { FreeSubProgressBox } from './FreeSubCard'
 import { FreeSubPoolSubmenu } from './FreeSubPoolSubmenu'
 
 export interface ServerListProps {
@@ -608,34 +609,7 @@ export function ServerList({
                 return (
                   <>
                     {showProgress && modeStatus && (
-                      <div
-                        data-testid={`free-sub-progress-${mode}`}
-                        style={{
-                          marginTop: 8,
-                          padding: '6px 10px',
-                          borderRadius: 8,
-                          fontSize: 11,
-                          background: modeStatus.stage === 'error' ? 'rgba(239, 68, 68, 0.12)' : 'rgba(56, 189, 248, 0.1)',
-                          border: `1px solid ${modeStatus.stage === 'error' ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.28)'}`,
-                          color: modeStatus.stage === 'error' ? '#fca5a5' : '#bae6fd',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 3,
-                        }}
-                      >
-                        <div style={{ fontWeight: 600 }}>
-                          {modeStatus.running ? '⏳ ' : '⚠️ '}
-                          {modeStatus.stage === 'error' && modeStatus.error
-                            ? modeStatus.error
-                            : modeStatus.stage_label || 'Поиск рабочих узлов…'}
-                        </div>
-                        {modeStatus.running && (
-                          <div style={{ fontSize: 10, opacity: 0.88 }}>
-                            {modeStatus.source_used ? `Источник: ${modeStatus.source_used} · ` : ''}
-                            TCP: {modeStatus.stats.tcp_passed}/{modeStatus.stats.tcp_checked} · L7: {modeStatus.stats.l7_passed}/{modeStatus.stats.l7_checked} · Рабочих: {modeStatus.stats.working_count}
-                          </div>
-                        )}
-                      </div>
+                      <FreeSubProgressBox status={modeStatus} testId={`free-sub-progress-${mode}`} />
                     )}
                     <FreeSubPoolSubmenu
                       mode={mode}
@@ -927,22 +901,12 @@ export function ServerList({
             {isFreeSub && (showCompactProgress || compactExpanded) && (
               <div style={{ gridColumn: '1 / -1', marginBottom: 6 }}>
                 {showCompactProgress && compactStatus && (
-                  <div
-                    data-testid={`free-sub-progress-${compactMode}`}
-                    style={{
-                      marginBottom: compactExpanded ? 6 : 0,
-                      padding: '6px 10px',
-                      borderRadius: 8,
-                      fontSize: 11,
-                      background: compactStatus.stage === 'error' ? 'rgba(239, 68, 68, 0.12)' : 'rgba(56, 189, 248, 0.1)',
-                      border: `1px solid ${compactStatus.stage === 'error' ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.28)'}`,
-                      color: compactStatus.stage === 'error' ? '#fca5a5' : '#bae6fd',
-                    }}
-                  >
-                    {compactStatus.running ? '⏳ ' : '⚠️ '}
-                    {compactStatus.stage === 'error' && compactStatus.error
-                      ? compactStatus.error
-                      : compactStatus.stage_label || 'Поиск рабочих узлов…'}
+                  <div style={{ marginBottom: compactExpanded ? 6 : 0 }}>
+                    <FreeSubProgressBox
+                      status={compactStatus}
+                      testId={`free-sub-progress-${compactMode}`}
+                      compact
+                    />
                   </div>
                 )}
                 <FreeSubPoolSubmenu

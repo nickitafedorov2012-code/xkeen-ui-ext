@@ -677,7 +677,7 @@ ip6tables -w -X XKEEN_BS6 2>/dev/null || true".to_string();
     setup_cmds.push(tproxy_kernel_modules_load_script());
     setup_cmds.push("iptables -t nat -N XKEEN_BS -w 2>/dev/null || true".to_string());
     setup_cmds.push("iptables -t mangle -N XKEEN_BS -w 2>/dev/null || true".to_string());
-    setup_cmds.push("for iface in br+ Bridge+ ra+; do iptables -w -t nat -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; iptables -w -t mangle -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; done".to_string());
+    setup_cmds.push("for iface in br+ Bridge+ ra+; do iptables -w -t nat -C PREROUTING -i \"$iface\" -j XKEEN_BS 2>/dev/null || iptables -w -t nat -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; iptables -w -t mangle -C PREROUTING -i \"$iface\" -j XKEEN_BS 2>/dev/null || iptables -w -t mangle -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; done".to_string());
     // AUD-15: сохраняем вызов XKEEN_VKTURN на 1-й позиции XKEEN_BS без перезаписи самой цепочки XKEEN_VKTURN
     setup_cmds.push("iptables -w -t nat -nL XKEEN_VKTURN >/dev/null 2>&1 && iptables -w -t nat -I XKEEN_BS 1 -j XKEEN_VKTURN || true".to_string());
     setup_cmds.push("iptables -w -t mangle -nL XKEEN_VKTURN >/dev/null 2>&1 && iptables -w -t mangle -I XKEEN_BS 1 -j XKEEN_VKTURN || true".to_string());

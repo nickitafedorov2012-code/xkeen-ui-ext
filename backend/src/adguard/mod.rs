@@ -624,11 +624,11 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
         tokio::time::sleep(Duration::from_millis(600)).await;
     }
 
-    // 4. Пост-валидация: убеждаемся, что статус действительно изменился
+    // 4. Пост-валидация: убеждаемся, что статус действительно изменился (H-06)
     let status = get_status(http, cfg).await;
     #[cfg(target_os = "linux")]
-    if !status.running && !api_success {
-        return Err("Не удалось запустить AdGuard Home или получить ответ службы".to_string());
+    if !api_success && !status.protection_enabled {
+        return Err("Не удалось включить защиту AdGuard Home или получить ответ службы".to_string());
     }
     let _ = (status, api_success);
 
@@ -637,7 +637,18 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
         .ok()
         .flatten()
         .unwrap_or(cfg.dns_port);
-    let _ = apply_adguard_iptables_async(active_port).await;
+    #[cfg(target_os = "linux")]
+    {
+        let host = if cfg.host.trim().is_empty() { "127.0.0.1" } else { cfg.host.trim() };
+        if !test_agh_dns_listener(host, active_port).await {
+            return Err(format!(
+                "AdGuard Home DNS-listener на {host}:{active_port} не отвечает; редирект iptables не применён"
+            ));
+        }
+    }
+    apply_adguard_iptables_async(active_port)
+        .await
+        .map_err(|e| format!("Не удалось применить правила iptables AdGuard: {e}"))?;
 
     Ok(true)
 }
@@ -1699,5 +1710,14 @@ mod regression_bug_115_tests {
         assert!(super::remove_adguard_iptables_for_mihomo_config(yaml_path.to_str().unwrap()).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_adguard_installer_streams_without_reverse_proxy_order() {
+        let src = include_str!("service.rs");
+        assert!(!src.contains("archive_urls.iter().rev()"), "must not reverse URL order under proxy");
+        assert!(!src.contains("checksum_urls.iter().rev()"), "must not reverse checksum order under proxy");
+        assert!(src.contains("fetch_to_file_bounded_with_proxy"), "must stream download directly to disk");
+        assert!(src.contains("pub async fn start_adguard_install("), "must support async background install with progress");
     }
 }

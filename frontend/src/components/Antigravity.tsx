@@ -41,7 +41,7 @@ export default function Antigravity({ notify }: Props) {
         setEnabled(data.enabled)
         setMode(data.mode || 'auto')
         setProxyPort(data.proxy_port || 53129)
-        setProxyEnabled(data.proxy_running)
+        setProxyEnabled(data.proxy_enabled ?? data.proxy_running)
         setIntervalVal(data.health_check_interval || 120)
         setOwnProxy(data.own_proxy || '')
       }
@@ -83,6 +83,7 @@ export default function Antigravity({ notify }: Props) {
       notify(nextVal ? 'Служба Antigravity включена' : 'Служба Antigravity отключена')
       load()
     } catch (e) {
+      setEnabled(!nextVal)
       notify(e instanceof Error ? e.message : 'Ошибка переключения', true)
     }
   }

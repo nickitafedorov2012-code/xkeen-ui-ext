@@ -629,7 +629,7 @@ pub(crate) async fn execute_ping_servers(
             .map(|s| s.id)
             .collect()
     };
-    Ok(mihomo::ping_all_url(http, cfg, &ids, 2500, custom_url.as_deref()).await)
+    Ok(mihomo::ping_all_url(http, cfg, &ids, 4500, custom_url.as_deref()).await)
 }
 
 /// POST /api/servers/ping — один сервер или все (параллельно).

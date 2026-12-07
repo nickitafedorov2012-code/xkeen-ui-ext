@@ -204,7 +204,21 @@ pub async fn toggle_adblock(
     let target = body.and_then(|axum::extract::Json(b)| b.enabled);
     // Вся оркестрация (включая resync_full_tunnel_from_disk(&latest_cfg)) выполняется в adblock_toggle_core
     match adblock_toggle_core(&state, target).await {
-        Ok(enabled) => api_ok(json!({ "enabled": enabled, "saved": true, "applied": true })),
+        Ok(enabled) => {
+            let cfg_port = state.cfg_snapshot().await.adguard.dns_port;
+            let iptables_active = tokio::task::spawn_blocking(move || {
+                let port = crate::adguard::detect_adguard_dns_port().unwrap_or(cfg_port);
+                crate::adguard::is_adguard_iptables_active(port)
+            })
+            .await
+            .unwrap_or(false);
+            api_ok(json!({
+                "enabled": enabled,
+                "iptables_active": iptables_active,
+                "saved": true,
+                "applied": true
+            }))
+        }
         Err(e) => api_err(e),
     }
 }
@@ -236,9 +250,14 @@ pub async fn test_dns_domain(
     }
 
     let host_port = format!("{}:80", domain);
-    let local_ips: Vec<String> = match tokio::net::lookup_host(&host_port).await {
-        Ok(iter) => iter.map(|s| s.ip().to_string()).collect(),
-        Err(_) => Vec::new(),
+    let local_ips: Vec<String> = match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host(&host_port),
+    )
+    .await
+    {
+        Ok(Ok(iter)) => iter.map(|s| s.ip().to_string()).collect(),
+        _ => Vec::new(),
     };
 
     let has_loopback = local_ips.iter().any(|ip| ip == "127.0.0.1" || ip == "0.0.0.0" || ip == "::1");
@@ -274,24 +293,81 @@ pub async fn test_dns_domain(
         }
     }
 
+    // Проверка доступности домена через активный прокси Mihomo (важно за мобильной сетью / БС, где прямой DNS/HTTPS режется)
+    let mut http_proxy_ok = false;
+    let mut proxy_http_status: Option<u16> = None;
+    {
+        let cfg = state.cfg_snapshot().await;
+        let has_live_tunnel = crate::mihomo::get_active_server(&state.http, &cfg)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| !s.id.eq_ignore_ascii_case("DIRECT") && !s.id.eq_ignore_ascii_case("REJECT"))
+            .unwrap_or(false);
+        if has_live_tunnel {
+            if let Some(p_client) = crate::updater::proxied_client(&cfg.mihomo_proxy_url()) {
+                if let Ok(resp) = p_client
+                    .get(format!("https://{}/generate_204", domain))
+                    .timeout(std::time::Duration::from_secs(4))
+                    .send()
+                    .await
+                {
+                    let code = resp.status().as_u16();
+                    proxy_http_status = Some(code);
+                    http_proxy_ok = resp.status().is_success() || resp.status().is_redirection();
+                } else if let Ok(resp) = p_client
+                    .get(format!("https://{}", domain))
+                    .timeout(std::time::Duration::from_secs(4))
+                    .send()
+                    .await
+                {
+                    let code = resp.status().as_u16();
+                    proxy_http_status = Some(code);
+                    http_proxy_ok = resp.status().is_success() || resp.status().is_redirection();
+                }
+            }
+        }
+    }
+
     // Честный диагноз без ложных категоричных утверждений о подмене провайдером при обычном таймауте
-    let verdict = if local_ips.is_empty() {
-        "Домен не найден в DNS (NXDOMAIN или ошибка резолвера)."
+    let verdict = if local_ips.is_empty() && http_proxy_ok {
+        format!(
+            "Локальный системный DNS роутера не вернул IP (вероятна фильтрация/ошибка резолвера), но через прокси домен открывается (HTTP {}).",
+            proxy_http_status.unwrap_or(200)
+        )
+    } else if local_ips.is_empty() {
+        "Домен не найден локальным резолвером (NXDOMAIN или блокировка DNS на канале провайдера).".to_string()
     } else if has_loopback {
-        "Домен резолвится в адрес-заглушку (127.0.0.1 / 0.0.0.0). Возможна фильтрация DNS AdBlock."
+        "Домен резолвится в адрес-заглушку (127.0.0.1 / 0.0.0.0). Возможна фильтрация DNS AdBlock.".to_string()
     } else if has_private_ip {
-        "Домен резолвится в частный IP-адрес локальной сети (Intranet или перенаправление)."
+        "Домен резолвится в частный IP-адрес локальной сети (Intranet или перенаправление).".to_string()
     } else if http_direct_ok {
-        "Домен доступен напрямую без ограничений."
+        "Домен доступен напрямую без ограничений.".to_string()
     } else if error_type.as_deref() == Some("timeout") {
-        "Таймаут прямого HTTPS соединения (сервер не ответил за 3 сек; причина не установлена, возможна фильтрация пакетов или высокая задержка)."
+        if http_proxy_ok {
+            format!(
+                "Прямое HTTPS соединение зависло по таймауту (3 с), но через прокси домен открывается (HTTP {}).",
+                proxy_http_status.unwrap_or(200)
+            )
+        } else {
+            "Таймаут прямого HTTPS соединения (сервер не ответил за 3 сек; причина не установлена, возможна фильтрация пакетов или высокая задержка).".to_string()
+        }
     } else if error_type.as_deref() == Some("connect_error") {
-        "Прямое TCP/TLS соединение сброшено (RST / connection refused / блокировка по SNI/IP)."
+        if http_proxy_ok {
+            format!(
+                "Прямое TCP/TLS соединение сброшено (блокировка на канале), но через прокси домен открывается (HTTP {}).",
+                proxy_http_status.unwrap_or(200)
+            )
+        } else {
+            "Прямое TCP/TLS соединение сброшено (RST / connection refused / блокировка по SNI/IP).".to_string()
+        }
     } else {
-        "Прямое соединение не удалось; статус не установлен."
+        "Прямое соединение не удалось; статус не установлен.".to_string()
     };
 
-    let recommendation = if has_loopback || has_private_ip || !http_direct_ok {
+    let recommendation = if http_proxy_ok && (local_ips.is_empty() || !http_direct_ok) {
+        "Домен работает через активный туннель. Для автоматического обхода добавьте его в список «Принудительно через прокси»."
+    } else if has_loopback || has_private_ip || !http_direct_ok {
         "Рекомендуется добавить домен в список «Принудительно через прокси» в Настройках или проверить назначение устройства на зарубежный сервер."
     } else {
         "Дополнительных действий не требуется."
@@ -303,6 +379,8 @@ pub async fn test_dns_domain(
         "has_private_ip": has_private_ip || has_loopback,
         "is_poisoned": has_loopback,
         "http_direct_ok": http_direct_ok,
+        "http_proxy_ok": http_proxy_ok,
+        "proxy_http_status": proxy_http_status,
         "http_status": http_status,
         "error_type": error_type,
         "measurement_point": "router_local",
@@ -656,11 +734,17 @@ pub async fn adguard_service(Json(body): Json<ServiceReq>) -> Response {
 }
 
 /// POST /api/adguard/install
-pub async fn adguard_install() -> Response {
-    match crate::adguard::install_adguard_package().await {
-        Ok(out) => api_ok(json!({ "output": out })),
+pub async fn adguard_install(State(state): State<AppState>) -> Response {
+    match crate::adguard::start_adguard_install(state).await {
+        Ok(status) => api_ok(json!(status)),
         Err(e) => api_err(e),
     }
+}
+
+/// GET /api/adguard/install/status
+pub async fn adguard_install_status() -> Response {
+    let status = crate::adguard::get_adguard_install_status().await;
+    api_ok(json!(status))
 }
 
 /// GET /api/adguard/config
@@ -717,6 +801,7 @@ pub async fn adguard_set_config(
     let port_changed = current.adguard.dns_port != new_adguard.dns_port;
     let new_enabled = new_adguard.enabled;
     let new_port = new_adguard.dns_port;
+    let mihomo_path = current.mihomo.config_path.clone();
     current.adguard = new_adguard;
     tx.stage_json(current);
 
@@ -743,7 +828,7 @@ pub async fn adguard_set_config(
                         let active_port = crate::adguard::detect_adguard_dns_port().unwrap_or(new_port);
                         let _ = crate::adguard::apply_adguard_iptables(active_port);
                     } else {
-                        let _ = crate::adguard::remove_adguard_iptables();
+                        let _ = crate::adguard::remove_adguard_iptables_for_mihomo_config(&mihomo_path);
                     }
                 })
                 .await;

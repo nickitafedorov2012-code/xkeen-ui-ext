@@ -218,10 +218,10 @@ pub fn parse_ip_route_all_output(raw: &str) -> Vec<LinuxRoute> {
                 _ => i += 1,
             }
         }
-        if let (Some(gw), Some(dev)) = (gateway, iface) {
+        if let Some(dev) = iface {
             out.push(LinuxRoute {
                 iface: dev,
-                gateway: gw,
+                gateway: gateway.unwrap_or_default(),
                 table,
             });
         }
@@ -523,9 +523,10 @@ pub fn assemble_discovered_wans_full(
         let linux_route = route_by_iface.get(&addr.iface).copied();
         let gateway = linux_route
             .map(|r| r.gateway.clone())
+            .filter(|g| !g.is_empty())
             .or(rci.gateway)
             .unwrap_or_default();
-        if gateway.is_empty() {
+        if gateway.is_empty() && linux_route.is_none() {
             continue;
         }
         claimed_ifaces.insert(addr.iface.clone());
