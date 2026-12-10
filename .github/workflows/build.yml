@@ -61,7 +61,7 @@ jobs:
             extra_args: ""
           - target: mipsel-unknown-linux-musl
             name: mipsel
-            rustflags: "-C target-feature=+crt-static -C link-self-contained=no -L .mipsel-stubs -C link-arg=-lgcc_eh"
+            rustflags: "-C target-feature=+crt-static -C link-self-contained=no -L .mipsel-stubs -C link-arg=-lgcc_eh -C link-arg=-lc"
             toolchain: nightly
             extra_args: "-Z build-std=core,alloc,std,panic_abort"
     steps:
