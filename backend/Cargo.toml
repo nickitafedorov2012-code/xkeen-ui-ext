@@ -1,6 +1,6 @@
 [package]
 name = "xkeen-route"
-version = "1.18.1-beta.2"
+version = "1.18.1-beta.3"
 edition = "2021"
 description = "XKeen Route — веб-панель управления маршрутизацией Keenetic/Mihomo для Entware"
 license = "AGPL-3.0"
@@ -47,6 +47,7 @@ mime_guess = "2"
 clap = { version = "4", features = ["derive"] }
 chrono = "0.4"
 flate2 = "1"
+portable-atomic = "1"
 
 [target.'cfg(unix)'.dependencies]
 # TUN-интерфейс VK-туннеля (ioctl TUNSETIFF) и передача его дескриптора клиенту csqtt (SCM_RIGHTS)

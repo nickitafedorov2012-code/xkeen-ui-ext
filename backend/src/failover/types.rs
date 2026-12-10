@@ -234,7 +234,7 @@ pub struct CanaryStatus {
     pub total_bytes: u64,
 }
 
-pub static WHITELIST_EPISODE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WHITELIST_EPISODE_BYTES: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
 pub fn get_whitelist_episode_bytes() -> u64 {
     WHITELIST_EPISODE_BYTES.load(std::sync::atomic::Ordering::Relaxed)

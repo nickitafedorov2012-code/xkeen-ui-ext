@@ -62,7 +62,7 @@ pub fn isolated_speedtest_snapshot(
 /// SPD-01: отмена привязана к «поколению» замера, а не к глобальному флагу.
 /// Раньше cancel → старт нового замера (reset флага) → старый замер терял признак
 /// отмены и восстанавливал snapshot групп, затирая ручной выбор пользователя.
-static SPEEDTEST_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SPEEDTEST_GENERATION: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
 /// Принудительная отмена активного замера скорости при ручном выборе сервера пользователем.
 /// Аннулирует снимок отката (restore) у ВСЕХ замеров текущего и прошлых поколений.

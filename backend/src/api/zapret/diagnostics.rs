@@ -1051,9 +1051,9 @@ pub async fn zapret_action(
 
 // ==================== ZAPRET DPI АНАЛИТИКА И АВТОПОДБОР =============
 
-static ZAPRET_LAST_IPT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ZAPRET_PERIOD_SAVED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ZAPRET_LAST_FLUSHED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ZAPRET_LAST_IPT_BYTES: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+static ZAPRET_PERIOD_SAVED_BYTES: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+static ZAPRET_LAST_FLUSHED_BYTES: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 static ZAPRET_PERIOD_INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const ZAPRET_ANALYTICS_FLUSH_DELTA_BYTES: u64 = 5 * 1024 * 1024;
@@ -1074,7 +1074,7 @@ pub(crate) async fn record_zapret_saved_bytes(state: &AppState, total_bytes: u64
 
     if !ZAPRET_PERIOD_INITIALIZED.swap(true, Ordering::AcqRel) {
         let init_saved = state.cfg_snapshot().await.zapret.period_saved_bytes;
-        let _ = ZAPRET_PERIOD_SAVED_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let _ = ZAPRET_PERIOD_SAVED_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             Some(cur.max(init_saved))
         });
         ZAPRET_LAST_FLUSHED_BYTES.store(init_saved, Ordering::Relaxed);
@@ -1089,7 +1089,7 @@ pub(crate) async fn record_zapret_saved_bytes(state: &AppState, total_bytes: u64
 
     let period_bytes = if delta_bytes > 0 {
         ZAPRET_PERIOD_SAVED_BYTES
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_add(delta_bytes).max(total_bytes))
             })
             .map(|prev| prev.saturating_add(delta_bytes).max(total_bytes))

@@ -21,7 +21,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicI64, AtomicU64};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock, Semaphore};
@@ -1821,8 +1822,8 @@ static STALL_WATCHDOG_STREAK: std::sync::LazyLock<Mutex<(Option<String>, u8)>> =
     std::sync::LazyLock::new(|| Mutex::new((None, 0)));
 static WATCHDOG_DEAD_NODES: std::sync::LazyLock<std::sync::Mutex<HashMap<FreeSubMode, HashSet<String>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-static LAST_MANUAL_POOL_SWITCH_TS: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(0);
+static LAST_MANUAL_POOL_SWITCH_TS: AtomicI64 =
+    AtomicI64::new(0);
 
 fn record_watchdog_dead_node(mode: FreeSubMode, leaf: &str) {
     let trimmed = leaf.trim();

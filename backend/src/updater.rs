@@ -1540,6 +1540,7 @@ pub fn get_asset_candidates_for_edition(arch: &str, is_lite: bool) -> Vec<&'stat
     if is_lite {
         return match arch {
             "aarch64" => vec!["xkeen-route-lite-arm64-v8a"],
+            "mipsel" | "mips32le" => vec!["xkeen-route-lite-mipsel", "xkeen-route-lite-mips32le"],
             "arm" | "armv7" | "armv7-v7a" => vec!["xkeen-route-lite-armv7-v7a"],
             _ => vec![],
         };
@@ -3317,8 +3318,9 @@ mod tests {
         assert_eq!(get_asset_candidates_for_edition("arm", false), vec!["xkeen-route-armv7-v7a", "xkeen-route-armv7"]);
 
         assert_eq!(get_asset_candidates_for_edition("aarch64", true), vec!["xkeen-route-lite-arm64-v8a"]);
+        assert_eq!(get_asset_candidates_for_edition("mipsel", true), vec!["xkeen-route-lite-mipsel", "xkeen-route-lite-mips32le"]);
         assert_eq!(get_asset_candidates_for_edition("armv7-v7a", true), vec!["xkeen-route-lite-armv7-v7a"]);
-        assert!(get_asset_candidates_for_edition("mipsel", true).is_empty());
+        assert!(get_asset_candidates_for_edition("mips", true).is_empty());
 
         if crate::system::is_lite_edition() {
             assert_eq!(get_asset_candidates("aarch64"), vec!["xkeen-route-lite-arm64-v8a"]);

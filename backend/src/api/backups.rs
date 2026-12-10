@@ -716,7 +716,7 @@ pub async fn import_backup(
         return api_err(format!("Бэкап с именем '{}' уже существует", safe_name));
     }
 
-    static IMPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static IMPORT_SEQ: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
     let seq = IMPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
