@@ -46,14 +46,21 @@ jobs:
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: aarch64-unknown-linux-musl
             name: arm64-v8a
             rustflags: "-C target-feature=+crt-static"
+            toolchain: ""
           - target: armv7-unknown-linux-musleabihf
             name: armv7-v7a
             rustflags: "-C target-feature=+crt-static"
+            toolchain: ""
+          - target: mipsel-unknown-linux-musl
+            name: mipsel
+            rustflags: "-C target-feature=+crt-static"
+            toolchain: nightly
     steps:
       - name: Validate release version
         env:
@@ -102,7 +109,13 @@ jobs:
       - name: Install Rust target
         env:
           TARGET: ${{ matrix.target }}
-        run: rustup target add "$TARGET" || true
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          if [ -n "$TOOLCHAIN" ]; then
+            rustup toolchain install "$TOOLCHAIN" --component rust-src --profile minimal
+          else
+            rustup target add "$TARGET" || true
+          fi
 
       - name: Inject frontend dist for cross
         working-directory: backend
@@ -119,9 +132,14 @@ jobs:
           XKEEN_ROUTE_VERSION: ${{ inputs.version || github.ref_name }}
           TARGET: ${{ matrix.target }}
           ARCH_NAME: ${{ matrix.name }}
+          TOOLCHAIN: ${{ matrix.toolchain }}
         run: |
           set -o pipefail
-          if ! cross build --release --target "$TARGET" 2>&1 | tee build.log; then
+          CROSS_TC=""
+          if [ -n "$TOOLCHAIN" ]; then
+            CROSS_TC="+$TOOLCHAIN"
+          fi
+          if ! cross $CROSS_TC build --release --target "$TARGET" 2>&1 | tee build.log; then
             echo "### ❌ Full build failed (last 120 lines)" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             tail -n 120 build.log >> "$GITHUB_STEP_SUMMARY"
@@ -131,7 +149,7 @@ jobs:
           cp "target/$TARGET/release/xkeen-route" "../xkeen-route-$ARCH_NAME"
           (cd .. && sha256sum "xkeen-route-$ARCH_NAME" > "xkeen-route-$ARCH_NAME.sha256")
 
-          if ! cross build --release --target "$TARGET" --features lite 2>&1 | tee -a build.log; then
+          if ! cross $CROSS_TC build --release --target "$TARGET" --features lite 2>&1 | tee -a build.log; then
             echo "### ❌ Lite build failed (last 120 lines)" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             tail -n 120 build.log >> "$GITHUB_STEP_SUMMARY"
