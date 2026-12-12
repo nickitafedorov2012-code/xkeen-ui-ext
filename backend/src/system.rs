@@ -829,10 +829,19 @@ pub fn iptables_wait_arg() -> Option<&'static str> {
         {
             let ok = std::process::Command::new("iptables")
                 .args(["-w", "-L", "-n"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
+                .output()
+                .map(|out| {
+                    if out.status.success() {
+                        return true;
+                    }
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                    !stderr.contains("unknown")
+                        && !stderr.contains("unrecognized")
+                        && !stderr.contains("invalid")
+                        && (stderr.contains("permission denied")
+                            || stderr.contains("must be root")
+                            || stderr.contains("operation not permitted"))
+                })
                 .unwrap_or(false);
             if ok { Some("-w") } else { None }
         }

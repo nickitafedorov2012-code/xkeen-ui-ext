@@ -58,10 +58,14 @@ pub fn should_use_nfqws2(cfg: &crate::config::ZapretConfig) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        if normalize_engine_choice(&cfg.engine) == "v1" {
-            !is_nfqws1_available() && is_nfqws2_available()
+        let v1_avail = is_nfqws1_available();
+        let v2_avail = is_nfqws2_available();
+        if !v1_avail && !v2_avail {
+            normalize_engine_choice(&cfg.engine) == "v2"
+        } else if normalize_engine_choice(&cfg.engine) == "v1" {
+            !v1_avail && v2_avail
         } else {
-            is_nfqws2_available()
+            v2_avail
         }
     }
 }

@@ -3451,7 +3451,7 @@ mod core_tests {
                 ..Default::default()
             },
         ];
-        let orig_yaml = "redir-port: 5000\ntproxy-port: 5001\nmode: rule\nproxies:\n  - name: Fastest\n    type: direct\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [Fastest, DIRECT]\nrules:\n  - MATCH,PROXY\n";
+        let orig_yaml = "redir-port: 5000\ntproxy-port: 5001\ntun:\n  enable: true\nmode: rule\nproxies:\n  - name: Fastest\n    type: direct\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [Fastest, DIRECT]\nrules:\n  - MATCH,PROXY\n";
         std::fs::write(&yaml_path, orig_yaml).unwrap();
         crate::config::save(&json_path, &cfg).await.unwrap();
 
