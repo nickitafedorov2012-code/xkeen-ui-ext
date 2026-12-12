@@ -40,7 +40,7 @@ if [ "$UPSTREAM_MODE" = "csqttr" ]; then
   fi
   (
     cd "$CLIENT_DIR"
-    TARGET_LDFLAGS="${TARGET_LDFLAGS:--lunwind}" cargo zigbuild --release --target aarch64-unknown-linux-musl --bin client
+    TARGET_LDFLAGS="${TARGET_LDFLAGS:--lunwind}" TARGET_STRIP="${TARGET_STRIP:-true}" cargo zigbuild --release --target aarch64-unknown-linux-musl --bin client
   )
   cp "$CLIENT_DIR/target/aarch64-unknown-linux-musl/release/client" "$OUT_DIR/csqtt-client-linux-arm64"
   cat > "$OUT_DIR/LICENSE-csqttr.md" <<'EOF'
