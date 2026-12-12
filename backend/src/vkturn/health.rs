@@ -158,6 +158,199 @@ pub struct ExitDecision {
 }
 
 const LONG_PAUSE: Duration = Duration::from_secs(600);
+pub const CIRCUIT_BREAKER_WINDOW_SECS: u64 = 900;
+pub const CIRCUIT_BREAKER_PAUSE_SECS: u64 = 1800;
+pub const CIRCUIT_BREAKER_AUTH_THRESHOLD: usize = 3;
+pub const CIRCUIT_BREAKER_FLAP_THRESHOLD: usize = 5;
+pub const IDLE_WORKERS: u32 = 4;
+pub const IDLE_TRAFFIC_THRESHOLD_30S: u64 = 10_240;
+pub const IDLE_TICKS_REQUIRED: u32 = 6;
+pub const TCP_TO_UDP_RECOVERY_IDLE_SECS: u64 = 2 * 3600;
+pub const TCP_TO_UDP_RECOVERY_MAX_SECS: u64 = 4 * 3600;
+pub const TCP_SHAPING_THRESHOLD_BPS: u64 = 375_000; // ~3 Мбит/с
+pub const CLIENT_RSS_LIMIT_KB: u64 = 128 * 1024; // 128 МБ
+
+pub fn active_calls_file_for(flash_safe: bool) -> std::path::PathBuf {
+    work_dir_for(flash_safe).join("active_calls.json")
+}
+
+pub fn active_calls_file() -> std::path::PathBuf {
+    active_calls_file_for(crate::system::is_flash_safe_mode())
+}
+
+pub fn load_active_call_ids(path: &std::path::Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn save_active_call_ids(path: &std::path::Path, call_ids: &[String]) {
+    if call_ids.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(call_ids) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Circuit-breaker защиты аккаунта VK и защиты от бесконечного флаппинга рестартов.
+#[derive(Debug, Clone, Default)]
+pub struct AccountSafetyBreaker {
+    auth_failures: VecDeque<Instant>,
+    flapping_restarts: VecDeque<Instant>,
+}
+
+impl AccountSafetyBreaker {
+    fn prune(queue: &mut VecDeque<Instant>, now: Instant) {
+        let window = Duration::from_secs(CIRCUIT_BREAKER_WINDOW_SECS);
+        while let Some(&front) = queue.front() {
+            if now.saturating_duration_since(front) > window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn record_auth_failure(&mut self, now: Instant) -> Option<Duration> {
+        Self::prune(&mut self.auth_failures, now);
+        self.auth_failures.push_back(now);
+        if self.auth_failures.len() >= CIRCUIT_BREAKER_AUTH_THRESHOLD {
+            self.auth_failures.clear();
+            Some(Duration::from_secs(CIRCUIT_BREAKER_PAUSE_SECS))
+        } else {
+            None
+        }
+    }
+
+    pub fn record_flapping(&mut self, now: Instant) -> Option<Duration> {
+        Self::prune(&mut self.flapping_restarts, now);
+        self.flapping_restarts.push_back(now);
+        if self.flapping_restarts.len() >= CIRCUIT_BREAKER_FLAP_THRESHOLD {
+            self.flapping_restarts.clear();
+            Some(Duration::from_secs(CIRCUIT_BREAKER_PAUSE_SECS))
+        } else {
+            None
+        }
+    }
+
+    pub fn record_stable_run(&mut self, ran_for: Duration) {
+        if ran_for > Duration::from_secs(300) {
+            self.auth_failures.clear();
+            self.flapping_restarts.clear();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleScaleAction {
+    None,
+    ScaleDown(u32),
+    Restore(u32),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IdleScaleTracker {
+    pub low_traffic_ticks: u32,
+    pub scaled_down: bool,
+}
+
+impl IdleScaleTracker {
+    pub fn observe(
+        &mut self,
+        enabled: bool,
+        configured_workers: u32,
+        traffic_delta_bytes: u64,
+        live_bps: u64,
+    ) -> IdleScaleAction {
+        if !enabled || configured_workers <= IDLE_WORKERS {
+            self.low_traffic_ticks = 0;
+            if self.scaled_down {
+                self.scaled_down = false;
+                return IdleScaleAction::Restore(configured_workers.max(1));
+            }
+            return IdleScaleAction::None;
+        }
+        if traffic_delta_bytes >= IDLE_TRAFFIC_THRESHOLD_30S || live_bps >= 4_096 {
+            self.low_traffic_ticks = 0;
+            if self.scaled_down {
+                self.scaled_down = false;
+                return IdleScaleAction::Restore(configured_workers);
+            }
+            return IdleScaleAction::None;
+        }
+        self.low_traffic_ticks = self.low_traffic_ticks.saturating_add(1);
+        if !self.scaled_down && self.low_traffic_ticks >= IDLE_TICKS_REQUIRED {
+            self.scaled_down = true;
+            return IdleScaleAction::ScaleDown(IDLE_WORKERS);
+        }
+        IdleScaleAction::None
+    }
+
+    pub fn reset(&mut self) {
+        self.low_traffic_ticks = 0;
+        self.scaled_down = false;
+    }
+}
+
+pub fn should_probe_udp_recovery(
+    turn_transport: &str,
+    active_transport: &str,
+    switched_at: Option<Instant>,
+    is_idle: bool,
+    now: Instant,
+) -> bool {
+    if !turn_transport.trim().eq_ignore_ascii_case("auto") || active_transport != "tcp" {
+        return false;
+    }
+    let Some(since) = switched_at else {
+        return false;
+    };
+    let elapsed = now.saturating_duration_since(since);
+    elapsed >= Duration::from_secs(TCP_TO_UDP_RECOVERY_MAX_SECS)
+        || (is_idle && elapsed >= Duration::from_secs(TCP_TO_UDP_RECOVERY_IDLE_SECS))
+}
+
+pub fn parse_proc_status_vm_rss_kb(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let num = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok());
+            if num.is_some() {
+                return num;
+            }
+        }
+    }
+    None
+}
+
+pub fn read_pid_vm_rss_kb(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        parse_proc_status_vm_rss_kb(&raw)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
 
 /// Чистая функция решения после выхода клиента (покрыта тестами).
 /// Все ссылки клиент использует одновременно, поэтому переключать нечего: при окончательной
@@ -583,8 +776,22 @@ impl VkTurnManager {
             }
         };
         let tun = Arc::new(tun);
-        let mut auto_call_ids: Vec<String> = Vec::new();
+        let calls_file = active_calls_file();
+        let mut auto_call_ids: Vec<String> = load_active_call_ids(&calls_file);
+        if !auto_call_ids.is_empty() {
+            if let Some(tok) = selected_vk_token(&cfg) {
+                crate::log_i!(
+                    "[VK-туннель] Завершаем {} осиротевших звонков от прошлого запуска",
+                    auto_call_ids.len()
+                );
+                finish_vk_calls_batch(&state.http, tok, &auto_call_ids).await;
+            }
+            auto_call_ids.clear();
+            save_active_call_ids(&calls_file, &[]);
+        }
         let mut last_call_recovery: Option<Instant> = None;
+        let mut safety_breaker = AccountSafetyBreaker::default();
+        let mut auto_switched_to_tcp_at: Option<Instant> = None;
 
         loop {
             if *stop_rx.borrow() {
@@ -606,6 +813,7 @@ impl VkTurnManager {
                 if !auto_call_ids.is_empty() {
                     finish_vk_calls_batch(&state.http, tok, &auto_call_ids).await;
                     auto_call_ids.clear();
+                    save_active_call_ids(&calls_file, &[]);
                 }
             }
 
@@ -624,6 +832,7 @@ impl VkTurnManager {
                         Some(batch) => {
                             batch_needs_redistribution = batch.needs_worker_redistribution();
                             auto_call_ids = batch.call_ids;
+                            save_active_call_ids(&calls_file, &auto_call_ids);
                             batch.hashes
                         }
                         None => {
@@ -641,10 +850,33 @@ impl VkTurnManager {
                                 crate::log_w!("[VK-туннель] Токен VK недействителен — мгновенная остановка ретраев (AuthRequired).");
                                 break;
                             }
-                            if !sleep_or_stop(&mut stop_rx, backoff).await {
+                            let wait_dur = if let Some(pause) = safety_breaker.record_auth_failure(Instant::now()) {
+                                crate::log_w!(
+                                    "[VK-туннель] Circuit-breaker: {} сбоев создания звонков подряд — пауза {} мин",
+                                    CIRCUIT_BREAKER_AUTH_THRESHOLD,
+                                    pause.as_secs() / 60
+                                );
+                                let until = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| (d.as_secs() + pause.as_secs()) as i64)
+                                    .unwrap_or(0);
+                                {
+                                    let mut rt = self.rt.write().await;
+                                    rt.phase = VkTurnPhase::Backoff;
+                                    rt.error_reason = Some("circuit_breaker");
+                                    rt.circuit_breaker_until = Some(until);
+                                    rt.last_error = Some("Слишком много ошибок VK подряд — пауза 30 мин для защиты аккаунта".into());
+                                }
+                                notify_user(&state, "📞 VK-туннель: пауза 30 мин из-за серии ошибок VK API (защита аккаунта от блокировки).").await;
+                                pause
+                            } else {
+                                let w = backoff;
+                                backoff = (backoff * 2).min(Duration::from_secs(120));
+                                w
+                            };
+                            if !sleep_or_stop(&mut stop_rx, wait_dur).await {
                                 break;
                             }
-                            backoff = (backoff * 2).min(Duration::from_secs(120));
                             continue;
                         }
                     }
@@ -659,6 +891,9 @@ impl VkTurnManager {
             let uds_name = new_tun_uds_name();
             let mut transport_switched = false;
             let mut fatal_stop = false;
+            let mut temp_api_error_seen = false;
+            let mut blackhole_or_stall_seen = false;
+            let mut last_stun486_at: Option<Instant> = None;
             let session_salt = crate::auth::random_hex(16);
             let mut cmd = tokio::process::Command::new(&self.core_path);
             let mut args = build_client_args_for_uds_with_transport_and_salt(
@@ -679,7 +914,6 @@ impl VkTurnManager {
                 args.push("--wan-marks".into());
                 args.push(wan_spec);
             }
-            let session_salt = crate::auth::random_hex(16);
             cmd.args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -729,6 +963,10 @@ impl VkTurnManager {
                 rt.gooby_strategy = None;
                 rt.traffic_tx_bps = 0;
                 rt.traffic_rx_bps = 0;
+                rt.idle_scaled_down = false;
+                rt.tcp_shaping_suspect = false;
+                rt.rss_kb = None;
+                rt.circuit_breaker_until = None;
                 rt.started_at = Some(Instant::now());
                 rt.last_progress_at = None;
                 rt.startup_progress = None;
@@ -778,6 +1016,9 @@ impl VkTurnManager {
             let mut tick = tokio::time::interval(Duration::from_secs(10));
             let mut handoff_tick = tokio::time::interval(Duration::from_secs(1));
             let mut ticks: u32 = 0;
+            let configured_workers = effective_workers_for_transport(&cfg, active_transport);
+            let mut idle_tracker = IdleScaleTracker::default();
+            let mut tcp_shaping_ticks: u32 = 0;
             let mut last_tun_rx = 0u64;
             let mut last_tun_tx = 0u64;
             let mut blackhole_ticks: u32 = 0;
@@ -800,6 +1041,7 @@ impl VkTurnManager {
                         if let Some(tok) = selected_vk_token(&cfg) {
                             finish_vk_calls_batch(&state.http, tok, &auto_call_ids).await;
                         }
+                        save_active_call_ids(&calls_file, &[]);
                         // Мягкая остановка: клиент закрывает сессии, сервер сразу освобождает слоты.
                         if let Some(mut si) = stdin.take() {
                             let _ = si.write_all(b"STOP\n").await;
@@ -861,6 +1103,36 @@ impl VkTurnManager {
                         LineEffect::ServerRestart => {
                             graceful_stop_child(&mut child, &mut stdin).await;
                             break "сервер запросил перезапуск сессии".to_string();
+                        }
+                        LineEffect::StunQuota486 => {
+                            let cooldown_ok = last_stun486_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                            if cooldown_ok {
+                                last_stun486_at = Some(Instant::now());
+                                let cur_target = {
+                                    let rt = self.rt.read().await;
+                                    let base = if rt.target_workers > 0 { rt.target_workers } else { configured_workers };
+                                    base
+                                };
+                                let reduced = (cur_target / 2).max(10);
+                                if reduced < cur_target {
+                                    crate::log_w!(
+                                        "[VK-туннель] STUN error 486 — снижаю потоки {} -> {}",
+                                        cur_target,
+                                        reduced
+                                    );
+                                    if let Some(si) = stdin.as_mut() {
+                                        let _ = si.write_all(format!("SCALE_WORKERS|{reduced}\n").as_bytes()).await;
+                                        let _ = si.flush().await;
+                                    }
+                                    let mut rt = self.rt.write().await;
+                                    rt.target_workers = reduced;
+                                    rt.worker_recovery.on_scale(reduced, false);
+                                }
+                            }
+                        }
+                        LineEffect::VkApiTempError => {
+                            temp_api_error_seen = true;
                         }
                         LineEffect::None => {}
                     },
@@ -931,16 +1203,37 @@ impl VkTurnManager {
                             exempted_turn = turn_now;
                         }
 
-                        // Zero-CPU Blackhole Detector:
-                        // Каждые 30 секунд (3 тика) пассивно проверяем дельту счетчиков csq0 из /proc/net/dev.
-                        // Если клиенты шлют трафик (TX delta > 30 КБ), а ответа нет вообще (RX delta == 0)
-                        // в течение 60 секунд подряд (2 замера) — сессия TURN заблокирована/сброшена:
-                        // производим мягкий перезапуск для восстановления связи.
+                        // Мониторинг RSS-памяти дочернего csqtt-client раз в 60 с
+                        if ticks % 6 == 0 {
+                            if let Some(p) = pid {
+                                if let Some(rss_kb) = read_pid_vm_rss_kb(p) {
+                                    self.rt.write().await.rss_kb = Some(rss_kb);
+                                    if rss_kb > CLIENT_RSS_LIMIT_KB {
+                                        crate::log_w!(
+                                            "[VK-туннель] Потребление памяти csqtt-client ({} кБ) превысило порог {} кБ — мягкий перезапуск",
+                                            rss_kb,
+                                            CLIENT_RSS_LIMIT_KB
+                                        );
+                                        graceful_stop_child(&mut child, &mut stdin).await;
+                                        break "превышен порог памяти RSS csqtt-client".to_string();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Zero-CPU Blackhole Detector + Idle Auto-Scaling + детекция шейпинга TCP + возврат TCP -> UDP:
                         if is_connected && ticks % 3 == 0 {
                             let (cur_rx, cur_tx) = read_tun_interface_bytes(TUN_IFACE);
                             if last_tun_rx > 0 || last_tun_tx > 0 {
                                 let tx_delta = cur_tx.saturating_sub(last_tun_tx);
                                 let rx_delta = cur_rx.saturating_sub(last_tun_rx);
+                                let total_delta = tx_delta.saturating_add(rx_delta);
+                                let (live_bps, rx_bps) = {
+                                    let rt = self.rt.read().await;
+                                    (rt.traffic_tx_bps.saturating_add(rt.traffic_rx_bps), rt.traffic_rx_bps)
+                                };
+
+                                // 1) Blackhole detector
                                 if tx_delta > 30_000 && rx_delta == 0 {
                                     blackhole_ticks += 1;
                                     if blackhole_ticks >= 2 {
@@ -950,6 +1243,7 @@ impl VkTurnManager {
                                                 tx_delta
                                             );
                                             active_transport = "tcp";
+                                            auto_switched_to_tcp_at = Some(Instant::now());
                                             transport_switched = true;
                                             graceful_stop_child(&mut child, &mut stdin).await;
                                             break "UDP заблокирован (Blackhole) — переход на TCP-транспорт".to_string();
@@ -958,11 +1252,72 @@ impl VkTurnManager {
                                             "[VK-туннель] Blackhole Detector: TX delta {} байт, RX delta 0 байт за 60 сек — сессия сброшена, мягкий перезапуск",
                                             tx_delta
                                         );
+                                        blackhole_or_stall_seen = true;
                                         graceful_stop_child(&mut child, &mut stdin).await;
                                         break "сессия TURN заблокирована (нет входящих пакетов при активном TX)".to_string();
                                     }
                                 } else {
                                     blackhole_ticks = 0;
+                                }
+
+                                // 2) Idle Auto-Scaling (SCALE_WORKERS)
+                                match idle_tracker.observe(cfg.idle_auto_scale, configured_workers, total_delta, live_bps) {
+                                    IdleScaleAction::ScaleDown(n) => {
+                                        crate::log_i!("[VK-туннель] Простой канала — снижаю потоки до {n} (SCALE_WORKERS)");
+                                        if let Some(si) = stdin.as_mut() {
+                                            let _ = si.write_all(format!("SCALE_WORKERS|{n}\n").as_bytes()).await;
+                                            let _ = si.flush().await;
+                                        }
+                                        let mut rt = self.rt.write().await;
+                                        rt.idle_scaled_down = true;
+                                        rt.target_workers = n;
+                                        rt.worker_recovery.on_scale(n, true);
+                                    }
+                                    IdleScaleAction::Restore(n) => {
+                                        crate::log_i!("[VK-туннель] Активность канала — возвращаю потоки до {n} (SCALE_WORKERS)");
+                                        if let Some(si) = stdin.as_mut() {
+                                            let _ = si.write_all(format!("SCALE_WORKERS|{n}\n").as_bytes()).await;
+                                            let _ = si.flush().await;
+                                        }
+                                        let mut rt = self.rt.write().await;
+                                        rt.idle_scaled_down = false;
+                                        rt.target_workers = n;
+                                        rt.worker_recovery.on_scale(n, false);
+                                    }
+                                    IdleScaleAction::None => {}
+                                }
+
+                                // 3) Детекция хронического шейпинга TCP (< 3 Мбит/с без Gooby)
+                                if active_transport == "tcp" && !cfg.gooby_enabled {
+                                    if rx_delta > 60_000 && rx_bps > 0 && rx_bps < TCP_SHAPING_THRESHOLD_BPS {
+                                        tcp_shaping_ticks = tcp_shaping_ticks.saturating_add(1);
+                                        if tcp_shaping_ticks >= 2 {
+                                            self.rt.write().await.tcp_shaping_suspect = true;
+                                        }
+                                    } else if rx_bps >= 500_000 {
+                                        tcp_shaping_ticks = 0;
+                                        self.rt.write().await.tcp_shaping_suspect = false;
+                                    }
+                                } else {
+                                    tcp_shaping_ticks = 0;
+                                    self.rt.write().await.tcp_shaping_suspect = false;
+                                }
+
+                                // 4) Бережный авто-возврат TCP -> UDP
+                                let is_idle_now = total_delta < IDLE_TRAFFIC_THRESHOLD_30S;
+                                if should_probe_udp_recovery(
+                                    &cfg.turn_transport,
+                                    active_transport,
+                                    auto_switched_to_tcp_at,
+                                    is_idle_now,
+                                    Instant::now(),
+                                ) {
+                                    crate::log_i!("[VK-туннель] Авто-возврат с TCP на UDP после таймаута восстановления");
+                                    active_transport = "udp";
+                                    auto_switched_to_tcp_at = None;
+                                    transport_switched = true;
+                                    graceful_stop_child(&mut child, &mut stdin).await;
+                                    break "плановый возврат с TCP на UDP".to_string();
                                 }
                             }
                             last_tun_rx = cur_rx;
@@ -976,6 +1331,7 @@ impl VkTurnManager {
                                 dtls_fallback
                             );
                             active_transport = "tcp";
+                            auto_switched_to_tcp_at = Some(Instant::now());
                             transport_switched = true;
                             graceful_stop_child(&mut child, &mut stdin).await;
                             break "массовый сбой DTLS на UDP — автоматический переход на TCP".to_string();
@@ -998,6 +1354,7 @@ impl VkTurnManager {
                         }
 
                         if stalled {
+                            blackhole_or_stall_seen = true;
                             graceful_stop_child(&mut child, &mut stdin).await;
                             break "нет ни одного соединения дольше допустимого".to_string();
                         }
@@ -1009,8 +1366,10 @@ impl VkTurnManager {
             // Сначала дожидаемся EOF stdout/stderr (до 1 с), чтобы не потерять финальный FATAL_AUTH/FATAL_PROTOCOL.
             log_tasks.drain_or_stop(Duration::from_secs(1)).await;
             while let Ok(eff) = eff_rx.try_recv() {
-                if eff == LineEffect::FatalStop {
-                    fatal_stop = true;
+                match eff {
+                    LineEffect::FatalStop => fatal_stop = true,
+                    LineEffect::VkApiTempError => temp_api_error_seen = true,
+                    _ => {}
                 }
             }
             eff_rx.close();
@@ -1054,17 +1413,48 @@ impl VkTurnManager {
                 continue;
             }
 
-            let d = decide_after_exit(phase, started.elapsed(), &mut backoff, &mut last_notice);
-            if let Some(text) = d.notice {
-                notify_user(&state, text).await;
-            }
-            {
-                let mut rt = self.rt.write().await;
-                if !keeps_phase_during_backoff(rt.phase) {
+            let ran_for = started.elapsed();
+            safety_breaker.record_stable_run(ran_for);
+            let breaker_pause = if temp_api_error_seen || phase == VkTurnPhase::CaptchaRequired {
+                safety_breaker.record_auth_failure(Instant::now())
+            } else if blackhole_or_stall_seen || ran_for <= Duration::from_secs(60) {
+                safety_breaker.record_flapping(Instant::now())
+            } else {
+                None
+            };
+
+            let d = decide_after_exit(phase, ran_for, &mut backoff, &mut last_notice);
+            let wait_dur = if let Some(pause) = breaker_pause {
+                crate::log_w!(
+                    "[VK-туннель] Circuit-breaker активирован ({phase:?}) — длинная пауза {} мин для защиты аккаунта",
+                    pause.as_secs() / 60
+                );
+                let until = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_secs() + pause.as_secs()) as i64)
+                    .unwrap_or(0);
+                {
+                    let mut rt = self.rt.write().await;
                     rt.phase = VkTurnPhase::Backoff;
+                    rt.error_reason = Some("circuit_breaker");
+                    rt.circuit_breaker_until = Some(until);
+                    rt.last_error = Some("Слишком много сбоев подряд — пауза 30 мин для защиты аккаунта VK".into());
                 }
-            }
-            if !sleep_or_stop(&mut stop_rx, d.wait).await {
+                notify_user(&state, "📞 VK-туннель: пауза 30 мин из-за серии сбоев/рестартов (защита аккаунта VK).").await;
+                pause
+            } else {
+                if let Some(text) = d.notice {
+                    notify_user(&state, text).await;
+                }
+                {
+                    let mut rt = self.rt.write().await;
+                    if !keeps_phase_during_backoff(rt.phase) {
+                        rt.phase = VkTurnPhase::Backoff;
+                    }
+                }
+                d.wait
+            };
+            if !sleep_or_stop(&mut stop_rx, wait_dur).await {
                 break;
             }
         }

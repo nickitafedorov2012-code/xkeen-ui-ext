@@ -698,6 +698,9 @@ pub struct VkTurnProfile {
     pub sub_uuid: Option<String>,
     /// URL подписки, из которой импортирован профиль.
     pub subscription_url: Option<String>,
+    /// Отпечаток DTLS-сертификата сервера (SHA-256 hex, опционально).
+    #[serde(default)]
+    pub cert_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -821,6 +824,9 @@ pub struct VkTurnConfig {
     pub ip_whitelist: bool,
     #[serde(default)]
     pub direct_ips: String,
+    /// Опциональное снижение потоков до 4 в длительном простое через SCALE_WORKERS (по умолчанию выкл).
+    #[serde(default)]
+    pub idle_auto_scale: bool,
 }
 
 pub fn generate_uuid_v4() -> String {
@@ -884,6 +890,13 @@ pub fn sync_vkturn_active_profile_mirror(cfg: &mut VkTurnConfig) {
         cfg.streams = p.power;
     }
     cfg.profile_token = p.token.clone().filter(|t| !t.trim().is_empty());
+    cfg.server_cert_fingerprint = p
+        .cert_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_default();
 }
 
 /// Синхронно обновляет число потоков и мощность активного профиля (`streams` ↔ `active_profile.power`).
@@ -906,12 +919,14 @@ pub fn set_vkturn_streams(cfg: &mut VkTurnConfig, streams: u8) {
 /// Безопасная миграция устаревшего `VkTurnConfig` к схеме `focsq` (`profiles[]`, `device_id`, `vk_auth_mode`/`vk_hash_mode`).
 pub fn migrate_legacy_vkturn_config(cfg: &mut VkTurnConfig) {
     if cfg.device_id.trim().len() < 8 {
-        cfg.device_id = generate_uuid_v4();
+        cfg.device_id = crate::vkturn::deterministic_device_id();
     }
 
     if cfg.profiles.is_empty() && !cfg.peer.trim().is_empty() {
         let id = generate_uuid_v4();
         let power = normalize_vkturn_power(if cfg.streams == 0 { 20 } else { cfg.streams }, None);
+        let cert_fp = (!cfg.server_cert_fingerprint.trim().is_empty())
+            .then(|| cfg.server_cert_fingerprint.trim().to_string());
         cfg.profiles.push(VkTurnProfile {
             id: id.clone(),
             name: "Основной".to_string(),
@@ -922,6 +937,7 @@ pub fn migrate_legacy_vkturn_config(cfg: &mut VkTurnConfig) {
             token: cfg.profile_token.clone().filter(|t| !t.trim().is_empty()),
             sub_uuid: None,
             subscription_url: None,
+            cert_fingerprint: cert_fp,
         });
         cfg.active_profile_id = Some(id);
     }
@@ -1045,7 +1061,10 @@ impl Default for VkTurnConfig {
             vk_token_verified: false,
             device_id: String::new(),
             ban_disclaimer_accepted: false,
-            vk_auth_mode: default_vk_auth_mode(),
+            // После отключения анонимных звонков (02.12.2026, error_code=960)
+            // для новых конфигураций по умолчанию используется «Авто ВК» (auto_js).
+            // Старые сохранённые JSON без этих полей при десериализации используют default_vk_*_mode().
+            vk_auth_mode: "auto_js".to_string(),
             srtp_mode: default_srtp_mode(),
             obfs_mode: default_obfs_mode(),
             fingerprint: default_vk_fingerprint(),
@@ -1054,7 +1073,7 @@ impl Default for VkTurnConfig {
             turn_subnet: String::new(),
             custom_turn_ips: String::new(),
             generation_id: 0,
-            vk_hash_mode: default_vk_hash_mode(),
+            vk_hash_mode: "auto_js".to_string(),
             allow_hash_redistribution: false,
             exact_workers: false,
             extra_threads: false,
@@ -1073,6 +1092,7 @@ impl Default for VkTurnConfig {
             ip_routing: false,
             ip_whitelist: false,
             direct_ips: String::new(),
+            idle_auto_scale: false,
         }
     }
 }
@@ -2742,6 +2762,7 @@ mod tests {
             token: None,
             sub_uuid: None,
             subscription_url: None,
+            cert_fingerprint: None,
         });
         vk.active_profile_id = Some("p1".to_string());
 
@@ -2769,6 +2790,7 @@ mod tests {
             token: None,
             sub_uuid: None,
             subscription_url: None,
+            cert_fingerprint: None,
         });
         vk.active_profile_id = Some("p1".to_string());
 
@@ -2858,7 +2880,9 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(!cfg.server.bind_all, "server.bind_all must default to false");
         assert!(cfg.mobile_provider_hwids.is_empty(), "AUD-39: no hardcoded geodema2 HWID");
-        assert_eq!(cfg.vkturn.vk_hash_mode, "auto_api");
+        assert_eq!(cfg.vkturn.vk_auth_mode, "auto_js");
+        assert_eq!(cfg.vkturn.vk_hash_mode, "auto_js");
+        assert!(!cfg.vkturn.idle_auto_scale);
         assert!(cfg.vkturn.client_ids.is_empty());
         assert!(cfg.vkturn.server_cert_fingerprint.is_empty());
         assert!(cfg.vkturn.vk_js_bootstrap.is_empty());

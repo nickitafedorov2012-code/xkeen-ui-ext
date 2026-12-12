@@ -12,6 +12,8 @@ fn cfg_with(links: &[&str]) -> VkTurnConfig {
     cfg.peer = "1.2.3.4:46000".into();
     cfg.password = "s3cret-pass".into();
     cfg.links = links.iter().map(|s| s.to_string()).collect();
+    cfg.vk_auth_mode = "vkcalls".into();
+    cfg.vk_hash_mode = if cfg.links.is_empty() { "auto_api" } else { "manual" }.into();
     cfg
 }
 
@@ -2337,6 +2339,7 @@ fn regression_h10_m11_effective_workers_streams_zero_and_vk_ru_links() {
         token: None,
         sub_uuid: None,
         subscription_url: None,
+        cert_fingerprint: None,
     });
     cfg.active_profile_id = Some("p1".into());
     cfg.exact_workers = true;
@@ -2359,4 +2362,169 @@ fn regression_h10_m11_effective_workers_streams_zero_and_vk_ru_links() {
         "XYZ-789012"
     );
     assert!(super::auth::parse_call_link("http://m.vk.com/call/join/XYZ-789012").is_err());
+}
+
+#[test]
+fn regression_new_vkturn_config_defaults_to_auto_js_while_legacy_json_preserves_vkcalls() {
+    let fresh = VkTurnConfig::default();
+    assert_eq!(fresh.vk_auth_mode, "auto_js");
+    assert_eq!(fresh.vk_hash_mode, "auto_js");
+    assert!(!fresh.idle_auto_scale);
+
+    let legacy_loaded: VkTurnConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy_loaded.vk_auth_mode, "vkcalls");
+    assert_eq!(legacy_loaded.vk_hash_mode, "auto_api");
+}
+
+#[test]
+fn regression_active_calls_persistence_roundtrip_and_flash_safe() {
+    let flash_path = active_calls_file_for(true);
+    assert!(flash_path.to_string_lossy().contains("csqtt"));
+    assert!(flash_path.to_string_lossy().ends_with("active_calls.json"));
+
+    let dir = std::env::temp_dir().join(format!("xkeen-calls-{}", crate::auth::random_hex(6)));
+    let file = dir.join("active_calls.json");
+    save_active_call_ids(&file, &["call_1".into(), "call_2".into()]);
+    assert_eq!(load_active_call_ids(&file), vec!["call_1", "call_2"]);
+
+    save_active_call_ids(&file, &[]);
+    assert!(load_active_call_ids(&file).is_empty());
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn regression_account_safety_breaker_and_api18_ban_message() {
+    let mut breaker = AccountSafetyBreaker::default();
+    let t0 = Instant::now();
+    assert!(breaker.record_auth_failure(t0).is_none());
+    assert!(breaker.record_auth_failure(t0 + Duration::from_secs(10)).is_none());
+    let pause = breaker.record_auth_failure(t0 + Duration::from_secs(20));
+    assert_eq!(pause, Some(Duration::from_secs(CIRCUIT_BREAKER_PAUSE_SECS)));
+
+    // Stable run clears flapping history
+    for i in 0..4 {
+        assert!(breaker.record_flapping(t0 + Duration::from_secs(i * 10)).is_none());
+    }
+    breaker.record_stable_run(Duration::from_secs(301));
+    assert!(breaker.record_flapping(t0 + Duration::from_secs(400)).is_none());
+
+    // API 18 / User was deleted or banned -> account_banned + 48 hours warning
+    let mut rt = VkTurnRuntime::default();
+    let eff = apply_log_line(&mut rt, "VK API error: API 18: User was deleted or banned", t0);
+    assert_eq!(eff, LineEffect::FatalStop);
+    assert_eq!(rt.phase, VkTurnPhase::AuthRequired);
+    assert_eq!(rt.error_reason.as_deref(), Some("account_banned"));
+    assert!(rt.last_error.as_deref().unwrap_or("").contains("48 часов"));
+}
+
+#[test]
+fn regression_dtls_cert_fingerprint_parsing_and_cli_args() {
+    let hex_fp = "AbCdEf0123456789".repeat(4);
+    let url = format!(
+        "csqtt://connect?v=2&host=example.com&peer=46000&password=pw123456&fp=sha256:{hex_fp}"
+    );
+    let prof = parse_csqtt_profile(&url).expect("valid fp must parse");
+    let expected = hex_fp.to_ascii_lowercase();
+    assert_eq!(prof.cert_fingerprint.as_deref(), Some(expected.as_str()));
+
+    let bad_url = "csqtt://connect?v=2&host=example.com&peer=46000&password=pw123456&fp=deadbeef";
+    assert!(parse_csqtt_profile(bad_url).is_none(), "invalid fingerprint must reject profile");
+
+    let mut cfg = cfg_with(&[]);
+    cfg.profiles.push(crate::config::VkTurnProfile {
+        id: "p1".into(),
+        name: "Test".into(),
+        peer: "example.com:46000".into(),
+        password: "pw123456".into(),
+        power: 20,
+        threads_limit: None,
+        token: None,
+        sub_uuid: None,
+        subscription_url: None,
+        cert_fingerprint: Some(expected.clone()),
+    });
+    cfg.active_profile_id = Some("p1".into());
+    crate::config::sync_vkturn_active_profile_mirror(&mut cfg);
+    assert_eq!(cfg.server_cert_fingerprint, expected);
+
+    let args = build_client_args_for_uds_with_transport_and_salt(&cfg, &[], "uds", "udp", "");
+    assert!(args.windows(2).any(|w| w == ["--server-cert-fingerprint", expected.as_str()]));
+}
+
+#[test]
+fn regression_log_diagnostics_stun486_api1104_device_mismatch_invalid_workers() {
+    let now = Instant::now();
+
+    let mut rt1 = VkTurnRuntime::default();
+    let eff1 = apply_log_line(&mut rt1, "[TURN] STUN error 486: Allocation Quota Reached", now);
+    assert_eq!(eff1, LineEffect::StunQuota486);
+    assert_eq!(rt1.error_reason.as_deref(), Some("stun_quota_486"));
+
+    let mut rt2 = VkTurnRuntime::default();
+    let eff2 = apply_log_line(&mut rt2, "[VK JS] API 1104 VCHAT_EXTERNAL_API_ERROR", now);
+    assert_eq!(eff2, LineEffect::VkApiTempError);
+    assert_eq!(rt2.phase, VkTurnPhase::Backoff);
+    assert_eq!(rt2.error_reason.as_deref(), Some("api_temp_error"));
+    assert_ne!(rt2.phase, VkTurnPhase::AuthRequired);
+
+    let mut rt3 = VkTurnRuntime::default();
+    let eff3 = apply_log_line(&mut rt3, "FATAL_AUTH DENIED:device_mismatch", now);
+    assert_eq!(eff3, LineEffect::FatalStop);
+    assert_eq!(rt3.phase, VkTurnPhase::AuthFailed);
+    assert_eq!(rt3.error_reason.as_deref(), Some("device_mismatch"));
+
+    let mut rt4 = VkTurnRuntime::default();
+    let eff4 = apply_log_line(&mut rt4, "ERROR: invalid_worker_count", now);
+    assert_eq!(eff4, LineEffect::FatalStop);
+    assert_eq!(rt4.phase, VkTurnPhase::Crashed);
+    assert_eq!(rt4.error_reason.as_deref(), Some("invalid_worker_count"));
+}
+
+#[test]
+fn regression_deterministic_device_id_and_idle_scaling_no_false_restart() {
+    let d1 = deterministic_device_id_from_seed("aa:bb:cc:dd:ee:01");
+    let d2 = deterministic_device_id_from_seed("aa:bb:cc:dd:ee:01");
+    let d3 = deterministic_device_id_from_seed("aa:bb:cc:dd:ee:02");
+    assert_eq!(d1, d2);
+    assert_ne!(d1, d3);
+    assert_eq!(d1.len(), 36);
+    assert_eq!(&d1[14..15], "4");
+
+    let mut tracker = IdleScaleTracker::default();
+    let mut recovery = WorkerRecoveryPolicy::default();
+    let t0 = Instant::now();
+    // Normal run at 20 workers
+    assert_eq!(recovery.observe(20, 20, t0), RecoveryAction::None);
+
+    // 5 low-traffic ticks -> no scale down yet
+    for _ in 0..5 {
+        assert_eq!(tracker.observe(true, 20, 1024, 100), IdleScaleAction::None);
+    }
+    // 6th tick -> ScaleDown(4)
+    assert_eq!(tracker.observe(true, 20, 1024, 100), IdleScaleAction::ScaleDown(4));
+    recovery.on_scale(4, true);
+
+    // Even after 200 seconds at 4 active workers in idle mode, must NOT trigger RestartDegraded
+    assert_eq!(
+        recovery.observe(4, 20, t0 + Duration::from_secs(200)),
+        RecoveryAction::None
+    );
+
+    // Traffic resumes -> immediate Restore(20)
+    assert_eq!(tracker.observe(true, 20, 50_000, 10_000), IdleScaleAction::Restore(20));
+    recovery.on_scale(20, false);
+}
+
+#[test]
+fn regression_tcp_to_udp_recovery_and_proc_rss_parser() {
+    let t0 = Instant::now();
+    assert!(!should_probe_udp_recovery("tcp", "tcp", Some(t0), true, t0 + Duration::from_secs(20_000)));
+    assert!(!should_probe_udp_recovery("auto", "tcp", Some(t0), false, t0 + Duration::from_secs(7200)));
+    assert!(should_probe_udp_recovery("auto", "tcp", Some(t0), true, t0 + Duration::from_secs(7200)));
+    assert!(should_probe_udp_recovery("auto", "tcp", Some(t0), false, t0 + Duration::from_secs(14400)));
+
+    let status_sample = "Name:\tcsqtt-client\nVmHWM:\t64000 kB\nVmRSS:\t42100 kB\nThreads:\t12\n";
+    assert_eq!(parse_proc_status_vm_rss_kb(status_sample), Some(42100));
+    assert_eq!(parse_proc_status_vm_rss_kb("NoRssHere: 1\n"), None);
 }

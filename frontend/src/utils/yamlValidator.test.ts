@@ -73,4 +73,33 @@ server: 2606:4700::1
     const res = validateYaml(yaml)
     expect(res.valid).toBe(true)
   })
+
+  it('allows scalar host:port and IP:port list items, key: host:port values, and colons in quotes (regression #17)', () => {
+    const yaml = `
+dns:
+  enable: true
+  listen: 127.0.0.1:5354
+  nameserver:
+    - 127.0.0.1:5354
+    - 127.0.0.1:53
+    - 77.88.8.8:53
+    - 192.168.1.1:8080
+    - example.com:443
+    - "[::1]:53"
+    - [::1]:53
+  fallback:
+    - "127.0.0.1:5354"
+    - 'custom:value:in:quotes'
+rules:
+  - IP-CIDR6,2001:db8::/32,DIRECT
+`
+    const res = validateYaml(yaml)
+    expect(res.valid).toBe(true)
+  })
+
+  it('still rejects real missing-space key:value errors like port:7890 and mode:rule (regression #17)', () => {
+    expect(validateYaml('port:7890\n').valid).toBe(false)
+    expect(validateYaml('mode:rule\n').valid).toBe(false)
+    expect(validateYaml('mode:rule\n').error).toContain("пропущен пробел после двоеточия в 'mode:'")
+  })
 })

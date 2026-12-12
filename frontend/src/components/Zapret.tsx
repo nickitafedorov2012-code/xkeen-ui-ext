@@ -24,6 +24,7 @@ interface ZapretProps {
 
 export default function Zapret({ notify }: ZapretProps) {
   const [status, setStatus] = useState<ZapretStatus | null>(null)
+  const [statusError, setStatusError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [testResult, setTestResult] = useState<DpiTestResult | null>(null)
@@ -108,6 +109,7 @@ export default function Zapret({ notify }: ZapretProps) {
     statusInFlightRef.current = true
     try {
       const res = await apiGet<ZapretStatus>('zapret/status')
+      setStatusError(null)
       setStatus((prev) => {
         if (!prev) return res
         if (pendingKeysRef.current.has('enabled')) {
@@ -168,7 +170,9 @@ export default function Zapret({ notify }: ZapretProps) {
       if (!configDirtyRef.current && typeof res.config === 'string') setConfigDraft(res.config)
       if (!hostsDirtyRef.current && typeof res.hosts === 'string') setHostsDraft(res.hosts)
     } catch (e) {
-      notify(e instanceof Error ? e.message : 'Ошибка загрузки статуса Zapret', true)
+      const msg = e instanceof Error ? e.message : 'Ошибка загрузки статуса Zapret'
+      setStatusError(msg)
+      notify(msg, true)
     } finally {
       statusInFlightRef.current = false
       setLoading(false)
@@ -888,10 +892,18 @@ export default function Zapret({ notify }: ZapretProps) {
     title: string,
     badgeText: string,
     desc: string,
-    _activeInfo: string,
-    _inactiveInfo: string,
+    activeInfo: string,
+    inactiveInfo: string,
     tags?: string[],
-    supportedEngines?: ('v1' | 'v2')[]
+    supportedEngines?: ('v1' | 'v2')[],
+    subOption?: {
+      key: keyof ZapretFeatures
+      title: string
+      badgeText: string
+      desc: string
+      activeInfo: string
+      inactiveInfo: string
+    }
   ) => {
     const isChecked = !!features[key]
     const isPending = pendingKeys.has(key) || togglingFeature === key
@@ -1024,6 +1036,98 @@ export default function Zapret({ notify }: ZapretProps) {
           </button>
         </div>
 
+        {/* Вложенная под-опция сервиса (например, YouTube Turbo или Discord Voice RTC) */}
+        {subOption && (() => {
+          const subChecked = !!features[subOption.key]
+          const subPending = pendingKeys.has(subOption.key) || togglingFeature === subOption.key
+          const subDisabled = subPending || busy || !isInstalled
+          return (
+            <div
+              data-testid={`zapret-card-${subOption.key}`}
+              style={{
+                padding: '10px 12px',
+                borderRadius: 10,
+                background: subChecked ? 'rgba(56, 189, 248, 0.08)' : 'rgba(0, 0, 0, 0.18)',
+                border: subChecked ? '1px solid rgba(56, 189, 248, 0.28)' : '1px solid rgba(255, 255, 255, 0.06)',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+              }}
+            >
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <b style={{ fontSize: 12.5, color: subChecked ? 'var(--text)' : 'var(--muted)' }}>
+                    {subOption.title}
+                  </b>
+                  <span
+                    className="badge"
+                    style={{
+                      fontSize: 9.5,
+                      background: subChecked ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.05)',
+                      color: subChecked ? '#38bdf8' : 'var(--muted)',
+                      border: subChecked ? '1px solid rgba(56, 189, 248, 0.35)' : '1px solid var(--border)',
+                    }}
+                  >
+                    {subOption.badgeText}
+                  </span>
+                </div>
+                <div className="muted small" style={{ marginTop: 3, fontSize: 11.5, lineHeight: 1.4 }}>
+                  {subOption.desc}
+                </div>
+                <div style={{ marginTop: 4, fontSize: 10.5, color: subChecked && isRunning ? '#38bdf8' : 'var(--muted)' }}>
+                  {subChecked
+                    ? `${isRunning ? '🟢 Активна' : '⚪ Включена (Zapret остановлен)'} · ${subOption.activeInfo}`
+                    : `⚪ Выключена · ${subOption.inactiveInfo}`}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={subDisabled}
+                onClick={() => handleToggleFeature(subOption.key)}
+                className={subPending ? 'zapret-glow-pulse-blue' : ''}
+                style={{
+                  width: 44,
+                  height: 24,
+                  borderRadius: 14,
+                  border: 'none',
+                  cursor: subDisabled ? 'not-allowed' : 'pointer',
+                  background: subChecked
+                    ? 'linear-gradient(135deg, #38bdf8 0%, #2563eb 100%)'
+                    : 'rgba(255, 255, 255, 0.15)',
+                  position: 'relative',
+                  transition: 'all 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
+                  padding: 2,
+                  flexShrink: 0,
+                  boxShadow: subChecked ? '0 0 10px rgba(56, 189, 248, 0.35)' : 'none',
+                }}
+                title={subChecked ? 'Выключить под-опцию' : 'Включить под-опцию'}
+              >
+                <div
+                  style={{
+                    width: 20,
+                    height: 20,
+                    borderRadius: '50%',
+                    background: '#fff',
+                    transform: subChecked ? 'translateX(20px)' : 'translateX(0)',
+                    transition: 'transform 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
+                    boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: 9,
+                    color: subChecked ? '#2563eb' : '#888',
+                    fontWeight: 'bold',
+                  }}
+                >
+                  {subPending ? renderMicroSpinner(subChecked ? '#2563eb' : '#888', 11) : subChecked ? '✓' : '✕'}
+                </div>
+              </button>
+            </div>
+          )
+        })()}
+
         {/* Статусная полоска снизу карточки */}
         <div
           style={{
@@ -1035,30 +1139,31 @@ export default function Zapret({ notify }: ZapretProps) {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: 8,
+            flexWrap: 'wrap',
           }}
         >
           <span
             style={{
               color: isChecked && isRunning && isEngineSupported ? '#38bdf8' : 'var(--muted)',
               fontWeight: 500,
+              whiteSpace: 'nowrap',
             }}
           >
             {!isEngineSupported
               ? `🔒 Требуется Zapret ${supportedEngines?.join(', ').toUpperCase()}`
-              : !isRunning && isChecked
-              ? `⚪ ${badgeText} (Zapret остановлен)`
+              : isChecked && isRunning
+              ? '🟢 Активна'
               : isChecked
-              ? `🟢 ${badgeText}`
-              : `⚪ ВЫКЛЮЧЕН (Zapret остановлен)`}
+              ? '⚪ Включена (Zapret остановлен)'
+              : '⚪ Выключена'}
           </span>
-          <span style={{ fontSize: 10, opacity: 0.8, color: 'var(--muted)' }}>
+          <span style={{ fontSize: 10.5, opacity: 0.85, color: 'var(--muted)' }}>
             {!isEngineSupported
               ? 'Не поддерживается движком'
-              : !isRunning && isChecked
-              ? 'Остановлена со службой'
               : isChecked
-              ? 'Активна в nfqws'
-              : 'Отключена'}
+              ? activeInfo
+              : inactiveInfo}
           </span>
         </div>
       </div>
@@ -1206,6 +1311,7 @@ export default function Zapret({ notify }: ZapretProps) {
         setExpandedCdnDomains={setExpandedCdnDomains}
         isRunning={isRunning}
         isInstalled={isInstalled}
+        statusError={statusError}
         handleAddCustomDomain={handleAddCustomDomain}
         handleRemoveCustomDomain={handleRemoveCustomDomain}
         handleToggleCustomDomain={handleToggleCustomDomain}

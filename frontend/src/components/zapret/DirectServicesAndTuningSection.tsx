@@ -2,6 +2,15 @@ import type { Dispatch, ReactNode, SetStateAction } from 'react'
 import type { ZapretFeatures, ZapretStatus } from '../../types'
 import { renderMicroSpinner } from './zapretHelpers'
 
+type StrategySubOption = {
+  key: keyof ZapretFeatures
+  title: string
+  badgeText: string
+  desc: string
+  activeInfo: string
+  inactiveInfo: string
+}
+
 type RenderStrategyCardFn = (
   key: keyof ZapretFeatures,
   title: string,
@@ -10,7 +19,8 @@ type RenderStrategyCardFn = (
   activeInfo: string,
   inactiveInfo: string,
   tags?: string[],
-  supportedEngines?: ('v1' | 'v2')[]
+  supportedEngines?: ('v1' | 'v2')[],
+  subOption?: StrategySubOption
 ) => ReactNode
 
 export function DirectServicesSection({
@@ -39,8 +49,8 @@ export function DirectServicesSection({
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 14 }} data-testid="zapret-dpi-tuning-grid">
-          {/* 1. YouTube Direct */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 14 }} data-testid="zapret-direct-services-grid">
+          {/* 1. YouTube Direct + вложенный YouTube Turbo (GGC) */}
           {renderStrategyCard(
             'hybrid_youtube',
             '🎥 YouTube Direct (без VPS)',
@@ -48,10 +58,19 @@ export function DirectServicesSection({
             'Направляет видеопотоки YouTube и кэш-серверы googlevideo напрямую через локальный nfqws в обход прокси. Экономит зарубежный трафик и ускоряет 4K/8K.',
             'DIRECT через Zapret (без VPS)',
             'через VLESS-прокси',
-            ['googlevideo.com', 'youtube.com', 'ytimg.com', 'ggpht.com']
+            ['googlevideo.com', 'youtube.com', 'ytimg.com', 'ggpht.com'],
+            undefined,
+            {
+              key: 'youtube_turbo',
+              title: '⚡ YouTube Turbo (GGC)',
+              badgeText: 'GGC TURBO',
+              desc: 'Десинхронизация ClientHello (fake,split2, pos=1, repeats=6) для устранения буферизации с кэшей Google GGC.',
+              activeInfo: 'fake,split2 (pos=1, repeats=6, ts, cutoff=d4)',
+              inactiveInfo: 'стандартный режим',
+            }
           )}
 
-          {/* 2. Discord Web & Chat */}
+          {/* 2. Discord Web & Chat + вложенный Discord Voice RTC (UDP) */}
           {renderStrategyCard(
             'hybrid_discord',
             '💬 Discord Web & Chat',
@@ -59,7 +78,16 @@ export function DirectServicesSection({
             'Прямое подключение к текстовым серверам, каналам и медиафайлам Discord напрямую через Zapret. Минимальный домашний пинг и быстрая загрузка картинок.',
             'DIRECT через Zapret',
             'через стандартный маршрут',
-            ['discord.com', 'discord.gg', 'discordapp.com', 'discord.media']
+            ['discord.com', 'discord.gg', 'discordapp.com', 'discord.media'],
+            undefined,
+            {
+              key: 'discord_voice_udp',
+              title: '🎙️ Discord Voice RTC (UDP 50000:65535)',
+              badgeText: 'RTC VOICE',
+              desc: 'Перехват голосовых шлюзов Discord в iptables mangle. Устраняет вечный статус «RTC Connecting» и потерю звука.',
+              activeInfo: 'UDP 50000:65535 + L7 discord/stun',
+              inactiveInfo: 'только TCP/UDP 80/443',
+            }
           )}
 
           {/* 3. GitHub (Релизы, исходники & аватары) */}
@@ -255,27 +283,7 @@ export function DpiTuningSection({
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 14 }} data-testid="zapret-dpi-tuning-grid">
-          {/* 1. YouTube Turbo */}
-          {renderStrategyCard(
-            'youtube_turbo',
-            '⚡ YouTube Turbo (Fake + Split2)',
-            'GGC DIRECT',
-            'Десинхронизация ClientHello (fake,split2, pos=1) с repeats=6, fooling=ts и отсечкой cutoff=d4. Пробивает блокировки ТСПУ и устраняет буферизацию с кэшей Google GGC без расхода VPS.',
-            'fake,split2 (pos=1, repeats=6, ts, cutoff=d4)',
-            'стандартный режим'
-          )}
-
-          {/* 2. Discord Voice RTC */}
-          {renderStrategyCard(
-            'discord_voice_udp',
-            '🎙️ Discord Voice RTC (UDP 50000:65535)',
-            'RTC VOICE',
-            'Перехват голосовых шлюзов Discord в iptables mangle. Устраняет вечный статус «RTC Connecting» и потерю звука в голосовом канале.',
-            'UDP 50000:65535 + L7 discord/stun',
-            'только TCP/UDP 80/443'
-          )}
-
-          {/* 3. Агрессивный режим ТСПУ */}
+          {/* 1. Агрессивный режим ТСПУ */}
           {renderStrategyCard(
             'aggressive_dpi',
             '🔥 Агрессивный режим ТСПУ (seqovl + midsld + ts)',
@@ -287,7 +295,7 @@ export function DpiTuningSection({
             ['v2']
           )}
 
-          {/* 4. Изоляция IP-блокировок */}
+          {/* 2. Изоляция IP-блокировок */}
           {renderStrategyCard(
             'isolated_proxy',
             '🔒 Изоляция IP-блокировок (ChatGPT, Claude, X -> PROXY)',

@@ -225,6 +225,7 @@ fn zapret_and_vkturn_routes() -> Router<AppState> {
         .route("/api/vkturn/subscriptions/{id}/refresh", post(api::refresh_vkturn_subscription))
         .route("/api/vkturn/subscriptions/{id}", delete(api::delete_vkturn_subscription))
         .route("/api/vkturn/device-id/reset", post(api::reset_vkturn_device_id))
+        .route("/api/vkturn/test-subnets", post(api::test_vkturn_subnets))
         .route("/api/multiwan/status", get(api::get_multiwan_status))
         .route("/api/multiwan/config", post(api::post_multiwan_config))
         .route("/api/multiwan/reconcile", post(api::post_multiwan_reconcile))

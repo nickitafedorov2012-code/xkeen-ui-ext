@@ -151,7 +151,7 @@ pub async fn save_quarantine_to_file(
     crate::api::atomic_write_file(path.as_ref(), &json).await
 }
 
-static QUARANTINE_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUARANTINE_SAVE_SEQ: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
 /// Асинхронное фоновое сохранение снимка карантина (M-09: строгий порядок поколений)
 pub fn spawn_quarantine_save(snapshot: std::collections::HashMap<String, PersistentQuarantineEntry>) {

@@ -1265,7 +1265,7 @@ pub async fn get_xbox_dns_status(State(state): State<AppState>) -> Response {
         antigravity_fallback_ready: true,
     };
 
-    Json(resp).into_response()
+    api_ok(json!(resp))
 }
 
 /// POST /api/xbox-dns/check
@@ -1347,11 +1347,10 @@ pub async fn check_xbox_dns(State(_state): State<AppState>) -> Response {
     }
 
     let now_str = chrono::Local::now().format("%H:%M:%S").to_string();
-    Json(XboxDnsCheckResponse {
+    api_ok(json!(XboxDnsCheckResponse {
         timestamp: now_str,
         results,
-    })
-    .into_response()
+    }))
 }
 
 #[derive(Debug, Deserialize, Default)]

@@ -1495,6 +1495,8 @@ mod tests {
 
     #[test]
     fn regression_l03_reset_traffic_clears_down_byte_totals() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_traffic("all");
         TOTAL_PROXY_BYTES.store(100, Ordering::Relaxed);
         TOTAL_PROXY_DOWN_BYTES.store(80, Ordering::Relaxed);
         TOTAL_WHITELIST_BYTES.store(200, Ordering::Relaxed);
@@ -1508,5 +1510,6 @@ mod tests {
         reset_traffic("whitelist");
         assert_eq!(TOTAL_WHITELIST_BYTES.load(Ordering::Relaxed), 0);
         assert_eq!(TOTAL_WHITELIST_DOWN_BYTES.load(Ordering::Relaxed), 0);
+        reset_traffic("all");
     }
 }

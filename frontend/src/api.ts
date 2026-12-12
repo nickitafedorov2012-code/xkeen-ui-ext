@@ -102,10 +102,11 @@ async function apiFetch<T>(path: string, options: RequestInit & { timeoutMs?: nu
         callerSignal.addEventListener('abort', onCallerAbort, { once: true })
       }
     }
+    const effectiveTimeoutMs = options.timeoutMs ?? 30000
     const abortTimer = setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, options.timeoutMs ?? 30000)
+    }, effectiveTimeoutMs)
     try {
       const res = await fetch(`/api/${cleanPath}`, {
         credentials: 'same-origin',
@@ -139,7 +140,9 @@ async function apiFetch<T>(path: string, options: RequestInit & { timeoutMs?: nu
       if (res.status < 200 || res.status >= 300) {
         throw new Error(serverError || `HTTP ${res.status}: ${res.statusText || 'Ошибка сервера'}`)
       }
-      if (!env || env.success !== true) throw new Error(serverError || 'Ошибка API')
+      if (!env || env.success !== true) {
+        throw new Error(serverError || `Ошибка API (/api/${cleanPath}): некорректный статус ответа`)
+      }
 
       // UI-08: Runtime validation полезной нагрузки критических ответов
       validateEndpointData(cleanPath, env.data)
@@ -147,7 +150,8 @@ async function apiFetch<T>(path: string, options: RequestInit & { timeoutMs?: nu
       return env.data as T
     } catch (err) {
       if (controller.signal.aborted && timedOut) {
-        const message = 'Роутер не ответил за 30 сек.'
+        const timeoutSec = Math.max(1, Math.round(effectiveTimeoutMs / 1000))
+        const message = `Роутер не ответил за ${timeoutSec} сек.`
         const method = options.method?.toUpperCase() ?? 'GET'
         throw new Error(method === 'GET' ? message : `${message} Результат запроса пока неизвестен.`)
       }
@@ -349,6 +353,7 @@ export async function saveVkTurnProfile(payload: {
   select?: boolean
   apply_hashes?: boolean
   auto_connect?: boolean
+  cert_fingerprint?: string
 }): Promise<{
   success: boolean
   profile?: import('./types').VkTurnProfile
@@ -425,5 +430,22 @@ export async function checkVkTurnLinks(links?: string[]): Promise<{
   message?: string
 }> {
   return apiPost('vkturn/check-links', links ? { links } : {})
+}
+
+export interface VkTurnSubnetProbeResult {
+  id: string
+  title: string
+  cidr: string
+  tested_ip: string
+  ok: boolean
+  rtt_ms: number | null
+}
+
+export async function testVkTurnSubnets(): Promise<{
+  success: boolean
+  best_subnet_id?: string | null
+  results: VkTurnSubnetProbeResult[]
+}> {
+  return apiPost('vkturn/test-subnets', {})
 }
 

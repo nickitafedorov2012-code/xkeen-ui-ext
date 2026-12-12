@@ -252,7 +252,6 @@ export default function Gaming({ notify }: GamingProps) {
 
   // Главная кнопка: Включение/отключение игрового режима
   const handleToggle = async (val: boolean, overrideMode?: GamingMode) => {
-    setToggling(true)
     const targetMode = overrideMode || cfg.mode || 'bypass_ru'
     let currentDevices = [...(cfg.devices || [])]
     if (val && !currentDevices.some((d) => d.enabled)) {
@@ -270,6 +269,15 @@ export default function Gaming({ notify }: GamingProps) {
         ]
       }
     }
+    if (
+      val &&
+      (targetMode === 'compatibility' || targetMode === 'bypass_ru') &&
+      !currentDevices.some((d) => d.enabled)
+    ) {
+      notify('Выберите хотя бы одно устройство в списке для включения игрового режима', true)
+      return
+    }
+    setToggling(true)
     const updatedCfg: GamingConfig = { ...cfg, enabled: val, mode: targetMode, devices: currentDevices }
     setCfg(updatedCfg)
     try {

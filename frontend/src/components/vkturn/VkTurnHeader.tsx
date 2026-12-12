@@ -234,6 +234,25 @@ export function VkTurnHeader({
               IP: <code style={{ fontSize: 12 }}>{status.tunnel_ip}</code>
             </span>
           )}
+          {status.idle_scaled_down && (
+            <span
+              style={{
+                fontSize: 11.5,
+                padding: '1px 7px',
+                borderRadius: 6,
+                background: 'rgba(56, 189, 248, 0.14)',
+                color: '#38bdf8',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              Простой (4 пот.)
+            </span>
+          )}
+          {typeof status.rss_kb === 'number' && status.rss_kb > 0 && (
+            <span style={{ whiteSpace: 'nowrap' }}>
+              RAM: <strong>{(status.rss_kb / 1024).toFixed(1)} МБ</strong>
+            </span>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -298,8 +317,11 @@ export function VkTurnHeader({
           }}
         >
           <span>
-            ⚠️ Токен VK устарел или отклонён. Повторные попытки остановлены для защиты аккаунта — обновите токен, и
-            туннель запустится сам.
+            {status.error_reason === 'account_banned' && status.last_error
+              ? `🚫 ${status.last_error}`
+              : status.error_reason === 'vkcalls_960' && status.last_error
+                ? `⚠️ ${status.last_error}`
+                : '⚠️ Токен VK устарел или отклонён. Повторные попытки остановлены для защиты аккаунта — обновите токен, и туннель запустится сам.'}
           </span>
           <button
             type="button"
@@ -309,6 +331,25 @@ export function VkTurnHeader({
           >
             Обновить токен VK
           </button>
+        </div>
+      )}
+
+      {/* Подсказка при шейпинге TCP (< 3 Мбит/с без Gooby) */}
+      {status.tcp_shaping_suspect && !status.gooby_enabled && (
+        <div
+          data-testid="vkturn-tcp-shaping-banner"
+          style={{
+            marginTop: 10,
+            padding: '8px 12px',
+            borderRadius: 8,
+            background: 'rgba(245, 158, 11, 0.1)',
+            border: '1px solid rgba(245, 158, 11, 0.35)',
+            fontSize: 12.5,
+            color: '#fcd34d',
+          }}
+        >
+          ⚠️ Скорость по TCP ниже 3 Мбит/с — возможен шейпинг ТСПУ. Включите встроенный Gooby (DPI-обход TCP) в
+          настройках ядра или проверьте другой транспорт.
         </div>
       )}
 

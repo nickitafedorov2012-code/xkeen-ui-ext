@@ -29,6 +29,7 @@ fn masked_profile_json(p: &crate::config::VkTurnProfile) -> serde_json::Value {
         "has_token": p.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
         "sub_uuid": p.sub_uuid,
         "subscription_url": p.subscription_url,
+        "cert_fingerprint": p.cert_fingerprint,
     })
 }
 
@@ -152,7 +153,12 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
         "turn_subnet": v.turn_subnet,
         "custom_turn_ips": v.custom_turn_ips,
         "server_cert_fingerprint": v.server_cert_fingerprint,
-        "server_cert_fingerprint_supported": false,
+        "server_cert_fingerprint_supported": true,
+        "idle_auto_scale": v.idle_auto_scale,
+        "idle_scaled_down": rt.idle_scaled_down,
+        "tcp_shaping_suspect": rt.tcp_shaping_suspect,
+        "rss_kb": rt.rss_kb,
+        "circuit_breaker_until": rt.circuit_breaker_until,
         "has_vk_js_bootstrap": !v.vk_js_bootstrap.trim().is_empty(),
         "generation_id": v.generation_id,
         "target_workers": rt.target_workers,
@@ -239,6 +245,7 @@ pub struct SaveVkTurnConfigReq {
     pub ip_routing: Option<bool>,
     pub ip_whitelist: Option<bool>,
     pub direct_ips: Option<String>,
+    pub idle_auto_scale: Option<bool>,
 }
 
 /// POST /api/vkturn/config
@@ -268,6 +275,15 @@ pub async fn save_vkturn_config(
             new_cfg.password = profile.password;
             new_cfg.links = profile.links.iter().map(|h| format!("https://vk.com/call/join/{h}")).collect();
             new_cfg.auth_mode = if profile.token.is_some() { "profile_token" } else if !new_cfg.links.is_empty() { "manual" } else { "oauth" }.to_string();
+            if body.vk_auth_mode.is_none() && body.vk_hash_mode.is_none() {
+                if new_cfg.auth_mode == "manual" {
+                    new_cfg.vk_auth_mode = "vkcalls".to_string();
+                    new_cfg.vk_hash_mode = "manual".to_string();
+                } else {
+                    new_cfg.vk_auth_mode = "auto_js".to_string();
+                    new_cfg.vk_hash_mode = "auto_js".to_string();
+                }
+            }
             new_cfg.profile_token = profile.token;
             new_cfg.streams = profile.power.unwrap_or(0);
         } else {
@@ -345,6 +361,10 @@ pub async fn save_vkturn_config(
         // считаем режим ручным, но при явном auth_mode="oauth" требуем токен.
         if had_links_in_req {
             new_cfg.auth_mode = "manual".to_string();
+            if body.vk_auth_mode.is_none() && body.vk_hash_mode.is_none() {
+                new_cfg.vk_auth_mode = "vkcalls".to_string();
+                new_cfg.vk_hash_mode = "manual".to_string();
+            }
         }
     }
     if let Some(ref tok) = body.vk_token {
@@ -456,6 +476,9 @@ pub async fn save_vkturn_config(
     if let Some(ref di) = body.direct_ips {
         new_cfg.direct_ips = sanitize_multiline_list(di, 16384);
     }
+    if let Some(ias) = body.idle_auto_scale {
+        new_cfg.idle_auto_scale = ias;
+    }
     // Синхронизируем legacy peer/password в активный профиль, если их меняли напрямую
     if body.peer.is_some() || body.password.is_some() {
         if let Some(active_id) = new_cfg.active_profile_id.clone() {
@@ -491,6 +514,8 @@ pub async fn save_vkturn_config(
                 token: new_cfg.profile_token.clone(),
                 sub_uuid: None,
                 subscription_url: None,
+                cert_fingerprint: (!new_cfg.server_cert_fingerprint.trim().is_empty())
+                    .then(|| new_cfg.server_cert_fingerprint.trim().to_string()),
             });
             new_cfg.active_profile_id = Some(id);
         }
@@ -546,7 +571,14 @@ pub async fn save_vkturn_config(
     }
     if let Some(ref cert_fp) = body.server_cert_fingerprint {
         match crate::vkturn::validate_server_cert_fingerprint(cert_fp) {
-            Ok(norm) => new_cfg.server_cert_fingerprint = norm,
+            Ok(norm) => {
+                new_cfg.server_cert_fingerprint = norm.clone();
+                if let Some(active_id) = new_cfg.active_profile_id.clone() {
+                    if let Some(prof) = new_cfg.profiles.iter_mut().find(|p| p.id == active_id) {
+                        prof.cert_fingerprint = (!norm.is_empty()).then_some(norm);
+                    }
+                }
+            }
             Err(e) => return api_err(e),
         }
     }
@@ -669,7 +701,10 @@ pub async fn vkturn_action(
                 v.auth_mode = "oauth".to_string();
                 v.streams = 0;
                 v.vk_js_bootstrap.clear();
-                v.vk_hash_mode = "auto_api".to_string();
+                v.vk_auth_mode = "auto_js".to_string();
+                v.vk_hash_mode = "auto_js".to_string();
+                v.server_cert_fingerprint.clear();
+                v.idle_auto_scale = false;
                 v.active_profile_id = None;
                 v.profiles.clear();
                 v.subscriptions.clear();
@@ -1053,6 +1088,9 @@ pub(crate) fn build_probe_args(
     let mut probe_cfg = cfg.clone();
     probe_cfg.streams = 5;
     probe_cfg.exact_workers = true;
+    probe_cfg.auth_mode = "manual".to_string();
+    probe_cfg.vk_auth_mode = "vkcalls".to_string();
+    probe_cfg.vk_hash_mode = "manual".to_string();
     let transport = if cfg.turn_transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
     crate::vkturn::build_client_args_for_uds_with_transport_and_salt(
         &probe_cfg,
@@ -1242,6 +1280,7 @@ pub struct SaveVkTurnProfileReq {
     pub select: Option<bool>,
     pub apply_hashes: Option<bool>,
     pub auto_connect: Option<bool>,
+    pub cert_fingerprint: Option<String>,
 }
 
 /// Проверяет, можно ли автоматически запустить VK-туннель после сохранения профиля / импорта подписки.
@@ -1305,13 +1344,20 @@ pub async fn save_vkturn_profile(
         .and_then(|id| cfg.profiles.iter().position(|p| p.id == id));
 
     let parsed_link_present = parsed_link.is_some();
-    let (peer, password, threads_limit, power, token, sub_uuid, parsed_name, parsed_hashes) =
+    let (peer, password, threads_limit, power, token, sub_uuid, parsed_name, parsed_hashes, cert_fingerprint) =
         if let Some(pl) = parsed_link {
             let tl = body.threads_limit.or(pl.threads_limit);
             let pwr = crate::config::normalize_vkturn_power(
                 body.power.or(pl.power).unwrap_or(20),
                 tl,
             );
+            let fp = match body.cert_fingerprint.as_deref() {
+                Some(raw) => match crate::vkturn::validate_server_cert_fingerprint(raw) {
+                    Ok(norm) => (!norm.is_empty()).then_some(norm),
+                    Err(e) => return api_err(e),
+                },
+                None => pl.cert_fingerprint,
+            };
             (
                 pl.peer,
                 pl.password,
@@ -1321,6 +1367,7 @@ pub async fn save_vkturn_profile(
                 pl.sub_uuid,
                 pl.name,
                 pl.links,
+                fp,
             )
         } else {
             let existing = existing_idx.map(|i| &cfg.profiles[i]);
@@ -1359,7 +1406,14 @@ pub async fn save_vkturn_profile(
                 Some(t) => Some(t.to_string()),
                 None => existing.and_then(|p| p.token.clone()),
             };
-            (norm_peer, pw, tl, pwr, tok, existing.and_then(|p| p.sub_uuid.clone()), None, Vec::new())
+            let fp = match body.cert_fingerprint.as_deref() {
+                Some(raw) => match crate::vkturn::validate_server_cert_fingerprint(raw) {
+                    Ok(norm) => (!norm.is_empty()).then_some(norm),
+                    Err(e) => return api_err(e),
+                },
+                None => existing.and_then(|p| p.cert_fingerprint.clone()),
+            };
+            (norm_peer, pw, tl, pwr, tok, existing.and_then(|p| p.sub_uuid.clone()), None, Vec::new(), fp)
         };
 
     let final_name = body
@@ -1380,6 +1434,7 @@ pub async fn save_vkturn_profile(
         p.power = power;
         p.threads_limit = threads_limit;
         p.token = token;
+        p.cert_fingerprint = cert_fingerprint;
         if sub_uuid.is_some() {
             p.sub_uuid = sub_uuid;
         }
@@ -1396,6 +1451,7 @@ pub async fn save_vkturn_profile(
             token,
             sub_uuid,
             subscription_url: None,
+            cert_fingerprint,
         });
         id
     };
@@ -1819,6 +1875,94 @@ pub async fn reset_vkturn_device_id(State(state): State<AppState>) -> Response {
         "success": true,
         "device_id": new_id,
         "message": "Идентификатор устройства (device_id) обновлён"
+    }))
+}
+
+async fn probe_turn_ip_rtt(ip: &str) -> Option<u64> {
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    let Ok(ip_addr) = ip.parse::<std::net::IpAddr>() else {
+        return None;
+    };
+    let target = SocketAddr::new(ip_addr, 19302);
+    if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+        // RFC 5389 STUN Binding Request (20 bytes)
+        let mut stun_req = [0u8; 20];
+        stun_req[0] = 0x00;
+        stun_req[1] = 0x01;
+        stun_req[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        let mut txid = [0u8; 12];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut txid);
+        stun_req[8..20].copy_from_slice(&txid);
+        let started = Instant::now();
+        if sock.send_to(&stun_req, target).await.is_ok() {
+            let mut buf = [0u8; 256];
+            if let Ok(Ok((n, src))) =
+                tokio::time::timeout(Duration::from_millis(900), sock.recv_from(&mut buf)).await
+            {
+                if src == target && n >= 20 && buf[8..20] == txid {
+                    return Some(started.elapsed().as_millis().max(1) as u64);
+                }
+            }
+        }
+    }
+    let started = Instant::now();
+    if let Ok(Ok(_)) =
+        tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect(target))
+            .await
+    {
+        return Some(started.elapsed().as_millis().max(1) as u64);
+    }
+    None
+}
+
+/// POST /api/vkturn/test-subnets — быстрый замер RTT по 1–2 IP из каждой подсети TURN_SUBNETS.
+pub async fn test_vkturn_subnets(State(_state): State<AppState>) -> Response {
+    let mut handles = Vec::with_capacity(crate::vkturn::TURN_SUBNETS.len());
+    for spec in crate::vkturn::TURN_SUBNETS {
+        handles.push(tokio::spawn(async move {
+            let mut best_rtt: Option<u64> = None;
+            let mut tested_ip = spec.ips.first().copied().unwrap_or("").to_string();
+            for &ip in spec.ips.iter().take(2) {
+                if let Some(rtt) = probe_turn_ip_rtt(ip).await {
+                    if best_rtt.is_none_or(|b| rtt < b) {
+                        best_rtt = Some(rtt);
+                        tested_ip = ip.to_string();
+                    }
+                }
+            }
+            (spec.id, spec.title, spec.cidr, tested_ip, best_rtt)
+        }));
+    }
+
+    let mut results = Vec::new();
+    let mut best_subnet_id: Option<&'static str> = None;
+    let mut best_overall_rtt = u64::MAX;
+
+    for h in handles {
+        if let Ok((id, title, cidr, tested_ip, rtt_ms)) = h.await {
+            if let Some(rtt) = rtt_ms {
+                if rtt < best_overall_rtt {
+                    best_overall_rtt = rtt;
+                    best_subnet_id = Some(id);
+                }
+            }
+            results.push(json!({
+                "id": id,
+                "title": title,
+                "cidr": cidr,
+                "tested_ip": tested_ip,
+                "ok": rtt_ms.is_some(),
+                "rtt_ms": rtt_ms,
+            }));
+        }
+    }
+
+    api_ok(json!({
+        "success": true,
+        "best_subnet_id": best_subnet_id,
+        "results": results,
     }))
 }
 

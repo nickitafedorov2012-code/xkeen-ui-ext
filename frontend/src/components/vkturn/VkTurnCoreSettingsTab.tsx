@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { HelpTip } from '../ui/HelpTip'
 import type { VkTurnProfile, VkTurnStatus } from '../../types'
-import { saveVkTurnConfig } from '../../api'
+import { saveVkTurnConfig, testVkTurnSubnets, type VkTurnSubnetProbeResult } from '../../api'
 import { errMessage, normalizePower, POWER_STEPS } from './vkturnHelpers'
 
 interface VkTurnCoreSettingsTabProps {
@@ -33,6 +33,12 @@ export function VkTurnCoreSettingsTab({
   const [turnSubnet, setTurnSubnet] = useState(status.turn_subnet || '')
   const [customTurnIps, setCustomTurnIps] = useState(status.custom_turn_ips || '')
   const [clientIds, setClientIds] = useState((status.client_ids || []).join(', '))
+  const [idleAutoScale, setIdleAutoScale] = useState(Boolean(status.idle_auto_scale))
+  const [goobyEnabled, setGoobyEnabled] = useState(Boolean(status.gooby_enabled))
+  const [goobyStrategy, setGoobyStrategy] = useState(status.gooby_strategy || 'current')
+  const [testingSubnets, setTestingSubnets] = useState(false)
+  const [subnetResults, setSubnetResults] = useState<VkTurnSubnetProbeResult[]>([])
+  const [bestSubnetId, setBestSubnetId] = useState<string | null>(null)
 
   // Внутренняя маршрутизация ядра focsq (свёрнута по умолчанию)
   const [coreRoutingOpen, setCoreRoutingOpen] = useState(false)
@@ -65,6 +71,9 @@ export function VkTurnCoreSettingsTab({
         exact_workers: exactWorkers,
         allow_hash_redistribution: allowHashRedist,
         extra_threads: extraThreads,
+        idle_auto_scale: idleAutoScale,
+        gooby_enabled: goobyEnabled,
+        gooby_strategy: goobyStrategy,
         turn_transport: turnTransport,
         obfs_mode: obfsMode,
         srtp_mode: srtpMode,
@@ -89,6 +98,30 @@ export function VkTurnCoreSettingsTab({
       setSaving(false)
     }
   }
+
+  const handleTestSubnets = async () => {
+    setTestingSubnets(true)
+    try {
+      const res = await testVkTurnSubnets()
+      setSubnetResults(res.results || [])
+      setBestSubnetId(res.best_subnet_id ?? null)
+      const okCount = (res.results || []).filter((r) => r.ok).length
+      notify(
+        okCount > 0
+          ? `Проверка подсетей завершена: доступно ${okCount} из ${(res.results || []).length}`
+          : 'Ни одна подсеть TURN не ответила на пробу',
+        okCount === 0,
+      )
+    } catch (err) {
+      notify(errMessage(err, 'Не удалось проверить подсети TURN'), true)
+    } finally {
+      setTestingSubnets(false)
+    }
+  }
+
+  const linksCount = Math.max(status.links_count || 1, 1)
+  const overFiftyWarning = power > 50
+  const perLinkWarning = status.vk_hash_mode !== 'auto_js' && power > linksCount * 10
 
   return (
     <form
@@ -125,7 +158,30 @@ export function VkTurnCoreSettingsTab({
           ))}
         </div>
 
+        {(overFiftyWarning || perLinkWarning) && (
+          <div
+            data-testid="vkturn-workers-warning"
+            style={{
+              padding: '8px 12px',
+              borderRadius: 8,
+              background: 'rgba(245, 158, 11, 0.1)',
+              border: '1px solid rgba(245, 158, 11, 0.35)',
+              fontSize: 12.5,
+              color: '#fcd34d',
+              lineHeight: 1.45,
+            }}
+          >
+            ⚠️ {overFiftyWarning
+              ? 'Выбрано больше 50 потоков: эмпирический потолок VK ~50 потоков, на роутере 24/7 рекомендуется 10–20 потоков для защиты аккаунта.'
+              : `Выбрано больше 10 потоков на 1 ссылку (${power} / ${linksCount}): возможны ошибки квоты STUN 486 — добавьте запасные ссылки или снизьте потоки.`}
+          </div>
+        )}
+
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+            <input type="checkbox" checked={idleAutoScale} onChange={(e) => setIdleAutoScale(e.target.checked)} />
+            <span>Снижать потоки в простое до 4 (<code>SCALE_WORKERS</code>)</span>
+          </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
             <input type="checkbox" checked={exactWorkers} onChange={(e) => setExactWorkers(e.target.checked)} />
             <span>Точное число воркеров (<code>--exact-workers</code>)</span>
@@ -226,6 +282,79 @@ export function VkTurnCoreSettingsTab({
             />
           </label>
         </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            data-testid="vkturn-test-subnets-btn"
+            disabled={testingSubnets}
+            onClick={handleTestSubnets}
+            style={{ fontSize: 12.5, padding: '5px 12px' }}
+          >
+            {testingSubnets ? 'Проверяю подсети…' : 'Проверить TURN-подсети'}
+          </button>
+          {turnTransport !== 'udp' && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={goobyEnabled}
+                  onChange={(e) => setGoobyEnabled(e.target.checked)}
+                />
+                <span>Включить Gooby (DPI-обход TCP)</span>
+              </label>
+              {goobyEnabled && (
+                <select
+                  aria-label="Стратегия Gooby"
+                  value={goobyStrategy}
+                  onChange={(e) => setGoobyStrategy(e.target.value)}
+                  style={{ fontSize: 12.5, padding: '4px 8px' }}
+                >
+                  <option value="current">current</option>
+                  <option value="gentle">gentle</option>
+                  <option value="extended">extended</option>
+                </select>
+              )}
+            </div>
+          )}
+        </div>
+
+        {subnetResults.length > 0 && (
+          <div
+            data-testid="vkturn-subnet-results"
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+              gap: 8,
+            }}
+          >
+            {subnetResults.map((r) => {
+              const isBest = bestSubnetId === r.id
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  className={turnSubnet === r.id ? 'btn btn-primary' : 'btn btn-secondary'}
+                  onClick={() => setTurnSubnet(r.id)}
+                  style={{
+                    textAlign: 'left',
+                    padding: '7px 10px',
+                    fontSize: 12,
+                    border: isBest ? '1px solid #22c55e' : undefined,
+                  }}
+                >
+                  <div style={{ fontWeight: 600 }}>
+                    {r.title} {isBest ? '★' : ''}
+                  </div>
+                  <div style={{ fontSize: 11.5, opacity: 0.85 }}>
+                    {r.ok && r.rtt_ms !== null ? `RTT: ${r.rtt_ms} мс (${r.tested_ip})` : 'Не отвечает'}
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
       </div>
 
       {/* Блок 3: Свёрнутый спойлер внутренней маршрутизации ядра focsq */}

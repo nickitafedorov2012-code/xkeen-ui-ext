@@ -1,13 +1,30 @@
-name: Build focsq core
+name: Build csqtt core
 
-# Ядро VK-туннеля (клиент из luminescq/focsq v2.0.0 / mobile/rust-client v2.5.0) для роутеров ARM64.
-# Тег focsq-core-<короткий коммит> должен совпадать с CORE_TAG в backend/src/vkturn/mod.rs.
-# Релиз ядра не помечается «последним», чтобы автообновление панели его не подхватило.
+# Сборка ядра VK-туннеля (клиент из csqttr/rust-client) для роутеров ARM64 (Keenetic).
+# По умолчанию клонирует форк nickitafedorov2012-code/csqttr (ветка main) и собирает статический
+# бинарник musl с LuaJIT sandbox, защитой DNS-релея, --bootstrap-dns и --server-cert-fingerprint.
 
 on:
   workflow_dispatch:
+    inputs:
+      csqtt_repo:
+        description: "Git repository URL of csqttr fork"
+        required: false
+        default: "https://github.com/nickitafedorov2012-code/csqttr.git"
+        type: string
+      csqtt_ref:
+        description: "Branch, tag, or commit SHA in csqttr"
+        required: false
+        default: "main"
+        type: string
+      release_tag:
+        description: "Optional GitHub release tag in xkeen-ui-ext (empty = artifact only)"
+        required: false
+        default: ""
+        type: string
   push:
     tags:
+      - 'csqttr-core-*'
       - 'focsq-core-*'
 
 permissions:
@@ -21,57 +38,69 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install zig and cargo-zigbuild
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: "csqttr-core-arm64"
+          shared-key: "csqttr-core-arm64"
+
+      - name: Install prebuilt cargo-zigbuild
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Install zig
         run: |
           python3 -m pip install --user ziglang==0.14.1
           mkdir -p "$HOME/.local/bin"
           printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > "$HOME/.local/bin/zig"
           chmod +x "$HOME/.local/bin/zig"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          cargo install --version 0.24.1 --locked cargo-zigbuild
 
       - name: Build
+        env:
+          CSQTT_REPO: ${{ inputs.csqtt_repo || 'https://github.com/nickitafedorov2012-code/csqttr.git' }}
+          CSQTT_REF: ${{ inputs.csqtt_ref || 'main' }}
         run: |
           chmod +x scripts/build-csqtt-core.sh
-          scripts/build-csqtt-core.sh "$RUNNER_TEMP/focsq"
-          cp "$RUNNER_TEMP/focsq/out/"* .
-          ls -la csqtt-client-linux-arm64 SHA256SUMS LICENSE-focsq.md
+          scripts/build-csqtt-core.sh "$RUNNER_TEMP/csqttr"
+          cp "$RUNNER_TEMP/csqttr/out/"* .
+          ls -la csqtt-client-linux-arm64 csqtt-client-linux-arm64.gz SHA256SUMS LICENSE-*.md
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: focsq-core
+          name: csqtt-core
           path: |
             csqtt-client-linux-arm64
+            csqtt-client-linux-arm64.gz
             SHA256SUMS
-            LICENSE-focsq.md
+            LICENSE-*.md
 
   publish-release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: focsq-core
+          name: csqtt-core
           path: artifacts
 
       - name: Publish core release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: Ядро VK-туннеля ${{ github.ref_name }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: Ядро VK-туннеля ${{ inputs.release_tag || github.ref_name }}
           make_latest: "false"
           body: |
-            Клиент VK-туннеля из https://github.com/luminescq/focsq (релиз v2.0.0, mobile/rust-client v2.5.0),
-            собранный для роутеров Keenetic с процессором ARM64. Лицензия в файле LICENSE-focsq.md.
-            Роутерные доработки (Multi-WAN SO_MARK, --device-id, --allow-hash-redistribution):
-            scripts/csqtt-router-patch/focsq-router.patch, сборка — scripts/build-csqtt-core.sh.
+            Клиент VK-туннеля `csqtt-client` (`aarch64-unknown-linux-musl`) для роутеров Keenetic ARM64,
+            собранный в GitHub Actions через `scripts/build-csqtt-core.sh`.
           files: |
             artifacts/csqtt-client-linux-arm64
+            artifacts/csqtt-client-linux-arm64.gz
             artifacts/SHA256SUMS
-            artifacts/LICENSE-focsq.md
+            artifacts/LICENSE-*.md

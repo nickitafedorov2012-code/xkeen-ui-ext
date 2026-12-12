@@ -433,35 +433,160 @@ pub fn verify_core_checksum(expected: Option<&str>, actual: &str) -> Result<(), 
     verify_release_checksum(actual, expected)
 }
 
-/// Извлекает ожидаемый SHA-256 хеш из текста чексуммы (GNU format, BSD format или plain hash)
+/// Проверяет, что строка является валидным 64-символьным SHA-256 hex.
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Извлекает SHA-256 из поля `asset.digest` GitHub Releases API (формат `sha256:<64hex>`, регистронезависимо).
+pub fn extract_sha256_from_digest(digest: Option<&str>) -> Option<String> {
+    let raw = digest?.trim();
+    if raw.len() < 7 {
+        return None;
+    }
+    let (prefix, rest) = raw.split_at(7);
+    if !prefix.eq_ignore_ascii_case("sha256:") {
+        return None;
+    }
+    let hex_part = rest.trim();
+    if is_valid_sha256_hex(hex_part) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Определяет, является ли ассет GitHub Release файлом контрольных сумм SHA-256.
+pub fn is_checksum_asset_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    for bad_ext in [".gz", ".tgz", ".zip", ".xz", ".bz2", ".sig", ".asc", ".deb", ".rpm", ".ipk"] {
+        if lower.ends_with(bad_ext) {
+            return false;
+        }
+    }
+    lower.ends_with(".sha256")
+        || lower.ends_with(".sha256sum")
+        || lower.ends_with(".sha256sums")
+        || lower.contains("sha256sum")
+        || lower.contains("sha256sums")
+        || lower.contains("checksums")
+        || lower.contains("checksum")
+}
+
+/// Выбирает до 4 checksum-ассетов из релиза, приоритизируя точный `<target_filename>.sha256*`.
+pub fn select_checksum_assets<'a>(
+    assets: &'a [MihomoReleaseAsset],
+    target_filename: &str,
+) -> Vec<&'a MihomoReleaseAsset> {
+    const MAX_CHECKSUM_ASSETS: usize = 4;
+    let target_lower = target_filename.trim().to_ascii_lowercase();
+    let mut exact: Vec<&MihomoReleaseAsset> = Vec::new();
+    let mut generic: Vec<&MihomoReleaseAsset> = Vec::new();
+
+    for asset in assets {
+        if !is_checksum_asset_name(&asset.name) {
+            continue;
+        }
+        let name_lower = asset.name.trim().to_ascii_lowercase();
+        if !target_lower.is_empty() && name_lower.starts_with(&target_lower) {
+            exact.push(asset);
+        } else {
+            generic.push(asset);
+        }
+    }
+
+    exact.into_iter().chain(generic).take(MAX_CHECKSUM_ASSETS).collect()
+}
+
+fn strip_checksum_token_wrappers(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '*' | '"' | '\'' | '(' | ')' | '[' | ']' | '|' | ',' | ';' | ':' | '<' | '>'
+        )
+    })
+}
+
+fn token_as_sha256_hex(token: &str) -> Option<String> {
+    let cleaned = strip_checksum_token_wrappers(token);
+    if is_valid_sha256_hex(cleaned) {
+        return Some(cleaned.to_ascii_lowercase());
+    }
+    extract_sha256_from_digest(Some(cleaned))
+}
+
+fn token_matches_target_filename(token: &str, target_base: &str) -> bool {
+    let cleaned = strip_checksum_token_wrappers(token)
+        .trim_start_matches('*')
+        .trim_start_matches("./");
+    if cleaned.is_empty() {
+        return false;
+    }
+    let base = cleaned.rsplit('/').next().unwrap_or(cleaned);
+    base == target_base || base.eq_ignore_ascii_case(target_base)
+}
+
+/// Извлекает ожидаемый SHA-256 хеш из текста чексуммы:
+/// GNU (`<hex>  file`, `<hex> *file`), BSD (`SHA256 (file) = <hex>`), `file: <hex>`,
+/// markdown-таблиц (`| file | `<hex>` |`), списков с бэктиками и plain single-hash файлов.
 pub fn extract_hash_from_checksum_text(text: &str, target_filename: &str) -> Option<String> {
     let clean_target = target_filename.trim();
+    let target_base = clean_target.rsplit('/').next().unwrap_or(clean_target);
+
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() == 1 && parts[0].len() == 64 && parts[0].chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(parts[0].to_ascii_lowercase());
+
+        // Plain single-hash файл (например, `foo.tar.gz.sha256` содержит только 64 hex)
+        let ws_parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if ws_parts.len() == 1 {
+            if let Some(hex) = token_as_sha256_hex(ws_parts[0]) {
+                return Some(hex);
+            }
         }
-        if parts.len() >= 2 {
-            let p0 = parts[0];
-            let p1 = parts[1].trim_start_matches('*');
-            if p0.len() == 64 && p0.chars().all(|c| c.is_ascii_hexdigit()) {
-                if clean_target.is_empty() || p1.contains(clean_target) {
-                    return Some(p0.to_ascii_lowercase());
+
+        // Разбиваем строку по пробелам и разделителям markdown-таблицы `|`
+        let mut tokens: Vec<&str> = Vec::new();
+        for seg in trimmed.split(|c: char| c.is_whitespace() || c == '|') {
+            let s = seg.trim();
+            if s.is_empty() {
+                continue;
+            }
+            tokens.push(s);
+            // Поддержка склеенных пар `file:hex` и `file=hex` (но не `sha256:hex`, его разберёт token_as_sha256_hex)
+            if let Some((lhs, rhs)) = s.split_once('=') {
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    tokens.push(lhs);
+                    tokens.push(rhs);
                 }
             }
-            if parts.len() >= 4 && parts[0].eq_ignore_ascii_case("SHA256") && parts[2] == "=" {
-                let hash = parts[3];
-                if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                    let file_part = parts[1].trim_matches(|c| c == '(' || c == ')');
-                    if clean_target.is_empty() || file_part.contains(clean_target) {
-                        return Some(hash.to_ascii_lowercase());
-                    }
+            if let Some((lhs, rhs)) = s.split_once(':') {
+                if !lhs.eq_ignore_ascii_case("sha256") && !lhs.is_empty() && !rhs.is_empty() {
+                    tokens.push(lhs);
+                    tokens.push(rhs);
                 }
             }
+        }
+
+        let found_hash = tokens.iter().find_map(|t| token_as_sha256_hex(t));
+        let Some(hash) = found_hash else {
+            continue;
+        };
+
+        if target_base.is_empty() {
+            return Some(hash);
+        }
+
+        let file_matched = tokens
+            .iter()
+            .any(|t| token_matches_target_filename(t, target_base));
+        if file_matched {
+            return Some(hash);
         }
     }
     None
@@ -2337,6 +2462,8 @@ pub struct MihomoReleaseAsset {
     pub browser_download_url: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize, Clone, Debug)]
@@ -2579,6 +2706,175 @@ async fn fetch_mihomo_releases(
     .await
     .map(|(list, _)| list)
     .map_err(|_| "Не удалось получить список релизов Mihomo с GitHub".into())
+}
+
+/// Точечный запрос релиза GitHub по тегу (`/repos/{repo}/releases/tags/{tag}`) с поддержкой локального прокси.
+pub(crate) async fn fetch_github_release_by_tag(
+    direct: &reqwest::Client,
+    proxy_url: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<MihomoRelease, String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+    let candidates = build_transport_candidates(direct, proxy_url, &[]);
+    race_candidates(candidates, move |http| {
+        let u = url.clone();
+        async move {
+            let res = http
+                .get(&u)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "xkeen-route")
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .map_err(|e| format!("сетевая ошибка: {e}"))?;
+            if !res.status().is_success() {
+                return Err(format!("HTTP статус {}", res.status()));
+            }
+            res.json::<MihomoRelease>()
+                .await
+                .map_err(|e| format!("JSON ошибка: {e}"))
+        }
+    })
+    .await
+    .map(|(rel, _)| rel)
+    .map_err(|e| format!("Не удалось получить релиз {repo}@{tag}: {e}"))
+}
+
+/// Скачивание текстового файла (манифеста контрольных сумм) через safe_http с fallback через локальный прокси.
+pub(crate) async fn fetch_text_with_proxy_fallback(
+    url: &str,
+    proxy_url: Option<&str>,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let headers = [("User-Agent", "xkeen-route")];
+    let mut last_err = String::new();
+
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        match crate::safe_http::fetch_bytes_bounded_with_proxy(
+            url,
+            max_bytes,
+            timeout_secs,
+            false,
+            &headers,
+            Some(proxy),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                return String::from_utf8(bytes)
+                    .map_err(|e| format!("Ответ не является валидным UTF-8: {e}"));
+            }
+            Err(e) => {
+                last_err = format!("proxy: {e}");
+            }
+        }
+    }
+
+    match crate::safe_http::fetch_bytes_bounded_with_proxy(
+        url,
+        max_bytes,
+        timeout_secs,
+        false,
+        &headers,
+        None,
+    )
+    .await
+    {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|e| format!("Ответ не является валидным UTF-8: {e}")),
+        Err(e) => {
+            if last_err.is_empty() {
+                Err(format!("direct: {e}"))
+            } else {
+                Err(format!("{last_err}; direct: {e}"))
+            }
+        }
+    }
+}
+
+/// Единый fail-closed резолвер SHA-256 для ассета GitHub Release (для Mihomo и Zapret 2):
+/// Приоритет: (1) `asset.digest` -> (2) checksum-ассеты в `release.assets` (до 4 шт.) ->
+/// (3) `release.body` -> (4) `extra_checksum_urls` (до 4 шт.).
+pub(crate) async fn resolve_release_asset_sha256(
+    rel: Option<&MihomoRelease>,
+    asset: Option<&MihomoReleaseAsset>,
+    target_filename: &str,
+    proxy_url: Option<&str>,
+    extra_checksum_urls: &[String],
+) -> Result<(String, String), String> {
+    let mut checked_sources: Vec<String> = Vec::new();
+
+    // 1. Приоритет 1: asset.digest из GitHub Releases API
+    if let Some(a) = asset {
+        if let Some(hash) = extract_sha256_from_digest(a.digest.as_deref()) {
+            return Ok((hash, format!("asset.digest ({})", a.name)));
+        }
+        checked_sources.push(format!("asset.digest({})", a.name));
+    }
+
+    // 2. Приоритет 2: checksum-ассеты из release.assets (лимит <= 4)
+    let mut fetched_urls: Vec<String> = Vec::new();
+    if let Some(r) = rel {
+        for cs_asset in select_checksum_assets(&r.assets, target_filename) {
+            fetched_urls.push(cs_asset.browser_download_url.clone());
+            match fetch_text_with_proxy_fallback(
+                &cs_asset.browser_download_url,
+                proxy_url,
+                512 * 1024,
+                15,
+            )
+            .await
+            {
+                Ok(text) => {
+                    if let Some(hash) = extract_hash_from_checksum_text(&text, target_filename) {
+                        return Ok((hash, format!("checksum-ассет {}", cs_asset.name)));
+                    }
+                    checked_sources.push(format!("asset:{} (хеш для '{target_filename}' не найден)", cs_asset.name));
+                }
+                Err(e) => {
+                    checked_sources.push(format!("asset:{} ({e})", cs_asset.name));
+                }
+            }
+        }
+
+        // 3. Приоритет 3: описание релиза release.body
+        if let Some(hash) = extract_hash_from_checksum_text(&r.body, target_filename) {
+            return Ok((hash, format!("release.body ({})", r.tag_name)));
+        }
+        checked_sources.push(format!("release.body({})", r.tag_name));
+    } else {
+        checked_sources.push("release-metadata(не получены)".to_string());
+    }
+
+    // 4. Приоритет 4: дополнительные прямые URL контрольных сумм (до 4 шт., без дублей)
+    for url in extra_checksum_urls.iter().take(4) {
+        if fetched_urls.iter().any(|u| u == url) {
+            continue;
+        }
+        fetched_urls.push(url.clone());
+        match fetch_text_with_proxy_fallback(url, proxy_url, 512 * 1024, 15).await {
+            Ok(text) => {
+                if let Some(hash) = extract_hash_from_checksum_text(&text, target_filename) {
+                    return Ok((hash, format!("manifest URL {url}")));
+                }
+                checked_sources.push(format!("url:{url} (хеш для '{target_filename}' не найден)"));
+            }
+            Err(e) => {
+                checked_sources.push(format!("url:{url} ({e})"));
+            }
+        }
+    }
+
+    Err(format!(
+        "проверены источники: {}",
+        if checked_sources.is_empty() {
+            "нет источников".to_string()
+        } else {
+            checked_sources.join("; ")
+        }
+    ))
 }
 
 async fn fetch_mihomo_releases_cached(
@@ -2948,32 +3244,94 @@ pub async fn mihomo_install(
     if req.sha256.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         crate::log_w!("[Mihomo Update] Клиентский req.sha256 проигнорирован политикой безопасности (AUDIT-001)");
     }
-    let mut expected_sha256: Option<String> = None;
-
     let rels = fetch_mihomo_releases_cached(&state.http, &proxy_url, &[])
         .await
         .unwrap_or_default();
-    let matched_rel = rels.iter()
-        .find(|r| r.tag_name.eq_ignore_ascii_case(tag) || r.tag_name.trim_start_matches('v') == tag.trim_start_matches('v'));
+    let mut matched_rel: Option<MihomoRelease> = rels
+        .iter()
+        .find(|r| {
+            r.tag_name.eq_ignore_ascii_case(tag)
+                || r.tag_name.trim_start_matches('v') == tag.trim_start_matches('v')
+        })
+        .cloned();
 
-    let download_url = if let Some(validated) = validated_custom_url {
-        if let Some(asset_name) = validated.rsplit('/').next() {
-            if let Some(rel) = matched_rel {
-                expected_sha256 = extract_hash_from_checksum_text(&rel.body, asset_name);
+    // Если нужный тег не попал в кэш первых 8 релизов (или кэш не загрузился) — точечно запрашиваем релиз по тегу
+    if matched_rel.is_none() {
+        let mut tag_candidates = vec![tag.to_string()];
+        if !tag.starts_with('v') && !tag.eq_ignore_ascii_case("Prerelease-Alpha") {
+            tag_candidates.push(format!("v{tag}"));
+        } else if let Some(stripped) = tag.strip_prefix('v') {
+            if !stripped.is_empty() {
+                tag_candidates.push(stripped.to_string());
             }
         }
-        validated
-    } else {
-        let matched = matched_rel.and_then(|r| find_mihomo_asset_with_variant(&r.assets, arch, req.without_gvisor));
+        for candidate_tag in tag_candidates.into_iter().take(2) {
+            if let Ok(rel) = fetch_github_release_by_tag(&state.http, &proxy_url, "MetaCubeX/mihomo", &candidate_tag).await {
+                matched_rel = Some(rel);
+                break;
+            }
+        }
+    }
 
-        if let (Some(rel), Some(asset)) = (matched_rel, matched) {
-            expected_sha256 = extract_hash_from_checksum_text(&rel.body, &asset.name);
-            asset.browser_download_url.clone()
-        } else if let Some(asset) = matched {
-            asset.browser_download_url.clone()
+    let (download_url, matched_asset, target_asset_name): (String, Option<MihomoReleaseAsset>, String) =
+        if let Some(validated) = validated_custom_url {
+            let asset_name = validated.rsplit('/').next().unwrap_or("").to_string();
+            let found_asset = matched_rel.as_ref().and_then(|r| {
+                r.assets
+                    .iter()
+                    .find(|a| a.name == asset_name || a.browser_download_url == validated)
+                    .cloned()
+            });
+            (validated, found_asset, asset_name)
         } else {
-            let clean_tag = if tag.starts_with('v') || tag == "Prerelease-Alpha" { tag.to_string() } else { format!("v{tag}") };
-            format!("https://github.com/MetaCubeX/mihomo/releases/download/{clean_tag}/mihomo-linux-{arch}-{clean_tag}.gz")
+            let matched = matched_rel
+                .as_ref()
+                .and_then(|r| find_mihomo_asset_with_variant(&r.assets, arch, req.without_gvisor))
+                .cloned();
+            if let Some(asset) = matched {
+                let url = asset.browser_download_url.clone();
+                let name = asset.name.clone();
+                (url, Some(asset), name)
+            } else {
+                let clean_tag = if tag.starts_with('v') || tag == "Prerelease-Alpha" {
+                    tag.to_string()
+                } else {
+                    format!("v{tag}")
+                };
+                let url = format!(
+                    "https://github.com/MetaCubeX/mihomo/releases/download/{clean_tag}/mihomo-linux-{arch}-{clean_tag}.gz"
+                );
+                let name = format!("mihomo-linux-{arch}-{clean_tag}.gz");
+                (url, None, name)
+            }
+        };
+
+    // Fail-fast + fail-closed: разрешаем ожидаемый SHA-256 ДО скачивания многомегабайтного архива
+    let expected_sha256 = match resolve_release_asset_sha256(
+        matched_rel.as_ref(),
+        matched_asset.as_ref(),
+        &target_asset_name,
+        Some(&proxy_url),
+        &[],
+    )
+    .await
+    {
+        Ok((hash, source)) => {
+            crate::log_i!(
+                "[Mihomo Update] Ожидаемый SHA-256 для '{}' получен из {}: {hash}",
+                target_asset_name,
+                source
+            );
+            Some(hash)
+        }
+        Err(details) => {
+            crate::log_e!(
+                "[Mihomo Update] Ожидаемый SHA-256 для '{}' не найден до скачивания ({details})",
+                target_asset_name
+            );
+            return api_err(
+                "Ошибка верификации SHA-256 ядра Mihomo: Контрольная сумма SHA-256 не опубликована в релизе — установка отменена в целях безопасности",
+            );
         }
     };
 
@@ -3463,16 +3821,19 @@ mod tests {
                 name: "mihomo-linux-amd64-v1.19.31.gz".into(),
                 browser_download_url: "https://example.com/amd64".into(),
                 size: 10000000,
+                digest: None,
             },
             MihomoReleaseAsset {
                 name: "mihomo-linux-arm64-v1.19.31.gz".into(),
                 browser_download_url: "https://example.com/arm64".into(),
                 size: 10000000,
+                digest: None,
             },
             MihomoReleaseAsset {
                 name: "mihomo-linux-mipsle-softfloat-v1.19.31.gz".into(),
                 browser_download_url: "https://example.com/mipsle".into(),
                 size: 10000000,
+                digest: None,
             },
         ];
 
@@ -4184,6 +4545,7 @@ mod tests {
             name: name.to_string(),
             browser_download_url: format!("https://example.com/{name}"),
             size: 1024,
+            digest: None,
         };
         // В реальном GitHub API ассеты отсортированы по алфавиту: hardfloat идёт ПЕРЕД softfloat!
         let assets = vec![
@@ -4213,5 +4575,121 @@ mod tests {
         let only_hardfloat = vec![make_asset("mihomo-linux-mipsle-hardfloat-v1.19.31.gz")];
         assert!(find_mihomo_asset_with_variant(&only_hardfloat, "mipsle-softfloat", false).is_none());
         assert!(find_mihomo_asset_with_variant(&only_hardfloat, "mipsle", true).is_none());
+    }
+
+    #[test]
+    fn regression_12_extract_sha256_from_digest_and_markdown_checksum_variants() {
+        let h_upper = "A".repeat(64);
+        let h_lower = "a".repeat(64);
+        let h_other = "b".repeat(64);
+
+        // 1. asset.digest (sha256:<64hex>, регистронезависимо)
+        assert_eq!(
+            extract_sha256_from_digest(Some(&format!("SHA256:{h_upper}"))).as_deref(),
+            Some(h_lower.as_str())
+        );
+        assert_eq!(
+            extract_sha256_from_digest(Some(&format!("  sha256:{h_lower}  "))).as_deref(),
+            Some(h_lower.as_str())
+        );
+        assert!(extract_sha256_from_digest(Some("md5:1234")).is_none());
+        assert!(extract_sha256_from_digest(Some("sha256:short")).is_none());
+        assert!(extract_sha256_from_digest(None).is_none());
+
+        // 2. Markdown-таблица с бэктиками
+        let md_table = format!(
+            "| File | SHA256 |\n|---|---|\n| `mihomo-linux-amd64-v1.19.0.gz` | `{h_other}` |\n| `mihomo-linux-arm64-v1.19.0.gz` | `{h_upper}` |\n"
+        );
+        assert_eq!(
+            extract_hash_from_checksum_text(&md_table, "mihomo-linux-arm64-v1.19.0.gz").as_deref(),
+            Some(h_lower.as_str())
+        );
+
+        // 3. Формат `name: hex` и бэктики
+        let colon_fmt = format!("- `mihomo-linux-arm64-v1.19.0.gz`: `{h_upper}`\n");
+        assert_eq!(
+            extract_hash_from_checksum_text(&colon_fmt, "mihomo-linux-arm64-v1.19.0.gz").as_deref(),
+            Some(h_lower.as_str())
+        );
+
+        // 4. Не путаем `file.gz` с `file.gz.sha256`
+        let similar_names = format!("{h_other}  mihomo-linux-arm64-v1.19.0.gz.sha256\n");
+        assert!(extract_hash_from_checksum_text(&similar_names, "mihomo-linux-arm64-v1.19.0.gz").is_none());
+
+        // 5. Отбор checksum-ассетов (лимит 4 и приоритет точного имени)
+        let mk = |name: &str| MihomoReleaseAsset {
+            name: name.into(),
+            browser_download_url: format!("https://github.com/MetaCubeX/mihomo/releases/download/v1/{name}"),
+            size: 100,
+            digest: None,
+        };
+        let assets = vec![
+            mk("mihomo-linux-arm64-v1.gz"),
+            mk("SHA256SUMS"),
+            mk("checksums.txt"),
+            mk("extra1.sha256"),
+            mk("extra2.sha256"),
+            mk("mihomo-linux-arm64-v1.gz.sha256"),
+        ];
+        let picked = select_checksum_assets(&assets, "mihomo-linux-arm64-v1.gz");
+        assert_eq!(picked.len(), 4);
+        assert_eq!(picked[0].name, "mihomo-linux-arm64-v1.gz.sha256");
+    }
+
+    #[tokio::test]
+    async fn regression_12_resolve_release_asset_sha256_priority_and_fail_closed() {
+        let digest_hash = "1".repeat(64);
+        let body_hash = "2".repeat(64);
+        let target = "mihomo-linux-arm64-v1.19.10.gz";
+
+        // 1. Приоритет asset.digest выше release.body
+        let asset_with_digest = MihomoReleaseAsset {
+            name: target.into(),
+            browser_download_url: format!("https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/{target}"),
+            size: 1024,
+            digest: Some(format!("sha256:{digest_hash}")),
+        };
+        let rel = MihomoRelease {
+            tag_name: "v1.19.10".into(),
+            name: None,
+            published_at: None,
+            prerelease: false,
+            body: format!("| `{target}` | `{body_hash}` |"),
+            assets: vec![asset_with_digest.clone()],
+        };
+        let (resolved, src) = resolve_release_asset_sha256(Some(&rel), Some(&asset_with_digest), target, None, &[])
+            .await
+            .expect("digest must resolve");
+        assert_eq!(resolved, digest_hash);
+        assert!(src.contains("asset.digest"));
+
+        // 2. Fallback на release.body (markdown-таблица) при отсутствии digest
+        let asset_no_digest = MihomoReleaseAsset { digest: None, ..asset_with_digest.clone() };
+        let rel_body_only = MihomoRelease {
+            assets: vec![asset_no_digest.clone()],
+            ..rel.clone()
+        };
+        let (resolved_body, src_body) =
+            resolve_release_asset_sha256(Some(&rel_body_only), Some(&asset_no_digest), target, None, &[])
+                .await
+                .expect("body markdown must resolve");
+        assert_eq!(resolved_body, body_hash);
+        assert!(src_body.contains("release.body"));
+
+        // 3. Fail-closed при отсутствии хеша во всех источниках (с перечислением проверенных источников)
+        let rel_empty = MihomoRelease {
+            body: "No checksums here".into(),
+            assets: vec![asset_no_digest.clone()],
+            ..rel
+        };
+        let err = resolve_release_asset_sha256(Some(&rel_empty), Some(&asset_no_digest), target, None, &[])
+            .await
+            .expect_err("missing sha256 must fail closed");
+        assert!(err.contains("asset.digest"));
+        assert!(err.contains("release.body"));
+
+        // 4. Несовпадение хеша отклоняется verify_core_checksum
+        assert!(verify_core_checksum(Some(&digest_hash), &body_hash).is_err());
+        assert!(verify_core_checksum(None, &body_hash).is_err());
     }
 }

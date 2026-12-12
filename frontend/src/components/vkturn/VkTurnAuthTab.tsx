@@ -52,8 +52,8 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
   const hasToken = Boolean(status.vk_token_present ?? status.has_token)
   const authRequired = status.phase === 'auth_required'
   const isFormExpanded = !hasToken || authRequired || showTokenForm
-  const currentAuthMode = status.vk_auth_mode || 'vkcalls'
-  const currentHashMode = status.vk_hash_mode || 'auto_api'
+  const currentAuthMode = status.vk_auth_mode || 'auto_js'
+  const currentHashMode = status.vk_hash_mode || 'auto_js'
 
   const handleSaveToken = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -329,10 +329,12 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
                 border: '1px solid rgba(245, 158, 11, 0.25)',
                 fontSize: 12,
                 color: 'var(--text-secondary)',
+                lineHeight: 1.5,
               }}
             >
-              🛡️ <strong>Анти-бан памятка:</strong> используйте отдельный (не основной) аккаунт VK, не включайте 80–100
-              потоков без необходимости и не используйте один токен одновременно на нескольких устройствах.
+              🛡️ <strong>Памятка по безопасности аккаунта VK:</strong> после отключения анонимных звонков (<code>error_code=960</code>)
+              рабочим остаётся режим <strong>«Авто ВК»</strong> на <strong>прогретом</strong> аккаунте (не используйте свежие новореги — высокий риск
+              пермабана). Оптимальный профиль 24/7 для роутера — <strong>10–20 потоков</strong>, не используйте один токен на нескольких устройствах.
             </div>
           </>
         )}
@@ -348,7 +350,7 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {[
-                { id: 'auto_js', label: 'Авто ВК' },
+                { id: 'auto_js', label: 'Авто ВК (рекомендуется)' },
                 { id: 'vkcalls', label: 'Звонки' },
                 { id: 'legacy', label: 'Legacy (старый)' },
               ].map((opt) => (
@@ -373,7 +375,7 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {[
-                { id: 'auto_js', label: 'Авто ВК' },
+                { id: 'auto_js', label: 'Авто ВК (рекомендуется)' },
                 { id: 'auto_api', label: 'Авто API' },
                 { id: 'manual', label: 'Ручной' },
               ].map((opt) => (

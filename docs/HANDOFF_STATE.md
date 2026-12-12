@@ -1,6 +1,100 @@
 # HANDOFF STATE — XKeen Route
 
-## Последнее обновление: 2026-12-12 20:13 MSK
+## Последнее обновление: 2026-12-13 00:40 MSK
+
+## Статус: [DONE] — Реализация пакета P0/P1/P2 для `csqttr/` и `vkturn/`
+
+### Выполненные шаги `[DONE]`
+- **P0 1.1 (`csqttr/rust-client/vendor/gooby/src/lua.rs`):** LuaJIT переведён в песочницу (`StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::BIT`), удалены `dofile`/`loadfile`/`load`/`loadstring`/`require`/`module`/`os`/`io`/`package`/`debug`/`ffi`/`jit`, добавлены лимит памяти (4 МБ) и лимит инструкций (`set_hook`), добавлены тесты `sandbox_rejects_dangerous_stdlib_and_infinite_loops`, `sandbox_allows_valid_gooby_fragment_tls_sni_strategy`, `sandbox_memory_limit_blocks_memory_bomb`.
+- **P0 1.2 (`csqttr/rust-server/{web_panel.rs, main.rs}`):** закрыта утечка `web_secret_path` на корневой `/manifest.webmanifest` и PWA-роутах, из `authorized()` убрана проверка `startup_main_password`/`db.main_password`, добавлен rate-limiter для `X-Api-Key` / `Authorization: Bearer` (`MAX_API_AUTH_ATTEMPTS`), добавлен `--web-bind` (`CSQTT_WEB_BIND`); тесты `secret_path_hides_root_manifest_and_serves_under_secret_prefix`, `api_rejects_tunnel_main_password_and_rate_limits_failures`, CLI-тест `--web-bind`.
+- **P0 1.3 (`xkeen-ui-ext-main/backend/src/vkturn/{health.rs, mod.rs, auth.rs, tunnel.rs}`, `config.rs`, UI):** персистентность `auto_call_ids` в `active_calls.json` (`/tmp/xkeen-route/csqtt/active_calls.json` в `flash_safe_mode`) с очисткой при старте `supervise()`, `AccountSafetyBreaker` + `API 18` баннер 48ч, минимизация `VK_OAUTH_SCOPE = "offline"`, дефолт новых конфигов `auto_js` без поломки старых JSON и ручных ссылок.
+- **P0 1.4 (`xkeen-ui-ext-main/backend/src/{config.rs, vkturn/{auth.rs, tunnel.rs, subscriptions.rs}, api/vkturn.rs}`, `frontend/...`):** сквозной SHA-256 DTLS пиннинг (`fp` / `cert_fp` в `csqtt://`, `--server-cert-fingerprint`, поле в профиле/UI).
+- **P1 2.1 (`csqttr/domains.txt`, `csqttr/app/src/main/assets/domains.txt`, `csqttr/rust-client/direct_relay.rs`):** удалены 7 IP-чекеров, в `relay_dns_query()` добавлена проверка `src == upstream` и 2-байтного DNS TXID (`test_dns_relay_rejects_spoofed_sender_and_mismatched_txid`).
+- **P1 2.2 (`vkturn/{tunnel.rs, mod.rs, health.rs}`, `config.rs`, `VkTurnCoreSettingsTab.tsx`):** диагностика `STUN error 486`, `API 1104`, `DENIED:device_mismatch`, `invalid_worker_count`, детерминированный `device_id`, предупреждение UI при `> 50` или `> 10` на 1 ссылку.
+- **P1 2.3 (`vkturn/{health.rs, mod.rs}`, `config.rs`, `api/vkturn.rs`, UI):** опциональный `idle_auto_scale` (`SCALE_WORKERS|4` / восстановление) и защита `WorkerRecoveryPolicy::on_scale`.
+- **P1 2.4 (`scripts/build-csqtt-core.sh`, `vkturn/{mod.rs, health.rs}`, `assets/csqtt-client-linux-arm64.gz`):** пересборка ARM64 ядра из `csqttr/rust-client` с обновлением `CORE_SHA256`, периодический авто-возврат `TCP -> UDP` (2–4 ч в простое) и баннер при подозрении на шейпинг TCP (`< 3 Мбит/с`).
+- **P1 2.5 (`xkeen-ui-ext-main/docs/BS_TIER2_BACKUP_SPEC.md`):** спецификация абстракции Tier-2 БС-провайдеров (`DION + SRTP` / `VLESS + XHTTP` / `MasterDNSVPN`).
+- **P2 3.1 (`csqttr/rust-client/{dns.rs, main.rs}`, `api/vkturn.rs`, `VkTurnCoreSettingsTab.tsx`):** `--bootstrap-dns` (`CSQTT_BOOTSTRAP_DNS`) и `POST /api/vkturn/test-subnets` с кнопкой замера RTT подсетей.
+- **P2 3.2 (`vkturn/health.rs`, `csqttr/PORT.md`, `VKTURN_PROMPT.md`):** мониторинг `VmRSS` (`/proc/<pid>/status`, порог `128 МБ`), убран дубль `session_salt`, обновлена документация.
+- **Верификация (100% зелёная):**
+  - `csqttr/rust-client/vendor/gooby` (`cargo test`): **14 passed** (`2 suites`, 0 failed);
+  - `csqttr/rust-client` (`cargo test`): **415 passed, 11 ignored** (`0 failed`);
+  - `csqttr/rust-server` (`cargo zigbuild --tests --target aarch64-unknown-linux-musl`): **OK** (скомпилированы и слинкованы все тесты и веб-панель под Linux ARM64);
+  - `csqtt-client` ARM64 (`cargo zigbuild --release --target aarch64-unknown-linux-musl --bin client`): **OK**, перепакован в `assets/csqtt-client-linux-arm64.gz`;
+  - `xkeen-ui-ext-main/backend` (`cargo test`, Full): **1056 passed, 0 failed**;
+  - `xkeen-ui-ext-main/backend` (`cargo test --no-default-features --features lite`, Lite): **1056 passed, 0 failed**;
+  - `xkeen-ui-ext-main/frontend` (`npm test -- --run` и `npm run build`): **56/56 files, 436/436 tests passed**, сборка `dist/` **OK**.
+
+### Следующие шаги `[NEXT]`
+- Оформление бета-релиза `v1.18.1-beta.6`, коммит и пуш в `nickitafedorov2012-code/csqttr` и `nickitafedorov2012-code/xkeen-ui-ext` с тегом `v1.18.1-beta.6` для сборки в GitHub Actions.
+
+---
+
+## Предыдущее обновление: 2026-12-12 22:11 MSK
+
+## Статус: [DONE] — Системно исправлены все 6 оставшихся косяков (№12–17 из `КОСЯКИ.md`)
+
+### Выполненные шаги `[DONE]`
+- **№12 (`backend/src/updater.rs` — SHA-256 верификация ядра Mihomo):**
+  - В `MihomoReleaseAsset` добавлено поле `digest: Option<String>` и хелпер `extract_sha256_from_digest` (`sha256:<64hex>`, регистронезависимо).
+  - Расширен `extract_hash_from_checksum_text` (markdown-таблицы, бэктики, `name: hex`, `SHA256 (name) = hex`, `<hex> [*]name`, без ложного совпадения `file.gz` с `file.gz.sha256`).
+  - Реализованы `select_checksum_assets` (лимит ≤ 4, приоритет точного `<file>.sha256*`), `fetch_github_release_by_tag` (точечный дозапрос с proxy fallback при промахе кэша `per_page=8`), `resolve_release_asset_sha256` (`asset.digest` → checksum-ассеты → `release.body` → extra URLs).
+  - В `mihomo_install` добавлена проверка `expected_sha256` ДО скачивания архива (fail-fast + fail-closed) с логированием проверенных источников.
+  - Тесты: `regression_12_extract_sha256_from_digest_and_markdown_checksum_variants`, `regression_12_resolve_release_asset_sha256_priority_and_fail_closed`.
+- **№14 (`backend/src/api/zapret/diagnostics.rs` — обновление Zapret 2 / `nfqws2`):**
+  - Добавлены `normalize_zapret2_tags` (`v1.0.8` + fallback `1.0.8`) и `select_zapret2_archive_asset`.
+  - `run_zapret2_upgrade` переведён на GitHub Releases API `/repos/bol-van/zapret2/releases/tags/{tag}` с proxy fallback, единый резолвер `resolve_release_asset_sha256` ДО скачивания архива, proxy fallback при скачивании архива и Lua-скриптов, а также подробное логирование проверенных источников при ошибке.
+  - Тесты: `regression_14_zapret2_tag_normalization_and_asset_selection`, `regression_14_zapret2_sha256_resolution_and_fail_closed`.
+- **№13 (`backend/src/api/system_ssh.rs`, `frontend/src/api.ts`, `frontend/src/components/Gaming.tsx` — вкладка «Игры» и `Ошибка API`):**
+  - На стенде `192.168.1.1` инструментально подтверждена первопричина: `GET /api/xbox-dns/status` и `POST /api/xbox-dns/check` возвращали сырой `Json(...)` без обёртки `api_ok` (`{ success: true, data: ... }`), из-за чего `XboxDns` внутри вкладки «Игры» мгновенно выбрасывал голую `Ошибка API`. Оба хендлера переведены на `api_ok(json!(...))`.
+  - В `frontend/src/api.ts` улучшена диагностика: при отсутствии `env.error` выводится `Ошибка API (/api/${cleanPath}): некорректный статус ответа`, а в ошибке таймаута используется реальный `timeoutMs` в секундах вместо хардкода `30 сек.`.
+  - В `Gaming.tsx` добавлена явная проверка отсутствия выбранных устройств при включении `compatibility`/`bypass_ru` до отправки запроса.
+  - Тесты: `test_xbox_dns_apply_keenetic_route_rci_and_fix_cmd` (`backend/src/api/tests.rs`), `frontend/src/api.test.ts`, `frontend/src/components/Gaming.test.tsx`.
+- **№15 (`frontend/src/components/Zapret.tsx`, `frontend/src/components/zapret/CustomSitesBoostSection.tsx` — карточка `/boost`):**
+  - На стенде `192.168.1.1` подтверждено, что `/opt/zapret/nfq` и `/opt/zapret2/{binaries,lua}` пусты (`installed: false` от бэкенда корректен).
+  - Разведены состояния: `statusError` → `🔴 Ошибка статуса`, `!isInstalled` → `⚪ Требуется Zapret`, далее состояния `/boost` (`выключен (Zapret остановлен)`, `(нет сайтов)`, `выключен`, `активен (N)`).
+- **№16 (`frontend/src/components/zapret/DirectServicesAndTuningSection.tsx`, `frontend/src/components/Zapret.tsx` — дубли YouTube/Discord и статусы карточек):**
+  - `YouTube Turbo (GGC)` (`youtube_turbo`) сгруппирован внутрь карточки `YouTube Direct`, `Discord Voice RTC` (`discord_voice_udp`) — внутрь карточки `Discord Web & Chat`; в нижней секции DPI Tuning остались только уникальные режимы (`aggressive_dpi`, `isolated_proxy`).
+  - В `renderStrategyCard` убран повтор `badgeText` в нижней полоске, убрана тавтология `(Zapret остановлен)` + `Остановлена со службой`, исправлен ложный статус `⚪ ВЫКЛЮЧЕН (Zapret остановлен)` при работающем демоне, выведены `_activeInfo` / `_inactiveInfo`.
+  - Заменён дублирующийся `data-testid="zapret-dpi-tuning-grid"` на верхней сетке на `data-testid="zapret-direct-services-grid"`.
+- **№17 (`frontend/src/utils/yamlValidator.ts`, `frontend/src/utils/yamlValidator.test.ts` — редактор `config.yaml`):**
+  - Поиск двоеточия выполняется вне кавычек и `#`-комментариев; скалярные элементы списка вида `- 127.0.0.1:5354`, `- 127.0.0.1:53`, `- 77.88.8.8:53`, `- example.com:443`, `- [::1]:53` и значения после `key: ` (`listen: 127.0.0.1:5354`) не вызывают ложную ошибку, а реальные нарушения `port:7890` и `mode:rule` по-прежнему ловятся.
+- **Верификация (100% зелёная):**
+  - `cargo test` (Full): **1049 passed, 0 failed**.
+  - `cargo test --no-default-features --features lite` (Lite): **1049 passed, 0 failed**.
+  - `cargo clippy --all-targets`: **0 errors**.
+  - `tools/fleet-sign cargo test`: **1 passed**.
+  - `frontend npm test -- --run`: **56/56 files, 434/434 tests passed**.
+  - `frontend npm run build` (`tsc && vite build`): **OK**.
+  - Визуальный аудит скриншотов через `read_file` (`Zapret` `1440px` и `390px`, `Игры`, редактор `config.yaml`): замечаний нет.
+
+### Следующие шаги `[NEXT]`
+- Ожидание разрешения пользователя на коммит, пуш и тег (предлагаемая версия `v1.18.1-beta.6`).
+
+---
+
+## Предыдущее обновление: 2026-12-12 21:41 MSK
+
+## Статус: [DONE] — Исправлена сборка `mipsel-unknown-linux-musl` (`AtomicU64` -> `portable_atomic::AtomicU64`) и гонка теста в `traffic.rs`
+
+### Выполненные шаги `[DONE]`
+- **Фикс сборки `mipsel-unknown-linux-musl`:**
+  - `backend/src/api/fleet.rs`: `LAST_MANUAL_CHECK_EPOCH` переведён с `std::sync::atomic::AtomicU64` на `portable_atomic::{AtomicU64, Ordering}`.
+  - `backend/src/failover/quarantine.rs`: `QUARANTINE_SAVE_SEQ` переведён с `std::sync::atomic::AtomicU64` на `portable_atomic::AtomicU64`.
+  - `backend/src/main.rs`: добавлен статический анти-регрессионный тест `regression_no_std_64bit_atomics_in_backend_src`, запрещающий `std::sync::atomic::AtomicU64`/`AtomicI64` и `core::sync::atomic::AtomicU64`/`AtomicI64` во всех `.rs` файлах `backend/src`.
+  - `backend/src/traffic.rs`: добавлена блокировка `TEST_LOCK.lock()` в тест `regression_l03_reset_traffic_clears_down_byte_totals` для исключения гонки по общим счётчикам при параллельном прогоне.
+- **Верификация:**
+  - `cargo test` (Full): **1045 passed, 0 failed**.
+  - `cargo test --no-default-features --features lite` (Lite): **1045 passed, 0 failed**.
+  - `cargo clippy --all-targets`: **0 errors**.
+  - `tools/fleet-sign cargo test`: **1 passed**.
+
+### Следующие шаги `[NEXT]`
+- Ожидание разрешения пользователя на коммит, пуш и тег (предлагаемая версия `v1.18.1-beta.6`, чтобы GitHub Actions собрал `mipsel`, `armv7-v7a`, `arm64-v8a` и опубликовал релиз).
+
+---
+
+## Предыдущее обновление: 2026-12-12 20:13 MSK
 
 ## Статус: [DONE] — Закрыты все оставшиеся дефекты из `КОСЯКИ.md` (`v1.18.1-beta.5`)
 

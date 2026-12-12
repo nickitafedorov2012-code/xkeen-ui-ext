@@ -127,23 +127,79 @@ export function validateYaml(content: string): YamlValidationResult {
       }
     }
 
-    // 3. Проверка двоеточия: после ключа 'key:' обязан следовать пробел или конец строки
-    const colonIdx = rawLine.indexOf(':')
+    // 3. Проверка двоеточия вне кавычек и комментариев:
+    // после ключа 'key:' обязан следовать пробел или конец строки,
+    // но скалярные элементы списка (host:port, IPv4:port, [IPv6]:port, URL) и значения после 'key: ' валидны.
+    let colonIdx = -1
+    {
+      let sq = false
+      let dq = false
+      let esc = false
+      for (let c = 0; c < rawLine.length; c++) {
+        const ch = rawLine[c]
+        if (esc) {
+          esc = false
+          continue
+        }
+        if (ch === '\\' && dq) {
+          esc = true
+          continue
+        }
+        if (ch === "'" && !dq) {
+          if (sq && c + 1 < rawLine.length && rawLine[c + 1] === "'") {
+            c++
+            continue
+          }
+          sq = !sq
+        } else if (ch === '"' && !sq) {
+          dq = !dq
+        } else if (!sq && !dq) {
+          if (ch === '#' && (c === 0 || rawLine[c - 1] === ' ')) {
+            break
+          }
+          if (ch === ':') {
+            colonIdx = c
+            break
+          }
+        }
+      }
+    }
+
     if (colonIdx !== -1) {
-      const before = rawLine.slice(0, colonIdx).trim()
       const after = rawLine.slice(colonIdx + 1)
-      const keyPart = before.replace(/^-\s*/, '').trim()
-      const isUrlScheme = /^(https?|tls|quic|vless|vmess|trojan|ss|ssr|hysteria2?|wireguard|grpc|wss?|socks5?)$/i.test(keyPart)
-      const isIpv6 = after.startsWith(':') || (/^[0-9a-f]{1,4}$/i.test(keyPart) && /^[0-9a-f:]/i.test(after))
-      if (keyPart.length > 0 && !rawLine.startsWith('#') && !isUrlScheme && !isIpv6) {
-        if (after.length > 0 && !after.startsWith(' ') && !after.startsWith('/')) {
-          const hasScheme = /^[a-z0-9+-.]+:\/\//i.test(trimmed)
-          if (!hasScheme) {
-            return {
-              valid: false,
-              error: `Строка ${lineNum}: пропущен пробел после двоеточия в '${keyPart}:'`,
-              line: lineNum,
-            }
+      // Если сразу после первого двоеточия идёт пробел или конец строки — это валидная пара `key: value`
+      // (последующие двоеточия в значении, например `listen: 127.0.0.1:5354`, допустимы)
+      if (after.length > 0 && !after.startsWith(' ') && !after.startsWith('\r') && !after.startsWith('/')) {
+        const before = rawLine.slice(0, colonIdx).trim()
+        const isListItem = /^-\s+/.test(trimmed)
+        const keyPart = before.replace(/^-\s*/, '').trim()
+
+        // Убираем хвостовой комментарий из скаляра элемента списка
+        const rawItemScalar = isListItem
+          ? trimmed.replace(/^-\s+/, '').replace(/\s+#.*$/, '').trim()
+          : trimmed.replace(/\s+#.*$/, '').trim()
+
+        const isUrlScheme =
+          /^(https?|tls|quic|vless|vmess|trojan|ss|ssr|hysteria2?|wireguard|grpc|wss?|socks5?|tcp|udp|dhcp|rcode)$/i.test(
+            keyPart
+          ) || /^[a-z0-9+.-]+:\/\//i.test(rawItemScalar)
+        const isIpv6 =
+          after.startsWith(':') ||
+          /^\[[0-9a-f:]+\](?::\d{1,5})?$/i.test(rawItemScalar) ||
+          (/^[0-9a-f]{1,4}$/i.test(keyPart) && /^[0-9a-f:]/i.test(after)) ||
+          (isListItem && /[0-9a-f]*:[0-9a-f]*:/i.test(rawItemScalar))
+        const isListHostPort =
+          isListItem &&
+          (/^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}(?:\/.*)?$/.test(rawItemScalar) ||
+            /^(?:localhost|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+):\d{1,5}(?:\/.*)?$/i.test(
+              rawItemScalar
+            ))
+
+        if (keyPart.length > 0 && !isUrlScheme && !isIpv6 && !isListHostPort) {
+          return {
+            valid: false,
+            error: `Строка ${lineNum}: пропущен пробел после двоеточия в '${keyPart}:'`,
+            line: lineNum,
           }
         }
       }

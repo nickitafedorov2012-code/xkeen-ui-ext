@@ -1251,9 +1251,9 @@ describe('Zapret Component — Features 1, 2, 4, 5 (Mini-Blockcheck, DPI Analyti
     const text = container?.textContent || ''
     expect(text).toContain('⚪ DIRECT (Zapret остановлен)')
     expect(text).toContain('⚪ SMART TV (Zapret остановлен)')
-    expect(text).toContain('⚪ ВЫКЛЮЧЕН (Zapret остановлен)')
+    expect(text).toContain('⚪ Включена (Zapret остановлен)')
     expect(text).toContain('⚪ Демон остановлен')
-    expect(text).toContain('Остановлена со службой')
+    expect(text).not.toContain('Остановлена со службой')
   })
 
   it('displays router architecture auto-hint, switches engines (Legacy 1.x / Modern 2.0), and performs 1-click upgrade to Zapret 2 (nfqws2) and safe rollback to v1', async () => {
@@ -1764,9 +1764,112 @@ describe('Zapret Component — Features 1, 2, 4, 5 (Mini-Blockcheck, DPI Analyti
     expect(container?.querySelector('[data-testid="zapret-main-card"]')).not.toBeNull()
     expect(container?.querySelector('[data-testid="zapret-analytics-card"]')).not.toBeNull()
     expect(container?.querySelector('[data-testid="zapret-live-netfilter-badge"]')?.textContent).toContain('НЕ УСТАНОВЛЕН')
+    expect(container?.querySelector('[data-testid="zapret-boost-status-badge"]')?.textContent).toContain('⚪ Требуется Zapret')
     expect(container?.querySelector('[aria-label="Что такое NFQUEUE"]')).not.toBeNull()
     expect(container?.querySelector('[aria-label="О флаге --queue-bypass"]')).not.toBeNull()
     expect(container?.querySelector('[aria-label="Что такое UDP 443 DROP"]')).not.toBeNull()
+  })
+
+  it('distinguishes statusError vs uninstalled vs empty /boost states (regression #15)', async () => {
+    // 1. Ошибка загрузки статуса -> 🔴 Ошибка статуса (не подменяется на «Не установлен»)
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path === 'zapret/status') {
+        return Promise.reject(new Error('Ошибка сети'))
+      }
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.render(<Zapret notify={notifyMock} />)
+    })
+
+    const errBadge = container?.querySelector('[data-testid="zapret-boost-status-badge"]')?.textContent || ''
+    expect(errBadge).toContain('🔴 Ошибка статуса')
+    expect(errBadge).not.toContain('Не установлен')
+
+    // 2. Установлен и запущен, но нет сайтов -> ⚪ /boost (нет сайтов)
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path === 'zapret/status') {
+        return Promise.resolve({
+          ...mockZapretStatus,
+          installed: true,
+          running: true,
+          features: {
+            ...mockZapretStatus.features!,
+            custom_entries: [],
+          },
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.unmount()
+      root = createRoot(container!)
+      root.render(<Zapret notify={notifyMock} />)
+    })
+
+    expect(container?.querySelector('[data-testid="zapret-boost-status-badge"]')?.textContent).toContain(
+      '⚪ /boost (нет сайтов)'
+    )
+  })
+
+  it('groups YouTube Turbo & Discord Voice inside parent service cards, removes duplicate grid testids/badges and false stopped text (regression #16)', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path === 'zapret/status') {
+        return Promise.resolve({
+          ...mockZapretStatus,
+          installed: true,
+          running: true,
+          engine: 'v2',
+          features: {
+            ...mockZapretStatus.features!,
+            enabled: true,
+            hybrid_youtube: true,
+            youtube_turbo: true,
+            hybrid_discord: true,
+            discord_voice_udp: true,
+            aggressive_dpi: false,
+            isolated_proxy: true,
+          },
+        })
+      }
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.render(<Zapret notify={notifyMock} />)
+    })
+
+    // Уникальные data-testid у обеих сеток
+    const directGrid = container!.querySelector('[data-testid="zapret-direct-services-grid"]')
+    const tuningGrids = container!.querySelectorAll('[data-testid="zapret-dpi-tuning-grid"]')
+    expect(directGrid).not.toBeNull()
+    expect(tuningGrids.length).toBe(1)
+
+    // YouTube Turbo внутри карточки YouTube Direct, Discord Voice внутри Discord Web & Chat
+    const ytCard = directGrid!.querySelector('[data-testid="zapret-card-hybrid_youtube"]')
+    const dcCard = directGrid!.querySelector('[data-testid="zapret-card-hybrid_discord"]')
+    expect(ytCard?.querySelector('[data-testid="zapret-card-youtube_turbo"]')).not.toBeNull()
+    expect(dcCard?.querySelector('[data-testid="zapret-card-discord_voice_udp"]')).not.toBeNull()
+
+    // В нижней сетке DPI Tuning нет дублирующих карточек YouTube/Discord
+    const tuningGrid = tuningGrids[0]
+    expect(tuningGrid.querySelector('[data-testid="zapret-card-youtube_turbo"]')).toBeNull()
+    expect(tuningGrid.querySelector('[data-testid="zapret-card-discord_voice_udp"]')).toBeNull()
+    expect(tuningGrid.querySelector('[data-testid="zapret-card-aggressive_dpi"]')).not.toBeNull()
+    expect(tuningGrid.querySelector('[data-testid="zapret-card-isolated_proxy"]')).not.toBeNull()
+
+    // Нет дублирования badgeText в карточке (YOUTUBE DIRECT ровно 1 раз)
+    const ytText = ytCard?.textContent || ''
+    expect(ytText.split('YOUTUBE DIRECT').length - 1).toBe(1)
+    expect(ytText).toContain('DIRECT через Zapret (без VPS)')
+
+    // При работающем Zapret выключенная карточка aggressive_dpi НЕ пишет ложное (Zapret остановлен)
+    const aggrCardText = tuningGrid.querySelector('[data-testid="zapret-card-aggressive_dpi"]')?.textContent || ''
+    expect(aggrCardText).toContain('⚪ Выключена')
+    expect(aggrCardText).toContain('базовые стратегии')
+    expect(aggrCardText).not.toContain('(Zapret остановлен)')
   })
 })
 

@@ -1214,6 +1214,7 @@ export interface VkTurnProfile {
   has_token: boolean
   sub_uuid?: string | null
   subscription_url?: string | null
+  cert_fingerprint?: string | null
 }
 
 export interface VkTurnSubscription {
@@ -1357,6 +1358,16 @@ export interface VkTurnStatus {
   traffic_tx_bps?: number
   /** Скорость приёма туннеля (байт/с) из __CSQTT_TRAFFIC__ */
   traffic_rx_bps?: number
+  /** Опциональное авто-снижение потоков до 4 в простое */
+  idle_auto_scale?: boolean
+  /** Активно ли сейчас снижение потоков в простое */
+  idle_scaled_down?: boolean
+  /** Подозрение на шейпинг TCP (< 3 Мбит/с без Gooby) */
+  tcp_shaping_suspect?: boolean
+  /** Потребление RAM (VmRSS, кБ) дочернего процесса */
+  rss_kb?: number | null
+  /** Unix timestamp окончания паузы circuit-breaker */
+  circuit_breaker_until?: number | null
   /** Фоновая установка компонента (ядра) */
   install?: VkTurnCoreInstall
 }
@@ -1413,6 +1424,7 @@ export interface VkTurnConfigPayload {
   ip_routing?: boolean
   ip_whitelist?: boolean
   direct_ips?: string
+  idle_auto_scale?: boolean
 }
 
 export interface VkTurnActionResponse {

@@ -716,4 +716,47 @@ describe('Gaming Component', () => {
     expect(saveBar?.style.position).not.toBe('sticky')
     expect(saveBar?.style.background).not.toContain('rgba(15, 23, 42')
   })
+
+  it('shows clear notification instead of sending invalid toggle payload when no devices exist in compatibility mode (regression #13)', async () => {
+    const emptyStatus: GamingStatus = {
+      ...mockStatus,
+      is_active: false,
+      active_device: null,
+      config: {
+        ...mockStatus.config,
+        enabled: false,
+        mode: 'compatibility',
+        devices: [],
+      },
+    }
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path === 'gaming/status') return Promise.resolve(emptyStatus)
+      if (path === 'servers') return Promise.resolve({ proxies: [] })
+      if (path === 'devices') return Promise.resolve({ devices: [] })
+      if (path === 'xbox-dns/status') return Promise.resolve({ active: false, servers: [] })
+      return Promise.resolve({})
+    })
+
+    const postSpy = vi.spyOn(api, 'apiPost').mockResolvedValue({ enabled: true })
+    const notify = vi.fn()
+
+    await act(async () => {
+      root!.render(<Gaming notify={notify} />)
+    })
+
+    const enableBtn = Array.from(container!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Включить')
+    )
+    expect(enableBtn).toBeDefined()
+
+    await act(async () => {
+      enableBtn!.click()
+    })
+
+    expect(postSpy).not.toHaveBeenCalled()
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining('Выберите хотя бы одно устройство'),
+      true
+    )
+  })
 })

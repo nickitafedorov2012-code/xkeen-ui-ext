@@ -36,6 +36,7 @@ pub struct ParsedSubscriptionNode {
     pub token: Option<String>,
     pub sub_uuid: Option<String>,
     pub hashes: Vec<String>,
+    pub cert_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +439,7 @@ fn node_from_csqtt_profile(
         token: profile.token,
         sub_uuid,
         hashes: profile.links,
+        cert_fingerprint: profile.cert_fingerprint,
     }
 }
 
@@ -770,6 +772,9 @@ pub fn merge_subscription_into_config(
             // Сохраняем ручной power пользователя, зажимая его сверху новым threads_limit
             p.power = normalize_vkturn_power(p.power, p.threads_limit);
             p.token = node.token.clone();
+            if node.cert_fingerprint.is_some() {
+                p.cert_fingerprint = node.cert_fingerprint.clone();
+            }
             if node.sub_uuid.is_some() {
                 p.sub_uuid = node.sub_uuid.clone();
             }
@@ -791,6 +796,7 @@ pub fn merge_subscription_into_config(
                 token: node.token.clone(),
                 sub_uuid: node.sub_uuid.clone(),
                 subscription_url: Some(norm_url.clone()),
+                cert_fingerprint: node.cert_fingerprint.clone(),
             });
             kept_profile_ids.insert(id);
             added += 1;

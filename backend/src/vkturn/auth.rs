@@ -172,6 +172,7 @@ pub struct CsqttProfile {
     pub threads_limit: Option<u8>,
     pub sub_uuid: Option<String>,
     pub name: Option<String>,
+    pub cert_fingerprint: Option<String>,
 }
 
 /// Полный профиль для сохранения: поля, влияющие на подключение, не отбрасываются.
@@ -197,6 +198,7 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
                 threads_limit: None,
                 sub_uuid: None,
                 name: None,
+                cert_fingerprint: None,
             });
         }
         return parse_csqtt_profile_depth(&decrypt_csqtt_link(s)?, depth + 1);
@@ -225,6 +227,9 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
                 | "name"
                 | "title"
                 | "client"
+                | "fp"
+                | "cert_fp"
+                | "certFingerprint"
         ) || fields.insert(key, value.to_string()).is_some()
         {
             return None;
@@ -277,6 +282,22 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
         .or_else(|| field("title"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let raw_fp = if fields.contains_key("fp") {
+        Some(field("fp")?)
+    } else if fields.contains_key("cert_fp") {
+        Some(field("cert_fp")?)
+    } else if fields.contains_key("certFingerprint") {
+        Some(field("certFingerprint")?)
+    } else {
+        None
+    };
+    let cert_fingerprint = match raw_fp {
+        Some(raw) => {
+            let norm = validate_server_cert_fingerprint(&raw).ok()?;
+            (!norm.is_empty()).then_some(norm)
+        }
+        None => None,
+    };
     Some(CsqttProfile {
         peer,
         password,
@@ -286,6 +307,7 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
         threads_limit,
         sub_uuid,
         name,
+        cert_fingerprint,
     })
 }
 
@@ -419,7 +441,17 @@ pub fn selected_vk_token(cfg: &VkTurnConfig) -> Option<&str> {
 
 /// Строгая проверка источника звонков в зависимости от выбранного режима `vk_hash_mode` / `auth_mode`.
 pub fn validate_auth_source(cfg: &VkTurnConfig) -> Result<(), String> {
-    match normalize_vk_hash_mode(&cfg.vk_hash_mode) {
+    let hm = normalize_vk_hash_mode(&cfg.vk_hash_mode);
+    if cfg.auth_mode == "manual" {
+        if hm == "auto_js" && (!cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(cfg).is_some()) {
+            return Ok(());
+        }
+        if call_hashes(cfg).is_empty() {
+            return Err("Выбран ручной режим хешей, но не указано ни одной ссылки на звонок ВКонтакте".into());
+        }
+        return Ok(());
+    }
+    match hm {
         "auto_js" => {
             if !cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(cfg).is_some() {
                 return Ok(());
@@ -435,9 +467,6 @@ pub fn validate_auth_source(cfg: &VkTurnConfig) -> Result<(), String> {
         _ => {
             // auto_api
             if selected_vk_token(cfg).is_some() {
-                return Ok(());
-            }
-            if cfg.auth_mode == "manual" && !call_hashes(cfg).is_empty() {
                 return Ok(());
             }
             Err("Выбран режим «Авто API», но вход в аккаунт VK не выполнен. Авторизуйтесь через VK или переключитесь на ручные ссылки.".into())

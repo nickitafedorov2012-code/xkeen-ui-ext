@@ -36,11 +36,22 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
     salt: &str,
 ) -> Vec<String> {
     let tr = if transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
-    let auth_mode = normalize_vk_auth_mode(&cfg.vk_auth_mode);
-    let hash_mode = if auth_mode == "auto_js" {
-        "auto_js"
+    let (auth_mode, hash_mode) = if cfg.auth_mode == "manual" {
+        let hm = normalize_vk_hash_mode(&cfg.vk_hash_mode);
+        let am = normalize_vk_auth_mode(&cfg.vk_auth_mode);
+        if hm == "auto_js" {
+            ("vkcalls", "manual")
+        } else {
+            (if am == "auto_js" { "vkcalls" } else { am }, hm)
+        }
     } else {
-        normalize_vk_hash_mode(&cfg.vk_hash_mode)
+        let am = normalize_vk_auth_mode(&cfg.vk_auth_mode);
+        let hm = if am == "auto_js" {
+            "auto_js"
+        } else {
+            normalize_vk_hash_mode(&cfg.vk_hash_mode)
+        };
+        (am, hm)
     };
     let peer = active_profile(cfg)
         .map(|p| p.peer.trim())
@@ -85,6 +96,17 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
     }
     if cfg.allow_hash_redistribution {
         args.push("--allow-hash-redistribution".into());
+    }
+    let cert_fp = active_profile(cfg)
+        .and_then(|p| p.cert_fingerprint.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.server_cert_fingerprint.trim());
+    if let Ok(norm_fp) = validate_server_cert_fingerprint(cert_fp) {
+        if !norm_fp.is_empty() {
+            args.push("--server-cert-fingerprint".into());
+            args.push(norm_fp);
+        }
     }
     if hash_mode != "auto_js" {
         let mut clean_hashes: Vec<String> = Vec::new();
@@ -221,6 +243,10 @@ pub struct VkTurnRuntime {
     pub gooby_strategy: Option<String>,
     pub traffic_tx_bps: u64,
     pub traffic_rx_bps: u64,
+    pub idle_scaled_down: bool,
+    pub tcp_shaping_suspect: bool,
+    pub rss_kb: Option<u64>,
+    pub circuit_breaker_until: Option<i64>,
     #[serde(skip)]
     pub(super) dtls_ok_workers: BTreeSet<u32>,
     #[serde(skip)]
@@ -273,6 +299,10 @@ impl Default for VkTurnRuntime {
             gooby_strategy: None,
             traffic_tx_bps: 0,
             traffic_rx_bps: 0,
+            idle_scaled_down: false,
+            tcp_shaping_suspect: false,
+            rss_kb: None,
+            circuit_breaker_until: None,
             dtls_ok_workers: BTreeSet::new(),
             dtls_fallback_workers: BTreeSet::new(),
             run_generation: 0,
@@ -318,6 +348,10 @@ pub enum LineEffect {
     CallUnavailable { hash: String, code: i64 },
     /// Сервер запросил перезапуск (SERVER_RESTART).
     ServerRestart,
+    /// Квота TURN-аллокаций (STUN error 486) — снизить потоки через SCALE_WORKERS.
+    StunQuota486,
+    /// Временная ошибка REST API VK (API 1104 / VCHAT_EXTERNAL_API_ERROR) — backoff без сброса токена.
+    VkApiTempError,
 }
 
 /// Состояния, которые объясняют паузу пользователю: перебор client_id не должен прятать их за «Подключаюсь…».
@@ -547,14 +581,46 @@ pub fn apply_log_line_with_source(
         rt.error_source = Some("csqtt");
         rt.error_reason = Some("protocol_mismatch");
         return LineEffect::FatalStop;
+    } else if line.contains("DENIED:device_mismatch") || line.contains("device_mismatch") {
+        rt.phase = VkTurnPhase::AuthFailed;
+        rt.last_error = Some("Ключ привязан к другому устройству — создайте отдельный доступ на сервере".into());
+        rt.error_source = Some("csqtt");
+        rt.error_reason = Some("device_mismatch");
+        return LineEffect::FatalStop;
+    } else if line.contains("invalid_worker_count") {
+        rt.phase = VkTurnPhase::Crashed;
+        rt.last_error = Some("Сервер отклонил количество потоков (invalid_worker_count) — уменьшите число потоков в настройках ядра".into());
+        rt.error_source = Some("csqtt");
+        rt.error_reason = Some("invalid_worker_count");
+        return LineEffect::FatalStop;
     } else if line.contains("FATAL_AUTH") {
         rt.phase = VkTurnPhase::AuthFailed;
         rt.last_error = Some(auth_error_text(line).into());
         rt.error_source = Some("csqtt");
         rt.error_reason = Some(password_error_reason(line));
         return LineEffect::FatalStop;
+    } else if line.contains("User was deleted or banned")
+        || line.contains("API 18:")
+        || line.contains("error_code=18 ")
+        || line.contains("error_code=18,")
+    {
+        rt.phase = VkTurnPhase::AuthRequired;
+        rt.last_error = Some("Аккаунт VK заблокирован или заморожен (API 18). Не входите в аккаунт 48 часов, используйте другой прогретый аккаунт.".into());
+        rt.error_source = Some("vk");
+        rt.error_reason = Some("account_banned");
+        return LineEffect::FatalStop;
+    } else if line.contains("API 1104")
+        || line.contains("error_code=1104")
+        || line.contains("VCHAT_EXTERNAL_API_ERROR")
+    {
+        if no_streams && !is_sticky(rt.phase) {
+            rt.phase = VkTurnPhase::Backoff;
+        }
+        rt.last_error = Some("Временный сбой REST API ВКонтакте (API 1104) — повторяю попытку с задержкой".into());
+        rt.error_source = Some("vk");
+        rt.error_reason = Some("api_temp_error");
+        return LineEffect::VkApiTempError;
     } else if line.contains("User authorization failed")
-        || line.contains("User was deleted or banned")
         || line.contains("API 5:")
         || line.contains("error_code=5 ")
         || line.contains("error_code=28")
@@ -572,6 +638,11 @@ pub fn apply_log_line_with_source(
         rt.error_source = Some("vk");
         rt.error_reason = Some("vkcalls_960");
         return LineEffect::FatalStop;
+    } else if line.contains("STUN error 486") || line.contains("486 Allocation Quota Reached") {
+        rt.last_error = Some("Превышена квота TURN-аллокаций VK (STUN 486) — снижаю число потоков".into());
+        rt.error_source = Some("vk");
+        rt.error_reason = Some("stun_quota_486");
+        return LineEffect::StunQuota486;
     } else if line.contains("WRAP_AUTH_TIMEOUT") {
         if no_streams && rt.phase != VkTurnPhase::AuthFailed {
             rt.phase = VkTurnPhase::ServerUnreachable;
@@ -756,11 +827,21 @@ fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now
                 rt.error_source = Some("csqtt");
                 rt.error_reason = Some("protocol_mismatch");
                 return LineEffect::FatalStop;
-            } else if code.contains("auth") || msg.contains("FATAL_AUTH") {
+            } else if code.contains("auth")
+                || code == "device_mismatch"
+                || msg.contains("FATAL_AUTH")
+                || msg.contains("device_mismatch")
+            {
                 rt.phase = VkTurnPhase::AuthFailed;
                 rt.last_error = Some(auth_error_text(msg).into());
                 rt.error_source = Some("csqtt");
                 rt.error_reason = Some(password_error_reason(msg));
+                return LineEffect::FatalStop;
+            } else if code == "invalid_worker_count" || msg.contains("invalid_worker_count") {
+                rt.phase = VkTurnPhase::Crashed;
+                rt.last_error = Some("Сервер отклонил количество потоков (invalid_worker_count) — уменьшите число потоков в настройках ядра".into());
+                rt.error_source = Some("csqtt");
+                rt.error_reason = Some("invalid_worker_count");
                 return LineEffect::FatalStop;
             } else {
                 rt.last_error = Some(redact_line(msg));
@@ -777,10 +858,12 @@ fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now
     LineEffect::None
 }
 
-/// Тексты отказов сервера csqtt (protocol.rs клиента: wrong_password / expired / deactivated).
+/// Тексты отказов сервера csqtt (protocol.rs клиента: wrong_password / expired / deactivated / device_mismatch).
 fn auth_error_text(line: &str) -> &'static str {
     let l = line.to_lowercase();
-    if l.contains("неверный пароль") || l.contains("invalid password") || l.contains("wrong_password") {
+    if l.contains("device_mismatch") {
+        "Ключ привязан к другому устройству — создайте отдельный доступ на сервере"
+    } else if l.contains("неверный пароль") || l.contains("invalid password") || l.contains("wrong_password") {
         "Сервер csqtt отклонил пароль подключения: пароль неверный"
     } else if l.contains("истёк") || l.contains("expired") {
         "Срок действия пароля подключения истёк — получите новый у владельца сервера"
@@ -793,7 +876,8 @@ fn auth_error_text(line: &str) -> &'static str {
 
 fn password_error_reason(line: &str) -> &'static str {
     let text = line.to_lowercase();
-    if text.contains("expired") || text.contains("истёк") { "password_expired" }
+    if text.contains("device_mismatch") { "device_mismatch" }
+    else if text.contains("expired") || text.contains("истёк") { "password_expired" }
     else if text.contains("deactivated") || text.contains("деактивирован") { "password_deactivated" }
     else if text.contains("wrong_password") || text.contains("invalid password") || text.contains("неверный пароль") { "password_invalid" }
     else { "authentication_rejected" }

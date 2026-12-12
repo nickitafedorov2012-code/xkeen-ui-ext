@@ -7,10 +7,10 @@ export interface VkTurnProps {
 
 /** Параметры официального приложения VK для звонков (CSQTT) */
 export const VK_APP_ID = '7793118'
-export const VK_OAUTH_SCOPE = '1073737727'
+export const VK_OAUTH_SCOPE = 'offline'
 export const VK_REDIRECT_URI = 'https://oauth.vk.ru/blank.html'
 export const VK_AUTH_URL =
-  'https://oauth.vk.ru/authorize?client_id=7793118&scope=1073737727&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&display=page&response_type=token&revoke=1&v=5.199'
+  'https://oauth.vk.ru/authorize?client_id=7793118&scope=offline&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&display=page&response_type=token&revoke=1&v=5.199'
 
 /** Разбор redirect_uri fragment (#access_token=...&user_id=...) */
 export function parseVkRedirectFragment(urlOrFragment: string): { token: string; userId?: number } | null {

@@ -32,11 +32,13 @@ pub const CORE_UPSTREAM: &str = "luminescq/focsq";
 pub const CORE_UPSTREAM_COMMIT: &str = "30bcdcbfd20d26e1436b029d0604c3901fb2eea2";
 pub const CORE_RELEASES: &str = "https://github.com/nickitafedorov2012-code/xkeen-ui-ext/releases/download";
 
-// OAuth параметры официального приложения VK для звонков (CSQTT)
+// OAuth параметры официального приложения VK для звонков (CSQTT).
+// Минимальный scope: "offline" вместо избыточного "1073737727" (стена/фото/документы/рынок/реклама),
+// чтобы снизить риск антифрода VK; окончательный тест выдачи access_token без silent_token — на стенде.
 pub const VK_APP_ID: &str = "7793118";
-pub const VK_OAUTH_SCOPE: &str = "1073737727";
+pub const VK_OAUTH_SCOPE: &str = "offline";
 pub const VK_REDIRECT_URI: &str = "https://oauth.vk.ru/blank.html";
-pub const VK_AUTH_URL: &str = "https://oauth.vk.ru/authorize?client_id=7793118&scope=1073737727&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&display=page&response_type=token&revoke=1&v=5.199";
+pub const VK_AUTH_URL: &str = "https://oauth.vk.ru/authorize?client_id=7793118&scope=offline&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&display=page&response_type=token&revoke=1&v=5.199";
 
 pub const CORE_PATH: &str = "/opt/sbin/csqtt-client";
 /// Ядро прошлой версии (WDTT): удаляется при установке нового, чтобы не занимать место.
@@ -300,7 +302,7 @@ pub const CAPTCHA_NO_WEBVIEW_REPLY: &str = "CAPTCHA_RESULT|error:webview unavail
 
 /// SHA-256 бинарников CORE_TAG (вывод scripts/build-csqtt-core.sh).
 pub const CORE_SHA256: &[(&str, &str)] = &[
-    ("csqtt-client-linux-arm64", "11016f7e64f9ac34704337a4f749f335675643e1cc1b0dd86e74b511da86470e"),
+    ("csqtt-client-linux-arm64", "1e390a3e4acb3af469395138a161a90bf4fe520bbb483aa8259bf74a7fab3fca"),
 ];
 
 /// Встроенный сжатый (gzip) бинарник ядра `csqtt-client` для полной сборки на `aarch64`.
@@ -502,7 +504,12 @@ pub fn normalize_client_ids(ids: &[String]) -> String {
 }
 
 pub fn validate_server_cert_fingerprint(raw: &str) -> Result<String, String> {
-    let stripped: String = raw
+    let trimmed = raw.trim();
+    let without_prefix = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    let stripped: String = without_prefix
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != ':')
         .collect::<String>()
@@ -514,6 +521,65 @@ pub fn validate_server_cert_fingerprint(raw: &str) -> Result<String, String> {
         return Err("Отпечаток сертификата сервера должен содержать 64 hex-символа (SHA-256)".into());
     }
     Ok(stripped)
+}
+
+/// Формирует детерминированный UUID v4 из аппаратного seed (MAC / machine-id роутера).
+pub fn deterministic_device_id_from_seed(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(format!("xkeen-route-vkturn-device:{seed}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn read_hardware_device_seed() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates = vec!["/sys/class/net/br0/address".to_string()];
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n != "lo" && n != "br0" && !n.starts_with("csq") && !n.starts_with("tun"))
+                .collect();
+            names.sort();
+            for name in names {
+                candidates.push(format!("/sys/class/net/{name}/address"));
+            }
+        }
+        for path in candidates {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                let mac = raw.trim().to_ascii_lowercase();
+                if crate::config::is_valid_mac(&mac) && mac != "00:00:00:00:00:00" {
+                    return Some(mac);
+                }
+            }
+        }
+        if let Ok(mid) = std::fs::read_to_string("/etc/machine-id") {
+            let trimmed = mid.trim();
+            if trimmed.len() >= 16 {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Детерминированный device_id на основе MAC/идентификатора роутера с fallback на случайный UUID v4.
+pub fn deterministic_device_id() -> String {
+    match read_hardware_device_seed() {
+        Some(seed) => deterministic_device_id_from_seed(&seed),
+        None => crate::config::generate_uuid_v4(),
+    }
 }
 
 /// Проверка на зарезервированные адреса RFC 6890 (исключаем из learned TURN IPs).
@@ -587,6 +653,7 @@ pub struct WorkerRecoveryPolicy {
     pub armed_target: u32,
     pub degraded_since: Option<std::time::Instant>,
     pub last_recovery_at: Option<std::time::Instant>,
+    pub idle_scaled_target: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,12 +664,33 @@ pub enum RecoveryAction {
 }
 
 impl WorkerRecoveryPolicy {
-    pub fn observe(&mut self, active: u32, target: u32, now: std::time::Instant) -> RecoveryAction {
-        if active > self.peak_active {
-            self.peak_active = active;
+    /// Фиксирует явное изменение целевого числа потоков через `SCALE_WORKERS`
+    /// (в простое `idle_scaled == true` снижает планку, чтобы 4 потока не вызывали ложный `RestartDegraded`).
+    pub fn on_scale(&mut self, scaled_workers: u32, idle_scaled: bool) {
+        self.degraded_since = None;
+        if idle_scaled {
+            self.idle_scaled_target = Some(scaled_workers);
+            self.peak_active = self.peak_active.min(scaled_workers);
+            self.armed_target = scaled_workers;
+        } else {
+            self.idle_scaled_target = None;
+            self.armed_target = scaled_workers;
+            self.peak_active = self.peak_active.min(scaled_workers);
         }
-        if target > self.armed_target {
-            self.armed_target = target;
+    }
+
+    pub fn observe(&mut self, active: u32, target: u32, now: std::time::Instant) -> RecoveryAction {
+        let effective_target = self.idle_scaled_target.unwrap_or(target);
+        if self.idle_scaled_target.is_none() {
+            if active > self.peak_active {
+                self.peak_active = active;
+            }
+            if effective_target > self.armed_target {
+                self.armed_target = effective_target;
+            }
+        } else {
+            self.armed_target = effective_target;
+            self.peak_active = active.min(effective_target);
         }
         let floor = self.armed_target.max(self.peak_active);
         if floor == 0 || active >= floor || active == 0 {

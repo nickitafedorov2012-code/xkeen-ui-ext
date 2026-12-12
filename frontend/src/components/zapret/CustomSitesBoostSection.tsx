@@ -14,6 +14,7 @@ interface CustomSitesBoostSectionProps {
   setExpandedCdnDomains: Dispatch<SetStateAction<Set<string>>>
   isRunning: boolean
   isInstalled: boolean
+  statusError?: string | null
   handleAddCustomDomain: (domainToAdd?: string) => void
   handleRemoveCustomDomain: (domain: string) => void
   handleToggleCustomDomain: (domain: string, currentEnabled: boolean) => void
@@ -33,6 +34,7 @@ export function CustomSitesBoostSection({
   setExpandedCdnDomains,
   isRunning,
   isInstalled,
+  statusError,
   handleAddCustomDomain,
   handleRemoveCustomDomain,
   handleToggleCustomDomain,
@@ -73,20 +75,35 @@ export function CustomSitesBoostSection({
               {(() => {
                 const totalCount = features.custom_entries?.length || 0
                 const activeCount = (features.custom_entries || []).filter((e) => e.enabled !== false).length
-                const isBoostActive = isRunning && activeCount > 0
+                const hasError = !!statusError
+                const isBoostActive = !hasError && isInstalled && isRunning && activeCount > 0
                 return (
                   <span
                     className="badge"
+                    data-testid="zapret-boost-status-badge"
+                    title={hasError ? statusError || undefined : undefined}
                     style={{
-                      background: isBoostActive ? 'rgba(168, 85, 247, 0.15)' : 'rgba(255, 255, 255, 0.06)',
-                      color: isBoostActive ? '#c084fc' : 'var(--muted)',
-                      border: `1px solid ${isBoostActive ? 'rgba(168, 85, 247, 0.4)' : 'var(--border)'}`,
+                      background: hasError
+                        ? 'rgba(239, 68, 68, 0.15)'
+                        : isBoostActive
+                        ? 'rgba(168, 85, 247, 0.15)'
+                        : 'rgba(255, 255, 255, 0.06)',
+                      color: hasError ? '#f87171' : isBoostActive ? '#c084fc' : 'var(--muted)',
+                      border: `1px solid ${
+                        hasError
+                          ? 'rgba(239, 68, 68, 0.4)'
+                          : isBoostActive
+                          ? 'rgba(168, 85, 247, 0.4)'
+                          : 'var(--border)'
+                      }`,
                       fontWeight: 600,
                       fontSize: 11,
                     }}
                   >
-                    {!isInstalled
-                      ? '🔴 Не установлен'
+                    {hasError
+                      ? '🔴 Ошибка статуса'
+                      : !isInstalled
+                      ? '⚪ Требуется Zapret'
                       : !isRunning
                       ? '⚪ /boost выключен (Zapret остановлен)'
                       : totalCount === 0

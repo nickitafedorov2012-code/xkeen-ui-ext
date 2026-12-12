@@ -123,19 +123,18 @@ pub fn clamp_auto_workers_for_vkturn_with_transport(
     active_transport: &str,
 ) -> usize {
     let mut out = desired.max(1);
-    let is_auto_js = crate::vkturn::normalize_vk_hash_mode(&vk_cfg.vk_hash_mode) == "auto_js";
-    let group_count = if !is_auto_js {
-        let manual_links = vk_cfg.links.iter().filter(|l| !l.trim().is_empty()).count();
-        if manual_links > 0 && vk_cfg.auth_mode == "manual" {
-            manual_links
-        } else if crate::vkturn::selected_vk_token(vk_cfg).is_some() {
-            let start_workers = crate::vkturn::effective_workers_for_transport(vk_cfg, active_transport);
-            crate::vkturn::call_count_for_workers(start_workers)
-        } else {
-            manual_links
-        }
+    let manual_links = vk_cfg.links.iter().filter(|l| !l.trim().is_empty()).count();
+    let is_auto_js = vk_cfg.auth_mode != "manual"
+        && crate::vkturn::normalize_vk_hash_mode(&vk_cfg.vk_hash_mode) == "auto_js";
+    let group_count = if manual_links > 0 && vk_cfg.auth_mode == "manual" {
+        manual_links
+    } else if crate::vkturn::selected_vk_token(vk_cfg).is_some()
+        || (is_auto_js && !vk_cfg.vk_js_bootstrap.trim().is_empty())
+    {
+        let start_workers = crate::vkturn::effective_workers_for_transport(vk_cfg, active_transport);
+        crate::vkturn::call_count_for_workers(start_workers)
     } else {
-        0
+        manual_links
     };
     if group_count > 0 {
         let group_cap = group_count.saturating_mul(crate::vkturn::WORKERS_PER_GROUP as usize);

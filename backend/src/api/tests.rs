@@ -3733,6 +3733,18 @@ mod core_tests {
         let client = reqwest::Client::new();
         let host_hdr = format!("127.0.0.1:{}", app_addr.port());
 
+        // 0. GET /api/xbox-dns/status обязан возвращать стандартную обёртку { success: true, data: ... } (regression #13)
+        let status_resp = client
+            .get(format!("http://{app_addr}/api/xbox-dns/status"))
+            .header("Host", &host_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), reqwest::StatusCode::OK);
+        let status_body: serde_json::Value = status_resp.json().await.unwrap();
+        assert_eq!(status_body["success"], true, "xbox-dns/status must return ApiEnvelope: {status_body}");
+        assert!(status_body["data"]["servers"].is_array());
+
         // 1. Валидный 1-click запрос
         let resp = client
             .post(format!("http://{app_addr}/api/xbox-dns/apply-keenetic"))

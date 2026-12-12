@@ -36,6 +36,7 @@ export function VkTurnProfilesTab({
   const [profPeer, setProfPeer] = useState('')
   const [profPassword, setProfPassword] = useState('')
   const [profPower, setProfPower] = useState(20)
+  const [profCertFp, setProfCertFp] = useState('')
   const [savingProfile, setSavingProfile] = useState(false)
 
   // Подписки
@@ -56,6 +57,7 @@ export function VkTurnProfilesTab({
     setProfPeer('')
     setProfPassword('')
     setProfPower(20)
+    setProfCertFp('')
   }
 
   const startEditProfile = (p: VkTurnProfile) => {
@@ -65,6 +67,7 @@ export function VkTurnProfilesTab({
     setProfPeer(p.peer)
     setProfPassword('')
     setProfPower(p.power)
+    setProfCertFp(p.cert_fingerprint || '')
   }
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -95,6 +98,7 @@ export function VkTurnProfilesTab({
           peer: profPeer.trim(),
           password: profPassword.trim() || undefined,
           power: profPower,
+          cert_fingerprint: editingId ? profCertFp.trim() : profCertFp.trim() || undefined,
           select: !editingId,
         })
         notify(res.message || 'Профиль сохранён')
@@ -296,6 +300,20 @@ export function VkTurnProfilesTab({
                         Свой токен
                       </span>
                     )}
+                    {p.cert_fingerprint && (
+                      <span
+                        title={`SHA-256: ${p.cert_fingerprint}`}
+                        style={{
+                          padding: '2px 7px',
+                          borderRadius: 6,
+                          background: 'rgba(56,189,248,0.14)',
+                          color: '#38bdf8',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        🔒 DTLS-пиннинг
+                      </span>
+                    )}
                   </div>
 
                   <div style={{ display: 'flex', gap: 6, marginTop: 'auto', paddingTop: 4 }}>
@@ -439,6 +457,15 @@ export function VkTurnProfilesTab({
                   </option>
                 ))}
               </select>
+              <input
+                type="text"
+                className="input"
+                aria-label="DTLS-отпечаток сертификата"
+                value={profCertFp}
+                onChange={(e) => setProfCertFp(e.target.value)}
+                placeholder="SHA-256 отпечаток сертификата (необязательно)"
+                style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
+              />
               <div style={{ display: 'flex', gap: 6 }}>
                 <button type="submit" className="btn btn-primary" disabled={savingProfile} style={{ flex: 1 }}>
                   {savingProfile ? 'Сохраняю…' : editingId ? 'Сохранить' : 'Добавить'}

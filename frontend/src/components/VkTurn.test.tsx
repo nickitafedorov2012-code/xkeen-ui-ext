@@ -18,6 +18,7 @@ const mockApi = vi.hoisted(() => ({
   deleteVkTurnSubscription: vi.fn(),
   resetVkTurnDeviceId: vi.fn(),
   checkVkTurnLinks: vi.fn(),
+  testVkTurnSubnets: vi.fn(),
 }))
 
 vi.mock('../api', () => mockApi)
@@ -289,7 +290,9 @@ describe('VkTurn 4-tab UI (focsq)', () => {
     expect(mockApi.saveVkTurnConfig).toHaveBeenCalledWith({ vk_auth_mode: 'legacy' })
 
     // Click "Авто ВК" -> opens BanDisclaimerModal
-    const autoVkBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Авто ВК')!
+    const autoVkBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.startsWith('Авто ВК'),
+    )!
     await act(async () => {
       autoVkBtn.click()
     })
@@ -474,5 +477,67 @@ describe('VkTurn 4-tab UI (focsq)', () => {
       waitForCoreInstall(poll as any, () => {}, 10, 10000, ac.signal),
     ).resolves.toBeUndefined()
     expect(calls).toBe(1)
+  })
+
+  it('shows >50 workers warning, saves idle_auto_scale and probes TURN subnets in core tab', async () => {
+    mockApi.testVkTurnSubnets.mockResolvedValue({
+      success: true,
+      best_subnet_id: '95_163_34_0_24',
+      results: [
+        { id: '95_163_34_0_24', title: '95.163.34.0/24', cidr: '95.163.34.0/24', tested_ip: '95.163.34.48', ok: true, rtt_ms: 42 },
+      ],
+    })
+    await renderVkTurn(makeStatus({ active_profile_id: 'prof-2', target_streams: 20, links_count: 1 }))
+
+    const coreTabBtn = container.querySelector('[data-testid="vkturn-subtab-core"]') as HTMLButtonElement
+    await act(async () => {
+      coreTabBtn.click()
+    })
+
+    // Select 60 workers -> shows >50 workers warning
+    const btn60 = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '60') as HTMLButtonElement
+    await act(async () => {
+      btn60.click()
+    })
+    const warn = container.querySelector('[data-testid="vkturn-workers-warning"]')
+    expect(warn).not.toBeNull()
+    expect(warn?.textContent).toContain('50')
+
+    // Enable idle_auto_scale
+    const idleCheckbox = Array.from(container.querySelectorAll('label'))
+      .find((l) => l.textContent?.includes('Снижать потоки в простое'))!
+      .querySelector('input') as HTMLInputElement
+    await act(async () => {
+      idleCheckbox.click()
+    })
+
+    // Probe TURN subnets
+    const probeBtn = container.querySelector('[data-testid="vkturn-test-subnets-btn"]') as HTMLButtonElement
+    await act(async () => {
+      probeBtn.click()
+    })
+    expect(mockApi.testVkTurnSubnets).toHaveBeenCalled()
+    expect(container.querySelector('[data-testid="vkturn-subnet-results"]')?.textContent).toContain('42 мс')
+
+    // Save core config includes idle_auto_scale: true
+    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Сохранить настройки ядра')) as HTMLButtonElement
+    await act(async () => {
+      saveBtn.click()
+    })
+    expect(mockApi.saveVkTurnConfig).toHaveBeenCalledWith(expect.objectContaining({ idle_auto_scale: true, streams: 60 }))
+  })
+
+  it('shows 48h account ban warning on API 18 and TCP shaping hint when tcp_shaping_suspect is set', async () => {
+    await renderVkTurn(
+      makeStatus({
+        phase: 'auth_required',
+        error_reason: 'account_banned',
+        last_error: 'Аккаунт VK заблокирован или заморожен (API 18). Не входите в аккаунт 48 часов, используйте другой прогретый аккаунт.',
+        tcp_shaping_suspect: true,
+        gooby_enabled: false,
+      }),
+    )
+    expect(container.querySelector('[data-testid="vkturn-auth-required-banner"]')?.textContent).toContain('48 часов')
+    expect(container.querySelector('[data-testid="vkturn-tcp-shaping-banner"]')?.textContent).toContain('Gooby')
   })
 })

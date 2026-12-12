@@ -75,7 +75,8 @@ pub async fn zapret_action(
                 .await;
         }
 
-        match run_zapret2_upgrade(&target_ver).await {
+        let proxy_url = state.cfg_snapshot().await.mihomo_proxy_url();
+        match run_zapret2_upgrade(&state.http, Some(&proxy_url), &target_ver).await {
             Ok(output_str) => {
                 if !is_nfqws2_available() {
                     return api_err(format!(
@@ -2017,8 +2018,107 @@ pub fn zapret_target_tuple(arch: &str, is_little_endian: bool) -> (&'static str,
     }
 }
 
-async fn run_zapret2_upgrade(target_ver: &str) -> Result<String, String> {
+/// Нормализует версию Zapret 2 к тегу с префиксом `v` и без него (`("v1.0.8", "1.0.8")`).
+pub fn normalize_zapret2_tags(target_version: &str) -> (String, String) {
+    let raw = target_version.trim();
+    let effective = if raw.is_empty() { "v1.0.6" } else { raw };
+    let tag_v = if effective.starts_with('v') {
+        effective.to_string()
+    } else {
+        format!("v{effective}")
+    };
+    let tag_no_v = tag_v.trim_start_matches('v').to_string();
+    (tag_v, tag_no_v)
+}
+
+/// Выбирает архивный `.tar.gz`-ассет из GitHub Release `bol-van/zapret2` согласованно с тегом.
+pub fn select_zapret2_archive_asset<'a>(
+    assets: &'a [crate::updater::MihomoReleaseAsset],
+    target_version: &str,
+) -> Option<&'a crate::updater::MihomoReleaseAsset> {
+    let (tag_v, tag_no_v) = normalize_zapret2_tags(target_version);
+    let exact_v = format!("zapret2-{tag_v}.tar.gz");
+    let exact_no_v = format!("zapret2-{tag_no_v}.tar.gz");
+
+    let archives: Vec<&crate::updater::MihomoReleaseAsset> = assets
+        .iter()
+        .filter(|a| {
+            let l = a.name.trim().to_ascii_lowercase();
+            l.ends_with(".tar.gz") && !crate::updater::is_checksum_asset_name(&l)
+        })
+        .collect();
+
+    if let Some(a) = archives.iter().find(|a| a.name.eq_ignore_ascii_case(&exact_v)) {
+        return Some(*a);
+    }
+    if let Some(a) = archives.iter().find(|a| a.name.eq_ignore_ascii_case(&exact_no_v)) {
+        return Some(*a);
+    }
+    if let Some(a) = archives
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().starts_with("zapret2"))
+    {
+        return Some(*a);
+    }
+    archives.into_iter().next()
+}
+
+async fn fetch_bytes_with_proxy_fallback(
+    url: &str,
+    proxy_url: Option<&str>,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let headers = [("User-Agent", "xkeen-route")];
+    let mut last_err = String::new();
+
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        match crate::safe_http::fetch_bytes_bounded_with_proxy(
+            url,
+            max_bytes,
+            timeout_secs,
+            false,
+            &headers,
+            Some(proxy),
+        )
+        .await
+        {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => {
+                last_err = format!("proxy: {e}");
+            }
+        }
+    }
+
+    match crate::safe_http::fetch_bytes_bounded_with_proxy(
+        url,
+        max_bytes,
+        timeout_secs,
+        false,
+        &headers,
+        None,
+    )
+    .await
+    {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            if last_err.is_empty() {
+                Err(format!("direct: {e}"))
+            } else {
+                Err(format!("{last_err}; direct: {e}"))
+            }
+        }
+    }
+}
+
+async fn run_zapret2_upgrade(
+    http: &reqwest::Client,
+    proxy_url: Option<&str>,
+    target_ver: &str,
+) -> Result<String, String> {
     let mut logs = Vec::new();
+    let (tag_v, tag_no_v) = normalize_zapret2_tags(target_ver);
+    let proxy_str = proxy_url.unwrap_or("");
     let (target_arch, z2_arch) =
         zapret_target_tuple(crate::updater::current_arch(), cfg!(target_endian = "little"));
     logs.push(format!("[1/4] Архитектура целевой системы: {target_arch} (Z2_ARCH={z2_arch})"));
@@ -2063,15 +2163,95 @@ async fn run_zapret2_upgrade(target_ver: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("Не удалось создать staging-каталог: {e}"))?;
 
-    let urls = build_zapret2_download_urls(target_ver);
-    logs.push(format!("[2/4] Загрузка Zapret 2 ({target_ver}) через safe_http..."));
+    // 1. Запрашиваем метаданные релиза bol-van/zapret2 через GitHub Releases API (с proxy fallback)
+    let mut matched_rel: Option<crate::updater::MihomoRelease> = None;
+    let mut tag_candidates = vec![tag_v.clone()];
+    if !tag_no_v.is_empty() && tag_no_v != tag_v {
+        tag_candidates.push(tag_no_v.clone());
+    }
+    for cand_tag in tag_candidates.into_iter().take(2) {
+        match crate::updater::fetch_github_release_by_tag(http, proxy_str, "bol-van/zapret2", &cand_tag).await {
+            Ok(rel) => {
+                logs.push(format!("Получены метаданные релиза bol-van/zapret2@{cand_tag} (ассетов: {})", rel.assets.len()));
+                matched_rel = Some(rel);
+                break;
+            }
+            Err(e) => {
+                logs.push(format!("GitHub API bol-van/zapret2@{cand_tag}: {e}"));
+            }
+        }
+    }
 
+    let matched_asset = matched_rel
+        .as_ref()
+        .and_then(|r| select_zapret2_archive_asset(&r.assets, &tag_v))
+        .cloned();
+
+    let mut urls: Vec<String> = Vec::new();
+    if let Some(ref asset) = matched_asset {
+        urls.push(asset.browser_download_url.clone());
+    }
+    for u in build_zapret2_download_urls(&tag_v) {
+        if !urls.iter().any(|existing| existing == &u) {
+            urls.push(u);
+        }
+    }
+
+    let primary_archive_url = urls[0].clone();
+    let asset_name = matched_asset
+        .as_ref()
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| primary_archive_url.rsplit('/').next().unwrap_or("").to_string());
+
+    let mut extra_checksum_urls = Vec::new();
+    if !primary_archive_url.contains("/archive/refs/tags/") {
+        extra_checksum_urls.push(format!("{primary_archive_url}.sha256"));
+    }
+    extra_checksum_urls.push(format!(
+        "https://github.com/bol-van/zapret2/releases/download/{tag_v}/sha256sums.txt"
+    ));
+    extra_checksum_urls.push(format!(
+        "https://github.com/bol-van/zapret2/releases/download/{tag_v}/SHA256SUMS"
+    ));
+
+    // 2. Fail-fast + fail-closed: разрешаем ожидаемый SHA-256 ДО скачивания архива
+    let (expected_sha256, sha_source) = match crate::updater::resolve_release_asset_sha256(
+        matched_rel.as_ref(),
+        matched_asset.as_ref(),
+        &asset_name,
+        proxy_url,
+        &extra_checksum_urls,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(details) => {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            crate::log_e!(
+                "[Zapret2 Upgrade] Не найден SHA-256 для '{}' ({details})",
+                asset_name
+            );
+            return Err(format!(
+                "SHA-256 проверка Zapret 2 обязательна (fail-closed): манифест контрольных сумм недоступен ({details})"
+            ));
+        }
+    };
+    logs.push(format!("Ожидаемый SHA-256 для {asset_name} получен из {sha_source}: {expected_sha256}"));
+
+    logs.push(format!("[2/4] Загрузка Zapret 2 ({tag_v}) через safe_http (proxy/direct)..."));
     let mut downloaded: Option<(String, Vec<u8>)> = None;
+    let mut download_errors: Vec<String> = Vec::new();
     for url in &urls {
-        if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded(url, 64 * 1024 * 1024, 60, false, &[]).await {
-            if bytes.len() > 10_000 {
+        match fetch_bytes_with_proxy_fallback(url, proxy_url, 64 * 1024 * 1024, 60).await {
+            Ok(bytes) if bytes.len() > 10_000 => {
                 downloaded = Some((url.clone(), bytes));
                 break;
+            }
+            Ok(bytes) => {
+                download_errors.push(format!("{url}: слишком малый ответ ({} байт)", bytes.len()));
+            }
+            Err(e) => {
+                download_errors.push(format!("{url}: {e}"));
             }
         }
     }
@@ -2080,42 +2260,23 @@ async fn run_zapret2_upgrade(target_ver: &str) -> Result<String, String> {
         Some(v) => v,
         None => {
             let _ = tokio::fs::remove_dir_all(&stage_dir).await;
-            return Err("Не удалось скачать архив Zapret 2 ни по одному официальному URL".to_string());
+            return Err(format!(
+                "Не удалось скачать архив Zapret 2 ни по одному официальному URL ({})",
+                download_errors.join("; ")
+            ));
         }
     };
     logs.push(format!("Архив загружен ({} байт) с {archive_url}", archive_bytes.len()));
 
     // Fail-closed SHA-256 verification before extracting
-    let asset_name = archive_url.rsplit('/').next().unwrap_or("");
-    let checksum_urls = [
-        format!("{archive_url}.sha256"),
-        format!("https://github.com/bol-van/zapret2/releases/download/{target_ver}/sha256sums.txt"),
-        format!("https://github.com/bol-van/zapret2/releases/download/{target_ver}/SHA256SUMS"),
-    ];
-    let mut sha_verified = false;
-    let mut sha_err = String::new();
-    for c_url in &checksum_urls {
-        if let Ok(manifest) = crate::safe_http::fetch_text_bounded(c_url, 512 * 1024, 15, false, &[]).await {
-            match verify_sha256_manifest(&archive_bytes, asset_name, &manifest) {
-                Ok(digest) => {
-                    logs.push(format!("SHA-256 архива подтверждён: {digest}"));
-                    sha_verified = true;
-                    break;
-                }
-                Err(e) => {
-                    sha_err = e;
-                    break;
-                }
-            }
+    {
+        use sha2::{Digest, Sha256};
+        let actual_hex = hex::encode(Sha256::digest(&archive_bytes));
+        if let Err(e) = crate::updater::verify_release_checksum(&actual_hex, Some(&expected_sha256)) {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            return Err(format!("Ошибка верификации SHA-256 архива Zapret 2: {e}"));
         }
-    }
-    if !sha_verified {
-        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
-        return Err(if sha_err.is_empty() {
-            "SHA-256 проверка Zapret 2 обязательна (fail-closed): манифест контрольных сумм недоступен".to_string()
-        } else {
-            sha_err
-        });
+        logs.push(format!("SHA-256 архива подтверждён ({sha_source}): {actual_hex}"));
     }
 
     logs.push("[3/4] Безопасная распаковка архива...".to_string());
@@ -2200,7 +2361,7 @@ async fn run_zapret2_upgrade(target_ver: &str) -> Result<String, String> {
         let needs_dl = tokio::fs::metadata(&dst).await.map(|m| m.len() < 80).unwrap_or(true);
         if needs_dl {
             let lua_url = format!("https://raw.githubusercontent.com/bol-van/zapret2/master/lua/{lf}");
-            if let Ok(bytes) = crate::safe_http::fetch_bytes_bounded(&lua_url, 2 * 1024 * 1024, 20, false, &[]).await {
+            if let Ok(bytes) = fetch_bytes_with_proxy_fallback(&lua_url, proxy_url, 2 * 1024 * 1024, 20).await {
                 if bytes.len() >= 80 {
                     let _ = tokio::fs::write(&dst, &bytes).await;
                 }
@@ -2406,5 +2567,101 @@ mod tests {
         assert_eq!(zapret_target_tuple("aarch64", true), ("linux-arm64", "arm64"));
         assert_eq!(zapret_target_tuple("arm", true), ("linux-arm", "arm"));
         assert_eq!(zapret_target_tuple("x86_64", true), ("linux-x86_64", "x86_64"));
+    }
+
+    #[test]
+    fn regression_14_zapret2_tag_normalization_and_asset_selection() {
+        assert_eq!(normalize_zapret2_tags("1.0.8"), ("v1.0.8".into(), "1.0.8".into()));
+        assert_eq!(normalize_zapret2_tags("v1.0.8"), ("v1.0.8".into(), "1.0.8".into()));
+        assert_eq!(normalize_zapret2_tags(""), ("v1.0.6".into(), "1.0.6".into()));
+
+        let mk = |name: &str, digest: Option<&str>| crate::updater::MihomoReleaseAsset {
+            name: name.into(),
+            browser_download_url: format!("https://github.com/bol-van/zapret2/releases/download/v1.0.8/{name}"),
+            size: 123456,
+            digest: digest.map(str::to_string),
+        };
+        let assets = vec![
+            mk("zapret2-v1.0.8.tar.gz.sha256", None),
+            mk("zapret2-v1.0.8-openwrt-embedded.tar.gz", None),
+            mk("zapret2-v1.0.8.tar.gz", Some(&format!("sha256:{}", "c".repeat(64)))),
+        ];
+        let picked = select_zapret2_archive_asset(&assets, "1.0.8").expect("must pick exact v1.0.8 archive");
+        assert_eq!(picked.name, "zapret2-v1.0.8.tar.gz");
+        assert_eq!(
+            crate::updater::extract_sha256_from_digest(picked.digest.as_deref()).as_deref(),
+            Some("c".repeat(64).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_14_zapret2_sha256_resolution_and_fail_closed() {
+        let h_digest = "d".repeat(64);
+        let h_body = "e".repeat(64);
+        let asset_name = "zapret2-v1.0.8.tar.gz";
+
+        let asset_digest = crate::updater::MihomoReleaseAsset {
+            name: asset_name.into(),
+            browser_download_url: format!("https://github.com/bol-van/zapret2/releases/download/v1.0.8/{asset_name}"),
+            size: 500_000,
+            digest: Some(format!("sha256:{h_digest}")),
+        };
+        let rel = crate::updater::MihomoRelease {
+            tag_name: "v1.0.8".into(),
+            name: None,
+            published_at: None,
+            prerelease: false,
+            body: format!("SHA256 ({asset_name}) = {h_body}"),
+            assets: vec![asset_digest.clone()],
+        };
+
+        let (resolved, src) = crate::updater::resolve_release_asset_sha256(
+            Some(&rel),
+            Some(&asset_digest),
+            asset_name,
+            None,
+            &[],
+        )
+        .await
+        .expect("asset.digest must resolve");
+        assert_eq!(resolved, h_digest);
+        assert!(src.contains("asset.digest"));
+
+        let asset_no_digest = crate::updater::MihomoReleaseAsset {
+            digest: None,
+            ..asset_digest.clone()
+        };
+        let rel_body = crate::updater::MihomoRelease {
+            assets: vec![asset_no_digest.clone()],
+            ..rel.clone()
+        };
+        let (resolved_body, src_body) = crate::updater::resolve_release_asset_sha256(
+            Some(&rel_body),
+            Some(&asset_no_digest),
+            asset_name,
+            None,
+            &[],
+        )
+        .await
+        .expect("release.body must resolve");
+        assert_eq!(resolved_body, h_body);
+        assert!(src_body.contains("release.body"));
+
+        let rel_missing = crate::updater::MihomoRelease {
+            body: "Release notes without hash".into(),
+            assets: vec![asset_no_digest.clone()],
+            ..rel
+        };
+        let err = crate::updater::resolve_release_asset_sha256(
+            Some(&rel_missing),
+            Some(&asset_no_digest),
+            asset_name,
+            None,
+            &[],
+        )
+        .await
+        .expect_err("missing sha256 must fail closed");
+        assert!(err.contains("asset.digest"));
+        assert!(err.contains("release.body"));
     }
 }

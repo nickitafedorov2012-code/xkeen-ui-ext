@@ -1671,4 +1671,73 @@ mod architecture_invariant_tests {
         let jump = crate::wan_panel_jump_args(1001).join(" ");
         assert!(jump.contains("--dport 1001 -j XKEEN_PANEL_GUARD"));
     }
+
+    #[test]
+    fn regression_no_std_64bit_atomics_in_backend_src() {
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all_rs_files = Vec::new();
+        let mut stack = vec![src_root.clone()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        all_rs_files.push(p);
+                    }
+                }
+            }
+        }
+        assert!(all_rs_files.len() > 20, "Ожидалось более 20 .rs файлов в backend/src");
+
+        let std_atomics_mod = ["std::sync::", "atomic::"].concat();
+        let core_atomics_mod = ["core::sync::", "atomic::"].concat();
+        let u64_name = ["Atomic", "U64"].concat();
+        let i64_name = ["Atomic", "I64"].concat();
+
+        let mut violations = Vec::new();
+        for path in &all_rs_files {
+            let rel = path
+                .strip_prefix(&src_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = std::fs::read_to_string(path).unwrap();
+            let mut in_atomic_use_block = false;
+            for (idx, raw_line) in content.lines().enumerate() {
+                let line_no = idx + 1;
+                let trimmed = raw_line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                let mentions_std_atomic =
+                    trimmed.contains(&std_atomics_mod) || trimmed.contains(&core_atomics_mod);
+                if mentions_std_atomic && (trimmed.contains(&u64_name) || trimmed.contains(&i64_name))
+                {
+                    violations.push(format!("{rel}:{line_no}: {trimmed}"));
+                }
+                if trimmed.starts_with("use ") && mentions_std_atomic {
+                    if !trimmed.contains(';') {
+                        in_atomic_use_block = true;
+                    }
+                    continue;
+                }
+                if in_atomic_use_block {
+                    if trimmed.contains(&u64_name) || trimmed.contains(&i64_name) {
+                        violations.push(format!("{rel}:{line_no}: {trimmed}"));
+                    }
+                    if trimmed.contains(';') {
+                        in_atomic_use_block = false;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Обнаружены 64-битные std/core атомики (несовместимы с mipsel, используйте portable_atomic):\n{}",
+            violations.join("\n")
+        );
+    }
 }

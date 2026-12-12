@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { apiGet, validateEndpointData } from './api'
+import { apiGet, apiPost, validateEndpointData } from './api'
 
 describe('api.ts hardening', () => {
   afterEach(() => {
+    vi.useRealTimers()
     vi.restoreAllMocks()
   })
 
@@ -35,5 +36,36 @@ describe('api.ts hardening', () => {
     controller.abort()
 
     await expect(p).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
+  it('includes endpoint path when response envelope lacks success:true and error message (regression #13)', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ active: false, servers: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(apiGet('xbox-dns/status')).rejects.toThrow(
+      'Ошибка API (/api/xbox-dns/status): некорректный статус ответа'
+    )
+  })
+
+  it('uses actual timeoutMs in timeout error message instead of hardcoded 30s (regression #13)', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted', 'AbortError'))
+        })
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const p = apiPost('gaming/toggle', { enabled: true }, undefined, 12000)
+    const expectation = expect(p).rejects.toThrow('Роутер не ответил за 12 сек.')
+    await vi.advanceTimersByTimeAsync(12000)
+    await expectation
   })
 })
