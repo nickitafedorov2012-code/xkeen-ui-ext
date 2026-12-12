@@ -1,9 +1,11 @@
 # Rust
 backend/target/
 backend/dist/
+tools/*/target/
 **/*.rs.bk
 
 # Node
+node_modules/
 frontend/node_modules/
 frontend/dist/
 
@@ -19,3 +21,7 @@ bundle_codebase.py
 generate_*.py
 xkeen_*.md
 .agents/
+
+# Fleet private signing keys
+*.fleet.key
+*.pkcs8

@@ -11,6 +11,8 @@ pub mod dns_adguard;
 pub use dns_adguard::*;
 pub mod domains;
 pub use domains::*;
+pub mod fleet;
+pub use fleet::*;
 pub mod multiwan;
 pub use multiwan::*;
 pub mod router;

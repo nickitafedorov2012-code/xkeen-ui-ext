@@ -156,11 +156,13 @@ export default function Header({
     ? status.service_running
     : Boolean(status.failover?.enabled)
 
-  // Периодическое обновление метрик (раз в 3 сек для минимизации нагрузки на CPU роутера)
+  // Периодическое обновление метрик (раз в 5 сек с защитой от наложения запросов)
   useEffect(() => {
     let active = true
+    let inFlight = false
     const fetchMetrics = async () => {
-      if (document.hidden) return
+      if (document.hidden || inFlight) return
+      inFlight = true
       try {
         const data = await apiGet<SystemStats>('system/metrics')
         if (active && data) {
@@ -168,11 +170,13 @@ export default function Header({
         }
       } catch {
         /* временный сбой соединения — не прерываем таймер */
+      } finally {
+        inFlight = false
       }
     }
 
     fetchMetrics()
-    const timer = setInterval(fetchMetrics, 3000)
+    const timer = setInterval(fetchMetrics, 5000)
     return () => {
       active = false
       clearInterval(timer)

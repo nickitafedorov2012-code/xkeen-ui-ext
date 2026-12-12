@@ -214,17 +214,21 @@ export default function Servers({ notify, status, refresh }: Props) {
     const onSync = () => load()
     window.addEventListener('xr:data-changed', onSync)
     window.addEventListener('xr:refresh-status', onSync)
-    // Фоновое обновление статуса пулов и серверов каждые 3 секунды для мгновенной реактивности без F5
+    // Фоновое обновление статуса пулов и серверов каждые 10 секунд с защитой от наложения и фоновой вкладки
+    let bgInFlight = false
     const bgTimer = setInterval(() => {
+      if (document.hidden || bgInFlight) return
+      bgInFlight = true
       apiGet<{ servers: ServerInfo[] }>('servers')
         .then((data) => {
           if (Array.isArray(data?.servers)) {
+            const freshById = new Map(data.servers.map((f) => [f.id, f]))
             setServers((prev) => {
               if (prev.length !== data.servers.length) {
                 return data.servers
               }
               return prev.map((s) => {
-                const fresh = data.servers.find((f) => f.id === s.id)
+                const fresh = freshById.get(s.id)
                 if (!fresh) return s
                 return mergePolledServerInfo(s, fresh)
               })
@@ -232,7 +236,10 @@ export default function Servers({ notify, status, refresh }: Props) {
           }
         })
         .catch(() => {})
-    }, 3000)
+        .finally(() => {
+          bgInFlight = false
+        })
+    }, 10000)
     return () => {
       window.removeEventListener('xr:data-changed', onSync)
       window.removeEventListener('xr:refresh-status', onSync)
@@ -301,16 +308,22 @@ export default function Servers({ notify, status, refresh }: Props) {
 
   useEffect(() => {
     let active = true
+    let inFlight = false
     const pollTraffic = async () => {
+      if (document.hidden || inFlight) return
+      inFlight = true
       try {
         const snap = await apiGet<any>('traffic/poll')
         if (active && snap) {
           setLiveTraffic(snap)
         }
-      } catch {}
+      } catch {
+      } finally {
+        inFlight = false
+      }
     }
     pollTraffic()
-    const interval = setInterval(pollTraffic, 1500)
+    const interval = setInterval(pollTraffic, 3000)
     return () => {
       active = false
       clearInterval(interval)

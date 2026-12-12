@@ -43,6 +43,9 @@ fn system_routes() -> Router<AppState> {
         .route("/api/system/swap", delete(api::remove_swap))
         .route("/api/system/geo-info", get(api::get_geo_info))
         .route("/api/system/geo-update", post(api::update_geo_databases))
+        .route("/api/fleet/status", get(api::get_fleet_status))
+        .route("/api/fleet/check", post(api::post_fleet_check))
+        .route("/api/fleet/settings", post(api::post_fleet_settings))
 }
 
 fn servers_and_whitelist_routes() -> Router<AppState> {

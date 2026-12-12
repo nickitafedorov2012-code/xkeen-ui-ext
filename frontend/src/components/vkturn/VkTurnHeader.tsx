@@ -39,6 +39,10 @@ export function VkTurnHeader({
 }: VkTurnHeaderProps) {
   const meta = phaseMeta(status.phase)
   const profiles = status.profiles || []
+  const coreSupported = status.core_supported !== false
+  const unsupportedReason =
+    status.unsupported_reason ||
+    `На архитектуре роутера (${status.arch || 'не-ARM64'}) бинарное ядро focsq не поддерживается (требуется ARM64).`
   const installRunning = Boolean(status.install?.running)
   const needsCoreAction = !status.installed || Boolean(status.core_update_required)
   const hasToken = Boolean(status.vk_token_present ?? status.has_token)
@@ -151,9 +155,10 @@ export function VkTurnHeader({
               type="button"
               className="btn btn-primary"
               data-testid="vkturn-header-install-btn"
-              disabled={installRunning || actionPending}
+              disabled={!coreSupported || installRunning || actionPending}
               onClick={onInstallCore}
               style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+              title={!coreSupported ? unsupportedReason : undefined}
             >
               {installRunning
                 ? `Загрузка ядра: ${installProgressText(status.install)}`
@@ -167,15 +172,17 @@ export function VkTurnHeader({
             type="button"
             className={status.enabled ? 'btn btn-danger' : 'btn btn-primary'}
             data-testid="vkturn-toggle-btn"
-            disabled={actionPending || (!status.enabled && (!status.installed || profiles.length === 0))}
+            disabled={actionPending || (!status.enabled && (!coreSupported || !status.installed || profiles.length === 0))}
             onClick={onToggleEnabled}
             style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
             title={
-              !status.installed
-                ? 'Сначала установите ядро focsq'
-                : profiles.length === 0
-                  ? 'Добавьте хотя бы один профиль сервера'
-                  : undefined
+              !coreSupported
+                ? unsupportedReason
+                : !status.installed
+                  ? 'Сначала установите ядро focsq'
+                  : profiles.length === 0
+                    ? 'Добавьте хотя бы один профиль сервера'
+                    : undefined
             }
           >
             {actionPending ? 'Подождите…' : status.enabled ? 'Отключить' : 'Подключить'}
@@ -252,6 +259,25 @@ export function VkTurnHeader({
           </button>
         </div>
       </div>
+
+      {/* Баннер неподдерживаемой архитектуры (не-ARM64) */}
+      {!coreSupported && (
+        <div
+          data-testid="vkturn-unsupported-arch-banner"
+          style={{
+            marginTop: 10,
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: 'rgba(245, 158, 11, 0.12)',
+            border: '1px solid rgba(245, 158, 11, 0.4)',
+            fontSize: 13,
+            lineHeight: 1.45,
+          }}
+        >
+          ⚠️ {unsupportedReason} Используйте основные протоколы Mihomo (VLESS/Reality, Hysteria2, Trojan и др.) или
+          Zapret.
+        </div>
+      )}
 
       {/* Баннер auth_required */}
       {status.phase === 'auth_required' && (

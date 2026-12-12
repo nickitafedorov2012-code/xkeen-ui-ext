@@ -1238,6 +1238,9 @@ export interface VkTurnSubscriptionSummary {
 }
 
 export interface VkTurnStatus {
+  arch?: string
+  core_supported?: boolean
+  unsupported_reason?: string | null
   installed: boolean
   core_version: string
   core_update_required?: boolean
@@ -1541,4 +1544,44 @@ export interface AutoTuneStatus {
   vk_steps: VkStepBenchResult[]
   recommendation?: AutoTuneRecommendation | null
   error?: string | null
+}
+
+// ==================== Zero-Visit Fleet Control Plane ====================
+
+export interface FleetConfig {
+  enabled: boolean
+  manifest_urls: string[]
+  trusted_keys: Record<string, string>
+  client_id: string
+  sealed: boolean
+  managed_usb_profile: boolean
+  managed_providers: string[]
+  managed_vkturn_subscriptions: string[]
+}
+
+export interface FleetAppliedBinary {
+  version: string
+  core_tag?: string | null
+  sha256: string
+}
+
+export interface FleetStatus {
+  enabled: boolean
+  sealed: boolean
+  managed_usb_profile: boolean
+  client_id: string
+  manifest_urls: string[]
+  trusted_key_ids: string[]
+  managed_providers: string[]
+  last_version: number
+  last_ok_at: number
+  last_checked_at: number
+  last_error?: string | null
+  client_status: 'active' | 'paused_unpaid'
+  client_message?: string | null
+  support_phone?: string | null
+  applied_binaries: Record<string, FleetAppliedBinary>
+  bad_versions: number[]
+  poll_min_minutes: number
+  poll_max_minutes: number
 }

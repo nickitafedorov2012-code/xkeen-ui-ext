@@ -1486,14 +1486,41 @@ pub fn spawn_adguard_monitor(state: AppState) {
 
             let mihomo_restore_port = crate::adguard::resolve_adguard_restore_port(None, &mihomo_config_path);
 
-            if !enabled && !is_running_protected {
+            if !enabled && (!is_running_protected || adguard_cfg.integration_choice_locked) {
                 set_adguard_down(false);
                 if iptables_active {
                     let _ = crate::adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
                 }
-                if should_stop_idle_adguard(enabled, agh_status.running, agh_status.protection_enabled) {
-                    log_i!("[WATCHDOG] AdGuard Home выключен, но процесс всё ещё занимает ОЗУ — выгружаем из памяти...");
+                let mut proc_running = agh_status.running;
+                #[cfg(target_os = "linux")]
+                if !proc_running {
+                    proc_running = tokio::task::spawn_blocking(|| {
+                        crate::system::is_process_running("AdGuardHome")
+                    })
+                    .await
+                    .unwrap_or(false);
+                }
+                if should_stop_idle_adguard(
+                    enabled,
+                    adguard_cfg.integration_choice_locked,
+                    proc_running,
+                    agh_status.protection_enabled,
+                ) {
+                    log_i!("[WATCHDOG] AdGuard Home выключен в конфиге, но процесс всё ещё занимает ОЗУ — выгружаем из памяти...");
                     let _ = crate::adguard::service_action("stop").await;
+                }
+                if !mihomo_down {
+                    if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&state).await {
+                        if let Ok(raw_yaml) = tx.read_yaml().await {
+                            if raw_yaml.contains("AUTO-ADGUARD-DNS-BEGIN") {
+                                if let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) {
+                                    if tx.set_yaml(new_yaml).is_ok() {
+                                        let _ = tx.commit_and_reload().await;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 iptables_temporarily_suspended = false;
                 continue;
@@ -1503,6 +1530,16 @@ pub fn spawn_adguard_monitor(state: AppState) {
             // независимо от того, стоят ли сейчас правила iptables или сняты
             let mut listener_ok = crate::adguard::test_agh_dns_listener(&host, dns_port).await;
             let mut process_running = agh_status.running;
+            // Защита от ложного перезапуска при таймауте HTTP API AdGuard под нагрузкой ОЗУ/CPU:
+            // прежде чем считать процесс мёртвым, проверяем реальный PID в ОС.
+            #[cfg(target_os = "linux")]
+            if !process_running {
+                process_running = tokio::task::spawn_blocking(|| {
+                    crate::system::is_process_running("AdGuardHome")
+                })
+                .await
+                .unwrap_or(false);
+            }
 
             if listener_ok {
                 restart_attempts = 0;
@@ -1791,8 +1828,15 @@ pub fn can_restore_adguard_iptables(mihomo_down: bool, adguard_listener_ok: bool
 /// Если интеграция включена (enabled), но процесс не запущен или DNS-слушатель не отвечает — down = true.
 /// Если интеграция выключена намеренно — down = false (флаг сбрасывается).
 /// Нужно ли принудительно выгрузить процесс AdGuardHome из ОЗУ, когда интеграция выключена.
-pub fn should_stop_idle_adguard(enabled: bool, process_running: bool, protection_enabled: bool) -> bool {
-    !enabled && process_running && !protection_enabled
+/// Возвращает `true`, если `!enabled && process_running` и либо защита выключена (`!protection_enabled`),
+/// либо пользователь явно зафиксировал выключение (`integration_choice_locked`).
+pub fn should_stop_idle_adguard(
+    enabled: bool,
+    integration_choice_locked: bool,
+    process_running: bool,
+    protection_enabled: bool,
+) -> bool {
+    !enabled && process_running && (!protection_enabled || integration_choice_locked)
 }
 
 pub fn decide_adguard_down(enabled: bool, process_running: bool, listener_ok: bool) -> bool {
@@ -3187,10 +3231,16 @@ mod structural_regression_tests {
 
     #[test]
     fn regression_idle_adguard_process_is_stopped_when_disabled() {
-        assert!(super::should_stop_idle_adguard(false, true, false));
-        assert!(!super::should_stop_idle_adguard(true, true, false));
-        assert!(!super::should_stop_idle_adguard(false, false, false));
-        assert!(!super::should_stop_idle_adguard(false, true, true));
+        // Выключен + защита выключена → выгружать
+        assert!(super::should_stop_idle_adguard(false, false, true, false));
+        // Выключен + выбор зафиксирован (choice_locked=true) + защита включена (например после бута) → выгружать!
+        assert!(super::should_stop_idle_adguard(false, true, true, true));
+        // Включён → не выгружать
+        assert!(!super::should_stop_idle_adguard(true, true, true, false));
+        // Процесс уже не запущен → не выгружать
+        assert!(!super::should_stop_idle_adguard(false, true, false, false));
+        // Не зафиксирован + защита активна → сценарий автоподхвата (should_auto_integrate_adguard)
+        assert!(!super::should_stop_idle_adguard(false, false, true, true));
     }
 
     #[test]

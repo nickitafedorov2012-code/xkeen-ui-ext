@@ -167,17 +167,28 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   const [providers, setProviders] = useState<ProviderInfo[]>([])
 
   useEffect(() => {
+    let active = true
+    let inFlight = false
     const fetchProviders = () => {
-      apiGet<{ providers: ProviderInfo[] }>('providers')
-        .then((d) => setProviders(d.providers || []))
-        .catch(() => {})
-      apiGet<{ servers: ServerInfo[] }>('servers')
-        .then((d) => setAllServers(d.servers || []))
-        .catch(() => {})
+      if (document.hidden || inFlight) return
+      inFlight = true
+      Promise.all([
+        apiGet<{ providers: ProviderInfo[] }>('providers')
+          .then((d) => { if (active) setProviders(d.providers || []) })
+          .catch(() => {}),
+        apiGet<{ servers: ServerInfo[] }>('servers')
+          .then((d) => { if (active) setAllServers(d.servers || []) })
+          .catch(() => {}),
+      ]).finally(() => {
+        inFlight = false
+      })
     }
     fetchProviders()
-    const interval = setInterval(fetchProviders, 15000)
-    return () => clearInterval(interval)
+    const interval = setInterval(fetchProviders, 20000)
+    return () => {
+      active = false
+      clearInterval(interval)
+    }
   }, [])
   // История пинга активного сервера (для sparkline): сохраняем в localStorage, чтобы не терялась между вкладками и перезагрузками
   const [pingHistory, setPingHistory] = useState<{ ms: number; ok: boolean }[]>(() => {
@@ -281,8 +292,16 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
 
   useEffect(() => {
     if (liteMode) return
-    loadAdguardStatus()
-    const timer = setInterval(loadAdguardStatus, 8000)
+    let inFlight = false
+    const pollAdguard = () => {
+      if (document.hidden || inFlight) return
+      inFlight = true
+      void loadAdguardStatus().finally(() => {
+        inFlight = false
+      })
+    }
+    pollAdguard()
+    const timer = setInterval(pollAdguard, 15000)
     return () => clearInterval(timer)
   }, [loadAdguardStatus, liteMode])
 
@@ -394,10 +413,14 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   const [policySummary, setPolicySummary] = useState<PolicySummary | null>(null)
 
   useEffect(() => {
-    const loadDevices = () => {
+    let active = true
+    let inFlight = false
+    const loadDevices = (force = false) => {
+      if ((!force && document.hidden) || inFlight) return
+      inFlight = true
       apiGet<{ devices: any[]; policy_summary?: PolicySummary | null }>('devices')
         .then((d) => {
-          if (d?.devices) {
+          if (active && d?.devices) {
             const online = d.devices.filter((dev) => dev.online || dev.is_current_device).length
             setDevicesCount(online)
             setDevicesTotal(d.devices.length)
@@ -405,13 +428,17 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
           }
         })
         .catch(() => {})
+        .finally(() => {
+          inFlight = false
+        })
     }
-    loadDevices()
-    const timer = setInterval(loadDevices, 10000)
-    const onSync = () => loadDevices()
+    loadDevices(true)
+    const timer = setInterval(() => loadDevices(false), 15000)
+    const onSync = () => loadDevices(true)
     window.addEventListener('xr:data-changed', onSync)
     window.addEventListener('xr:refresh-status', onSync)
     return () => {
+      active = false
       clearInterval(timer)
       window.removeEventListener('xr:data-changed', onSync)
       window.removeEventListener('xr:refresh-status', onSync)
@@ -428,8 +455,16 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   }, [])
 
   useEffect(() => {
-    loadEvents()
-    const t = setInterval(loadEvents, 10000)
+    let inFlight = false
+    const pollEvents = (force = false) => {
+      if ((!force && document.hidden) || inFlight) return
+      inFlight = true
+      void loadEvents().finally(() => {
+        inFlight = false
+      })
+    }
+    pollEvents(true)
+    const t = setInterval(() => pollEvents(false), 15000)
     return () => clearInterval(t)
   }, [loadEvents])
 

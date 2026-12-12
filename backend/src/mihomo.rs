@@ -389,10 +389,11 @@ pub async fn switch_gaming_group(http: &reqwest::Client, cfg: &AppConfig, server
 }
 
 // =========================================================================
-// FO-MHO-01: 3-Second TTL Cache & Resilient Fallback for Mihomo Proxies
+// FO-MHO-01: 5-Second TTL Cache & Resilient Fallback for Mihomo Proxies
+// (инвалидируется мгновенно при switch/reload/ping; снижает нагрузку и GC-давление на ядро Mihomo).
 // =========================================================================
 
-pub const PROXIES_CACHE_TTL_SECS: u64 = 3;
+pub const PROXIES_CACHE_TTL_SECS: u64 = 5;
 pub const PROXIES_CACHE_MAX_STALE_SECS: u64 = 30;
 
 #[derive(Clone, Debug)]

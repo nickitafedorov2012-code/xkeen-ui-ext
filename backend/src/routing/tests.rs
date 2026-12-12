@@ -3942,11 +3942,32 @@ rules:
         let proxy_cmds = build_tproxy_p2p_udp_bypass_commands(&cfg).join("\n");
         assert!(!proxy_cmds.contains("--dport 6881:6889"), "proxy torrent mode must not add UDP bypass");
 
-        // Адаптивный профиль GOMEMLIMIT / GOGC
-        assert_eq!(crate::system::recommended_mihomo_memory_profile(256, 0), (72, 50));
-        assert_eq!(crate::system::recommended_mihomo_memory_profile(512, 0), (112, 60));
+        // Адаптивный профиль GOMEMLIMIT / GOGC для Mihomo
+        assert_eq!(crate::system::recommended_mihomo_memory_profile(256, 0), (64, 40));
+        assert_eq!(crate::system::recommended_mihomo_memory_profile(512, 0), (84, 50));
         assert_eq!(crate::system::recommended_mihomo_memory_profile(1024, 0), (192, 75));
         assert_eq!(crate::system::recommended_mihomo_memory_profile(512, 96), (96, 50));
+
+        // Адаптивный профиль GOMEMLIMIT / GOGC для AdGuard Home (с запасом над Live Heap фильтров)
+        assert_eq!(crate::system::recommended_adguard_memory_profile(256), (64, 40));
+        assert_eq!(crate::system::recommended_adguard_memory_profile(512), (112, 50));
+        assert_eq!(crate::system::recommended_adguard_memory_profile(1024), (160, 60));
+
+        // Синхронизация xkeen.json без секции "xkeen" (дефолтный файл Entware { "rci_token": "" })
+        let updated = crate::system::apply_mihomo_memory_profile_to_xkeen_json(
+            "{\n  \"rci_token\": \"tok123\"\n}\n",
+            84,
+            50,
+        )
+        .expect("default xkeen.json without xkeen section must be updated");
+        let parsed: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(parsed["rci_token"], "tok123");
+        assert_eq!(parsed["xkeen"]["mihomo"]["gomemlimit_mb"], 84);
+        assert_eq!(parsed["xkeen"]["mihomo"]["gogc"], 50);
+        assert!(
+            crate::system::apply_mihomo_memory_profile_to_xkeen_json(&updated, 84, 50).is_none(),
+            "second sync with identical values must be a no-op"
+        );
     }
 
     #[test]

@@ -1411,6 +1411,48 @@ async fn handle_proxy_conn(mut client: TcpStream, mgr: Arc<AntigravityManager>) 
     Ok(())
 }
 
+/// Максимальное число итераций очистки `ip rule del` (защита от бесконечного цикла, AUD-32).
+pub const MAX_IP_RULE_DEL_ATTEMPTS: usize = 64;
+
+/// Выполняет повторяющуюся очистку не более `max_iters` раз (защита от бесконечного цикла, AUD-32).
+pub async fn run_bounded_cleanup<F, Fut>(max_iters: usize, mut op: F) -> usize
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut attempts = 0;
+    for _ in 0..max_iters {
+        attempts += 1;
+        if !op().await {
+            break;
+        }
+    }
+    attempts
+}
+
+/// Маскировка логина/пароля в URL прокси для безопасной отдачи в `GET /api/antigravity/status` (AUD-33).
+pub fn mask_proxy_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+        }
+        return parsed.to_string();
+    }
+    if let (Some(scheme_end), Some(at_pos)) = (trimmed.find("://"), trimmed.rfind('@')) {
+        if at_pos > scheme_end + 3 {
+            return format!("{}***:***@{}", &trimmed[..scheme_end + 3], &trimmed[at_pos + 1..]);
+        }
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1773,46 +1815,4 @@ mod tests {
             "http://1.2.3.4:8080/"
         );
     }
-}
-
-/// Максимальное число итераций очистки `ip rule del` (защита от бесконечного цикла, AUD-32).
-pub const MAX_IP_RULE_DEL_ATTEMPTS: usize = 64;
-
-/// Выполняет повторяющуюся очистку не более `max_iters` раз (защита от бесконечного цикла, AUD-32).
-pub async fn run_bounded_cleanup<F, Fut>(max_iters: usize, mut op: F) -> usize
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let mut attempts = 0;
-    for _ in 0..max_iters {
-        attempts += 1;
-        if !op().await {
-            break;
-        }
-    }
-    attempts
-}
-
-/// Маскировка логина/пароля в URL прокси для безопасной отдачи в `GET /api/antigravity/status` (AUD-33).
-pub fn mask_proxy_credentials(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            let _ = parsed.set_username("***");
-            if parsed.password().is_some() {
-                let _ = parsed.set_password(Some("***"));
-            }
-        }
-        return parsed.to_string();
-    }
-    if let (Some(scheme_end), Some(at_pos)) = (trimmed.find("://"), trimmed.rfind('@')) {
-        if at_pos > scheme_end + 3 {
-            return format!("{}***:***@{}", &trimmed[..scheme_end + 3], &trimmed[at_pos + 1..]);
-        }
-    }
-    trimmed.to_string()
 }

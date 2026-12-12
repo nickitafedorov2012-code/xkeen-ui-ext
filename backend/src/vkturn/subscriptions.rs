@@ -100,8 +100,33 @@ pub fn validate_subscription_url(raw_url: &str, allow_http: bool) -> Result<reqw
     Ok(url)
 }
 
+/// Определяет URL, к которому нельзя дописывать суффиксы `/json`, `/sub.json`, `/sub`
+/// (RU-облако Яндекс Диск / RU S3 и presigned S3 URL с криптоподписью в query).
+pub fn is_presigned_or_immutable_url(url: &reqwest::Url) -> bool {
+    if crate::ru_cloud::is_ru_cloud_url(url.as_str()) {
+        return true;
+    }
+    if let Some(q) = url.query() {
+        let ql = q.to_ascii_lowercase();
+        if ql.contains("x-amz-signature=")
+            || ql.contains("x-amz-algorithm=")
+            || ql.contains("x-amz-credential=")
+            || ql.contains("awsaccesskeyid=")
+            || ql.contains("signature=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Строит список кандидатов URL подписки по правилам `focsq` (`/json`, `/sub.json`, `/sub`, исходный).
+/// Для RU-облака и presigned S3 URL возвращает исходный URL без модификации пути.
 pub fn build_candidate_urls(url: &reqwest::Url, allow_http: bool) -> Vec<reqwest::Url> {
+    if is_presigned_or_immutable_url(url) {
+        return vec![url.clone()];
+    }
+
     fn push_unique(out: &mut Vec<reqwest::Url>, candidate: reqwest::Url) {
         if !out.iter().any(|u| u.as_str() == candidate.as_str()) {
             out.push(candidate);
@@ -267,9 +292,12 @@ pub async fn fetch_subscription_with_fallback(
 
     let accept_invalid_certs = is_ip_host(&parsed_url);
     let mut clients: Vec<(&'static str, reqwest::Client)> = Vec::new();
-    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        if let Ok(c) = build_sub_http_client(Some(p), accept_invalid_certs) {
-            clients.push(("mihomo-proxy", c));
+    let is_ru = crate::ru_cloud::is_ru_cloud_url(parsed_url.as_str());
+    if !is_ru {
+        if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
+            if let Ok(c) = build_sub_http_client(Some(p), accept_invalid_certs) {
+                clients.push(("mihomo-proxy", c));
+            }
         }
     }
     if let Ok(c) = build_sub_http_client(None, accept_invalid_certs) {
@@ -312,6 +340,75 @@ pub async fn fetch_subscription_with_fallback(
     }
 
     Err(last_err)
+}
+
+/// Загружает подписку VK-туннеля: для RU-облака — строго через физический WAN (`ru_cloud`),
+/// для прочих URL — через `fetch_subscription_with_fallback`.
+pub async fn fetch_subscription_for_state(
+    state: &crate::AppState,
+    raw_url: &str,
+    allow_http: bool,
+) -> Result<ParsedSubscription, String> {
+    let parsed_url = validate_subscription_url(raw_url, allow_http)?;
+    if crate::ru_cloud::is_ru_cloud_url(parsed_url.as_str()) {
+        let wan = crate::ru_cloud::discover_direct_wan(state).await?;
+        let bytes = crate::ru_cloud::fetch_bytes(&wan, parsed_url.as_str(), MAX_SUBSCRIPTION_BODY_BYTES).await?;
+        let body = String::from_utf8_lossy(&bytes);
+        let parsed = parse_subscription_body(&body, parsed_url.host_str().unwrap_or("Подписка"))?;
+        crate::log_i!(
+            "[VK-туннель] Подписка '{}' загружена через ru_cloud WAN {} (узлов: {})",
+            parsed.title,
+            wan.iface,
+            parsed.nodes.len()
+        );
+        return Ok(parsed);
+    }
+    let proxy_url = state.cfg_snapshot().await.mihomo_proxy_url();
+    fetch_subscription_with_fallback(raw_url, Some(&proxy_url), allow_http).await
+}
+
+/// Обновляет все зарегистрированные подписки VK-туннеля (используется Fleet-агентом).
+pub async fn refresh_all(state: &crate::AppState) -> usize {
+    let cfg = state.cfg_snapshot().await;
+    if cfg.vkturn.subscriptions.is_empty() {
+        return 0;
+    }
+    let subs = cfg.vkturn.subscriptions.clone();
+    let allow_http = cfg.vkturn.allow_insecure_http_sub;
+    let mut updated_count = 0usize;
+
+    for sub in subs {
+        let parsed = match fetch_subscription_for_state(state, &sub.url, allow_http).await {
+            Ok(p) => p,
+            Err(e) => {
+                crate::log_w!("[VK-туннель] Не удалось обновить подписку '{}': {e}", sub.title);
+                continue;
+            }
+        };
+        if let Ok(mut tx) = crate::transaction::ConfigTx::begin_fleet(state).await {
+            let prev_peer = tx.config().vkturn.peer.clone();
+            let prev_pass = tx.config().vkturn.password.clone();
+            let prev_links = tx.config().vkturn.links.clone();
+            let _summary = merge_subscription_into_config(
+                &mut tx.config_mut().vkturn,
+                &sub.url,
+                &parsed,
+                sub.auto_apply_hashes,
+            );
+            let changed_runtime = tx.config().vkturn.peer != prev_peer
+                || tx.config().vkturn.password != prev_pass
+                || tx.config().vkturn.links != prev_links;
+            let vk_cfg = tx.config().vkturn.clone();
+            if tx.commit_without_reload().await.is_ok() {
+                updated_count += 1;
+                if changed_runtime && vk_cfg.enabled {
+                    state.vkturn.restart(vk_cfg, state.clone()).await;
+                }
+            }
+        }
+    }
+
+    updated_count
 }
 
 fn node_from_csqtt_profile(

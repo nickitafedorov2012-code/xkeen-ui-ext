@@ -430,4 +430,30 @@ describe('VkTurn 4-tab UI (focsq)', () => {
     expect(logInputs.length).toBeGreaterThan(0)
     logInputs.forEach((el) => expect(el.className).toContain('input'))
   })
+
+  it('shows unsupported architecture banner and disables install/toggle buttons when core_supported is false', async () => {
+    await renderVkTurn(
+      makeStatus({
+        arch: 'mipsel',
+        core_supported: false,
+        unsupported_reason: 'Ядро VK-туннеля (focsq / csqtt) доступно только на роутерах с процессором ARM64 (текущая архитектура: mipsel)',
+        installed: false,
+        enabled: false,
+        phase: 'not_installed',
+      }),
+    )
+
+    const banner = container.querySelector('[data-testid="vkturn-unsupported-arch-banner"]')
+    expect(banner).not.toBeNull()
+    expect(banner?.textContent).toContain('mipsel')
+    expect(banner?.textContent).toContain('ARM64')
+
+    const installBtn = container.querySelector('[data-testid="vkturn-header-install-btn"]') as HTMLButtonElement
+    expect(installBtn).not.toBeNull()
+    expect(installBtn.disabled).toBe(true)
+
+    const toggleBtn = container.querySelector('[data-testid="vkturn-toggle-btn"]') as HTMLButtonElement
+    expect(toggleBtn).not.toBeNull()
+    expect(toggleBtn.disabled).toBe(true)
+  })
 })

@@ -643,14 +643,20 @@ async fn resolve_yandex_disk_download_url(
     public_url: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    let api_url = reqwest::Url::parse_with_params(
-        "https://cloud-api.yandex.net/v1/disk/public/resources/download",
-        &[("public_key", public_url.trim())],
-    )
-    .map_err(|e| format!("Yandex Disk URL: {e}"))?;
+    if proxy_url.is_none() {
+        if let Ok(wan) = crate::ru_cloud::discover_direct_wan_os().await {
+            let href = crate::ru_cloud::resolve_yandex_public(&wan, public_url)
+                .await
+                .map_err(|e| format!("Yandex Disk ru_cloud: {e}"))?;
+            return validate_yandex_disk_download_href(&href);
+        }
+    }
+
+    let api_url = crate::ru_cloud::build_yandex_download_api_url(public_url)
+        .map_err(|e| format!("Yandex Disk URL: {e}"))?;
 
     let bytes = crate::safe_http::fetch_bytes_bounded_with_proxy(
-        api_url.as_str(),
+        &api_url,
         64 * 1024,
         timeout_secs,
         false,

@@ -1,10 +1,10 @@
 use axum::extract::State;
-use axum::response::{Json, Response};
+use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::{api_err, api_ok};
-use crate::{log_i, mihomo, transaction::ConfigTx, AppState};
+use crate::{log_i, log_w, mihomo, transaction::ConfigTx, AppState};
 #[derive(Deserialize)]
 pub struct RenameProviderReq {
     #[serde(alias = "id")]
@@ -303,7 +303,7 @@ pub fn build_curl_args() -> Vec<String> {
         "--max-redirs".to_string(),
         "5".to_string(),
         "--max-time".to_string(),
-        "30".to_string(),
+        "8".to_string(),
         "-K".to_string(),
         "-".to_string(),
     ]
@@ -332,7 +332,9 @@ pub async fn write_mobile_provider_yaml_atomic(
         .map_err(|e| format!("Запись {}: {e}", prov_path.display()))
 }
 
-/// Загрузка мобильной подписки (V2Ray/JSON/Base64) через прокси Mihomo и сохранение в ./providers/{id}.yaml
+/// Загрузка мобильной подписки (V2Ray/JSON/Base64) и сохранение в ./providers/{id}.yaml.
+/// Для RU-облака (`is_ru_cloud_url`) сразу идёт через `ru_cloud` мимо прокси Mihomo;
+/// для остальных URL таймаут через прокси <= 8 с с переходом на прямой маршрут.
 pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Option<&str>) -> Result<usize, String> {
     crate::safe_http::validate_public_url(url)?;
     let ua = "v2rayNG/1.8.12";
@@ -344,44 +346,51 @@ pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Opt
             .or_else(|| cfg.mobile_provider_hwids.get(id).cloned());
         (cfg.mihomo_proxy_url(), h)
     };
-    // 1. Сначала пробуем получить подписку через системный curl роутера (/opt/bin/curl или curl)
-    // (curl на роутере идеально согласует TLS/ALPN с прокси Mihomo и сервером QRATOR)
-    let curl_bin = if std::path::Path::new("/opt/bin/curl").exists() {
-        "/opt/bin/curl"
-    } else {
-        "curl"
-    };
-    let mut cmd = tokio::process::Command::new(curl_bin);
-    cmd.args(build_curl_args())
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let stdin_cfg = build_curl_stdin_config(url, &proxy_url, ua, resolved_hwid.as_deref());
-    let curl_output = match cmd.spawn() {
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                use tokio::io::AsyncWriteExt;
-                let _ = stdin.write_all(stdin_cfg.as_bytes()).await;
-                let _ = stdin.shutdown().await;
-            }
-            match tokio::time::timeout(std::time::Duration::from_secs(35), child.wait_with_output()).await {
-                Ok(res) => res,
-                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "curl timeout")),
-            }
-        }
-        Err(e) => Err(e),
-    };
 
-    let (mut header_userinfo, text) = if let Ok(out) = curl_output {
-        if out.status.success() && !out.stdout.is_empty() {
-            let full_str = String::from_utf8_lossy(&out.stdout).to_string();
-            split_curl_response(&full_str)
+    let (mut header_userinfo, text) = if crate::ru_cloud::is_ru_cloud_url(url) {
+        let wan = crate::ru_cloud::discover_direct_wan(state).await?;
+        let bytes = crate::ru_cloud::fetch_bytes(&wan, url, crate::fleet::manifest::MAX_SUBSCRIPTION_BYTES).await?;
+        let s = String::from_utf8_lossy(&bytes).into_owned();
+        (None, s)
+    } else {
+        // 1. Сначала пробуем получить подписку через системный curl роутера (/opt/bin/curl или curl) с таймаутом <= 8 с
+        let curl_bin = if std::path::Path::new("/opt/bin/curl").exists() {
+            "/opt/bin/curl"
+        } else {
+            "curl"
+        };
+        let mut cmd = tokio::process::Command::new(curl_bin);
+        cmd.args(build_curl_args())
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let stdin_cfg = build_curl_stdin_config(url, &proxy_url, ua, resolved_hwid.as_deref());
+        let curl_output = match cmd.spawn() {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stdin.write_all(stdin_cfg.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                }
+                match tokio::time::timeout(std::time::Duration::from_secs(8), child.wait_with_output()).await {
+                    Ok(res) => res,
+                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "curl timeout")),
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        if let Ok(out) = curl_output {
+            if out.status.success() && !out.stdout.is_empty() {
+                let full_str = String::from_utf8_lossy(&out.stdout).to_string();
+                split_curl_response(&full_str)
+            } else {
+                (None, String::new())
+            }
         } else {
             (None, String::new())
         }
-    } else {
-        (None, String::new())
     };
 
     let text = if text.is_empty() {
@@ -455,6 +464,55 @@ pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Opt
 /// любые HTTP-провайдеры, отдающие V2Ray/JSON подписки, в локальный type: file.
 /// Фоновое обновление мобильных подписок (баг 80): только те, что пользователь сам перевёл в мобильный
 /// формат (mobile_provider_urls). Обычные http-провайдеры Mihomo обновляет сам, их тип не меняется.
+/// Канонический алиас для фонового обновления всех мобильных подписок (используется Fleet-агентом).
+pub async fn refresh_all_mobile_subs(state: &AppState) -> usize {
+    sync_all_mobile_providers(state).await
+}
+
+const MAX_PROVIDER_MIRROR_URLS: usize = 4;
+
+/// Собирает до `MAX_PROVIDER_MIRROR_URLS` (4) уникальных URL для обновления мобильного провайдера:
+/// основной `mobile_url` + запасные зеркала из `fleet.managed_provider_mirrors`.
+pub fn collect_provider_sync_urls(primary_url: &str, mirrors: Option<&Vec<String>>) -> Vec<String> {
+    let mut out = Vec::new();
+    let p = primary_url.trim();
+    if !p.is_empty() {
+        out.push(p.to_string());
+    }
+    if let Some(list) = mirrors {
+        for raw in list {
+            if out.len() >= MAX_PROVIDER_MIRROR_URLS {
+                break;
+            }
+            let u = raw.trim();
+            if !u.is_empty() && !out.iter().any(|x| x == u) {
+                out.push(u.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Пытается обновить провайдер по списку URL (не более `MAX_PROVIDER_MIRROR_URLS` = 4).
+/// Возвращает `(успешный_url, число_серверов)` при первом успешном ответе, иначе последнюю ошибку.
+pub(crate) async fn try_refresh_provider_urls<F, Fut>(
+    urls: &[String],
+    mut refresh_fn: F,
+) -> Result<(String, usize), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<usize, String>>,
+{
+    let mut last_err = "Список URL подписки пуст".to_string();
+    for url in urls.iter().take(MAX_PROVIDER_MIRROR_URLS) {
+        match refresh_fn(url.clone()).await {
+            Ok(count) => return Ok((url.clone(), count)),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 pub async fn sync_all_mobile_providers(state: &AppState) -> usize {
     let cfg = state.config.read().await.clone();
     let yaml_content = tokio::fs::read_to_string(&cfg.mihomo.config_path).await.unwrap_or_default();
@@ -466,10 +524,23 @@ pub async fn sync_all_mobile_providers(state: &AppState) -> usize {
             .get(pid)
             .map(|s| s.as_str())
             .or_else(|| cfg.mobile_provider_hwids.get(pid).map(|s| s.as_str()));
-        if let Ok(count) = refresh_mobile_sub(state, pid, mobile_url, hwid).await {
-            let _ = mihomo::force_update_provider(&state.http, &cfg, pid).await;
-            log_i!("[MOBILE-SUB] ✓ Мобильная подписка '{pid}' обновлена ({count} серверов)");
-            mobile_count += 1;
+        let candidate_urls =
+            collect_provider_sync_urls(mobile_url, cfg.fleet.managed_provider_mirrors.get(pid));
+        match try_refresh_provider_urls(&candidate_urls, |url| async move {
+            let res = refresh_mobile_sub(state, pid, &url, hwid).await;
+            if let Err(ref e) = res {
+                log_w!("[MOBILE-SUB] Ошибка обновления '{pid}' по {url}: {e}");
+            }
+            res
+        })
+        .await
+        {
+            Ok((_used_url, count)) => {
+                let _ = mihomo::force_update_provider(&state.http, &cfg, pid).await;
+                log_i!("[MOBILE-SUB] ✓ Мобильная подписка '{pid}' обновлена ({count} серверов)");
+                mobile_count += 1;
+            }
+            Err(_) => {}
         }
     }
     mobile_count
@@ -698,6 +769,24 @@ pub async fn delete_provider(State(state): State<AppState>, Json(req): Json<Dele
         Err(e) => return api_err(format!("Ошибка захвата транзакции: {e}")),
     };
 
+    if tx.config().fleet.sealed
+        && tx
+            .config()
+            .fleet
+            .managed_providers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(id))
+    {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({
+                "success": false,
+                "error": format!("Конфигурация опломбирована (fleet.sealed = true): удаление управляемой подписки '{id}' запрещено")
+            })),
+        )
+            .into_response();
+    }
+
     let yaml = match tx.read_yaml().await {
         Ok(y) => y,
         Err(e) => return api_err(e),
@@ -751,6 +840,24 @@ pub async fn update_provider_hwid(
         Ok(t) => t,
         Err(e) => return api_err(format!("Ошибка захвата транзакции: {e}")),
     };
+
+    if tx.config().fleet.sealed
+        && tx
+            .config()
+            .fleet
+            .managed_providers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(id))
+    {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({
+                "success": false,
+                "error": format!("Конфигурация опломбирована (fleet.sealed = true): изменение HWID управляемой подписки '{id}' запрещено")
+            })),
+        )
+            .into_response();
+    }
 
     let yaml = match tx.read_yaml().await {
         Ok(y) => y,
@@ -948,4 +1055,123 @@ pub async fn get_free_sub_pool(
 ) -> Response {
     let data = crate::free_sub::get_pool_and_history(&state, q.mode).await;
     api_ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_collect_provider_sync_urls_caps_at_4_and_dedups() {
+        let mirrors = vec![
+            "https://disk.yandex.ru/i/primary".to_string(),
+            "https://disk.yandex.ru/i/m1".to_string(),
+            " https://disk.yandex.ru/i/m2 ".to_string(),
+            "https://disk.yandex.ru/i/m3".to_string(),
+            "https://disk.yandex.ru/i/m4".to_string(),
+        ];
+        let urls = collect_provider_sync_urls("https://disk.yandex.ru/i/primary", Some(&mirrors));
+        assert_eq!(
+            urls,
+            vec![
+                "https://disk.yandex.ru/i/primary".to_string(),
+                "https://disk.yandex.ru/i/m1".to_string(),
+                "https://disk.yandex.ru/i/m2".to_string(),
+                "https://disk.yandex.ru/i/m3".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_try_refresh_provider_urls_falls_back_to_mirror_and_caps_at_4() {
+        let urls = vec![
+            "https://disk.yandex.ru/i/u1".to_string(),
+            "https://disk.yandex.ru/i/u2".to_string(),
+            "https://disk.yandex.ru/i/u3".to_string(),
+            "https://disk.yandex.ru/i/u4".to_string(),
+            "https://disk.yandex.ru/i/u5".to_string(),
+        ];
+        let mut attempts = Vec::new();
+        let res = try_refresh_provider_urls(&urls, |u| {
+            attempts.push(u.clone());
+            async move {
+                if u.ends_with("u1") {
+                    Err("primary failed".into())
+                } else {
+                    Ok(12)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res, ("https://disk.yandex.ru/i/u2".to_string(), 12));
+        assert_eq!(attempts, vec![urls[0].clone(), urls[1].clone()]);
+
+        // When all fail, caps strictly at 4 iterations
+        let mut attempts2 = Vec::new();
+        let err = try_refresh_provider_urls(&urls, |u| {
+            attempts2.push(u);
+            async move { Err("down".into()) }
+        })
+        .await;
+        assert!(err.is_err());
+        assert_eq!(attempts2.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn regression_fleet_sealed_blocks_delete_and_hwid_update_for_managed_provider() {
+        let dir = std::env::temp_dir().join(format!("xr-sealed-sub-{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.fleet.sealed = true;
+        cfg.fleet.managed_providers = vec!["fleet_main".into()];
+        let orig_yaml = "mixed-port: 7892\nproxy-providers:\n  fleet_main:\n    type: file\n    path: ./providers/fleet_main.yaml\nrules:\n  - MATCH,DIRECT\n";
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        std::fs::write(&yaml_path, orig_yaml).unwrap();
+
+        let config_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cfg)));
+        let state = AppState {
+            config: config_arc.clone(),
+            config_path: std::sync::Arc::new(cfg_path),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(config_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let del_resp = delete_provider(
+            State(state.clone()),
+            Json(DeleteProviderReq { id: "fleet_main".into() }),
+        )
+        .await;
+        assert_eq!(del_resp.status(), axum::http::StatusCode::FORBIDDEN);
+        let del_bytes = axum::body::to_bytes(del_resp.into_body(), 64 * 1024).await.unwrap();
+        let del_body: serde_json::Value = serde_json::from_slice(&del_bytes).unwrap();
+        assert_eq!(del_body["success"], false);
+
+        let hwid_resp = update_provider_hwid(
+            State(state.clone()),
+            Json(UpdateProviderHwidReq {
+                id: "fleet_main".into(),
+                hwid: Some("tamper".into()),
+            }),
+        )
+        .await;
+        assert_eq!(hwid_resp.status(), axum::http::StatusCode::FORBIDDEN);
+        let hwid_bytes = axum::body::to_bytes(hwid_resp.into_body(), 64 * 1024).await.unwrap();
+        let hwid_body: serde_json::Value = serde_json::from_slice(&hwid_bytes).unwrap();
+        assert_eq!(hwid_body["success"], false);
+
+        assert_eq!(std::fs::read_to_string(&yaml_path).unwrap(), orig_yaml);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

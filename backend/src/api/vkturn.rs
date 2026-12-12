@@ -47,6 +47,13 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
     let rt = state.vkturn.rt.read().await;
     let installed = crate::vkturn::VkTurnManager::core_installed();
     let core_update_required = installed && state.vkturn.core_update_required();
+    let arch = crate::updater::current_arch();
+    let core_supported = crate::vkturn::is_core_arch_supported(arch);
+    let unsupported_reason = if core_supported {
+        serde_json::Value::Null
+    } else {
+        json!(crate::vkturn::unsupported_arch_message(arch))
+    };
     let v = &cfg.vkturn;
 
     let status_phase = if !installed {
@@ -57,14 +64,27 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
         rt.phase
     };
 
-    api_ok(json!({
+    let turn_subnets: Vec<serde_json::Value> = crate::vkturn::TURN_SUBNETS
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "title": s.title,
+                "cidr": s.cidr,
+                "count": s.count,
+            })
+        })
+        .collect();
+
+    let active_core_tag = state.vkturn.active_core_tag();
+    let mut payload = json!({
         "installed": installed,
         "core_version": if !installed {
-            ""
+            "".to_string()
         } else if core_update_required {
-            "legacy"
+            "legacy".to_string()
         } else {
-            crate::vkturn::CORE_TAG
+            active_core_tag
         },
         "core_update_required": core_update_required,
         "phase": status_phase,
@@ -142,13 +162,14 @@ pub async fn get_vkturn_status(State(state): State<AppState>) -> Response {
         "gooby_active_strategy": rt.gooby_strategy,
         "traffic_tx_bps": rt.traffic_tx_bps,
         "traffic_rx_bps": rt.traffic_rx_bps,
-        "turn_subnets": crate::vkturn::TURN_SUBNETS.iter().map(|s| json!({
-            "id": s.id,
-            "title": s.title,
-            "cidr": s.cidr,
-            "count": s.count,
-        })).collect::<Vec<_>>(),
-    }))
+        "turn_subnets": turn_subnets,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("arch".to_string(), json!(arch));
+        obj.insert("core_supported".to_string(), json!(core_supported));
+        obj.insert("unsupported_reason".to_string(), unsupported_reason);
+    }
+    api_ok(payload)
 }
 
 /// GET /api/vkturn/logs
@@ -610,7 +631,20 @@ pub async fn vkturn_action(
             };
             save_vkturn_config(State(state), Json(req)).await
         }
-        "restart" => {
+        "start" | "restart" => {
+            let arch = crate::updater::current_arch();
+            if !crate::vkturn::is_core_arch_supported(arch)
+                && !crate::vkturn::VkTurnManager::core_installed()
+            {
+                return api_err(crate::vkturn::unsupported_arch_message(arch));
+            }
+            if act == "start" {
+                let req = SaveVkTurnConfigReq {
+                    enabled: Some(true),
+                    ..Default::default()
+                };
+                return save_vkturn_config(State(state), Json(req)).await;
+            }
             let cfg = state.cfg_snapshot().await.vkturn.clone();
             state.vkturn.restart(cfg, state.clone()).await;
             api_ok(json!({
@@ -659,6 +693,12 @@ pub async fn vkturn_action(
             }))
         }
         "install_core" => {
+            let arch = crate::updater::current_arch();
+            if !crate::vkturn::is_core_arch_supported(arch)
+                && !crate::vkturn::VkTurnManager::core_installed()
+            {
+                return api_err(crate::vkturn::unsupported_arch_message(arch));
+            }
             // Скачивание ядра (~11 МБ) на медленном канале идёт минутами — дольше таймаута запроса
             // веб-панели, поэтому установка идёт в фоне, а ход виден в статусе (поле install).
             if state.vkturn.begin_install() {
@@ -679,7 +719,7 @@ pub async fn vkturn_action(
                     st.vkturn.finish_install(&result);
                 });
             }
-            let using_embedded = crate::vkturn::core_asset_for_arch(std::env::consts::ARCH)
+            let using_embedded = crate::vkturn::core_asset_for_arch(arch)
                 .and_then(crate::vkturn::embedded_core_gz)
                 .is_some();
             api_ok(json!({
@@ -960,6 +1000,12 @@ pub async fn check_vkturn_links(
     if hashes.len() > crate::vkturn::MAX_LINKS {
         return api_err(format!("Можно проверить не больше {} ссылок на звонки", crate::vkturn::MAX_LINKS));
     }
+    let arch = crate::updater::current_arch();
+    if !crate::vkturn::is_core_arch_supported(arch)
+        && !crate::vkturn::VkTurnManager::core_installed()
+    {
+        return api_err(crate::vkturn::unsupported_arch_message(arch));
+    }
     if !crate::vkturn::VkTurnManager::core_installed() {
         return api_err("Ядро csqtt-client не установлено");
     }
@@ -1016,6 +1062,12 @@ pub async fn probe_vkturn(State(state): State<AppState>) -> Response {
     }
     if state.vkturn.rt.read().await.pid.is_some() {
         return api_err("Остановите основной VK-туннель перед запуском изолированной пробы (или используйте кнопку «Проверить»)");
+    }
+    let arch = crate::updater::current_arch();
+    if !crate::vkturn::is_core_arch_supported(arch)
+        && !crate::vkturn::VkTurnManager::core_installed()
+    {
+        return api_err(crate::vkturn::unsupported_arch_message(arch));
     }
     if !crate::vkturn::VkTurnManager::core_installed() {
         return api_err("Ядро csqtt-client не установлено");

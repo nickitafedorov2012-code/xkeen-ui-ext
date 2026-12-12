@@ -656,6 +656,20 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
         // и NDM-хук 061-xkeen-bs.sh оставались: весь трафик LAN уходил в мёртвые порты
         // остановленного Mihomo, а сторож при остановленной службе молчит → блэкаут сети.
         emergency_cleanup_full_tunnel_rules().await;
+        // Останавливаем AdGuardHome и снимаем редирект XKEEN_ADGUARD (не меняя сохранённые флаги
+        // cfg.adguard.enabled / cfg.adblock_enabled в config.json), чтобы AdGuard не держал ~100 МБ ОЗУ
+        // и не слал DNS в мёртвый порт 1053 остановленного Mihomo.
+        let mihomo_restore_port =
+            crate::adguard::resolve_adguard_restore_port(None, &cfg.mihomo.config_path);
+        let _ = crate::adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
+        let agh_running = tokio::task::spawn_blocking(|| {
+            crate::system::is_process_running("AdGuardHome")
+        })
+        .await
+        .unwrap_or(false);
+        if agh_running {
+            let _ = crate::adguard::service_action("stop").await;
+        }
         crate::watchdog::set_service_transition("stopping", 95, "Завершение…");
         drop(_transition_guard);
         log_i!("Сервисы остановлены пользователем (прямой выход в интернет активирован)");
@@ -815,6 +829,29 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
                 if cfg.vkturn.enabled {
                     let turn_ips = state.vkturn.rt.read().await.turn_ips.clone();
                     crate::vkturn::apply_exemptions(&cfg.vkturn.peer, &turn_ips).await;
+                }
+                if cfg.adguard.enabled || cfg.adblock_enabled {
+                    let has_agh_bin = tokio::task::spawn_blocking(crate::adguard::find_adguard_binary)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if has_agh_bin {
+                        if let Err(e) = crate::adguard::service_action("start").await {
+                            log_w!("Не удалось поднять AdGuard Home при '{}' XKeen: {}", action, e);
+                        } else {
+                            let active_port = tokio::task::spawn_blocking(crate::adguard::detect_adguard_dns_port)
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or(if cfg.adguard.dns_port > 0 {
+                                    cfg.adguard.dns_port
+                                } else {
+                                    crate::adguard::DEFAULT_ADGUARD_PORT
+                                });
+                            let _ = crate::adguard::apply_adguard_iptables_async(active_port).await;
+                        }
+                    }
                 }
                 if action == "restart_all" {
                     tokio::spawn(async move {
@@ -1636,6 +1673,44 @@ pub async fn save_config_file(
         Err(e) => return api_err(e),
     };
 
+    if tx.config().fleet.sealed {
+        if body.file == "route" {
+            return api_err(
+                "Конфигурация опломбирована (fleet.sealed = true): сырое редактирование config.json запрещено",
+            );
+        }
+        if let Some(pid) = body.file.strip_prefix("provider:") {
+            if tx
+                .config()
+                .fleet
+                .managed_providers
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(pid.trim()))
+            {
+                return api_err(format!(
+                    "Конфигурация опломбирована (fleet.sealed = true): редактирование управляемого провайдера '{pid}' запрещено"
+                ));
+            }
+        }
+        if body.file == "mihomo" {
+            let new_providers = crate::routing::parse_provider_names(&body.content);
+            for pid in &tx.config().fleet.managed_providers {
+                if !new_providers.iter().any(|p| p.eq_ignore_ascii_case(pid)) {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "success": false,
+                            "error": format!(
+                                "Конфигурация опломбирована (fleet.sealed = true): удаление управляемого провайдера '{pid}' из config.yaml запрещено"
+                            )
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
     let config_path_str = state.config_path.display().to_string();
     let path = match resolve_config_file_path(&body.file, tx.config(), &config_path_str) {
         Some(p) => p,
@@ -1818,6 +1893,7 @@ pub async fn reset_settings(State(state): State<AppState>) -> Response {
         defaults.system.xkeen_init = old_xkeen_init;
     }
     defaults.auth = old_auth;
+    crate::fleet::preserve_sealed_fields(tx.config(), &mut defaults);
     if !super::is_nfqws1_available() && !super::is_nfqws2_available() {
         defaults.zapret.enabled = false;
     }
@@ -2249,6 +2325,43 @@ rules:
         let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["success"], false, "apply_config_tx must reject untrusted system.xkeen_init: {body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_fleet_sealed_save_config_file_mihomo_blocks_removing_managed_provider() {
+        let dir = std::env::temp_dir().join(format!("xr-sealed-mihomo-{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+
+        let mut cfg = config::AppConfig::default();
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.fleet.sealed = true;
+        cfg.fleet.managed_providers = vec!["fleet_main".into()];
+        let orig_yaml = "mixed-port: 7892\nproxy-providers:\n  fleet_main:\n    type: file\n    path: ./providers/fleet_main.yaml\nrules:\n  - MATCH,DIRECT\n";
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        std::fs::write(&yaml_path, orig_yaml).unwrap();
+
+        let state = make_n_test_state(cfg, cfg_path);
+
+        // Removing managed provider -> 403 Forbidden
+        let bad_yaml = "mixed-port: 7892\nproxy-providers:\n  other_sub:\n    type: file\n    path: ./providers/other_sub.yaml\nrules:\n  - MATCH,DIRECT\n";
+        let resp = save_config_file(
+            State(state.clone()),
+            Json(SaveConfigFileRequest {
+                file: "mihomo".into(),
+                content: bad_yaml.into(),
+                reload_mihomo: false,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["success"], false);
+        assert_eq!(std::fs::read_to_string(&yaml_path).unwrap(), orig_yaml);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

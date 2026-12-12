@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, lazy, Suspense } from 'react'
 import React from 'react'
 import Dashboard from './components/Dashboard'
+import FleetBanner from './components/FleetBanner'
 import Header from './components/Header'
 import LoginModal from './components/LoginModal'
 import { confirmDiscardUnsaved, useHasUnsavedChanges } from './utils/dirtyGuard'
@@ -434,6 +435,8 @@ export default function App() {
       </div>
 
       {/* FE-03: бета-баннер убран — вводил в заблуждение в релизных версиях */}
+
+      <FleetBanner />
 
       {!connected && (
         <div

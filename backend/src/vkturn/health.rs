@@ -117,6 +117,8 @@ pub struct VkTurnManager {
     started_with_wan_marks: std::sync::atomic::AtomicBool,
     /// Кэш проверки SHA-256 бинарника ядра: ((размер, mtime_secs), совпал_ли_хеш).
     core_sha256_cache: std::sync::Mutex<Option<((u64, u64), bool)>>,
+    /// Переопределение эталонного тега и SHA-256 ядра csqtt-client, установленного через Fleet OTA.
+    fleet_core_override: std::sync::Mutex<Option<(String, String)>>,
 }
 
 /// Состояние фоновой установки ядра для статуса VK-туннеля.
@@ -222,7 +224,48 @@ impl VkTurnManager {
             wan_marks_spec: Mutex::new(String::new()),
             started_with_wan_marks: std::sync::atomic::AtomicBool::new(false),
             core_sha256_cache: std::sync::Mutex::new(None),
+            fleet_core_override: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Задаёт эталонный тег и SHA-256 ядра csqtt-client, установленного через Fleet OTA.
+    pub fn set_fleet_core_override(&self, core_tag: String, sha256: String) {
+        if let Ok(mut g) = self.fleet_core_override.lock() {
+            *g = Some((core_tag, sha256.trim().to_ascii_lowercase()));
+        }
+        self.invalidate_core_hash_cache();
+    }
+
+    /// Сбрасывает переопределение Fleet-ядра (возврат к встроенному эталону).
+    pub fn clear_fleet_core_override(&self) {
+        if let Ok(mut g) = self.fleet_core_override.lock() {
+            *g = None;
+        }
+        self.invalidate_core_hash_cache();
+    }
+
+    /// Возвращает ожидаемый SHA-256 ядра: сначала Fleet-эталон, иначе встроенный `CORE_SHA256`.
+    pub fn expected_core_sha256_for(&self) -> Option<String> {
+        if let Ok(g) = self.fleet_core_override.lock() {
+            if let Some((_, ref sha)) = *g {
+                if !sha.is_empty() {
+                    return Some(sha.clone());
+                }
+            }
+        }
+        Self::expected_core_sha256().map(str::to_string)
+    }
+
+    /// Возвращает отображаемый тег активного ядра: сначала Fleet-эталон, иначе `CORE_TAG`.
+    pub fn active_core_tag(&self) -> String {
+        if let Ok(g) = self.fleet_core_override.lock() {
+            if let Some((ref tag, _)) = *g {
+                if !tag.trim().is_empty() {
+                    return tag.clone();
+                }
+            }
+        }
+        CORE_TAG.to_string()
     }
 
     pub async fn send_wan_marks(&self, spec: &str) {
@@ -339,7 +382,7 @@ impl VkTurnManager {
     }
 
     pub fn expected_core_sha256() -> Option<&'static str> {
-        let asset = core_asset_for_arch(std::env::consts::ARCH)?;
+        let asset = core_asset_for_arch(crate::updater::current_arch())?;
         CORE_SHA256
             .iter()
             .find(|(a, _)| *a == asset)
@@ -394,8 +437,8 @@ impl VkTurnManager {
                 }
             }
         }
-        let ok = match Self::expected_core_sha256() {
-            Some(expected) => Self::verify_core_file_sha256(&self.core_path, expected),
+        let ok = match self.expected_core_sha256_for() {
+            Some(expected) => Self::verify_core_file_sha256(&self.core_path, &expected),
             None => true,
         };
         if let Ok(mut g) = self.core_sha256_cache.lock() {
@@ -425,14 +468,14 @@ impl VkTurnManager {
                 }
             }
         }
-        let Some(expected) = Self::expected_core_sha256() else {
+        let Some(expected) = self.expected_core_sha256_for() else {
             if let Ok(mut g) = self.core_sha256_cache.lock() {
                 *g = Some((key, true));
             }
             return true;
         };
         let path = self.core_path.clone();
-        let ok = tokio::task::spawn_blocking(move || Self::verify_core_file_sha256(&path, expected))
+        let ok = tokio::task::spawn_blocking(move || Self::verify_core_file_sha256(&path, &expected))
             .await
             .unwrap_or(false);
         if let Ok(mut g) = self.core_sha256_cache.lock() {
@@ -442,7 +485,8 @@ impl VkTurnManager {
     }
 
     pub fn core_update_required(&self) -> bool {
-        Self::core_installed() && !self.core_sha256_matches_expected()
+        let installed = self.core_path.is_file();
+        installed && !self.core_sha256_matches_expected()
     }
 
     /// Идемпотентно: останавливает текущий процесс и запускает надзор с новым конфигом.
@@ -1317,9 +1361,15 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
+    let mut elf_header = [0u8; 64];
+    let hdr_len = bytes.len().min(64);
+    elf_header[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
+    if let Err(e) = crate::updater::validate_elf_header(&elf_header[..hdr_len], elf_target_for_arch(arch)) {
+        return Err(format!("Некорректный ELF-заголовок ядра: {e}"));
+    }
+
     let tmp_write = tmp_path.clone();
     let dir_write = staging_dir.clone();
-    let bytes_clone = bytes.clone();
     let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         use std::io::Write;
         std::fs::create_dir_all(&dir_write)
@@ -1339,7 +1389,7 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
         let mut file = opts
             .open(&tmp_write)
             .map_err(|e| format!("Ошибка создания временного файла: {e}"))?;
-        file.write_all(&bytes_clone)
+        file.write_all(&bytes)
             .map_err(|e| format!("Ошибка записи временного файла: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("Ошибка sync_all временного файла: {e}"))?;
@@ -1351,11 +1401,6 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
     if let Err(e) = write_res {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
-    }
-
-    if let Err(e) = crate::updater::validate_elf_header(&bytes, elf_target_for_arch(arch)) {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("Некорректный ELF-заголовок ядра: {e}"));
     }
 
     #[cfg(unix)]
@@ -1439,6 +1484,232 @@ pub async fn install_core(state: &crate::AppState) -> Result<String, String> {
     } else {
         Ok(format!("Ядро VK-туннеля csqtt ({asset}) успешно установлено"))
     }
+}
+
+/// Политика оценки тика здоровья при OTA-перезапуске ядра `csqtt-client`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HealthPollDecision {
+    Healthy,
+    Failed,
+    Continue,
+}
+
+/// Оценивает один тик проверки здоровья ядра `csqtt-client` после рестарта:
+/// - Досрочный `Healthy` ТОЛЬКО при `tunnel_ready == true`.
+/// - Досрочный `Failed` при `Crashed | AuthFailed | NotInstalled`.
+/// - При `has_pid == true` требует выживания процесса на всех `max_polls` итерациях без падения.
+pub(crate) fn evaluate_core_health_poll(
+    phase: VkTurnPhase,
+    tunnel_ready: bool,
+    has_pid: bool,
+    poll_index: usize,
+    max_polls: usize,
+) -> HealthPollDecision {
+    if tunnel_ready {
+        return HealthPollDecision::Healthy;
+    }
+    if matches!(
+        phase,
+        VkTurnPhase::Crashed | VkTurnPhase::AuthFailed | VkTurnPhase::NotInstalled
+    ) {
+        return HealthPollDecision::Failed;
+    }
+    if poll_index + 1 >= max_polls {
+        if has_pid {
+            HealthPollDecision::Healthy
+        } else {
+            HealthPollDecision::Failed
+        }
+    } else {
+        HealthPollDecision::Continue
+    }
+}
+
+/// Устанавливает ядро `csqtt-client` из предварительно скачанного и проверенного staging-файла (Fleet OTA).
+/// Выполняет: проверку SHA-256 и ELF -> stop -> `.bak` -> fsync + chmod 755 + 5s smoke-тест `&new_path`
+/// -> atomic rename -> restart -> проверку здоровья (жёсткий лимит `MAX_HEALTH_POLLS = 8`) -> откат `.bak` при сбое.
+pub async fn install_core_from_staged(
+    state: &crate::AppState,
+    staged_path: &std::path::Path,
+    core_tag: &str,
+    expected_sha256: &str,
+) -> Result<String, String> {
+    let arch = crate::updater::current_arch();
+    if !is_core_arch_supported(arch) {
+        return Ok(format!(
+            "Компонент csqtt-client пропущен на неподдерживаемой архитектуре {arch}"
+        ));
+    }
+    if !staged_path.is_file() {
+        return Err(format!("Staging-файл ядра не найден: {}", staged_path.display()));
+    }
+
+    let sha_expected = expected_sha256.trim().to_ascii_lowercase();
+    let check_path = staged_path.to_path_buf();
+    let sha_check = sha_expected.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        VkTurnManager::verify_core_file_sha256(&check_path, &sha_check)
+    })
+    .await
+    .unwrap_or(false);
+    if !verified {
+        return Err("SHA-256 staging-файла csqtt-client не совпадает с манифестом".into());
+    }
+
+    // Проверка ELF-заголовка (первые 64 байта без загрузки всего файла в ОЗУ)
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::io::AsyncReadExt;
+        let mut f = tokio::fs::File::open(staged_path)
+            .await
+            .map_err(|e| format!("Не удалось открыть staging ядра: {e}"))?;
+        let mut hdr = [0u8; 64];
+        let n = f
+            .read(&mut hdr)
+            .await
+            .map_err(|e| format!("Ошибка чтения ELF-заголовка ядра: {e}"))?;
+        crate::updater::validate_elf_header(&hdr[..n], elf_target_for_arch(arch))
+            .map_err(|e| format!("Некорректный ELF-заголовок ядра csqtt-client: {e}"))?;
+    }
+
+    let target_path = state.vkturn.core_path.clone();
+    if let Some(parent) = target_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+
+    let prev_cfg = state.config.read().await.vkturn.clone();
+    let prev_override = state
+        .vkturn
+        .fleet_core_override
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    // 1. Останавливаем текущий csqtt-client
+    state.vkturn.stop().await;
+    kill_stale_from_pidfile().await;
+
+    // 2. Бэкап предыдущего бинарника (.bak)
+    let bak_path = target_path.with_extension("bak");
+    let had_bak = if target_path.is_file() {
+        let _ = tokio::fs::remove_file(&bak_path).await;
+        tokio::fs::copy(&target_path, &bak_path)
+            .await
+            .map_err(|e| format!("Не удалось создать бэкап {}: {e}", bak_path.display()))?;
+        true
+    } else {
+        false
+    };
+
+    // 3. Копируем во временный файл рядом с target + sync_all + chmod 755 + atomic rename
+    let new_path = target_path.with_extension("new");
+    let _ = tokio::fs::remove_file(&new_path).await;
+    if let Err(e) = tokio::fs::copy(staged_path, &new_path).await {
+        if prev_cfg.enabled && target_path.is_file() {
+            state.vkturn.restart(prev_cfg, state.clone()).await;
+        }
+        return Err(format!("Ошибка копирования ядра в {}: {e}", new_path.display()));
+    }
+    if let Ok(f) = tokio::fs::OpenOptions::new().write(true).open(&new_path).await {
+        let _ = f.sync_all().await;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755)).await;
+
+        // До rename выполняем ограниченный по времени (5 с) smoke-запуск скачанного бинарника,
+        // вне зависимости от prev_cfg.enabled.
+        let mut smoke_cmd = tokio::process::Command::new(&new_path);
+        smoke_cmd
+            .env_remove("CSQTT_PASSWORD")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let test_run = tokio::time::timeout(Duration::from_secs(5), smoke_cmd.output()).await;
+        let smoke_err = match test_run {
+            Ok(Ok(out)) => {
+                if out.status.code().is_none() {
+                    Some("Ядро csqtt-client не запускается на этом процессоре (завершено сигналом)".to_string())
+                } else {
+                    None
+                }
+            }
+            Ok(Err(e)) => Some(format!(
+                "Ядро csqtt-client не запускается на этом процессоре ({e})"
+            )),
+            Err(_) => Some("Таймаут (5 с) при пробном smoke-запуске ядра csqtt-client".to_string()),
+        };
+        if let Some(err_msg) = smoke_err {
+            let _ = tokio::fs::remove_file(&new_path).await;
+            if prev_cfg.enabled && target_path.is_file() {
+                state.vkturn.restart(prev_cfg, state.clone()).await;
+            }
+            return Err(err_msg);
+        }
+    }
+    if let Err(e) = tokio::fs::rename(&new_path, &target_path).await {
+        let _ = tokio::fs::remove_file(&new_path).await;
+        if had_bak {
+            let _ = tokio::fs::copy(&bak_path, &target_path).await;
+        }
+        if prev_cfg.enabled && target_path.is_file() {
+            state.vkturn.restart(prev_cfg, state.clone()).await;
+        }
+        return Err(format!("Ошибка атомарной замены {}: {e}", target_path.display()));
+    }
+
+    // 4. Фиксируем новый Fleet-эталон до рестарта, чтобы apply_wan_marks не откатил ядро
+    state
+        .vkturn
+        .set_fleet_core_override(core_tag.to_string(), sha_expected.clone());
+
+    // 5. Если VK-туннель был включён — перезапускаем и проверяем здоровье с жёстким лимитом итераций
+    if prev_cfg.enabled {
+        state.vkturn.restart(prev_cfg.clone(), state.clone()).await;
+        let mut healthy = false;
+        const MAX_HEALTH_POLLS: usize = 8;
+        for poll_idx in 0..MAX_HEALTH_POLLS {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let rt = state.vkturn.rt.read().await;
+            match evaluate_core_health_poll(
+                rt.phase,
+                rt.tunnel_ready(),
+                rt.pid.is_some(),
+                poll_idx,
+                MAX_HEALTH_POLLS,
+            ) {
+                HealthPollDecision::Healthy => {
+                    healthy = true;
+                    break;
+                }
+                HealthPollDecision::Failed => {
+                    healthy = false;
+                    break;
+                }
+                HealthPollDecision::Continue => {}
+            }
+        }
+        if !healthy {
+            crate::log_w!("[Fleet OTA] Новое ядро csqtt-client ({core_tag}) не прошло проверку здоровья — откат на .bak");
+            state.vkturn.stop().await;
+            kill_stale_from_pidfile().await;
+            if had_bak && bak_path.is_file() {
+                let _ = tokio::fs::rename(&bak_path, &target_path).await;
+            } else {
+                let _ = tokio::fs::remove_file(&target_path).await;
+            }
+            match prev_override {
+                Some((t, s)) => state.vkturn.set_fleet_core_override(t, s),
+                None => state.vkturn.clear_fleet_core_override(),
+            }
+            state.vkturn.restart(prev_cfg, state.clone()).await;
+            return Err(format!(
+                "Новое ядро csqtt-client ({core_tag}) не прошло проверку здоровья; выполнен откат на .bak"
+            ));
+        }
+    }
+
+    Ok(format!("Ядро csqtt-client ({core_tag}) установлено через Fleet OTA"))
 }
 
 // ---------- Тесты ----------

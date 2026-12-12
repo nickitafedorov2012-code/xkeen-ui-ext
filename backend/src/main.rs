@@ -32,6 +32,8 @@ pub mod whitelist_catalog;
 pub mod whitelist_tags;
 pub mod subscription_parser;
 pub mod free_sub;
+pub mod ru_cloud;
+pub mod fleet;
 
 use axum::extract::Request;
 use axum::middleware::{self, Next};
@@ -150,14 +152,16 @@ impl AppState {
         self.try_update_config(|cfg| Ok(mutate(cfg))).await
     }
 
-    /// Атомарно обновить `config.json` с валидацией мутации (при `Err` диск и память не меняются).
+    /// Атомарно обновить `config.json` с валидацией мутации и проверкой пломбы `fleet.sealed` (при `Err` диск и память не меняются).
     pub async fn try_update_config<F, R>(&self, mutate: F) -> Result<(Arc<config::AppConfig>, R), String>
     where
         F: FnOnce(&mut config::AppConfig) -> Result<R, String>,
     {
         let _guard = self.config_lock.lock().await;
-        let mut cfg = (**self.config.read().await).clone();
+        let current = (**self.config.read().await).clone();
+        let mut cfg = current.clone();
         let res = mutate(&mut cfg)?;
+        transaction::validate_seal_policy(&current, &cfg, transaction::ConfigWriteSource::User)?;
         config::save(&self.config_path, &cfg).await?;
         let arc = Arc::new(cfg);
         *self.config.write().await = arc.clone();
@@ -173,8 +177,12 @@ impl AppState {
         F: FnOnce(&mut config::AppConfig) -> R,
     {
         let _guard = self.config_lock.try_lock().ok()?;
-        let mut cfg = (**self.config.read().await).clone();
+        let current = (**self.config.read().await).clone();
+        let mut cfg = current.clone();
         let res = mutate(&mut cfg);
+        if let Err(e) = transaction::validate_seal_policy(&current, &cfg, transaction::ConfigWriteSource::User) {
+            return Some(Err(e));
+        }
         if let Err(e) = config::save(&self.config_path, &cfg).await {
             return Some(Err(e));
         }
@@ -467,7 +475,8 @@ async fn main() {
     }
 
     let cfg = config::load_and_refresh_backup(&config_path);
-    logger::init(&config_path, &cfg.logs.remote_syslog);
+    let ram_logs = system::is_flash_safe_mode() || cfg.fleet.managed_usb_profile;
+    logger::init_with_mode(&config_path, &cfg.logs.remote_syslog, ram_logs);
     logger::set_level(&cfg.logs.level);
     if system::is_flash_safe_mode() {
         if let Some(mihomo_dir) = std::path::Path::new(&cfg.mihomo.config_path).parent() {
@@ -484,6 +493,16 @@ async fn main() {
     let config = Arc::new(RwLock::new(Arc::new(cfg)));
     let ag_mgr = Arc::new(antigravity::AntigravityManager::new(Arc::clone(&config)));
     let vkturn_mgr = vkturn::VkTurnManager::new();
+    // Загружаем FleetState ДО ensure_embedded_core_installed, чтобы Fleet-ядро csqtt не откатывалось на embedded
+    let startup_fleet_state = fleet::load_state(&config_path);
+    if let Some(applied_csqtt) = startup_fleet_state.applied_binaries.get("csqtt_client") {
+        let tag = applied_csqtt
+            .core_tag
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| applied_csqtt.version.clone());
+        vkturn_mgr.set_fleet_core_override(tag, applied_csqtt.sha256.clone());
+    }
 
     {
         let c = config.read().await;
@@ -550,11 +569,18 @@ async fn main() {
     }
 
     failover::spawn(state.clone());
+    // Синхронизируем адаптивный GOMEMLIMIT Mihomo в /opt/etc/xkeen/xkeen.json при старте панели,
+    // чтобы S05xkeen не запускал ядро с дефолтными 50% RAM (~243 MiB на 512 МБ роутерах).
+    let startup_cfg_mem = state.cfg_snapshot().await;
+    system::sync_mihomo_memory_profile(&startup_cfg_mem);
+    // Фоновое самолечение лимитов Go GC для TorrServer (/opt/etc/init.d/S*torrserver) — защита от GC Thrashing
+    tokio::task::spawn_blocking(system::heal_torrserver_memory_limits);
     // В постоянном каталоге рядом с config.json (A-12): переживает и рестарт панели, и перезагрузку роутера.
     watchdog::init_service_stopped_flag(watchdog::service_stopped_flag_path(&state.config_path));
     watchdog::spawn(state.clone());
     traffic::spawn(state.clone());
     bot::spawn(state.clone());
+    fleet::agent::spawn(state.clone());
 
     // AUDIT-122: автостарт mihomo после перезагрузки роутера, если S05xkeen отсутствует или не поднял ядро
     multiwan::MultiWanManager::spawn_supervisor(state.clone());
@@ -748,6 +774,32 @@ async fn main() {
                 if needs_save {
                     let _ = tx.commit_and_reload().await;
                     log_i!("[STARTUP] ✓ AdGuard Home DNS upstream synced into Mihomo config");
+                }
+            }
+        } else {
+            // AdGuard явно выключен в конфиге — гасим осиротевший процесс (например после бута Entware),
+            // снимаем редирект XKEEN_ADGUARD и убираем мёртвый AUTO-ADGUARD-DNS из config.yaml Mihomo.
+            let mihomo_restore_port =
+                adguard::resolve_adguard_restore_port(None, &cfg.mihomo.config_path);
+            let _ = adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
+            let proc_running = agh_status.running
+                || tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
+                    .await
+                    .unwrap_or(false);
+            if proc_running {
+                log_i!("[STARTUP] AdGuard Home выключен в конфиге, но процесс запущен — выгружаем из ОЗУ...");
+                let _ = adguard::service_action("stop").await;
+            }
+            if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&adguard_sync_state).await {
+                if let Ok(raw_yaml) = tx.read_yaml().await {
+                    if raw_yaml.contains("AUTO-ADGUARD-DNS-BEGIN") {
+                        if let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) {
+                            if tx.set_yaml(new_yaml).is_ok() {
+                                let _ = tx.commit_and_reload().await;
+                                log_i!("[STARTUP] ✓ Удалён осиротевший AUTO-ADGUARD-DNS из Mihomo config");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1469,14 +1521,10 @@ mod architecture_invariant_tests {
             violations.join("\n")
         );
 
-        let cleaned_files = [
-            "mihomo.rs",
-            "failover/mod.rs",
-            "api/mod.rs",
-            "vkturn/mod.rs",
-            "override_sync.rs",
-            "main.rs",
-        ];
+        // Обходим ВСЕ .rs файлы в backend/src/ и проверяем:
+        // 1) отсутствие #[cfg(test)] выше рабочей функции (для всех файлов без исключения),
+        // 2) отсутствие mihomo_proxy_url в подсистемах fleet/ и ru_cloud.rs,
+        // 3) отсутствие bytes.clone() в install_core (vkturn/health.rs).
         let fn_prefixes = [
             "fn ",
             "async fn ",
@@ -1487,13 +1535,58 @@ mod architecture_invariant_tests {
             "pub(super) fn ",
             "pub(super) async fn ",
         ];
-        for rel in cleaned_files {
-            let content = std::fs::read_to_string(src_root.join(rel)).unwrap();
+        let mut all_rs_files = Vec::new();
+        let mut stack = vec![src_root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        all_rs_files.push(p);
+                    }
+                }
+            }
+        }
+        assert!(all_rs_files.len() > 20, "Ожидалось более 20 .rs файлов в backend/src");
+        for path in &all_rs_files {
+            let rel = path
+                .strip_prefix(&src_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.ends_with("tests.rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(path).unwrap();
+            if rel.starts_with("fleet/") || rel == "ru_cloud.rs" {
+                assert!(
+                    !content.contains("mihomo_proxy_url"),
+                    "{rel}: запрещён вызов mihomo_proxy_url в Fleet/RU-облаке"
+                );
+            }
+            if rel == "vkturn/health.rs" {
+                if let Some(pos) = content.find("pub async fn install_core(") {
+                    let slice = &content[pos..];
+                    assert!(
+                        !slice.contains("bytes.clone()"),
+                        "vkturn/health.rs: запрещён bytes.clone() в install_core"
+                    );
+                }
+            }
+            let lines: Vec<&str> = content.lines().collect();
             let mut first_cfg_test: Option<usize> = None;
             let mut last_top_fn: usize = 0;
-            for (idx, line) in content.lines().enumerate() {
+            for (idx, line) in lines.iter().enumerate() {
                 let line_no = idx + 1;
-                if first_cfg_test.is_none() && line.trim_start().starts_with("#[cfg(test)]") {
+                if first_cfg_test.is_none()
+                    && line.trim_start().starts_with("#[cfg(test)]")
+                    && lines.get(idx + 1).is_some_and(|nxt| {
+                        let t = nxt.trim();
+                        t.starts_with("mod ") && !t.ends_with(';')
+                    })
+                {
                     first_cfg_test = Some(line_no);
                 }
                 if !line.starts_with(' ')

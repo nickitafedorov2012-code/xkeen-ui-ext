@@ -1445,7 +1445,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--proto", "=http,https"]), "curl must restrict protocols");
         assert!(args.windows(2).any(|w| w == ["--proto-redir", "=http,https"]), "curl must restrict redirect protocols");
         assert!(args.windows(2).any(|w| w == ["--max-filesize", "5242880"]), "curl must cap max-filesize to 5 MiB");
-        assert!(args.windows(2).any(|w| w == ["--max-time", "30"]), "curl must set max-time 30s");
+        assert!(args.windows(2).any(|w| w == ["--max-time", "8"]), "curl must set max-time <= 8s");
         assert!(args.windows(2).any(|w| w == ["-K", "-"]), "curl must read config from stdin (-K -)");
         let joined = args.join(" ");
         assert!(!joined.contains("x-hwid"), "x-hwid must not appear in argv");

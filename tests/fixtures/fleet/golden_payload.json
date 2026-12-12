@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "fleet_id": "golden-fleet",
+  "manifest_version": 1,
+  "issued_at": 1765000000,
+  "expires_at": 1900000000,
+  "min_agent_version": "1.18.1-beta.3",
+  "poll": {
+    "min_minutes": 15,
+    "max_minutes": 30
+  },
+  "mirrors": [
+    "https://disk.yandex.ru/d/GoldenFolder123/manifest.json"
+  ],
+  "defaults": {
+    "mihomo_subscriptions": [
+      {
+        "id": "fleet_primary",
+        "urls": [
+          "https://disk.yandex.ru/i/xXnBLHAuIfFpSA"
+        ],
+        "send_hwid": false
+      }
+    ],
+    "support_phone": "+7 (901) 800-52-90",
+    "support_message": "Для продления доступа позвоните по указанному номеру."
+  },
+  "clients": {},
+  "binaries": []
+}

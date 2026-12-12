@@ -8,6 +8,8 @@
 # Удаление полностью (с конфигами):
 #            sh setup.sh uninstall purge
 
+export PATH="/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
 GREEN=$(printf '\033[32m')
 RED=$(printf '\033[31m')
 NC=$(printf '\033[0m')
@@ -70,11 +72,36 @@ disable_ipv6() {
 }
 
 get_arch() {
-  case "$(opkg print-architecture)" in
-    *aarch64*) echo 'arm64-v8a' ;;
-    *mips32le*|*mipsel*) echo 'mipsel' ;;
-    *mips32*|*mips*)     echo 'mips' ;;
-    *armv7*|*cortex-a9*|*cortex-a7*|*arm_*) echo 'armv7-v7a' ;;
+  OPKG_BIN=$(command -v opkg 2>/dev/null || echo /opt/bin/opkg)
+  OPKG_ARCH=""
+  if [ -x "$OPKG_BIN" ]; then
+    OPKG_ARCH=$("$OPKG_BIN" print-architecture 2>/dev/null)
+  fi
+  case "$OPKG_ARCH" in
+    *aarch64*) echo 'arm64-v8a'; return 0 ;;
+    *mips32le*|*mipsel*) echo 'mipsel'; return 0 ;;
+    *mips32*|*mips*)     echo 'mips'; return 0 ;;
+    *armv7*|*cortex-a9*|*cortex-a7*|*arm_*) echo 'armv7-v7a'; return 0 ;;
+  esac
+
+  UNAME_ARCH=$(uname -m 2>/dev/null)
+  case "$UNAME_ARCH" in
+    aarch64|arm64) echo 'arm64-v8a' ;;
+    armv7*|armv6*|arm*) echo 'armv7-v7a' ;;
+    mipsel|mipsle) echo 'mipsel' ;;
+    mips*)
+      ELF_PROBE="/opt/bin/busybox"
+      [ -r "$ELF_PROBE" ] || ELF_PROBE="/bin/sh"
+      EI_DATA=$(od -t x1 -j 5 -N 1 "$ELF_PROBE" 2>/dev/null | awk 'NR==1{print $2}')
+      if [ -z "$EI_DATA" ]; then
+        EI_DATA=$(hexdump -s 5 -n 1 -e '"%02x"' "$ELF_PROBE" 2>/dev/null)
+      fi
+      if [ "$EI_DATA" = "02" ]; then
+        echo 'mips'
+      else
+        echo 'mipsel'
+      fi
+      ;;
     *) msg "${RED} ❌ Не удалось определить архитектуру${NC}"; exit 1 ;;
   esac
 }

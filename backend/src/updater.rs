@@ -1593,6 +1593,7 @@ while pidof xkeen-route >/dev/null 2>&1 && [ "$attempt" -lt 15 ]; do
 done
 killall -9 xkeen-route >/dev/null 2>&1 || true
 sleep 1
+sync
 
 rm -f "$BIN"
 if ! cp "$NEW" "$BIN" || ! chmod 755 "$BIN"; then
@@ -1617,10 +1618,19 @@ wait_i=0
 while [ "$wait_i" -lt 25 ]; do
   sleep 1
   wait_i=$((wait_i + 1))
+  proc_ok=0
   if [ -x "$INIT" ] && sh "$INIT" status >/dev/null 2>&1; then
-    healthy=$((healthy + 1))
-    [ "$healthy" -ge 3 ] && break
+    proc_ok=1
   elif pidof xkeen-route >/dev/null 2>&1; then
+    proc_ok=1
+  fi
+  http_ok=0
+  if wget -q -O /dev/null --timeout=2 http://127.0.0.1:1001/api/health >/dev/null 2>&1; then
+    http_ok=1
+  elif nc -z 127.0.0.1 1001 >/dev/null 2>&1; then
+    http_ok=1
+  fi
+  if [ "$proc_ok" -eq 1 ] && [ "$http_ok" -eq 1 ]; then
     healthy=$((healthy + 1))
     [ "$healthy" -ge 3 ] && break
   else
@@ -1641,6 +1651,174 @@ cleanup
 exit 0
 "#
     )
+}
+
+/// Устанавливает обновление панели `xkeen-route` из уже проверенного локального staging-файла (Fleet OTA).
+/// Не обращается к GitHub/jsDelivr; сохраняет `.bak` и `update-guard.json` с `sync_all` ДО `rename` (INV-4).
+pub async fn install_from_staged(
+    state: &AppState,
+    staged_path: &Path,
+    version: &str,
+) -> Result<(), String> {
+    let Ok(_guard) = UPDATE_LOCK.try_lock() else {
+        return Err("Обновление уже выполняется".into());
+    };
+    if !staged_path.is_file() {
+        return Err(format!("Staging-файл не найден: {}", staged_path.display()));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::io::AsyncReadExt;
+        let arch = current_arch();
+        let mut f = tokio::fs::File::open(staged_path)
+            .await
+            .map_err(|e| format!("Не удалось открыть staging-файл: {e}"))?;
+        let mut hdr = [0u8; 64];
+        let n = f
+            .read(&mut hdr)
+            .await
+            .map_err(|e| format!("Ошибка чтения ELF-заголовка: {e}"))?;
+        validate_elf_header(&hdr[..n], arch)
+            .map_err(|e| format!("Некорректный ELF-заголовок xkeen-route: {e}"))?;
+    }
+
+    let cfg = state.cfg_snapshot().await;
+    let bin_path_str = if cfg.system.xkeen_route_bin.trim().is_empty() {
+        "/opt/sbin/xkeen-route".to_string()
+    } else {
+        cfg.system.xkeen_route_bin.clone()
+    };
+    let init_script_str = if cfg.system.xkeen_route_init.trim().is_empty() {
+        crate::INIT_SCRIPT.to_string()
+    } else {
+        cfg.system.xkeen_route_init.clone()
+    };
+    let target_bin = Path::new(&bin_path_str);
+    let flash_safe = crate::system::is_flash_safe_mode();
+
+    if flash_safe {
+        let bak_tmp = Path::new("/tmp/xkeen-route.bak");
+        if target_bin.exists() {
+            let _ = tokio::fs::remove_file(bak_tmp).await;
+            tokio::fs::copy(target_bin, bak_tmp)
+                .await
+                .map_err(|e| format!("Не удалось создать бэкап /tmp/xkeen-route.bak: {e}"))?;
+        }
+        let apply_script_path = Path::new("/tmp/xkeen-route-apply-update.sh");
+        let script_body = build_flash_safe_update_script(
+            &bin_path_str,
+            &staged_path.to_string_lossy(),
+            &bak_tmp.to_string_lossy(),
+            &init_script_str,
+        );
+        tokio::fs::write(apply_script_path, &script_body)
+            .await
+            .map_err(|e| format!("Не удалось записать скрипт обновления: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(apply_script_path, std::fs::Permissions::from_mode(0o755)).await;
+            let mut child = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg("nohup sh /tmp/xkeen-route-apply-update.sh >/tmp/xkeen-route-update.log 2>&1 &")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить скрипт flash_safe обновления: {e}"))?;
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+        crate::log_i!("[Fleet OTA] Flash-safe обновление {version} запущено");
+        return Ok(());
+    }
+
+    let bak_bin = target_bin.with_extension("bak");
+    if target_bin.exists() {
+        let _ = tokio::fs::remove_file(&bak_bin).await;
+        tokio::fs::copy(target_bin, &bak_bin)
+            .await
+            .map_err(|e| format!("Не удалось создать бэкап {}: {e}", bak_bin.display()))?;
+    }
+
+    let staged_dest = target_bin.with_extension("staged");
+    let _ = tokio::fs::remove_file(&staged_dest).await;
+    tokio::fs::copy(staged_path, &staged_dest)
+        .await
+        .map_err(|e| format!("Ошибка копирования в {}: {e}", staged_dest.display()))?;
+    if let Ok(f) = tokio::fs::OpenOptions::new().write(true).open(&staged_dest).await {
+        let _ = f.sync_all().await;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&staged_dest, std::fs::Permissions::from_mode(0o755)).await;
+    }
+
+    let guard_marker = update_guard_marker_path(&state.config_path);
+    let guard_state = UpdateGuardState {
+        version: version.to_string(),
+        bin_path: target_bin.to_string_lossy().to_string(),
+        bak_path: bak_bin.to_string_lossy().to_string(),
+        init_script: init_script_str.clone(),
+        started_at: current_unix_secs(),
+        attempts: 0,
+    };
+    write_update_guard_marker(&guard_marker, &guard_state)
+        .map_err(|e| format!("Не удалось записать маркер отката: {e}"))?;
+
+    if let Err(e) = tokio::fs::rename(&staged_dest, target_bin).await {
+        if let Err(copy_err) = tokio::fs::copy(&staged_dest, target_bin).await {
+            let _ = tokio::fs::remove_file(&staged_dest).await;
+            clear_update_guard_marker(&guard_marker);
+            return Err(format!("Ошибка установки бинарника: {copy_err} (rename: {e})"));
+        }
+        let _ = tokio::fs::remove_file(&staged_dest).await;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(target_bin, std::fs::Permissions::from_mode(0o755)).await;
+    }
+
+    let _ = tokio::process::Command::new(target_bin).arg("create-init").output().await;
+    crate::log_i!("[Fleet OTA] Установлена {version} из staging, запуск перезапуска службы");
+
+    if crate::config::is_valid_init_script_path(&init_script_str) && Path::new(&init_script_str).exists() {
+        #[cfg(unix)]
+        {
+            match tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg("(sleep 1 && exec sh \"$1\" restart) >/dev/null 2>&1 &")
+                .arg("_")
+                .arg(&init_script_str)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+                Err(e) => {
+                    clear_update_guard_marker(&guard_marker);
+                    if bak_bin.exists() {
+                        let b = bak_bin.clone();
+                        let t = target_bin.to_path_buf();
+                        let _ = tokio::task::spawn_blocking(move || rollback_binary_atomic(&b, &t)).await;
+                    }
+                    return Err(format!("Не удалось запустить перезапуск службы: {e}"));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2207,7 +2385,7 @@ pub async fn detect_mihomo_arch() -> &'static str {
                 if s.contains("el") || s.contains("le") || cfg!(target_endian = "little") {
                     Some("mipsle-softfloat")
                 } else {
-                    Some("mips-hardfloat")
+                    Some("mips-softfloat")
                 }
             } else if s.contains("x86_64") || s.contains("amd64") {
                 Some("amd64")
@@ -2229,7 +2407,7 @@ pub async fn detect_mihomo_arch() -> &'static str {
         if cfg!(target_endian = "little") {
             "mipsle-softfloat"
         } else {
-            "mips-hardfloat"
+            "mips-softfloat"
         }
     } else if cfg!(target_arch = "arm") {
         "armv7"
@@ -2257,15 +2435,59 @@ pub fn find_mihomo_asset_with_variant<'a>(
             .into_iter()
             .filter(|a| a.name.contains("arm64") && !a.name.contains("armv"))
             .collect(),
-        "mipsle" | "mipsle-softfloat" => candidates
-            .into_iter()
-            .filter(|a| a.name.contains("mipsle-softfloat") || a.name.contains("mipsle"))
-            .collect(),
+        "mipsle" | "mipsle-softfloat" => {
+            let soft: Vec<&MihomoReleaseAsset> = candidates
+                .iter()
+                .copied()
+                .filter(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.contains("mipsle-softfloat") && !n.contains("hardfloat") && !n.contains("mips64")
+                })
+                .collect();
+            if !soft.is_empty() {
+                soft
+            } else {
+                candidates
+                    .into_iter()
+                    .filter(|a| {
+                        let n = a.name.to_ascii_lowercase();
+                        n.contains("mipsle") && !n.contains("hardfloat") && !n.contains("mips64")
+                    })
+                    .collect()
+            }
+        }
         "mipsle-hardfloat" => candidates
             .into_iter()
             .filter(|a| a.name.contains("mipsle-hardfloat") || a.name.contains("mipsle"))
             .collect(),
-        "mips" | "mips-hardfloat" => candidates
+        "mips" | "mips-softfloat" => {
+            let soft: Vec<&MihomoReleaseAsset> = candidates
+                .iter()
+                .copied()
+                .filter(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.contains("mips-softfloat")
+                        && !n.contains("hardfloat")
+                        && !n.contains("mipsle")
+                        && !n.contains("mips64")
+                })
+                .collect();
+            if !soft.is_empty() {
+                soft
+            } else {
+                candidates
+                    .into_iter()
+                    .filter(|a| {
+                        let n = a.name.to_ascii_lowercase();
+                        n.contains("linux-mips-")
+                            && !n.contains("hardfloat")
+                            && !n.contains("mips64")
+                            && !n.contains("mipsle")
+                    })
+                    .collect()
+            }
+        }
+        "mips-hardfloat" => candidates
             .into_iter()
             .filter(|a| {
                 a.name.contains("mips-hardfloat")
@@ -2273,10 +2495,6 @@ pub fn find_mihomo_asset_with_variant<'a>(
                         && !a.name.contains("mips64")
                         && !a.name.contains("mipsle"))
             })
-            .collect(),
-        "mips-softfloat" => candidates
-            .into_iter()
-            .filter(|a| a.name.contains("mips-softfloat"))
             .collect(),
         "amd64" => candidates
             .into_iter()
@@ -3945,5 +4163,42 @@ mod tests {
         }
         assert!(file.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_find_mihomo_asset_mipsle_rejects_hardfloat_alphabetical_trap() {
+        let make_asset = |name: &str| MihomoReleaseAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.com/{name}"),
+            size: 1024,
+        };
+        // В реальном GitHub API ассеты отсортированы по алфавиту: hardfloat идёт ПЕРЕД softfloat!
+        let assets = vec![
+            make_asset("mihomo-linux-mipsle-hardfloat-v1.19.31.gz"),
+            make_asset("mihomo-linux-mipsle-softfloat-v1.19.31.gz"),
+            make_asset("mihomo-linux-mips-hardfloat-v1.19.31.gz"),
+            make_asset("mihomo-linux-mips-softfloat-v1.19.31.gz"),
+        ];
+
+        let picked_default = find_mihomo_asset_with_variant(&assets, "mipsle-softfloat", false)
+            .expect("must pick softfloat asset");
+        assert_eq!(picked_default.name, "mihomo-linux-mipsle-softfloat-v1.19.31.gz");
+
+        let picked_alias = find_mihomo_asset_with_variant(&assets, "mipsle", false)
+            .expect("mipsle alias must also pick softfloat");
+        assert_eq!(picked_alias.name, "mihomo-linux-mipsle-softfloat-v1.19.31.gz");
+
+        let picked_no_gvisor = find_mihomo_asset_with_variant(&assets, "mipsle-softfloat", true)
+            .expect("without_gvisor must still pick softfloat");
+        assert_eq!(picked_no_gvisor.name, "mihomo-linux-mipsle-softfloat-v1.19.31.gz");
+
+        let picked_be = find_mihomo_asset_with_variant(&assets, "mips", false)
+            .expect("mips big-endian must pick softfloat");
+        assert_eq!(picked_be.name, "mihomo-linux-mips-softfloat-v1.19.31.gz");
+
+        // Если в релизе только hardfloat — возвращаем None, а не несовместимый бинарник
+        let only_hardfloat = vec![make_asset("mihomo-linux-mipsle-hardfloat-v1.19.31.gz")];
+        assert!(find_mihomo_asset_with_variant(&only_hardfloat, "mipsle-softfloat", false).is_none());
+        assert!(find_mihomo_asset_with_variant(&only_hardfloat, "mipsle", true).is_none());
     }
 }

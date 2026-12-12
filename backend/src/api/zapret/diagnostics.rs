@@ -142,6 +142,8 @@ pub async fn zapret_action(
         };
 
         if target_engine == "v1" {
+            let (target_arch, z2_arch) =
+                zapret_target_tuple(crate::updater::current_arch(), cfg!(target_endian = "little"));
             let restore_v1_cmd = r#"
                 mkdir -p /opt/zapret/nfq /opt/etc/zapret
                 if [ ! -x /opt/zapret/nfq/nfqws ]; then
@@ -155,20 +157,24 @@ pub async fn zapret_action(
                   chmod +x /opt/zapret/nfq/nfqws 2>/dev/null || true
                 fi
                 if [ ! -x /opt/zapret/nfq/nfqws ] && [ ! -x /opt/sbin/nfqws ]; then
-                  ARCH=$(uname -m)
-                  case "$ARCH" in
-                    aarch64|arm64) TARGET_ARCH="linux-arm64" ;;
-                    armv7*|armv8*|arm*) TARGET_ARCH="linux-arm" ;;
-                    mips*)
-                      if [ "$(hexdump -s 5 -n 1 -e '"%02x"' /bin/sh 2>/dev/null)" = "02" ]; then
-                        TARGET_ARCH="linux-mips32r2-msb"
-                      else
-                        TARGET_ARCH="linux-mips32r2-lsb"
-                      fi
-                      ;;
-                    x86_64) TARGET_ARCH="linux-x86_64" ;;
-                    *) TARGET_ARCH="linux-arm64" ;;
-                  esac
+                  TARGET_ARCH="${ZAPRET_TARGET_ARCH:-}"
+                  if [ -z "$TARGET_ARCH" ]; then
+                    ARCH=$(uname -m)
+                    case "$ARCH" in
+                      aarch64|arm64) TARGET_ARCH="linux-arm64" ;;
+                      armv7*|armv8*|arm*) TARGET_ARCH="linux-arm" ;;
+                      mips*)
+                        if [ "$(hexdump -s 5 -n 1 -e '"%02x"' /bin/sh 2>/dev/null)" = "02" ] || \
+                           [ "$(od -t x1 -j 5 -N 1 /bin/sh 2>/dev/null | awk 'NR==1{print $2}')" = "02" ]; then
+                          TARGET_ARCH="linux-mips32r2-msb"
+                        else
+                          TARGET_ARCH="linux-mips32r2-lsb"
+                        fi
+                        ;;
+                      x86_64) TARGET_ARCH="linux-x86_64" ;;
+                      *) TARGET_ARCH="linux-arm64" ;;
+                    esac
+                  fi
                   PROXY="${MIHOMO_PROXY:-http://127.0.0.1:7890}"
                   for url in \
                     "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.tar.gz"; do
@@ -188,7 +194,27 @@ pub async fn zapret_action(
                   done
                 fi
             "#;
-            let _ = tokio::process::Command::new("sh").arg("-c").arg(restore_v1_cmd).env("MIHOMO_PROXY", &proxy_url).output().await;
+            let _ = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(restore_v1_cmd)
+                .env("MIHOMO_PROXY", &proxy_url)
+                .env("ZAPRET_TARGET_ARCH", target_arch)
+                .env("ZAPRET_Z2_ARCH", z2_arch)
+                .output()
+                .await;
+
+            for nfq_path in ["/opt/zapret/nfq/nfqws", "/opt/sbin/nfqws"] {
+                if let Ok(bytes) = std::fs::read(nfq_path) {
+                    if let Err(e) = crate::updater::validate_elf_header(
+                        &bytes[..bytes.len().min(20)],
+                        crate::updater::current_arch(),
+                    ) {
+                        let _ = std::fs::remove_file(nfq_path);
+                        return api_err(format!("Некорректный ELF-бинарник nfqws ({nfq_path}): {e}"));
+                    }
+                    break;
+                }
+            }
 
             if !is_nfqws1_available() && !std::path::Path::new("/opt/etc/zapret/zapret.v1.conf.bak").exists() {
                 return api_err("Не удалось активировать Zapret 1: исполняемый файл nfqws не найден.");
@@ -539,26 +565,32 @@ pub async fn zapret_action(
             }
         };
         let target_ver_no_v = target_ver.trim_start_matches('v').to_string();
+        let (target_arch, z2_arch) =
+            zapret_target_tuple(crate::updater::current_arch(), cfg!(target_endian = "little"));
 
         let install_cmd = r#"
             TARGET_VER="${TARGET_VER:-v1.0.6}"
             TARGET_VER_NO_V="${TARGET_VER_NO_V:-${TARGET_VER#v}}"
             ARCH=$(uname -m)
-            case "$ARCH" in
-              aarch64|arm64) TARGET_ARCH="linux-arm64"; Z2_ARCH="arm64" ;;
-              armv7*|armv8*|arm*) TARGET_ARCH="linux-arm"; Z2_ARCH="arm" ;;
-              mips*)
-                if [ "$(hexdump -s 5 -n 1 -e '"%02x"' /bin/sh 2>/dev/null)" = "02" ] || \
-                   [ "$(od -t x1 -j 5 -N 1 /bin/sh 2>/dev/null | awk 'NR==1{print $2}')" = "02" ] || \
-                   [ "$(echo -n I | hexdump -o 2>/dev/null | awk '{ print substr($2,6,1); exit }')" = "0" ]; then
-                  TARGET_ARCH="linux-mips32r2-msb"; Z2_ARCH="mips"
-                else
-                  TARGET_ARCH="linux-mips32r2-lsb"; Z2_ARCH="mipsel"
-                fi
-                ;;
-              x86_64) TARGET_ARCH="linux-x86_64"; Z2_ARCH="x86_64" ;;
-              *) TARGET_ARCH="linux-arm64"; Z2_ARCH="arm64" ;;
-            esac
+            TARGET_ARCH="${ZAPRET_TARGET_ARCH:-}"
+            Z2_ARCH="${ZAPRET_Z2_ARCH:-}"
+            if [ -z "$TARGET_ARCH" ] || [ -z "$Z2_ARCH" ]; then
+              case "$ARCH" in
+                aarch64|arm64) TARGET_ARCH="linux-arm64"; Z2_ARCH="arm64" ;;
+                armv7*|armv8*|arm*) TARGET_ARCH="linux-arm"; Z2_ARCH="arm" ;;
+                mips*)
+                  if [ "$(hexdump -s 5 -n 1 -e '"%02x"' /bin/sh 2>/dev/null)" = "02" ] || \
+                     [ "$(od -t x1 -j 5 -N 1 /bin/sh 2>/dev/null | awk 'NR==1{print $2}')" = "02" ] || \
+                     [ "$(echo -n I | hexdump -o 2>/dev/null | awk '{ print substr($2,6,1); exit }')" = "0" ]; then
+                    TARGET_ARCH="linux-mips32r2-msb"; Z2_ARCH="mips"
+                  else
+                    TARGET_ARCH="linux-mips32r2-lsb"; Z2_ARCH="mipsel"
+                  fi
+                  ;;
+                x86_64) TARGET_ARCH="linux-x86_64"; Z2_ARCH="x86_64" ;;
+                *) TARGET_ARCH="linux-arm64"; Z2_ARCH="arm64" ;;
+              esac
+            fi
 
             echo "[1/4] Архитектура целевой системы: $TARGET_ARCH ($ARCH, Z2_ARCH=$Z2_ARCH)"
 
@@ -644,20 +676,29 @@ pub async fn zapret_action(
             .env("MIHOMO_PROXY", &proxy_url)
             .env("TARGET_VER", &target_ver)
             .env("TARGET_VER_NO_V", &target_ver_no_v)
+            .env("ZAPRET_TARGET_ARCH", target_arch)
+            .env("ZAPRET_Z2_ARCH", z2_arch)
             .output()
             .await
         {
             Ok(out) => {
                 let output_str = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-                // AUDIT-064: проверяем реальное наличие ELF-бинарника nfqws2 перед фиксацией установки
+                // AUDIT-064: проверяем реальное наличие и архитектуру ELF-бинарника nfqws2 перед фиксацией установки
                 let has_valid_elf = ["/opt/zapret2/nfqws2", "/opt/sbin/nfqws2"].iter().any(|p| {
                     std::fs::read(p)
-                        .map(|b| b.len() >= 4 && &b[..4] == b"\x7fELF")
+                        .map(|b| {
+                            crate::updater::validate_elf_header(
+                                &b[..b.len().min(20)],
+                                crate::updater::current_arch(),
+                            )
+                            .is_ok()
+                        })
                         .unwrap_or(false)
                 });
                 if !has_valid_elf {
                     return api_err(format!(
-                        "Установка Zapret 2.0 прервана: бинарник nfqws2 не загружен или не является ELF.\n{}",
+                        "Установка Zapret 2.0 прервана: бинарник nfqws2 не загружен или не соответствует архитектуре ({}).\n{}",
+                        crate::updater::current_arch(),
                         output_str.trim()
                     ));
                 }
@@ -1957,15 +1998,29 @@ pub fn safe_extract_targz_reader_to_dir<R: std::io::Read>(
     Ok(extracted_files)
 }
 
+/// Выбор кортежа целевой архитектуры (Zapret 1 `binaries/<target>`, Zapret 2 `binaries/<z2>`)
+/// с точным учётом endianness для MIPS (`mipsel` vs `mips`).
+pub fn zapret_target_tuple(arch: &str, is_little_endian: bool) -> (&'static str, &'static str) {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => ("linux-arm64", "arm64"),
+        "arm" | "armv7" | "armv7-v7a" => ("linux-arm", "arm"),
+        "x86_64" | "amd64" => ("linux-x86_64", "x86_64"),
+        "mipsel" | "mips32le" => ("linux-mips32r2-lsb", "mipsel"),
+        "mips" | "mips32" | "mips64" => {
+            if is_little_endian {
+                ("linux-mips32r2-lsb", "mipsel")
+            } else {
+                ("linux-mips32r2-msb", "mips")
+            }
+        }
+        _ => ("linux-arm64", "arm64"),
+    }
+}
+
 async fn run_zapret2_upgrade(target_ver: &str) -> Result<String, String> {
     let mut logs = Vec::new();
-    let (target_arch, z2_arch) = match std::env::consts::ARCH {
-        "aarch64" => ("linux-arm64", "arm64"),
-        "arm" => ("linux-arm", "arm"),
-        "x86_64" => ("linux-x86_64", "x86_64"),
-        "mips" | "mips64" => ("linux-mips32r2-msb", "mips"),
-        _ => ("linux-arm64", "arm64"),
-    };
+    let (target_arch, z2_arch) =
+        zapret_target_tuple(crate::updater::current_arch(), cfg!(target_endian = "little"));
     logs.push(format!("[1/4] Архитектура целевой системы: {target_arch} (Z2_ARCH={z2_arch})"));
 
     for dir in [
@@ -2105,9 +2160,12 @@ async fn run_zapret2_upgrade(target_ver: &str) -> Result<String, String> {
     let bin_bytes = tokio::fs::read(&new_bin)
         .await
         .map_err(|e| format!("Не удалось прочитать {new_bin:?}: {e}"))?;
-    if bin_bytes.len() < 4 || bin_bytes[..4] != [0x7f, b'E', b'L', b'F'] {
+    if let Err(e) = crate::updater::validate_elf_header(
+        &bin_bytes[..bin_bytes.len().min(20)],
+        crate::updater::current_arch(),
+    ) {
         let _ = tokio::fs::remove_dir_all(&stage_dir).await;
-        return Err("Некорректный ELF-заголовок бинарника nfqws2".to_string());
+        return Err(format!("Некорректный ELF-бинарник nfqws2: {e}"));
     }
 
     let tmp_install = std::path::Path::new("/opt/zapret2/nfqws2.new");
@@ -2337,5 +2395,16 @@ mod tests {
         assert_eq!(safe_extract_targz_to_dir(&ok_gz, &dir).unwrap(), 1);
         assert_eq!(std::fs::read(dir.join("zapret2/lua/test.lua")).unwrap(), body);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_zapret_target_tuple_mipsel_vs_mips() {
+        assert_eq!(zapret_target_tuple("mipsel", true), ("linux-mips32r2-lsb", "mipsel"));
+        assert_eq!(zapret_target_tuple("mipsel", false), ("linux-mips32r2-lsb", "mipsel"));
+        assert_eq!(zapret_target_tuple("mips", true), ("linux-mips32r2-lsb", "mipsel"));
+        assert_eq!(zapret_target_tuple("mips", false), ("linux-mips32r2-msb", "mips"));
+        assert_eq!(zapret_target_tuple("aarch64", true), ("linux-arm64", "arm64"));
+        assert_eq!(zapret_target_tuple("arm", true), ("linux-arm", "arm"));
+        assert_eq!(zapret_target_tuple("x86_64", true), ("linux-x86_64", "x86_64"));
     }
 }

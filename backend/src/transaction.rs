@@ -126,13 +126,89 @@ pub fn validate_system_paths(s: &config::SystemConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Источник изменения конфигурации (для контроля пломбы `fleet.sealed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigWriteSource {
+    User,
+    FleetManifest,
+}
+
+/// Проверка политики пломбы `fleet.sealed` (INV-5).
+/// При `current.fleet.sealed == true` изменение `fleet.*` и управляемых подписок
+/// разрешено ТОЛЬКО операциям с `ConfigWriteSource::FleetManifest`.
+pub fn validate_seal_policy(
+    current: &config::AppConfig,
+    candidate: &config::AppConfig,
+    source: ConfigWriteSource,
+) -> Result<(), String> {
+    if source == ConfigWriteSource::FleetManifest || !current.fleet.sealed {
+        return Ok(());
+    }
+    if candidate.fleet != current.fleet {
+        return Err(
+            "Конфигурация опломбирована (fleet.sealed = true): изменение параметров парка запрещено"
+                .into(),
+        );
+    }
+    for pid in &current.fleet.managed_providers {
+        if let Some(orig_url) = current.mobile_provider_urls.get(pid) {
+            if candidate.mobile_provider_urls.get(pid) != Some(orig_url) {
+                return Err(format!(
+                    "Конфигурация опломбирована (fleet.sealed = true): изменение управляемой подписки '{pid}' запрещено"
+                ));
+            }
+        }
+        let was_disabled = current
+            .disabled_providers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(pid));
+        let is_disabled = candidate
+            .disabled_providers
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(pid));
+        if !was_disabled && is_disabled {
+            return Err(format!(
+                "Конфигурация опломбирована (fleet.sealed = true): отключение управляемой подписки '{pid}' запрещено"
+            ));
+        }
+    }
+    for sub_url in &current.fleet.managed_vkturn_subscriptions {
+        let had = current
+            .vkturn
+            .subscriptions
+            .iter()
+            .any(|s| s.url.trim() == sub_url.trim());
+        let has = candidate
+            .vkturn
+            .subscriptions
+            .iter()
+            .any(|s| s.url.trim() == sub_url.trim());
+        if had && !has {
+            return Err(
+                "Конфигурация опломбирована (fleet.sealed = true): удаление управляемой подписки VK-туннеля запрещено"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Централизованная защита конфигурации (AUD-06):
 /// 1. Не позволяет перезаписать `auth` через `ConfigTx` / редактор конфига.
 /// 2. Восстанавливает замаскированные секреты (`"******"`) из `current`.
-/// 3. Валидирует системные пути (`validate_system_paths`).
+/// 3. Валидирует системные пути (`validate_system_paths`) и пломбу (`validate_seal_policy`).
 pub fn validate_and_sanitize_config(
     current: &config::AppConfig,
     new_cfg: &mut config::AppConfig,
+) -> Result<(), String> {
+    validate_and_sanitize_config_with_source(current, new_cfg, ConfigWriteSource::User)
+}
+
+/// Вариант `validate_and_sanitize_config` с учётом источника записи (`User` vs `FleetManifest`).
+pub fn validate_and_sanitize_config_with_source(
+    current: &config::AppConfig,
+    new_cfg: &mut config::AppConfig,
+    source: ConfigWriteSource,
 ) -> Result<(), String> {
     new_cfg.auth = current.auth.clone();
 
@@ -206,6 +282,7 @@ pub fn validate_and_sanitize_config(
     }
 
     validate_system_paths(&new_cfg.system)?;
+    validate_seal_policy(current, new_cfg, source)?;
     Ok(())
 }
 
@@ -411,12 +488,21 @@ pub struct ConfigTx {
     pub committed: bool,
     pub recovery_required: bool,
     pub status: TxStatus,
+    pub write_source: ConfigWriteSource,
 }
 
 impl ConfigTx {
-    /// Начать транзакцию с гарантированным порядком блокировок (config_lock -> routing_lock)
-    /// и созданием снимка исходного состояния на диске и в памяти.
+    /// Начать транзакцию от имени пользователя с гарантированным порядком блокировок (config_lock -> routing_lock).
     pub async fn begin(state: &AppState) -> Result<Self, String> {
+        Self::begin_with_source(state, ConfigWriteSource::User).await
+    }
+
+    /// Начать транзакцию от имени подписанного манифеста Fleet (`ConfigWriteSource::FleetManifest`).
+    pub async fn begin_fleet(state: &AppState) -> Result<Self, String> {
+        Self::begin_with_source(state, ConfigWriteSource::FleetManifest).await
+    }
+
+    async fn begin_with_source(state: &AppState, write_source: ConfigWriteSource) -> Result<Self, String> {
         // 1. Строгий порядок захвата блокировок для предотвращения дедлоков
         let cfg_guard = state.config_lock.clone().lock_owned().await;
         let routing_guard = state.routing_lock.clone().lock_owned().await;
@@ -460,6 +546,7 @@ impl ConfigTx {
             committed: false,
             recovery_required: false,
             status: TxStatus::Active,
+            write_source,
         })
     }
 
@@ -483,7 +570,7 @@ impl ConfigTx {
     /// Установить сырой JSON config.json с распарсенной структурой (для веб-редактора).
     /// AUD-06: всегда сохраняет `auth`, восстанавливает `"******"` секреты и валидирует системные пути.
     pub fn stage_raw_json(&mut self, _content: impl Into<String>, mut parsed: config::AppConfig) -> Result<(), String> {
-        validate_and_sanitize_config(&self.initial_config, &mut parsed)?;
+        validate_and_sanitize_config_with_source(&self.initial_config, &mut parsed, self.write_source)?;
         self.staged_raw_json = None;
         self.current_config = parsed;
         self.staged_json = true;
@@ -618,7 +705,10 @@ impl ConfigTx {
         // 1. Проверка внешних изменений перед началом записи (Collision Check)
         self.check_external_collisions().await?;
 
-        // 2. Предварительная валидация перед дисковыми операциями
+        // 2. Предварительная валидация перед дисковыми операциями (включая пломбу fleet.sealed)
+        if self.staged_json {
+            validate_seal_policy(&self.initial_config, &self.current_config, self.write_source)?;
+        }
         if let Some(ref yaml) = self.staged_yaml {
             validate_yaml_syntax(yaml)?;
         }
@@ -676,7 +766,11 @@ impl ConfigTx {
 
         // 5. Атомарная запись config.json (AUD-06: централизованная защита auth, секретов и system paths)
         if self.staged_json {
-            validate_and_sanitize_config(&self.initial_config, &mut self.current_config)?;
+            validate_and_sanitize_config_with_source(
+                &self.initial_config,
+                &mut self.current_config,
+                self.write_source,
+            )?;
             let res = if let Some(ref raw_json) = self.staged_raw_json {
                 crate::api::atomic_write_file(&self.json_path, raw_json).await
             } else {

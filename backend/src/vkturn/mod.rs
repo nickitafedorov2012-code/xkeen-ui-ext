@@ -328,6 +328,18 @@ pub fn core_asset_for_arch(arch: &str) -> Option<&'static str> {
     }
 }
 
+/// Поддерживается ли бинарное ядро focsq / csqtt на данной архитектуре.
+pub fn is_core_arch_supported(arch: &str) -> bool {
+    core_asset_for_arch(arch).is_some()
+}
+
+/// Понятное сообщение о неподдерживаемой архитектуре ядра VK-туннеля.
+pub fn unsupported_arch_message(arch: &str) -> String {
+    format!(
+        "Ядро VK-туннеля (focsq / csqtt) доступно только на роутерах с процессором ARM64 (текущая архитектура: {arch})"
+    )
+}
+
 /// Нормализация настройки транспорта TURN: "auto" | "udp" | "tcp".
 pub fn normalize_turn_transport(raw: &str) -> Result<&'static str, String> {
     match raw.trim().to_ascii_lowercase().as_str() {

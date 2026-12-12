@@ -163,7 +163,7 @@ BEGIN {
 CPU_AVG=$(printf "%s" "$CPU_STATS" | awk '{print $1}')
 CPU_MAX=$(printf "%s" "$CPU_STATS" | awk '{print $2}')
 
-# Compute per-WAN Mbps and WAN sum
+# Compute per-WAN Mbps and WAN sum (awk float64 with 32-bit u32 wrap-around safety for MIPS/BusyBox ash)
 WAN_JSON=""
 WAN_SUM_BYTES=0
 for w in $WAN_LIST; do
@@ -171,9 +171,8 @@ for w in $WAN_LIST; do
   v1=$(printf "%s" "$SNAP1" | tr ' ' '\n' | awk -F: -v k="$w" '$1==k {print $2; exit}')
   [ -z "$v0" ] && v0=0
   [ -z "$v1" ] && v1=0
-  db=$((v1 - v0))
-  [ "$db" -lt 0 ] && db=0
-  WAN_SUM_BYTES=$((WAN_SUM_BYTES + db))
+  db=$(awk -v v0="$v0" -v v1="$v1" 'BEGIN { d = (v1 >= v0) ? (v1 - v0) : ((4294967296.0 - v0) + v1); if (d < 0) d = 0; printf "%.0f", d }')
+  WAN_SUM_BYTES=$(awk -v s="$WAN_SUM_BYTES" -v d="$db" 'BEGIN { printf "%.0f", s + d }')
   mbps=$(awk -v b="$db" -v dt="$DT" 'BEGIN { printf "%.2f", (b * 8.0) / (dt * 1000000.0) }')
   if [ -n "$WAN_JSON" ]; then
     WAN_JSON="$WAN_JSON,\"$w\":$mbps"
@@ -185,17 +184,14 @@ done
 WAN_SUM_MBPS=$(awk -v b="$WAN_SUM_BYTES" -v dt="$DT" 'BEGIN { printf "%.2f", (b * 8.0) / (dt * 1000000.0) }')
 
 if [ -n "$IFACE" ]; then
-  TGT_DB=$((TGT1 - TGT0))
-  [ "$TGT_DB" -lt 0 ] && TGT_DB=0
+  TGT_DB=$(awk -v v0="$TGT0" -v v1="$TGT1" 'BEGIN { d = (v1 >= v0) ? (v1 - v0) : ((4294967296.0 - v0) + v1); if (d < 0) d = 0; printf "%.0f", d }')
   TGT_MBPS=$(awk -v b="$TGT_DB" -v dt="$DT" 'BEGIN { printf "%.2f", (b * 8.0) / (dt * 1000000.0) }')
 else
   TGT_MBPS="$WAN_SUM_MBPS"
 fi
 
-RX_DROPS=$((DRP1_RX - DRP0_RX))
-[ "$RX_DROPS" -lt 0 ] && RX_DROPS=0
-TX_DROPS=$((DRP1_TX - DRP0_TX))
-[ "$TX_DROPS" -lt 0 ] && TX_DROPS=0
+RX_DROPS=$(awk -v v0="$DRP0_RX" -v v1="$DRP1_RX" 'BEGIN { d = (v1 >= v0) ? (v1 - v0) : ((4294967296.0 - v0) + v1); if (d < 0) d = 0; printf "%.0f", d }')
+TX_DROPS=$(awk -v v0="$DRP0_TX" -v v1="$DRP1_TX" 'BEGIN { d = (v1 >= v0) ? (v1 - v0) : ((4294967296.0 - v0) + v1); if (d < 0) d = 0; printf "%.0f", d }')
 
 printf '{"duration_s":%d,"iface":"%s","url":"%s","target_mbps":%s,"wan_sum_mbps":%s,"wan_mbps":{%s},"cpu_avg_pct":%s,"cpu_max_core_pct":%s,"rx_drops":%d,"tx_drops":%d}\n' \
   "$DT" "$IFACE" "$PICKED_URL" "$TGT_MBPS" "$WAN_SUM_MBPS" "$WAN_JSON" "$CPU_AVG" "$CPU_MAX" "$RX_DROPS" "$TX_DROPS"

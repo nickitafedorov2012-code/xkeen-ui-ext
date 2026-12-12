@@ -247,10 +247,26 @@ pub fn find_adguard_binary() -> Option<PathBuf> {
 
 /// Генерация автономного скрипта инициализации /opt/etc/init.d/S99adguardhome
 pub fn generate_adguard_init_script_content(bin_path: &str, conf_path: &str, work_dir: &str) -> String {
+    let total_mb = crate::system::detect_total_ram_mb();
+    let (mem_mb, gogc) = crate::system::recommended_adguard_memory_profile(total_mb);
+    generate_adguard_init_script_content_with_mem(bin_path, conf_path, work_dir, mem_mb, gogc)
+}
+
+/// Генерация init-скрипта AdGuard Home с явными лимитами Go GC (`GOMEMLIMIT` / `GOGC`).
+pub fn generate_adguard_init_script_content_with_mem(
+    bin_path: &str,
+    conf_path: &str,
+    work_dir: &str,
+    mem_mb: u32,
+    gogc: u32,
+) -> String {
     format!(
 r#"#!/bin/sh
 
 export PATH="/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export GOMEMLIMIT="{mem_mb}MiB"
+export GOGC="{gogc}"
+ENABLED=yes
 
 NAME="AdGuardHome"
 BIN="{bin_path}"
@@ -277,6 +293,10 @@ is_running() {{
 }}
 
 start() {{
+    if [ "$ENABLED" != "yes" ] && [ "${{XKEEN_AGH_FORCE:-0}}" != "1" ]; then
+        echo "$NAME is disabled (ENABLED=$ENABLED), skipping start"
+        return 0
+    fi
     if is_running; then
         echo "$NAME is already running"
         return 0
@@ -342,8 +362,8 @@ esac
     )
 }
 
-/// Определение архитектуры AdGuard Home по строке архитектуры (из uname или cfg)
-pub fn detect_adguard_arch_from_str(arch_str: &str) -> &'static str {
+/// Определение архитектуры AdGuard Home по строке архитектуры и endianness
+pub fn detect_adguard_arch_with_endian(arch_str: &str, is_little_endian: bool) -> &'static str {
     let m = arch_str.trim().to_lowercase();
     if m.contains("aarch64") || m.contains("arm64") || m.contains("armv8") {
         "arm64"
@@ -355,8 +375,14 @@ pub fn detect_adguard_arch_from_str(arch_str: &str) -> &'static str {
         "armv5"
     } else if m.contains("mipsle") || m.contains("mipsel") {
         "mipsle_softfloat"
-    } else if m.contains("mips") {
+    } else if m.contains("mipsbe") || m.contains("mipseb") {
         "mips_softfloat"
+    } else if m.contains("mips") {
+        if is_little_endian {
+            "mipsle_softfloat"
+        } else {
+            "mips_softfloat"
+        }
     } else if m.contains("x86_64") || m.contains("amd64") {
         "amd64"
     } else if m.contains("i386") || m.contains("i686") || m.contains("386") {
@@ -368,31 +394,24 @@ pub fn detect_adguard_arch_from_str(arch_str: &str) -> &'static str {
     }
 }
 
+/// Определение архитектуры AdGuard Home по строке архитектуры (из uname или cfg)
+pub fn detect_adguard_arch_from_str(arch_str: &str) -> &'static str {
+    detect_adguard_arch_with_endian(arch_str, false)
+}
+
 /// Определение архитектуры для официальных архивов AdGuard Home
 pub fn detect_adguard_arch() -> &'static str {
     #[cfg(target_os = "linux")]
     {
         if let Ok(out) = std::process::Command::new("uname").arg("-m").output() {
             let m = String::from_utf8_lossy(&out.stdout);
-            return detect_adguard_arch_from_str(&m);
+            if !m.trim().is_empty() {
+                return detect_adguard_arch_with_endian(&m, cfg!(target_endian = "little"));
+            }
         }
     }
 
-    if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else if cfg!(target_arch = "arm") {
-        "armv7"
-    } else if cfg!(target_arch = "mips") {
-        if cfg!(target_endian = "little") {
-            "mipsle_softfloat"
-        } else {
-            "mips_softfloat"
-        }
-    } else if cfg!(target_arch = "x86_64") {
-        "amd64"
-    } else {
-        "armv7"
-    }
+    detect_adguard_arch_with_endian(crate::updater::current_arch(), cfg!(target_endian = "little"))
 }
 
 /// Генерация готовой стандартной конфигурации AdGuardHome.yaml
@@ -840,6 +859,27 @@ async fn install_adguard_package_with_proxy(preferred_proxy: Option<&str>) -> Re
             return Err("Ошибка: бинарный файл AdGuardHome не найден после распаковки архива.".to_string());
         };
 
+        // Fail-closed проверка ELF-заголовка распакованного бинарника на соответствие архитектуре/endianness
+        {
+            use tokio::io::AsyncReadExt;
+            let mut hdr = [0u8; 20];
+            let read_res = match tokio::fs::File::open(&extracted_bin).await {
+                Ok(mut f) => f.read(&mut hdr).await.map_err(|e| format!("Ошибка чтения заголовка AdGuardHome: {e}")),
+                Err(e) => Err(format!("Ошибка открытия распакованного AdGuardHome: {e}")),
+            };
+            let n = match read_res {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = crate::updater::validate_elf_header(&hdr[..n], crate::updater::current_arch()) {
+                let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+                return Err(format!("Проверка ELF-бинарника AdGuardHome не пройдена: {e}"));
+            }
+        }
+
         let target_bin = std::path::Path::new("/opt/AdGuardHome/AdGuardHome");
         let tmp_bin = std::path::Path::new("/opt/AdGuardHome/AdGuardHome.new");
         tokio::fs::copy(&extracted_bin, tmp_bin)
@@ -887,34 +927,71 @@ async fn install_adguard_package_with_proxy(preferred_proxy: Option<&str>) -> Re
     }
 }
 
-/// Переключить флаг ENABLED=yes/no в init-скрипте Entware для AdGuard Home.
-#[cfg(target_os = "linux")]
-fn set_init_script_enabled(script_path: &std::path::Path, enabled: bool) -> Result<(), String> {
-    let raw = std::fs::read_to_string(script_path).map_err(|e| e.to_string())?;
+/// Чистый идемпотентный патч init-скрипта AdGuard Home для управления `ENABLED=yes|no`.
+/// Если в унаследованном скрипте нет строки `ENABLED=` и проверки в `start()`, автоматически инжектит их,
+/// чтобы `rc.unslung start` при перезагрузке роутера не запускал выключенный AdGuard Home.
+pub fn patch_adguard_init_script_enabled(raw: &str, enabled: bool) -> Option<String> {
     let target = if enabled { "ENABLED=yes" } else { "ENABLED=no" };
-    let mut changed = false;
-    let updated: Vec<String> = raw
+    let mut has_enabled_line = false;
+    let mut lines: Vec<String> = raw
         .lines()
         .map(|line| {
             let trimmed = line.trim();
             if trimmed.starts_with("ENABLED=") {
-                if trimmed != target {
-                    changed = true;
-                }
+                has_enabled_line = true;
                 target.to_string()
             } else {
                 line.to_string()
             }
         })
         .collect();
-    if changed {
-        let mut content = updated.join("\n");
-        if raw.ends_with('\n') {
-            content.push('\n');
-        }
-        std::fs::write(script_path, content).map_err(|e| e.to_string())?;
+
+    if !has_enabled_line {
+        let insert_idx = if lines.first().map(|l| l.starts_with("#!")).unwrap_or(false) {
+            1
+        } else {
+            0
+        };
+        lines.insert(insert_idx, target.to_string());
     }
-    Ok(())
+
+    let joined_check = lines.join("\n");
+    if !joined_check.contains("\"$ENABLED\" != \"yes\"") && !joined_check.contains("$ENABLED != yes") {
+        if let Some(start_idx) = lines.iter().position(|l| {
+            let t = l.trim();
+            t == "start() {" || t == "start(){"
+        }) {
+            let guard = [
+                "    if [ \"$ENABLED\" != \"yes\" ] && [ \"${XKEEN_AGH_FORCE:-0}\" != \"1\" ]; then",
+                "        echo \"$NAME is disabled (ENABLED=$ENABLED), skipping start\"",
+                "        return 0",
+                "    fi",
+            ];
+            for (offset, g) in guard.iter().enumerate() {
+                lines.insert(start_idx + 1 + offset, (*g).to_string());
+            }
+        }
+    }
+
+    let mut content = lines.join("\n");
+    if raw.ends_with('\n') {
+        content.push('\n');
+    }
+    if content == raw {
+        None
+    } else {
+        Some(content)
+    }
+}
+
+/// Переключить флаг ENABLED=yes/no в init-скрипте Entware для AdGuard Home.
+pub fn set_init_script_enabled(script_path: &std::path::Path, enabled: bool) -> Result<bool, String> {
+    let raw = std::fs::read_to_string(script_path).map_err(|e| e.to_string())?;
+    let Some(content) = patch_adguard_init_script_enabled(&raw, enabled) else {
+        return Ok(false);
+    };
+    std::fs::write(script_path, content).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// Управление системной службой AdGuard Home (/opt/etc/init.d/S99adguardhome)
@@ -971,6 +1048,9 @@ pub async fn service_action(action: &str) -> Result<String, String> {
 
         if act == "start" || act == "restart" {
             let _ = set_init_script_enabled(&script_path, true);
+            let total_mb = crate::system::detect_total_ram_mb();
+            let (agh_mem_mb, agh_gogc) = crate::system::recommended_adguard_memory_profile(total_mb);
+            let _ = ensure_init_script_memory_limits(&script_path, agh_mem_mb, agh_gogc);
             // Гарантируем права +x на init-скрипт перед запуском
             use std::os::unix::fs::PermissionsExt;
             if let Ok(meta) = std::fs::metadata(&script_path) {
@@ -1005,8 +1085,14 @@ pub async fn service_action(action: &str) -> Result<String, String> {
         // Перенаправление stdin/stdout/stderr в приватный лог (0700 runtime dir)
         // и жесткий таймаут 15 секунд с kill_on_drop исключают зависание tokio на пайпах фонового демона!
         let cmd_str = format!("exec '{script}' '{act}' </dev/null >'{log_file}' 2>&1");
+        let total_mb = crate::system::detect_total_ram_mb();
+        let (agh_mem_mb, agh_gogc) = crate::system::recommended_adguard_memory_profile(total_mb);
         let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg(&cmd_str).kill_on_drop(true);
+        cmd.arg("-c")
+            .arg(&cmd_str)
+            .env("GOMEMLIMIT", format!("{agh_mem_mb}MiB"))
+            .env("GOGC", agh_gogc.to_string())
+            .kill_on_drop(true);
         let timeout_res = tokio::time::timeout(Duration::from_secs(15), cmd.status()).await;
 
         let status = match timeout_res {
@@ -1106,19 +1192,87 @@ pub async fn service_action(action: &str) -> Result<String, String> {
     }
 }
 
-/// Переключение AdBlock с синхронным включением интеграции AdGuard при старте (Zero-Touch),
-/// сохраняя ручной выбор пользователя (integration_choice_locked) и не выключая интеграцию при паузе AdBlock (баг 116).
-pub fn apply_adblock_toggle(cfg: &mut crate::config::AppConfig, target: bool) {
-    cfg.adblock_enabled = target;
-    if target && !cfg.adguard.integration_choice_locked {
-        cfg.adguard.enabled = true;
+/// Чистый идемпотентный патч `GOMEMLIMIT` и `GOGC` в init-скрипте AdGuard Home.
+/// Обновляет устаревшие значения (например заниженный 56MiB) или добавляет отсутствующие.
+pub fn patch_adguard_init_script_memory_limits(
+    raw: &str,
+    mem_mb: u32,
+    gogc: u32,
+) -> Option<String> {
+    let target_mem = format!("export GOMEMLIMIT=\"{mem_mb}MiB\"");
+    let target_gogc = format!("export GOGC=\"{gogc}\"");
+    let mut has_mem = false;
+    let mut has_gogc = false;
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with("export GOMEMLIMIT=") || trimmed.starts_with("GOMEMLIMIT=") {
+                has_mem = true;
+                target_mem.clone()
+            } else if trimmed.starts_with("export GOGC=") || trimmed.starts_with("GOGC=") {
+                has_gogc = true;
+                target_gogc.clone()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+
+    let mut insert_idx = if lines.first().map(|l| l.starts_with("#!")).unwrap_or(false) {
+        1
+    } else {
+        0
+    };
+    if !has_mem {
+        lines.insert(insert_idx, target_mem);
+        insert_idx += 1;
+    }
+    if !has_gogc {
+        lines.insert(insert_idx, target_gogc);
+    }
+
+    let mut content = lines.join("\n");
+    if raw.ends_with('\n') {
+        content.push('\n');
+    }
+    if content == raw {
+        None
+    } else {
+        Some(content)
     }
 }
 
-/// Переключение интеграции AdGuard в Mihomo независимо от AdBlock (баг 116).
-/// Фиксирует выбор пользователя, чтобы автоподхват сторожа больше не перезаписывал настройку.
+/// Обновляет существующий init-скрипт AdGuard Home, добавляя или актуализируя `GOMEMLIMIT` и `GOGC`.
+pub fn ensure_init_script_memory_limits(
+    script_path: &std::path::Path,
+    mem_mb: u32,
+    gogc: u32,
+) -> Result<bool, String> {
+    let raw = std::fs::read_to_string(script_path).map_err(|e| e.to_string())?;
+    let Some(updated) = patch_adguard_init_script_memory_limits(&raw, mem_mb, gogc) else {
+        return Ok(false);
+    };
+    std::fs::write(script_path, updated).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Переключение AdBlock с синхронным управлением интеграцией AdGuard (Zero-Touch, единый источник истины):
+/// - при включении (target=true) синхронно включает оба флага (`adblock_enabled` и `adguard.enabled`);
+/// - при выключении (target=false) синхронно выключает оба флага и фиксирует выбор (`integration_choice_locked = true`),
+///   чтобы сторож не воскрешал процесс `AdGuardHome` в фоне.
+pub fn apply_adblock_toggle(cfg: &mut crate::config::AppConfig, target: bool) {
+    cfg.adblock_enabled = target;
+    cfg.adguard.enabled = target;
+    cfg.adguard.integration_choice_locked = true;
+}
+
+/// Переключение интеграции AdGuard (вкладка AdGuard / остановка службы / автоподхват):
+/// синхронно управляет `adguard.enabled` и `adblock_enabled` (единый источник истины)
+/// и фиксирует выбор пользователя (`integration_choice_locked = true`).
 pub fn apply_integration_toggle(cfg: &mut crate::config::AppConfig, target: bool) {
     cfg.adguard.enabled = target;
+    cfg.adblock_enabled = target;
     cfg.adguard.integration_choice_locked = true;
 }
 
@@ -1167,6 +1321,15 @@ mod tests {
         assert_ne!(p, std::path::Path::new("/tmp/agh_service.log"));
         assert!(p.ends_with("agh_service.log"));
         assert!(p.starts_with(crate::system::private_runtime_dir()));
+    }
+
+    #[test]
+    fn test_detect_adguard_arch_mips_uname_respects_little_endian() {
+        assert_eq!(detect_adguard_arch_with_endian("mips", true), "mipsle_softfloat");
+        assert_eq!(detect_adguard_arch_with_endian("mips", false), "mips_softfloat");
+        assert_eq!(detect_adguard_arch_with_endian("mipsel", false), "mipsle_softfloat");
+        assert_eq!(detect_adguard_arch_with_endian("mipsbe", true), "mips_softfloat");
+        assert_eq!(detect_adguard_arch_with_endian("aarch64", true), "arm64");
     }
 }
 

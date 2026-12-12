@@ -726,9 +726,55 @@ pub async fn adguard_diagnostics(State(state): State<AppState>) -> Response {
 }
 
 /// POST /api/adguard/service
-pub async fn adguard_service(Json(body): Json<ServiceReq>) -> Response {
-    match crate::adguard::service_action(&body.action).await {
-        Ok(out) => api_ok(json!({ "output": out })),
+pub async fn adguard_service(
+    State(state): State<AppState>,
+    Json(body): Json<ServiceReq>,
+) -> Response {
+    let act = body.action.trim().to_lowercase();
+    match crate::adguard::service_action(&act).await {
+        Ok(out) => {
+            if act == "stop" {
+                let mihomo_path = state.cfg_snapshot().await.mihomo.config_path.clone();
+                let restore_port = crate::adguard::resolve_adguard_restore_port(None, &mihomo_path);
+                let _ = crate::adguard::remove_adguard_iptables_async(Some(restore_port)).await;
+                if let Ok(mut tx) = ConfigTx::begin(&state).await {
+                    crate::adguard::apply_integration_toggle(tx.config_mut(), false);
+                    if let Ok(raw_yaml) = tx.read_yaml().await {
+                        if let Ok((new_yaml, _)) = routing::apply_routing(&raw_yaml, tx.config()) {
+                            let _ = tx.set_yaml(new_yaml);
+                        }
+                    }
+                    if let Err(e) = tx.commit_and_reload().await {
+                        log_w!("Ошибка синхронизации конфига после остановки AdGuard: {e}");
+                    }
+                }
+                let latest_cfg = state.cfg_snapshot().await;
+                resync_full_tunnel_from_disk(&latest_cfg).await;
+            } else if act == "start" || act == "restart" {
+                let active_port = tokio::task::spawn_blocking(crate::adguard::detect_adguard_dns_port)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(crate::adguard::DEFAULT_ADGUARD_PORT);
+                if let Ok(mut tx) = ConfigTx::begin(&state).await {
+                    crate::adguard::apply_integration_toggle(tx.config_mut(), true);
+                    if active_port > 0 {
+                        tx.config_mut().adguard.dns_port = active_port;
+                    }
+                    if let Ok(raw_yaml) = tx.read_yaml().await {
+                        if let Ok((new_yaml, _)) = routing::apply_routing(&raw_yaml, tx.config()) {
+                            let _ = tx.set_yaml(new_yaml);
+                        }
+                    }
+                    if let Err(e) = tx.commit_and_reload().await {
+                        log_w!("Ошибка синхронизации конфига после запуска AdGuard: {e}");
+                    }
+                }
+                let latest_cfg = state.cfg_snapshot().await;
+                resync_full_tunnel_from_disk(&latest_cfg).await;
+            }
+            api_ok(json!({ "output": out }))
+        }
         Err(e) => api_err(e),
     }
 }

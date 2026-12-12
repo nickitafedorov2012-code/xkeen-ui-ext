@@ -215,19 +215,24 @@ pub fn reconfigure_syslog(remote_syslog: &str) {
 }
 
 pub fn init(config_path: &Path, remote_syslog: &str) {
-    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
-    let path = resolve_log_path(config_path, flash_safe);
+    let ram_logs = !cfg!(test) && crate::system::is_flash_safe_mode();
+    init_with_mode(config_path, remote_syslog, ram_logs);
+}
+
+pub fn init_with_mode(config_path: &Path, remote_syslog: &str, ram_logs: bool) {
+    let ram_mode = !cfg!(test) && ram_logs;
+    let path = resolve_log_path(config_path, ram_mode);
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if flash_safe {
+    if ram_mode {
         let legacy_dir = config_path.parent().unwrap_or_else(|| Path::new("/opt/etc/xkeen-route"));
         let _ = std::fs::remove_file(legacy_dir.join("xkeen-route.log"));
         let _ = std::fs::remove_file(legacy_dir.join("xkeen-route.log.old"));
     }
     let _ = LOG_PATH.set(path.clone());
 
-    let max_bytes = if flash_safe { MAX_BYTES_FLASH_SAFE } else { MAX_BYTES };
+    let max_bytes = if ram_mode { MAX_BYTES_FLASH_SAFE } else { MAX_BYTES };
 
     // Неблокирующая очередь для записи логов в отдельном потоке
     let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);

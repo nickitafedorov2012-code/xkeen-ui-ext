@@ -2211,3 +2211,78 @@ fn regression_is_ip_host_ipv4_ipv6_and_domain() {
     let nip_domain = reqwest::Url::parse("https://1.2.3.4.nip.io/sub").unwrap();
     assert!(!subscriptions::is_ip_host(&nip_domain), "Domain starting with digits must not be treated as IP");
 }
+
+#[tokio::test]
+async fn test_vkturn_core_arch_supported_and_status_fields() {
+    assert!(!is_core_arch_supported("mipsel"));
+    assert!(!is_core_arch_supported("mips"));
+    assert!(!is_core_arch_supported("x86_64"));
+    assert!(is_core_arch_supported("aarch64"));
+    assert!(is_core_arch_supported("arm64"));
+
+    let (root, state) = setup_saved_state("vkturn-arch-status").await;
+    let resp = crate::api::get_vkturn_status(axum::extract::State(state.clone())).await;
+    let body = response_json(resp).await;
+    assert_eq!(body["success"], true, "status response: {body}");
+    assert_eq!(body["data"]["arch"], crate::updater::current_arch());
+    assert_eq!(
+        body["data"]["core_supported"],
+        is_core_arch_supported(crate::updater::current_arch())
+    );
+    if !is_core_arch_supported(crate::updater::current_arch()) {
+        assert!(
+            body["data"]["unsupported_reason"].as_str().unwrap_or("").contains("ARM64"),
+            "unsupported_reason must mention ARM64: {body}"
+        );
+        let install_resp = crate::api::vkturn_action(
+            axum::extract::State(state.clone()),
+            axum::Json(crate::api::VkTurnActionReq { action: "install_core".into() }),
+        )
+        .await;
+        let install_body = response_json(install_resp).await;
+        assert_eq!(install_body["success"], false, "install_core must fail fast on non-ARM64: {install_body}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_install_core_health_poll_policy() {
+    use super::health::{evaluate_core_health_poll, HealthPollDecision};
+
+    // 1. Early exit Healthy ONLY when tunnel_ready == true
+    assert_eq!(
+        evaluate_core_health_poll(VkTurnPhase::Connected, true, true, 0, 8),
+        HealthPollDecision::Healthy
+    );
+
+    // 2. Early exit Failed on fatal phases (even on first tick with pid)
+    for fatal in [
+        VkTurnPhase::Crashed,
+        VkTurnPhase::AuthFailed,
+        VkTurnPhase::NotInstalled,
+    ] {
+        assert_eq!(
+            evaluate_core_health_poll(fatal, false, true, 0, 8),
+            HealthPollDecision::Failed
+        );
+    }
+
+    // 3. No false-positive pass on tick 0..6 when only pid.is_some() (tunnel not ready yet)
+    for tick in 0..7 {
+        assert_eq!(
+            evaluate_core_health_poll(VkTurnPhase::Authorizing, false, true, tick, 8),
+            HealthPollDecision::Continue,
+            "tick {tick} must NOT pass solely on pid.is_some()"
+        );
+    }
+
+    // 4. Surviving all 8 iterations with pid.is_some() passes; losing pid on final tick fails
+    assert_eq!(
+        evaluate_core_health_poll(VkTurnPhase::Authorizing, false, true, 7, 8),
+        HealthPollDecision::Healthy
+    );
+    assert_eq!(
+        evaluate_core_health_poll(VkTurnPhase::Disabled, false, false, 7, 8),
+        HealthPollDecision::Failed
+    );
+}

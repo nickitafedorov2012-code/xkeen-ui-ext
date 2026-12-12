@@ -136,9 +136,11 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
 
   useEffect(() => {
     activeRef.current = true
+    let inFlight = false
 
     const poll = async () => {
-      if (document.hidden && initialHistoryLoaded.current) return
+      if ((document.hidden && initialHistoryLoaded.current) || inFlight) return
+      inFlight = true
       try {
         const data = await apiGet<TrafficPayload>('traffic/poll')
         if (!activeRef.current || !data) return
@@ -223,11 +225,13 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
         }
       } catch {
         /* игнорируем одиночные ошибки опроса */
+      } finally {
+        inFlight = false
       }
     }
 
     poll()
-    const interval = setInterval(poll, 1000)
+    const interval = setInterval(poll, 1500)
     return () => {
       activeRef.current = false
       clearInterval(interval)

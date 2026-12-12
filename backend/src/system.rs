@@ -88,6 +88,71 @@ pub fn is_flash_safe_mode() -> bool {
     is_lite_edition() || is_internal_flash_storage()
 }
 
+/// Разбирает `/proc/mounts` и определяет, находится ли `target_path` на USB-накопителе (`ext4`/`vfat`/`exfat`/`ntfs` на `/dev/sd*` или `/tmp/mnt/*`).
+pub fn parse_proc_mounts_is_usb_storage(mounts: &str, target_path: &str) -> bool {
+    let norm_target = target_path.trim_end_matches('/');
+    let norm_target = if norm_target.is_empty() { "/" } else { norm_target };
+    let mut best_len = 0usize;
+    let mut best_entry: Option<(&str, &str)> = None;
+
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(dev) = parts.next() else { continue };
+        let Some(mp_raw) = parts.next() else { continue };
+        let Some(fs_type) = parts.next() else { continue };
+
+        let mp = mp_raw.trim_end_matches('/');
+        let mp = if mp.is_empty() { "/" } else { mp };
+
+        let matches = if mp == "/" {
+            true
+        } else {
+            norm_target == mp
+                || norm_target
+                    .strip_prefix(mp)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+
+        if matches && mp.len() >= best_len {
+            best_len = mp.len();
+            best_entry = Some((dev, fs_type));
+        }
+    }
+
+    best_entry.is_some_and(|(dev, fs)| {
+        let f = fs.to_ascii_lowercase();
+        let usb_fs = matches!(f.as_str(), "ext4" | "ext3" | "ext2" | "vfat" | "exfat" | "ntfs" | "fuseblk");
+        let usb_dev = dev.starts_with("/dev/sd") || dev.starts_with("/tmp/mnt/");
+        usb_fs && usb_dev
+    })
+}
+
+/// Определяет по `/proc/mounts`, смонтирован ли `/opt` на USB-накопителе (не изменяет `is_flash_safe_mode`).
+pub fn is_usb_storage() -> bool {
+    static USB_STORAGE: OnceLock<bool> = OnceLock::new();
+    *USB_STORAGE.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+                if parse_proc_mounts_is_usb_storage(&mounts, "/opt") {
+                    return true;
+                }
+                if let Ok(canon) = std::fs::canonicalize("/opt") {
+                    let s = canon.to_string_lossy();
+                    if parse_proc_mounts_is_usb_storage(&mounts, &s) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    })
+}
+
 /// Каталог в RAM (`tmpfs`) для временных runtime-файлов в режиме `flash_safe_mode`.
 pub fn runtime_tmp_dir() -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
@@ -152,19 +217,332 @@ static NETFILTER_ASYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 /// Блок 2: Адаптивный профиль памяти Go GC для Mihomo `(gomemlimit_mb, gogc)`
 /// в зависимости от объёма ОЗУ роутера (`total_ram_mb`) и ручного переопределения (`override_mb`).
-/// - Для 256 МБ роутеров: 72 MiB, GOGC=50
-/// - Для 512 МБ роутеров: 112 MiB, GOGC=60
+/// - Для 256 МБ роутеров: 64 MiB, GOGC=40
+/// - Для 512 МБ роутеров: 84 MiB, GOGC=50
 /// - Для >600 МБ роутеров: 192 MiB, GOGC=75
 pub fn recommended_mihomo_memory_profile(total_ram_mb: u64, override_mb: u32) -> (u32, u32) {
     if override_mb >= 32 {
         return (override_mb.clamp(32, 512), 50);
     }
     if total_ram_mb <= 280 {
-        (72, 50)
+        (64, 40)
     } else if total_ram_mb <= 600 {
-        (112, 60)
+        (84, 50)
     } else {
         (192, 75)
+    }
+}
+
+/// Адаптивный профиль памяти Go GC для AdGuard Home `(gomemlimit_mb, gogc)`.
+/// Порог обязан быть выше реального Live Heap 3 стандартных фильтров (~16 МБ правил -> ~80-95 МБ Live Heap),
+/// иначе Go Runtime уходит в back-to-back GC Thrashing на 68-85% CPU (Косяк #11).
+/// - Для 256 МБ роутеров: 64 MiB, GOGC=40
+/// - Для 512 МБ роутеров: 112 MiB, GOGC=50
+/// - Для >600 МБ роутеров: 160 MiB, GOGC=60
+pub fn recommended_adguard_memory_profile(total_ram_mb: u64) -> (u32, u32) {
+    if total_ram_mb <= 280 {
+        (64, 40)
+    } else if total_ram_mb <= 600 {
+        (112, 50)
+    } else {
+        (160, 60)
+    }
+}
+
+/// Адаптивный профиль памяти Go GC для TorrServer `(gomemlimit_mb, gogc)` (Косяк #11).
+/// Исключает GC Thrashing (85-95% CPU на 2-ядерных ARM-роутерах) при `GOMEMLIMIT < LiveHeap`.
+/// Читает `BitTorr.CacheSize` и `BitTorr.UseDisk` из JSON `/opt/var/torrserver/settings.json`.
+pub fn recommended_torrserver_memory_profile(
+    total_ram_mb: u64,
+    settings_json: Option<&str>,
+) -> (u32, u32) {
+    let (use_disk, cache_size_bytes) = settings_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .map(|v| {
+            let bt = v.get("BitTorr");
+            let use_disk = bt
+                .and_then(|b| b.get("UseDisk"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let cache_bytes = bt
+                .and_then(|b| b.get("CacheSize"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            (use_disk, cache_bytes)
+        })
+        .unwrap_or((false, 0));
+
+    let effective_cache_mb: u32 = if use_disk {
+        24
+    } else {
+        let cache_mb = (cache_size_bytes / 1_048_576).min(512) as u32;
+        cache_mb.max(32)
+    };
+
+    if total_ram_mb <= 280 {
+        (84u32.max(effective_cache_mb.saturating_add(52)), 40)
+    } else if total_ram_mb <= 600 {
+        (100u32.max(effective_cache_mb.saturating_add(68)), 50)
+    } else {
+        (160u32.max(effective_cache_mb.saturating_add(96)), 75)
+    }
+}
+
+fn parse_mib_value(val: &str) -> Option<u32> {
+    let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+    let low = cleaned.to_ascii_lowercase();
+    if let Some(num) = low.strip_suffix("mib") {
+        num.trim().parse::<u32>().ok()
+    } else if let Some(num) = low.strip_suffix("mb") {
+        num.trim().parse::<u32>().ok()
+    } else if let Some(num) = low.strip_suffix("gib") {
+        num.trim().parse::<u32>().ok().map(|g| g.saturating_mul(1024))
+    } else if let Some(num) = low.strip_suffix('m') {
+        num.trim().parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+/// Чистый идемпотентный патч `/opt/etc/init.d/S*torrserver`:
+/// обновляет опасный заниженный `GOMEMLIMIT` (`< mem_mb`) или агрессивный `GOGC` (`< 35`).
+/// Возвращает `None`, если скрипт уже имеет безопасные лимиты (или не содержит заниженных лимитов).
+pub fn patch_torrserver_init_script_limits(
+    content: &str,
+    mem_mb: u32,
+    gogc: u32,
+) -> Option<String> {
+    let mut changed = false;
+    let updated_lines: Vec<String> = content
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("export GOMEMLIMIT=")
+                .or_else(|| trimmed.strip_prefix("GOMEMLIMIT="))
+            {
+                let val_token = rest.split('#').next().unwrap_or(rest).trim();
+                if let Some(cur_mb) = parse_mib_value(val_token) {
+                    if cur_mb < mem_mb {
+                        changed = true;
+                        return format!("export GOMEMLIMIT={mem_mb}MiB");
+                    }
+                }
+            } else if let Some(rest) = trimmed
+                .strip_prefix("export GOGC=")
+                .or_else(|| trimmed.strip_prefix("GOGC="))
+            {
+                let val_token = rest
+                    .split('#')
+                    .next()
+                    .unwrap_or(rest)
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                if let Ok(cur_gogc) = val_token.parse::<u32>() {
+                    if cur_gogc < 35 {
+                        changed = true;
+                        return format!("export GOGC={gogc}");
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+
+    if !changed {
+        return None;
+    }
+    let mut out = updated_lines.join("\n");
+    if content.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Атомарно патчит один init-скрипт TorrServer без создания `S*.bak` внутри `init.d`
+/// (временный файл имеет ведущую точку `.xkeen-torrserver.tmp`, бэкап пишется только в `backup_dir`).
+pub fn heal_torrserver_init_script_file(
+    script_path: &std::path::Path,
+    mem_mb: u32,
+    gogc: u32,
+    backup_dir: Option<&std::path::Path>,
+) -> Result<bool, String> {
+    let raw = std::fs::read_to_string(script_path).map_err(|e| e.to_string())?;
+    let Some(updated) = patch_torrserver_init_script_limits(&raw, mem_mb, gogc) else {
+        return Ok(false);
+    };
+    if let Some(bdir) = backup_dir {
+        if let Some(fname) = script_path.file_name().and_then(|n| n.to_str()) {
+            let _ = std::fs::create_dir_all(bdir);
+            let bak_path = bdir.join(format!("{fname}.bak"));
+            if !bak_path.exists() {
+                let _ = std::fs::write(&bak_path, &raw);
+            }
+        }
+    }
+    let parent = script_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp_name = format!(
+        ".xkeen-torrserver-{}.tmp",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = parent.join(tmp_name);
+    std::fs::write(&tmp_path, &updated).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, script_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn has_active_tcp_streams_on_port(port: u16) -> bool {
+    let port_hex = format!("{port:04X}");
+    for proc_file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(raw) = std::fs::read_to_string(proc_file) {
+            for line in raw.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 4 {
+                    continue;
+                }
+                // cols[1] = local_address:port (hex), cols[3] = state ("01" == ESTABLISHED)
+                if cols[3] == "01" {
+                    if let Some((_, lport)) = cols[1].rsplit_once(':') {
+                        if lport.eq_ignore_ascii_case(&port_hex) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn running_torrserver_has_low_limits(min_mem_mb: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.parse::<u32>().is_err() {
+            continue;
+        }
+        let comm = std::fs::read_to_string(path.join("comm")).unwrap_or_default();
+        if !comm.trim().eq_ignore_ascii_case("torrserver") {
+            continue;
+        }
+        if let Ok(env_bytes) = std::fs::read(path.join("environ")) {
+            for chunk in env_bytes.split(|&b| b == 0) {
+                if let Ok(kv) = std::str::from_utf8(chunk) {
+                    if let Some(v) = kv.strip_prefix("GOMEMLIMIT=") {
+                        if let Some(cur) = parse_mib_value(v) {
+                            if cur < min_mem_mb {
+                                return true;
+                            }
+                        }
+                    } else if let Some(v) = kv.strip_prefix("GOGC=") {
+                        if let Ok(cur) = v.trim().parse::<u32>() {
+                            if cur < 35 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Фоновое самолечение `/opt/etc/init.d/S*torrserver` при старте панели:
+/// устраняет заниженный `GOMEMLIMIT` / `GOGC`, не создаёт `S*.bak` в `/opt/etc/init.d/`,
+/// и мягко перезапускает `torrserver` только при отсутствии активных клиентских стримов на `:8090`.
+pub fn heal_torrserver_memory_limits() {
+    #[cfg(target_os = "linux")]
+    {
+        let init_dir = std::path::Path::new("/opt/etc/init.d");
+        let Ok(entries) = std::fs::read_dir(init_dir) else {
+            return;
+        };
+        let total_ram_mb = detect_total_ram_mb();
+        let settings_raw = std::fs::read_to_string("/opt/var/torrserver/settings.json").ok();
+        let (mem_mb, gogc) = recommended_torrserver_memory_profile(total_ram_mb, settings_raw.as_deref());
+        let backup_dir = std::path::Path::new("/opt/var/torrserver");
+
+        let mut patched_scripts = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let low = name.to_ascii_lowercase();
+            if !name.starts_with('S')
+                || !low.contains("torrserver")
+                || low.ends_with(".bak")
+                || low.ends_with(".tmp")
+            {
+                continue;
+            }
+            match heal_torrserver_init_script_file(&path, mem_mb, gogc, Some(backup_dir)) {
+                Ok(true) => {
+                    crate::log_i!(
+                        "[STARTUP] ✓ Обновлены лимиты Go GC в {:?}: GOMEMLIMIT={}MiB, GOGC={} (защита от GC Thrashing)",
+                        path,
+                        mem_mb,
+                        gogc
+                    );
+                    patched_scripts.push(path);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    crate::log_w!("[STARTUP] Не удалось обновить {:?}: {}", path, e);
+                }
+            }
+        }
+
+        if let Some(script_path) = patched_scripts.first() {
+            if running_torrserver_has_low_limits(mem_mb) {
+                if has_active_tcp_streams_on_port(8090) {
+                    crate::log_i!(
+                        "[STARTUP] TorrServer имеет активные клиентские стримы на :8090 — новые лимиты ({}MiB / GOGC={}) вступят в силу при следующем рестарте",
+                        mem_mb,
+                        gogc
+                    );
+                } else {
+                    let script = script_path.to_string_lossy().to_string();
+                    if crate::config::is_valid_init_script_path(&script) {
+                        crate::log_i!(
+                            "[STARTUP] Активных стримов TorrServer нет — мягкий перезапуск {:?} для применения GOMEMLIMIT={}MiB...",
+                            script_path,
+                            mem_mb
+                        );
+                        let _ = std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(format!("exec '{script}' restart </dev/null >/dev/null 2>&1"))
+                            .status();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -187,6 +565,40 @@ pub fn detect_total_ram_mb() -> u64 {
     512
 }
 
+/// Обновляет `xkeen.mihomo.gomemlimit_mb` и `xkeen.mihomo.gogc` в JSON-содержимом `xkeen.json`.
+/// Создаёт секцию `xkeen` при её отсутствии (дефолтный файл `{ "rci_token": "" }`).
+/// Возвращает `Some(updated_json)` только если значения реально изменились.
+pub fn apply_mihomo_memory_profile_to_xkeen_json(raw: &str, mem_mb: u32, gogc: u32) -> Option<String> {
+    let mut v: serde_json::Value = if raw.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(raw).ok()?
+    };
+    let root = v.as_object_mut()?;
+    let xkeen_entry = root
+        .entry("xkeen")
+        .or_insert_with(|| serde_json::json!({}));
+    if !xkeen_entry.is_object() {
+        *xkeen_entry = serde_json::json!({});
+    }
+    let xkeen_obj = xkeen_entry.as_object_mut()?;
+    let mihomo_entry = xkeen_obj
+        .entry("mihomo")
+        .or_insert_with(|| serde_json::json!({}));
+    if !mihomo_entry.is_object() {
+        *mihomo_entry = serde_json::json!({});
+    }
+    let m = mihomo_entry.as_object_mut()?;
+    let cur_mem = m.get("gomemlimit_mb").and_then(|x| x.as_u64());
+    let cur_gogc = m.get("gogc").and_then(|x| x.as_u64());
+    if cur_mem == Some(mem_mb as u64) && cur_gogc == Some(gogc as u64) {
+        return None;
+    }
+    m.insert("gomemlimit_mb".into(), serde_json::json!(mem_mb));
+    m.insert("gogc".into(), serde_json::json!(gogc));
+    serde_json::to_string_pretty(&v).ok()
+}
+
 /// Синхронизирует `xkeen.mihomo.gomemlimit_mb` в `/opt/etc/xkeen/xkeen.json` (если файл есть)
 /// и возвращает рассчитанный профиль `(gomemlimit_mb, gogc)`.
 pub fn sync_mihomo_memory_profile(cfg: &crate::config::AppConfig) -> (u32, u32) {
@@ -198,19 +610,8 @@ pub fn sync_mihomo_memory_profile(cfg: &crate::config::AppConfig) -> (u32, u32) 
         let xkeen_json_path = std::path::Path::new("/opt/etc/xkeen/xkeen.json");
         if xkeen_json_path.exists() {
             if let Ok(raw) = std::fs::read_to_string(xkeen_json_path) {
-                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(xkeen_obj) = v.get_mut("xkeen").and_then(|x| x.as_object_mut()) {
-                        let mihomo_obj = xkeen_obj
-                            .entry("mihomo")
-                            .or_insert_with(|| serde_json::json!({}));
-                        if let Some(m) = mihomo_obj.as_object_mut() {
-                            m.insert("gomemlimit_mb".into(), serde_json::json!(mem_mb));
-                            m.insert("gogc".into(), serde_json::json!(gogc));
-                        }
-                        if let Ok(serialized) = serde_json::to_string_pretty(&v) {
-                            let _ = std::fs::write(xkeen_json_path, serialized);
-                        }
-                    }
+                if let Some(serialized) = apply_mihomo_memory_profile_to_xkeen_json(&raw, mem_mb, gogc) {
+                    let _ = std::fs::write(xkeen_json_path, serialized);
                 }
             }
         }
@@ -554,6 +955,8 @@ pub struct ProcessMemoryInfo {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StackMemoryInfo {
     pub total_stack_rss_mb: f64,
+    #[serde(default)]
+    pub external_services_rss_mb: f64,
     pub keenetic_free_mb: f64,
     pub keenetic_total_mb: f64,
     pub keenetic_available_mb: f64,
@@ -1354,6 +1757,7 @@ pub fn get_stack_memory_info() -> StackMemoryInfo {
             TargetDef { needle: "nfqws", display: "Zapret (nfqws)", is_optional: false },
             TargetDef { needle: "smbd", display: "Samba (smbd)", is_optional: true },
             TargetDef { needle: "transmission-daemon", display: "Transmission", is_optional: true },
+            TargetDef { needle: "torrserver", display: "TorrServer", is_optional: true },
         ];
 
         let mut found_map: HashMap<&'static str, (u32, u64)> = HashMap::new(); // needle -> (pid, rss_kb)
@@ -1458,9 +1862,12 @@ pub fn get_stack_memory_info() -> StackMemoryInfo {
             running: z_running,
         });
 
+        let mut external_rss_kb = 0u64;
+
         // smbd (если обнаружен)
         if let Some(&(smb_pid, smb_rss)) = found_map.get("smbd") {
             total_rss_kb += smb_rss;
+            external_rss_kb += smb_rss;
             processes.push(ProcessMemoryInfo {
                 name: "smbd".to_string(),
                 display_name: "Samba (smbd)".to_string(),
@@ -1474,6 +1881,7 @@ pub fn get_stack_memory_info() -> StackMemoryInfo {
         // transmission-daemon (если обнаружен)
         if let Some(&(tr_pid, tr_rss)) = found_map.get("transmission-daemon") {
             total_rss_kb += tr_rss;
+            external_rss_kb += tr_rss;
             processes.push(ProcessMemoryInfo {
                 name: "transmission-daemon".to_string(),
                 display_name: "Transmission".to_string(),
@@ -1484,10 +1892,35 @@ pub fn get_stack_memory_info() -> StackMemoryInfo {
             });
         }
 
+        // TorrServer (если запущен или установлен /opt/bin/torrserver)
+        if let Some(&(ts_pid, ts_rss)) = found_map.get("torrserver") {
+            total_rss_kb += ts_rss;
+            external_rss_kb += ts_rss;
+            processes.push(ProcessMemoryInfo {
+                name: "torrserver".to_string(),
+                display_name: "TorrServer".to_string(),
+                pid: Some(ts_pid),
+                rss_bytes: ts_rss * 1024,
+                rss_mb: ((ts_rss as f64) / 1024.0 * 10.0).round() / 10.0,
+                running: true,
+            });
+        } else if std::path::Path::new("/opt/bin/torrserver").exists() {
+            processes.push(ProcessMemoryInfo {
+                name: "torrserver".to_string(),
+                display_name: "TorrServer".to_string(),
+                pid: None,
+                rss_bytes: 0,
+                rss_mb: 0.0,
+                running: false,
+            });
+        }
+
         let total_stack_rss_mb = ((total_rss_kb as f64) / 1024.0 * 10.0).round() / 10.0;
+        let external_services_rss_mb = ((external_rss_kb as f64) / 1024.0 * 10.0).round() / 10.0;
 
         StackMemoryInfo {
             total_stack_rss_mb,
+            external_services_rss_mb,
             keenetic_free_mb,
             keenetic_total_mb,
             keenetic_available_mb,
@@ -1499,6 +1932,7 @@ pub fn get_stack_memory_info() -> StackMemoryInfo {
     {
         StackMemoryInfo {
             total_stack_rss_mb: 66.5,
+            external_services_rss_mb: 0.0,
             keenetic_free_mb: 284.5,
             keenetic_total_mb: 512.0,
             keenetic_available_mb: 310.0,
@@ -1540,169 +1974,6 @@ pub fn get_stack_memory_info() -> StackMemoryInfo {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_is_protected_system_daemons() {
-        assert!(is_protected(1, "init"));
-        assert!(is_protected(2, "kthreadd"));
-        assert!(is_protected(100, "ndm"));
-        assert!(is_protected(101, "dnsmasq"));
-        assert!(!is_protected(999, "my_custom_script"));
-    }
-
-    #[test]
-    fn test_is_process_running_match_pid_bounds() {
-        assert!(!is_process_running_match(0, "nfqws"));
-        assert!(!is_process_running_match(1, "nfqws"));
-    }
-
-    #[test]
-    fn test_is_process_running_regression() {
-        // Гарантирует наличие и работоспособность функции проверки процесса по имени (предотвращает регрессию сборки в Linux CI)
-        assert!(is_process_running("AdGuardHome"));
-    }
-
-    #[test]
-    fn test_stack_memory_info_structure() {
-        let mem = get_stack_memory_info();
-        assert!(mem.keenetic_total_mb >= 16.0, "Keenetic total RAM must be >= 16 MB, not double-divided (was {})", mem.keenetic_total_mb);
-        assert!(mem.keenetic_free_mb >= 1.0, "Keenetic free RAM must be >= 1 MB (was {})", mem.keenetic_free_mb);
-        assert!(!mem.processes.is_empty());
-        assert!(mem.processes.iter().any(|p| p.name == "mihomo"));
-        assert!(mem.processes.iter().any(|p| p.name == "xkeen-route"));
-        if !is_lite_edition() {
-            assert!(mem.processes.iter().any(|p| p.name == "AdGuardHome"));
-        }
-    }
-
-    #[test]
-    fn test_parse_proc_mounts_is_internal_flash() {
-        let mounts_ubifs = "\
-rootfs / rootfs rw 0 0
-/dev/ubi0_0 /storage ubifs rw,relatime,compr=zlib 0 0
-/dev/ubi0_0 /opt ubifs rw,relatime,compr=zlib 0 0
-tmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0
-";
-        assert!(parse_proc_mounts_is_internal_flash(mounts_ubifs, "/opt"));
-        assert!(parse_proc_mounts_is_internal_flash(mounts_ubifs, "/storage/entware"));
-        assert!(!parse_proc_mounts_is_internal_flash(mounts_ubifs, "/tmp/xkeen-route"));
-
-        let mounts_jffs2 = "/dev/mtdblock5 /opt jffs2 rw 0 0\n";
-        assert!(parse_proc_mounts_is_internal_flash(mounts_jffs2, "/opt"));
-
-        let mounts_usb = "\
-/dev/ubi0_0 /storage ubifs rw,compr=zlib 0 0
-/dev/sda1 /opt ext4 rw,noatime 0 0
-";
-        assert!(!parse_proc_mounts_is_internal_flash(mounts_usb, "/opt"));
-    }
-
-    #[test]
-    fn test_anti_regression_keenetic_ram_not_double_divided() {
-        // Защита от багов "0 МБ свободно из 1 МБ":
-        // Проверяем, что meminfo для роутера 512 МБ корректно парсится в 512 МБ (а не в 0.5 МБ)
-        let sample_512mb = "\
-MemTotal:         524288 kB
-MemFree:          131072 kB
-MemAvailable:     262144 kB
-";
-        let (total_ram, free_ram, _, _) = parse_meminfo_str(sample_512mb);
-        assert_eq!(total_ram, 512, "524288 kB must equal 512 MB");
-        assert_eq!(free_ram, 256, "262144 kB must equal 256 MB");
-    }
-
-    #[test]
-    fn test_matches_target_needle_handles_linux_comm_truncation() {
-        // Проверка усечения длинного имени transmission-daemon (19 символов) ядром Linux до 15 символов
-        assert!(matches_target_needle("transmission-da", 1234, "transmission-daemon", None));
-        assert!(matches_target_needle("mihomo", 100, "mihomo", None));
-        assert!(matches_target_needle("AdGuardHome", 200, "AdGuardHome", None));
-        assert!(matches_target_needle("nfqws2", 300, "nfqws2", None));
-        assert!(matches_target_needle("nfqws", 400, "nfqws", None));
-        assert!(matches_target_needle("smbd", 500, "smbd", None));
-        assert!(!matches_target_needle("other", 600, "transmission-daemon", None));
-        // Проверка через аргументы cmdline
-        assert!(matches_target_needle("sh", 700, "transmission-daemon", Some("/usr/bin/transmission-daemon --config-dir /opt/etc")));
-    }
-
-    #[tokio::test]
-    async fn test_swap_size_presets_validation() {
-        assert!(ALLOWED_SWAP_SIZES_MB.contains(&256));
-        assert!(ALLOWED_SWAP_SIZES_MB.contains(&512));
-        assert!(ALLOWED_SWAP_SIZES_MB.contains(&1024));
-        assert_eq!(ALLOWED_SWAP_SIZES_MB.len(), 3);
-
-        // Invalid sizes must be rejected
-        let res_invalid = create_and_enable_swap(128).await;
-        assert!(res_invalid.is_err());
-        assert!(res_invalid.err().unwrap().contains("Недопустимый размер Swap: 128 МБ"));
-
-        let res_too_large = create_and_enable_swap(2048).await;
-        assert!(res_too_large.is_err());
-    }
-
-    #[test]
-    fn test_parse_meminfo_str() {
-        let sample = "\
-MemTotal:         256000 kB
-MemFree:           16000 kB
-MemAvailable:      24000 kB
-Buffers:            4000 kB
-Cached:            12000 kB
-SwapTotal:        524288 kB
-SwapFree:         500000 kB
-";
-        let (total_ram, free_ram, total_swap, free_swap) = parse_meminfo_str(sample);
-        assert_eq!(total_ram, 250); // 256000 / 1024
-        assert_eq!(free_ram, 23);   // 24000 / 1024
-        assert_eq!(total_swap, 512); // 524288 / 1024
-        assert_eq!(free_swap, 488);  // 500000 / 1024
-    }
-
-    #[test]
-    fn test_parse_df_output() {
-        let df_sample = "\
-Filesystem           1K-blocks      Used Available Use% Mounted on
-/dev/sda1              3840000    500000   3140000  14% /opt
-";
-        let (avail_mb, total_mb) = parse_df_output(df_sample).expect("df parse must succeed");
-        assert_eq!(avail_mb, 3066); // 3140000 / 1024
-        assert_eq!(total_mb, 3750); // 3840000 / 1024
-    }
-
-    #[test]
-    fn test_swap_init_script_content_sanity() {
-        assert!(INIT_SCRIPT_CONTENT.contains("swapon /opt/swapfile"));
-        assert!(INIT_SCRIPT_CONTENT.contains("swapoff /opt/swapfile"));
-        assert!(INIT_SCRIPT_CONTENT.contains("sysctl -w vm.swappiness=10"));
-    }
-
-    #[test]
-    fn test_swap_status_serialization_roundtrip() {
-        let status = SwapStatus {
-            swap_supported: true,
-            swap_active: true,
-            swap_total_mb: 512,
-            swap_used_mb: 12,
-            swap_free_mb: 500,
-            swap_file_exists: true,
-            swap_file_path: SWAP_FILE_PATH.to_string(),
-            swappiness: 10,
-            opt_disk_free_mb: 2048,
-            opt_disk_total_mb: 4096,
-            ram_total_mb: 256,
-            ram_free_mb: 30,
-            recommend_swap: false,
-        };
-        let json_val = serde_json::to_value(&status).expect("Serialization must succeed");
-        assert_eq!(json_val["swap_total_mb"], 512);
-        assert_eq!(json_val["swap_file_path"], "/opt/swapfile");
-        assert_eq!(json_val["swappiness"], 10);
-    }
-}
 
 // ============================================================================
 // Системная логика «Swap в 1 клик» (Keenetic / Entware)
@@ -2402,5 +2673,235 @@ mod diagnostics_tests {
             body.contains(".output()"),
             "run_ip6tables_ok must capture stderr via .output() so missing chains/rules do not spam logs"
         );
+    }
+
+    #[test]
+    fn test_recommended_torrserver_memory_profile_matrix() {
+        // 1. RAM-режим, CacheSize = 16 MiB -> effective_cache_mb = 32
+        let cfg_16m = r#"{"BitTorr":{"CacheSize":16777216,"UseDisk":false}}"#;
+        assert_eq!(recommended_torrserver_memory_profile(256, Some(cfg_16m)), (84, 40));
+        assert_eq!(recommended_torrserver_memory_profile(512, Some(cfg_16m)), (100, 50));
+        assert_eq!(recommended_torrserver_memory_profile(1024, Some(cfg_16m)), (160, 75));
+
+        // 2. RAM-режим, CacheSize = 64 MiB -> effective_cache_mb = 64
+        let cfg_64m = r#"{"BitTorr":{"CacheSize":67108864,"UseDisk":false}}"#;
+        assert_eq!(recommended_torrserver_memory_profile(256, Some(cfg_64m)), (116, 40));
+        assert_eq!(recommended_torrserver_memory_profile(512, Some(cfg_64m)), (132, 50));
+        assert_eq!(recommended_torrserver_memory_profile(1024, Some(cfg_64m)), (160, 75));
+
+        // 3. Disk-режим (UseDisk: true) -> effective_cache_mb = 24
+        let cfg_disk = r#"{"BitTorr":{"CacheSize":67108864,"UseDisk":true}}"#;
+        assert_eq!(recommended_torrserver_memory_profile(256, Some(cfg_disk)), (84, 40));
+        assert_eq!(recommended_torrserver_memory_profile(512, Some(cfg_disk)), (100, 50));
+        assert_eq!(recommended_torrserver_memory_profile(1024, Some(cfg_disk)), (160, 75));
+
+        // 4. Битый или отсутствующий settings.json -> безопасный дефолт
+        assert_eq!(recommended_torrserver_memory_profile(512, None), (100, 50));
+        assert_eq!(recommended_torrserver_memory_profile(512, Some("{broken")), (100, 50));
+    }
+
+    #[test]
+    fn test_patch_torrserver_init_script_limits_and_no_bak_in_init_d() {
+        let orig = "#!/bin/sh\nexport GOMEMLIMIT=45MiB\nexport GOGC=20\n/opt/bin/torrserver &\n";
+        let patched = patch_torrserver_init_script_limits(orig, 100, 50)
+            .expect("low 45MiB/GOGC=20 limits must be patched");
+        assert!(patched.contains("export GOMEMLIMIT=100MiB"));
+        assert!(patched.contains("export GOGC=50"));
+        // Повторный вызов идемпотентен
+        assert_eq!(patch_torrserver_init_script_limits(&patched, 100, 50), None);
+        // Более высокие ручные лимиты пользователя не перезатираются
+        let custom_high = "#!/bin/sh\nexport GOMEMLIMIT=150MiB\nexport GOGC=75\n";
+        assert_eq!(patch_torrserver_init_script_limits(custom_high, 100, 50), None);
+
+        // Проверка файлового самолечения: никаких S*.bak в init.d, бэкап только в backup_dir
+        let base = std::env::temp_dir().join(format!(
+            "xkeen-ts-heal-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let init_d = base.join("init.d");
+        let bak_dir = base.join("var_torrserver");
+        std::fs::create_dir_all(&init_d).unwrap();
+        let script = init_d.join("S98torrserver");
+        std::fs::write(&script, orig).unwrap();
+
+        assert!(heal_torrserver_init_script_file(&script, 100, 50, Some(&bak_dir)).unwrap());
+        assert!(!heal_torrserver_init_script_file(&script, 100, 50, Some(&bak_dir)).unwrap());
+
+        let init_files: Vec<String> = std::fs::read_dir(&init_d)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(init_files, vec!["S98torrserver".to_string()], "must not leave S*.bak or tmp in init.d");
+        assert!(bak_dir.join("S98torrserver.bak").exists(), "backup must be stored outside init.d");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_protected_system_daemons() {
+        assert!(is_protected(1, "init"));
+        assert!(is_protected(2, "kthreadd"));
+        assert!(is_protected(100, "ndm"));
+        assert!(is_protected(101, "dnsmasq"));
+        assert!(!is_protected(999, "my_custom_script"));
+    }
+
+    #[test]
+    fn test_is_process_running_match_pid_bounds() {
+        assert!(!is_process_running_match(0, "nfqws"));
+        assert!(!is_process_running_match(1, "nfqws"));
+    }
+
+    #[test]
+    fn test_is_process_running_regression() {
+        // Гарантирует наличие и работоспособность функции проверки процесса по имени (предотвращает регрессию сборки в Linux CI)
+        assert!(is_process_running("AdGuardHome"));
+    }
+
+    #[test]
+    fn test_stack_memory_info_structure() {
+        let mem = get_stack_memory_info();
+        assert!(mem.keenetic_total_mb >= 16.0, "Keenetic total RAM must be >= 16 MB, not double-divided (was {})", mem.keenetic_total_mb);
+        assert!(mem.keenetic_free_mb >= 1.0, "Keenetic free RAM must be >= 1 MB (was {})", mem.keenetic_free_mb);
+        assert!(!mem.processes.is_empty());
+        assert!(mem.processes.iter().any(|p| p.name == "mihomo"));
+        assert!(mem.processes.iter().any(|p| p.name == "xkeen-route"));
+        if !is_lite_edition() {
+            assert!(mem.processes.iter().any(|p| p.name == "AdGuardHome"));
+        }
+    }
+
+    #[test]
+    fn test_parse_proc_mounts_is_internal_flash() {
+        let mounts_ubifs = "\
+rootfs / rootfs rw 0 0
+/dev/ubi0_0 /storage ubifs rw,relatime,compr=zlib 0 0
+/dev/ubi0_0 /opt ubifs rw,relatime,compr=zlib 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0
+";
+        assert!(parse_proc_mounts_is_internal_flash(mounts_ubifs, "/opt"));
+        assert!(parse_proc_mounts_is_internal_flash(mounts_ubifs, "/storage/entware"));
+        assert!(!parse_proc_mounts_is_internal_flash(mounts_ubifs, "/tmp/xkeen-route"));
+
+        let mounts_jffs2 = "/dev/mtdblock5 /opt jffs2 rw 0 0\n";
+        assert!(parse_proc_mounts_is_internal_flash(mounts_jffs2, "/opt"));
+
+        let mounts_usb = "\
+/dev/ubi0_0 /storage ubifs rw,compr=zlib 0 0
+/dev/sda1 /opt ext4 rw,noatime 0 0
+";
+        assert!(!parse_proc_mounts_is_internal_flash(mounts_usb, "/opt"));
+    }
+
+    #[test]
+    fn test_anti_regression_keenetic_ram_not_double_divided() {
+        // Защита от багов "0 МБ свободно из 1 МБ":
+        // Проверяем, что meminfo для роутера 512 МБ корректно парсится в 512 МБ (а не в 0.5 МБ)
+        let sample_512mb = "\
+MemTotal:         524288 kB
+MemFree:          131072 kB
+MemAvailable:     262144 kB
+";
+        let (total_ram, free_ram, _, _) = parse_meminfo_str(sample_512mb);
+        assert_eq!(total_ram, 512, "524288 kB must equal 512 MB");
+        assert_eq!(free_ram, 256, "262144 kB must equal 256 MB");
+    }
+
+    #[test]
+    fn test_matches_target_needle_handles_linux_comm_truncation() {
+        // Проверка усечения длинного имени transmission-daemon (19 символов) ядром Linux до 15 символов
+        assert!(matches_target_needle("transmission-da", 1234, "transmission-daemon", None));
+        assert!(matches_target_needle("mihomo", 100, "mihomo", None));
+        assert!(matches_target_needle("AdGuardHome", 200, "AdGuardHome", None));
+        assert!(matches_target_needle("nfqws2", 300, "nfqws2", None));
+        assert!(matches_target_needle("nfqws", 400, "nfqws", None));
+        assert!(matches_target_needle("smbd", 500, "smbd", None));
+        assert!(!matches_target_needle("other", 600, "transmission-daemon", None));
+        // Проверка через аргументы cmdline
+        assert!(matches_target_needle("sh", 700, "transmission-daemon", Some("/usr/bin/transmission-daemon --config-dir /opt/etc")));
+    }
+
+    #[tokio::test]
+    async fn test_swap_size_presets_validation() {
+        assert!(ALLOWED_SWAP_SIZES_MB.contains(&256));
+        assert!(ALLOWED_SWAP_SIZES_MB.contains(&512));
+        assert!(ALLOWED_SWAP_SIZES_MB.contains(&1024));
+        assert_eq!(ALLOWED_SWAP_SIZES_MB.len(), 3);
+
+        // Invalid sizes must be rejected
+        let res_invalid = create_and_enable_swap(128).await;
+        assert!(res_invalid.is_err());
+        assert!(res_invalid.err().unwrap().contains("Недопустимый размер Swap: 128 МБ"));
+
+        let res_too_large = create_and_enable_swap(2048).await;
+        assert!(res_too_large.is_err());
+    }
+
+    #[test]
+    fn test_parse_meminfo_str() {
+        let sample = "\
+MemTotal:         256000 kB
+MemFree:           16000 kB
+MemAvailable:      24000 kB
+Buffers:            4000 kB
+Cached:            12000 kB
+SwapTotal:        524288 kB
+SwapFree:         500000 kB
+";
+        let (total_ram, free_ram, total_swap, free_swap) = parse_meminfo_str(sample);
+        assert_eq!(total_ram, 250); // 256000 / 1024
+        assert_eq!(free_ram, 23);   // 24000 / 1024
+        assert_eq!(total_swap, 512); // 524288 / 1024
+        assert_eq!(free_swap, 488);  // 500000 / 1024
+    }
+
+    #[test]
+    fn test_parse_df_output() {
+        let df_sample = "\
+Filesystem           1K-blocks      Used Available Use% Mounted on
+/dev/sda1              3840000    500000   3140000  14% /opt
+";
+        let (avail_mb, total_mb) = parse_df_output(df_sample).expect("df parse must succeed");
+        assert_eq!(avail_mb, 3066); // 3140000 / 1024
+        assert_eq!(total_mb, 3750); // 3840000 / 1024
+    }
+
+    #[test]
+    fn test_swap_init_script_content_sanity() {
+        assert!(INIT_SCRIPT_CONTENT.contains("swapon /opt/swapfile"));
+        assert!(INIT_SCRIPT_CONTENT.contains("swapoff /opt/swapfile"));
+        assert!(INIT_SCRIPT_CONTENT.contains("sysctl -w vm.swappiness=10"));
+    }
+
+    #[test]
+    fn test_swap_status_serialization_roundtrip() {
+        let status = SwapStatus {
+            swap_supported: true,
+            swap_active: true,
+            swap_total_mb: 512,
+            swap_used_mb: 12,
+            swap_free_mb: 500,
+            swap_file_exists: true,
+            swap_file_path: SWAP_FILE_PATH.to_string(),
+            swappiness: 10,
+            opt_disk_free_mb: 2048,
+            opt_disk_total_mb: 4096,
+            ram_total_mb: 256,
+            ram_free_mb: 30,
+            recommend_swap: false,
+        };
+        let json_val = serde_json::to_value(&status).expect("Serialization must succeed");
+        assert_eq!(json_val["swap_total_mb"], 512);
+        assert_eq!(json_val["swap_file_path"], "/opt/swapfile");
+        assert_eq!(json_val["swappiness"], 10);
     }
 }

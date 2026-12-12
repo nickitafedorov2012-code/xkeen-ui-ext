@@ -614,6 +614,34 @@ pub struct AppConfig {
     /// Настройки базовых пресетов маршрутизации Mihomo (режим проксирования, торренты, QUIC, игровые загрузки).
     #[serde(default)]
     pub routing_presets: RoutingPresetsConfig,
+    /// Настройки централизованного управления парком роутеров (Zero-Visit Fleet Control Plane).
+    #[serde(default)]
+    pub fleet: FleetConfig,
+}
+
+/// Конфигурация подсистемы Zero-Visit Fleet Control Plane.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct FleetConfig {
+    /// Включён ли фоновый агент Fleet.
+    pub enabled: bool,
+    /// Список публичных URL манифестов в RU-облаке (Яндекс Диск / RU S3).
+    pub manifest_urls: Vec<String>,
+    /// Доверенные публичные ключи Ed25519 (key_id -> base64 32-byte pubkey).
+    pub trusted_keys: std::collections::BTreeMap<String, String>,
+    /// Постоянный 128-битный идентификатор роутера в парке (генерируется один раз).
+    pub client_id: String,
+    /// Пломба: при true изменение fleet.* и управляемых подписок разрешено только подписанному манифесту.
+    pub sealed: bool,
+    /// Управляемый профиль USB-накопителя (вынос логов в RAM `/tmp/xkeen-route`).
+    pub managed_usb_profile: bool,
+    /// Идентификаторы провайдеров Mihomo, управляемых Fleet (защищены пломбой при sealed=true).
+    pub managed_providers: Vec<String>,
+    /// URL подписок VK-туннеля, управляемых Fleet (защищены пломбой при sealed=true).
+    pub managed_vkturn_subscriptions: Vec<String>,
+    /// Зеркала URL для управляемых провайдеров Mihomo (до 4 URL на провайдера).
+    #[serde(default)]
+    pub managed_provider_mirrors: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1866,6 +1894,7 @@ impl Default for AppConfig {
             multiwan: MultiWanConfig::default(),
             server: ServerConfig::default(),
             routing_presets: RoutingPresetsConfig::default(),
+            fleet: FleetConfig::default(),
         }
     }
 }

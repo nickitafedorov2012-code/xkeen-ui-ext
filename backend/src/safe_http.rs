@@ -16,6 +16,7 @@ pub fn is_disallowed_ip(ip: IpAddr) -> bool {
 fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
     let octets = v4.octets();
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10
+    let is_fake_ip = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19); // 198.18.0.0/15 (RFC 2544 / Mihomo Fake-IP)
     let is_this_net = octets[0] == 0; // 0.0.0.0/8
     let is_reserved = octets[0] >= 240; // 240.0.0.0/4
     v4.is_loopback()
@@ -25,6 +26,7 @@ fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_unspecified()
         || v4.is_broadcast()
         || is_cgnat
+        || is_fake_ip
         || is_this_net
         || is_reserved
 }
@@ -84,23 +86,8 @@ pub fn validate_public_url(url: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-fn validate_socket_addrs_sync(url: &reqwest::Url) -> Result<(), String> {
-    let addrs = url
-        .socket_addrs(|| None)
-        .map_err(|e| format!("Ошибка DNS-резолва: {e}"))?;
-    if addrs.is_empty() {
-        return Err("DNS не вернул ни одного IP-адреса".to_string());
-    }
-    for addr in addrs {
-        if is_disallowed_ip(addr.ip()) {
-            return Err(format!("DNS вернул запрещённый IP-адрес: {}", addr.ip()));
-        }
-    }
-    Ok(())
-}
-
 /// Построить безопасный `reqwest::Client` с таймаутом и политикой редиректов (до 5 хопов),
-/// повторно проверяющей каждый hop на публичность URL и DNS (если `!allow_private`).
+/// повторно проверяющей каждый hop на публичность URL (строковая проверка хоста/схемы/IP без блокирующего DNS).
 pub fn build_safe_client(timeout_secs: u64, allow_private: bool) -> Result<reqwest::Client, String> {
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
@@ -111,12 +98,6 @@ pub fn build_safe_client(timeout_secs: u64, allow_private: bool) -> Result<reqwe
         }
         if !allow_private {
             if let Err(msg) = validate_public_url(attempt.url().as_str()) {
-                return attempt.error(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    msg,
-                ));
-            }
-            if let Err(msg) = validate_socket_addrs_sync(attempt.url()) {
                 return attempt.error(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     msg,
@@ -412,6 +393,8 @@ mod tests {
             "http://192.168.1.1/",
             "http://169.254.169.254/latest/meta-data/",
             "http://100.64.0.1/",
+            "http://198.18.0.5/",
+            "http://198.19.255.254/",
             "http://[fc00::1]/",
             "http://[fe80::1]/",
             "http://[::ffff:127.0.0.1]/",

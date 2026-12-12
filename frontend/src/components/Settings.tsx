@@ -25,6 +25,7 @@ import {
 import { DomainsAndNotificationsSection } from './settings/DomainsAndNotificationsSection'
 import { SystemSettingsCards, type GeoInfo } from './settings/SystemSettingsCards'
 import { SecurityCard } from './settings/SecurityCard'
+import FleetSettingsCard from './settings/FleetSettingsCard'
 import { isLiteEdition } from '../utils/edition'
 
 export { SwapManager, cleanServerDisplayName, formatActiveServerStatus } from './settings/SwapManager'
@@ -1005,6 +1006,9 @@ export default function Settings({ notify, status, refresh }: Props) {
         notify={notify}
         refresh={refresh}
       />
+
+      {/* УПРАВЛЕНИЕ ПАРКОМ (FLEET) */}
+      <FleetSettingsCard notify={notify} />
 
       {/* ФАЙЛ ПОДКАЧКИ (SWAP НА USB) */}
       {!liteMode && <SwapManager notify={notify} />}

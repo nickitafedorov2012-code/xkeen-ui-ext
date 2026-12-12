@@ -1528,59 +1528,143 @@ http:
     }
 
     #[test]
-    fn regression_bug_116b_adblock_and_integration_are_independent() {
+    fn regression_bug_116b_adblock_and_integration_are_synchronized() {
         let mut cfg = crate::config::AppConfig::default();
         cfg.adblock_enabled = false;
-        cfg.adguard.enabled = true;
+        cfg.adguard.enabled = false;
         cfg.adguard.integration_choice_locked = false;
 
-        // 1. toggle AdBlock ON не должен менять adguard.enabled
+        // 1. toggle AdBlock ON синхронно включает оба флага
         apply_adblock_toggle(&mut cfg, true);
         assert!(cfg.adblock_enabled);
-        assert!(cfg.adguard.enabled, "apply_adblock_toggle(true) не должен сбрасывать adguard.enabled");
+        assert!(cfg.adguard.enabled, "apply_adblock_toggle(true) должен включать adguard.enabled");
+        assert!(cfg.adguard.integration_choice_locked);
 
-        // 2. toggle AdBlock OFF не должен выключать интеграцию adguard.enabled
+        // 2. toggle AdBlock OFF синхронно выключает оба флага и фиксирует выбор,
+        // чтобы сторож не воскрешал AdGuardHome (~80–120 МБ ОЗУ) после выключения с дашборда.
         apply_adblock_toggle(&mut cfg, false);
         assert!(!cfg.adblock_enabled);
-        assert!(cfg.adguard.enabled, "apply_adblock_toggle(false) не должен выключать adguard.enabled");
+        assert!(!cfg.adguard.enabled, "apply_adblock_toggle(false) должен выключать adguard.enabled");
+        assert!(cfg.adguard.integration_choice_locked, "apply_adblock_toggle(false) должен фиксировать выбор");
+        assert!(
+            crate::watchdog::should_stop_idle_adguard(
+                cfg.adguard.enabled || cfg.adblock_enabled,
+                cfg.adguard.integration_choice_locked,
+                true,
+                false
+            ),
+            "сторож обязан выгрузить AdGuardHome из ОЗУ после apply_adblock_toggle(false)"
+        );
+        assert!(
+            crate::watchdog::should_stop_idle_adguard(
+                cfg.adguard.enabled || cfg.adblock_enabled,
+                cfg.adguard.integration_choice_locked,
+                true,
+                true
+            ),
+            "сторож обязан выгрузить AdGuardHome даже если protection_enabled=true, когда выбор зафиксирован"
+        );
 
-        // 3. toggle integration OFF не должен менять adblock_enabled и должен ставить integration_choice_locked
+        // 3. Зеркальный сценарий: выключение со вкладки AdGuard (apply_integration_toggle(false))
+        // обязано синхронно сбросить и adblock_enabled, чтобы сторож не воскресил процесс!
         cfg.adblock_enabled = true;
+        cfg.adguard.enabled = true;
         apply_integration_toggle(&mut cfg, false);
         assert!(!cfg.adguard.enabled);
+        assert!(!cfg.adblock_enabled, "apply_integration_toggle(false) обязан сбрасывать adblock_enabled");
         assert!(cfg.adguard.integration_choice_locked, "пользовательский выбор интеграции должен фиксироваться");
-        assert!(cfg.adblock_enabled, "apply_integration_toggle(false) не должен выключать adblock_enabled");
 
-        // 4. Автоподхват сторожа включается один раз и включает только интеграцию, не трогая adblock_enabled
+        // 4. Автоподхват сторожа включается один раз, если выбор не зафиксирован
         cfg.adblock_enabled = false;
+        cfg.adguard.enabled = false;
         cfg.adguard.integration_choice_locked = false;
         assert!(crate::watchdog::should_auto_integrate_adguard(true, cfg.adguard.enabled, cfg.adguard.integration_choice_locked));
         apply_integration_toggle(&mut cfg, true);
         assert!(cfg.adguard.enabled);
+        assert!(cfg.adblock_enabled);
         assert!(cfg.adguard.integration_choice_locked);
-        assert!(!cfg.adblock_enabled, "автоподхват не должен включать adblock_enabled");
         assert!(!crate::watchdog::should_auto_integrate_adguard(true, cfg.adguard.enabled, cfg.adguard.integration_choice_locked));
     }
 
     #[test]
-    fn regression_adblock_toggle_syncs_adguard_enabled_when_unlocked() {
+    fn regression_adblock_toggle_syncs_adguard_enabled_always() {
         let mut cfg = crate::config::AppConfig::default();
         cfg.adblock_enabled = false;
         cfg.adguard.enabled = false;
-        cfg.adguard.integration_choice_locked = false;
-
-        // Включение AdBlock при незаблокированном выборе синхронно включает интеграцию AdGuard
-        apply_adblock_toggle(&mut cfg, true);
-        assert!(cfg.adblock_enabled);
-        assert!(cfg.adguard.enabled, "apply_adblock_toggle(true) должен включать adguard.enabled");
-
-        // Если пользователь явно заблокировал выбор интеграции (выключил вручную), не перезатираем его
-        cfg.adblock_enabled = false;
-        cfg.adguard.enabled = false;
         cfg.adguard.integration_choice_locked = true;
+
+        // Повторное включение AdBlock с дашборда после предыдущего выключения синхронно включает и интеграцию
         apply_adblock_toggle(&mut cfg, true);
         assert!(cfg.adblock_enabled);
-        assert!(!cfg.adguard.enabled, "при integration_choice_locked=true не перезатираем ручной выбор");
+        assert!(cfg.adguard.enabled, "apply_adblock_toggle(true) обязан синхронно включать adguard.enabled");
+    }
+
+    #[test]
+    fn regression_adguard_init_script_enabled_guard_and_legacy_patch() {
+        // 1. Новый init-скрипт содержит ENABLED=yes и guard в start()
+        let generated = service::generate_adguard_init_script_content_with_mem(
+            "/opt/AdGuardHome/AdGuardHome",
+            "/opt/etc/AdGuardHome/AdGuardHome.yaml",
+            "/opt/etc/AdGuardHome",
+            112,
+            50,
+        );
+        assert!(generated.contains("ENABLED=yes"));
+        assert!(generated.contains("\"$ENABLED\" != \"yes\""));
+
+        // 2. Унаследованный скрипт БЕЗ ENABLED= и БЕЗ guard патчится на ENABLED=no + guard в start()
+        let legacy = "#!/bin/sh\n\nNAME=\"AdGuardHome\"\n\nstart() {\n    echo starting\n}\n";
+        let tmp = std::env::temp_dir().join(format!(
+            "xkeen-agh-init-enabled-{}.sh",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, legacy).unwrap();
+        let changed = service::set_init_script_enabled(&tmp, false).unwrap();
+        assert!(changed, "legacy init script must be patched with ENABLED=no and start() guard");
+        let after = std::fs::read_to_string(&tmp).unwrap();
+        assert!(after.contains("ENABLED=no"));
+        assert!(after.contains("\"$ENABLED\" != \"yes\""));
+        // Идемпотентность
+        assert!(!service::set_init_script_enabled(&tmp, false).unwrap());
+        // Переключение обратно на ENABLED=yes
+        assert!(service::set_init_script_enabled(&tmp, true).unwrap());
+        let after_on = std::fs::read_to_string(&tmp).unwrap();
+        assert!(after_on.contains("ENABLED=yes"));
+        assert!(!after_on.contains("ENABLED=no"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn regression_adguard_init_script_has_gomemlimit_and_patches_legacy_scripts() {
+        let generated = service::generate_adguard_init_script_content_with_mem(
+            "/opt/AdGuardHome/AdGuardHome",
+            "/opt/etc/AdGuardHome/AdGuardHome.yaml",
+            "/opt/etc/AdGuardHome",
+            56,
+            45,
+        );
+        assert!(generated.contains("export GOMEMLIMIT=\"56MiB\""), "new init script must set GOMEMLIMIT");
+        assert!(generated.contains("export GOGC=\"45\""), "new init script must set GOGC");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "xkeen-agh-init-mem-{}.sh",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, "#!/bin/sh\nexport PATH=\"/opt/bin\"\nNAME=\"AdGuardHome\"\n").unwrap();
+        let patched = service::ensure_init_script_memory_limits(&tmp, 56, 45).unwrap();
+        assert!(patched, "legacy init script without GOMEMLIMIT must be patched");
+        let after = std::fs::read_to_string(&tmp).unwrap();
+        assert!(after.starts_with("#!/bin/sh\nexport GOMEMLIMIT=\"56MiB\"\nexport GOGC=\"45\"\n"));
+        // Повторный вызов идемпотентен
+        let patched_again = service::ensure_init_script_memory_limits(&tmp, 56, 45).unwrap();
+        assert!(!patched_again, "second patch must be a no-op");
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[tokio::test]

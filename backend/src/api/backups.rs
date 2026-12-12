@@ -283,10 +283,11 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
         Err(e) => return api_err(format!("Файл config.json в бэкапе поврежден: {e}")),
     };
 
-    // BK-04: Сохранение локальных путей хоста, auth и восстановление "******" секретов (AUDIT-015, AUD-28)
+    // BK-04: Сохранение локальных путей хоста, auth, пломбы fleet и восстановление "******" секретов (AUDIT-015, AUD-28, INV-5)
     new_cfg.system = cfg.system.clone();
     new_cfg.mihomo.config_path = cfg.mihomo.config_path.clone();
     new_cfg.adguard.config_path = cfg.adguard.config_path.clone();
+    crate::fleet::preserve_sealed_fields(&cfg, &mut new_cfg);
     if let Err(e) = crate::transaction::validate_and_sanitize_config(&cfg, &mut new_cfg) {
         return api_err(format!("Ошибка валидации конфигурации бэкапа: {e}"));
     }
@@ -297,7 +298,12 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
         Err(e) => return api_err(format!("Ошибка начала транзакции восстановления: {e}")),
     };
 
-    if let Err(e) = tx.set_yaml(new_yaml_content) {
+    let final_yaml_content = if cfg.fleet.sealed {
+        crate::fleet::apply::ensure_fleet_providers_in_yaml(&new_yaml_content, &new_cfg).0
+    } else {
+        new_yaml_content
+    };
+    if let Err(e) = tx.set_yaml(final_yaml_content) {
         return api_err(format!("Ошибка подготовки config.yaml: {e}"));
     }
     tx.stage_json(new_cfg);
@@ -396,6 +402,16 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
                 let p = ent.path();
                 let fname = ent.file_name().to_string_lossy().to_string();
                 if p.is_file() && fname.ends_with(".yaml") {
+                    let prov_id = fname.strip_suffix(".yaml").unwrap_or(&fname);
+                    if cfg.fleet.sealed
+                        && cfg
+                            .fleet
+                            .managed_providers
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(prov_id))
+                    {
+                        continue;
+                    }
                     let content = match tokio::fs::read_to_string(&p).await {
                         Ok(c) => c,
                         Err(e) => return api_err(format!("Ошибка чтения провайдера {fname}: {e}")),
@@ -920,6 +936,7 @@ pub async fn restore_backup_direct(
     new_cfg.system = cur_cfg.system.clone();
     new_cfg.mihomo.config_path = cur_cfg.mihomo.config_path.clone();
     new_cfg.adguard.config_path = cur_cfg.adguard.config_path.clone();
+    crate::fleet::preserve_sealed_fields(&cur_cfg, &mut new_cfg);
     if let Err(e) = crate::transaction::validate_and_sanitize_config(&cur_cfg, &mut new_cfg) {
         return api_err(format!("Ошибка валидации конфигурации бэкапа: {e}"));
     }
@@ -934,7 +951,12 @@ pub async fn restore_backup_direct(
         Ok(tx) => tx,
         Err(e) => return api_err(format!("Ошибка начала транзакции восстановления: {e}")),
     };
-    if let Err(e) = tx.set_yaml(yaml_str) {
+    let final_yaml_str = if cur_cfg.fleet.sealed {
+        crate::fleet::apply::ensure_fleet_providers_in_yaml(&yaml_str, &new_cfg).0
+    } else {
+        yaml_str
+    };
+    if let Err(e) = tx.set_yaml(final_yaml_str) {
         return api_err(format!("Ошибка подготовки config.yaml: {e}"));
     }
     tx.stage_json(new_cfg);
@@ -991,6 +1013,16 @@ pub async fn restore_backup_direct(
         .unwrap_or_else(|| std::path::PathBuf::from("providers"));
     for (key, val) in files {
         if let Some(prov_file) = key.strip_prefix("providers/") {
+            let prov_id = prov_file.strip_suffix(".yaml").unwrap_or(prov_file);
+            if cur_cfg.fleet.sealed
+                && cur_cfg
+                    .fleet
+                    .managed_providers
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(prov_id))
+            {
+                continue;
+            }
             if let Some(content) = val.as_str() {
                 if let Err(e) = tokio::fs::create_dir_all(&dst_prov_dir).await {
                     return api_err(format!("Ошибка создания каталога providers: {e}"));
@@ -1139,6 +1171,147 @@ mod backup_regression_tests {
         for leak in ["rci_tkn", "agh_pw", "discord.com", "user:pass", "join/secret", "js_secret", "sub/url", "hwid_secret"] {
             assert!(!red.contains(leak), "redact_route_config_json leaked {leak}: {red}");
         }
+    }
+
+    #[tokio::test]
+    async fn regression_fleet_sealed_protects_providers_on_restore_backup_and_direct() {
+        use axum::body::to_bytes;
+        use axum::extract::State;
+        use axum::Json;
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mihomo_port = listener.local_addr().unwrap().port();
+        let mock_srv = tokio::spawn(async move {
+            for _ in 0..16 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/configs") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else {
+                    let body = b"{\"proxies\":{}}";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("xkeen-sealed-bak-{}", crate::auth::random_hex(8)));
+        let prov_dir = dir.join("providers");
+        let bak_name = "xr-20261212-old";
+        let bak_dir = dir.join("backups").join("xkeen-route").join(bak_name);
+        let bak_prov_dir = bak_dir.join("providers");
+        std::fs::create_dir_all(&prov_dir).unwrap();
+        std::fs::create_dir_all(&bak_prov_dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+
+        let mut cur_cfg = crate::config::AppConfig::default();
+        cur_cfg.mihomo.config_path = yaml_path.display().to_string();
+        cur_cfg.mihomo.host = "127.0.0.1".into();
+        cur_cfg.mihomo.port = mihomo_port;
+        cur_cfg.system.backup_dir = dir.join("backups").display().to_string();
+        cur_cfg.fleet.enabled = true;
+        cur_cfg.fleet.sealed = true;
+        cur_cfg.fleet.client_id = "0123456789abcdef0123456789abcdef".into();
+        cur_cfg.fleet.managed_providers = vec!["fleet_main".into()];
+        cur_cfg.fleet.managed_provider_mirrors.insert(
+            "fleet_main".into(),
+            vec!["https://disk.yandex.ru/i/m1".into(), "https://disk.yandex.ru/i/m2".into()],
+        );
+        cur_cfg
+            .mobile_provider_urls
+            .insert("fleet_main".into(), "https://disk.yandex.ru/i/m1".into());
+
+        let live_managed_yaml = "proxies:\n  - name: FleetNode\n";
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cur_cfg).unwrap()).unwrap();
+        std::fs::write(&yaml_path, "mixed-port: 7892\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        std::fs::write(prov_dir.join("fleet_main.yaml"), live_managed_yaml).unwrap();
+
+        // Old unsealed backup lacking fleet_main in config.yaml and carrying stale provider file
+        let mut old_cfg = crate::config::AppConfig::default();
+        old_cfg.mihomo.host = "127.0.0.1".into();
+        old_cfg.mihomo.port = mihomo_port;
+        let old_yaml = "mixed-port: 7892\n\nproxy-providers:\n\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - DIRECT\n\nrules:\n  - MATCH,DIRECT\n";
+        std::fs::write(bak_dir.join("config.json"), serde_json::to_string_pretty(&old_cfg).unwrap()).unwrap();
+        std::fs::write(bak_dir.join("config.yaml"), old_yaml).unwrap();
+        std::fs::write(bak_prov_dir.join("fleet_main.yaml"), "proxies:\n  - name: StaleOverride\n").unwrap();
+        std::fs::write(bak_prov_dir.join("user_sub.yaml"), "proxies:\n  - name: UserNode\n").unwrap();
+
+        let config_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cur_cfg)));
+        let state = crate::AppState {
+            config: config_arc.clone(),
+            config_path: std::sync::Arc::new(cfg_path.clone()),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(config_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        // 1. restore_backup preserves fleet, mirrors, managed provider YAML and disk file
+        let resp = super::restore_backup(
+            State(state.clone()),
+            Json(super::BackupReq { name: bak_name.into() }),
+        )
+        .await;
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["success"], true, "restore_backup failed: {body}");
+
+        let after_cfg = state.cfg_snapshot().await;
+        assert!(after_cfg.fleet.sealed);
+        assert_eq!(after_cfg.fleet.managed_provider_mirrors.get("fleet_main").map(Vec::len), Some(2));
+        assert_eq!(
+            after_cfg.mobile_provider_urls.get("fleet_main").map(String::as_str),
+            Some("https://disk.yandex.ru/i/m1")
+        );
+        let after_yaml = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(
+            crate::routing::parse_provider_names(&after_yaml).contains(&"fleet_main".to_string()),
+            "fleet_main must remain in config.yaml after restore_backup: {after_yaml}"
+        );
+        assert_eq!(std::fs::read_to_string(prov_dir.join("fleet_main.yaml")).unwrap(), live_managed_yaml);
+        assert!(prov_dir.join("user_sub.yaml").exists());
+
+        // 2. restore_backup_direct also preserves managed provider YAML and disk file
+        let resp2 = super::restore_backup_direct(
+            State(state.clone()),
+            Json(json!({
+                "files": {
+                    "config.json": serde_json::to_string(&old_cfg).unwrap(),
+                    "config.yaml": old_yaml,
+                    "providers/fleet_main.yaml": "proxies:\n  - name: EvilTamper\n",
+                }
+            })),
+        )
+        .await;
+        let bytes2 = to_bytes(resp2.into_body(), 1024 * 1024).await.unwrap();
+        let body2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(body2["success"], true, "restore_backup_direct failed: {body2}");
+        let after_yaml2 = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(
+            crate::routing::parse_provider_names(&after_yaml2).contains(&"fleet_main".to_string()),
+            "fleet_main must remain in config.yaml after restore_backup_direct: {after_yaml2}"
+        );
+        assert_eq!(std::fs::read_to_string(prov_dir.join("fleet_main.yaml")).unwrap(), live_managed_yaml);
+
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
