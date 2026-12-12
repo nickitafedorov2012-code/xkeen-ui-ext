@@ -1,34 +1,28 @@
 # HANDOFF STATE — XKeen Route
 
-## Последнее обновление: 2026-12-12 19:05 MSK
+## Последнее обновление: 2026-12-12 20:13 MSK
 
-## Статус: [DONE] — Исправлены все 7 аудиторских замечаний Zero-Visit Fleet Control Plane
+## Статус: [DONE] — Закрыты все оставшиеся дефекты из `КОСЯКИ.md` (`v1.18.1-beta.5`)
 
-### Выполненные шаги [DONE]
-- **Фикс #1 [DONE]:** `backend/src/config.rs` (`FleetConfig::managed_provider_mirrors`), `backend/src/fleet/mod.rs`, `backend/src/transaction.rs` (`validate_and_sanitize_config_with_source` с передачей `self.write_source`), `backend/src/fleet/apply.rs` (`apply_profile_to_config` до 4 URL, `ensure_fleet_providers_in_yaml`, `apply_manifest` со снятием `yaml_before` и заглушкой `providers/{pid}.yaml`), `backend/src/api/servers/subscriptions.rs` (`sync_all_mobile_providers` / `try_refresh_provider_urls` с фоллбэком до 4 зеркал).
-- **Фикс #2 [DONE]:** `backend/src/fleet/apply.rs` (`check_channel_health` + `rollback_manifest_changes` с откатом `config.json` + `config.yaml` через `commit_and_reload` и фоллбэком, восстановлением `vkturn`, обновлением подписок и записью в `bad_versions`).
-- **Фикс #3 [DONE]:** `backend/src/fleet/agent.rs` + `backend/src/fleet/ota.rs` (атомарное сохранение `fleet_state.json` сразу после `apply_manifest`, после `csqtt-client`, и строго ДО `install_from_staged` для `xkeen-route` с откатом только при синхронном `Err`).
-- **Фикс #4 [DONE]:** `backend/src/vkturn/health.rs` (`install_core_from_staged`: 5с smoke-тест `&new_path` до `rename`, строгий цикл `MAX_HEALTH_POLLS = 8` через `evaluate_core_health_poll`, откат `.bak` при сбое).
-- **Фикс #5 [DONE]:** `frontend/src/styles/base-header.css` (`@media (max-width: 560px) .app` без горизонтального раздувания) и `frontend/src/components/FleetBanner.tsx` (адаптив 390×844 и аудит ФЗ-281).
-- **Фикс #6 [DONE]:** `backend/src/ru_cloud.rs` (`discover_direct_wan_os`) и `backend/src/free_sub/mod.rs` (`resolve_yandex_disk_download_url`: приоритет `ru_cloud` при `proxy_url.is_none()`).
-- **Фикс #7 [DONE]:** `backend/src/api/backups.rs` (`restore_backup` / `restore_backup_direct` под `fleet.sealed`), `backend/src/api/system_ssh.rs` (`save_config_file("mihomo")` с 403 при удалении managed-провайдера), `backend/src/api/servers/subscriptions.rs` (`delete_provider` / `update_provider_hwid` с 403 под `fleet.sealed`), `.gitignore` (`tools/*/target/`, `node_modules/`), удалена мусорная `node_modules/`.
-- **Верификация [DONE]:**
-  - `cargo test` (Full): **1033 passed, 0 failed** (72.20s).
-  - `cargo test --no-default-features --features lite` (Lite): **1031 passed, 2 failed** (2 предсуществующих падения в нетронутом `routing::tests`).
-  - `cargo clippy --all-targets`: **0 errors**.
-  - `tools/fleet-sign`: `cargo test` **1/1 passed**.
-  - `frontend`: `npm test -- --run` (**56/56 files, 425/425 tests passed**), `npm run build` (**OK**).
-  - Playwright-аудит (`1440×900` и `390×844` для `FleetBanner` в `paused_unpaid` и `FleetSettingsCard` в обычном и `sealed = true` режимах): `overflowX = false`, без обрезаний, `undefined` и запрещённых слов ФЗ-281.
+### Выполненные шаги `[DONE]`
+- **Волна 1 (`[DONE]` — Critical + §6 + §7 + §9 + High H-08..H-13):**
+  - `backend/src/watchdog.rs` (**C-01**): `spawn_adguard_monitor` (2 места) переведён на `tx.commit_and_reload().await`; `run_flow_auto_select_tick` — на `tx.commit_without_reload().await`.
+  - `backend/src/adguard/yaml.rs` + `backend/src/adguard/mod.rs` + `backend/src/main.rs` + `backend/src/api/dns_adguard.rs` + `backend/src/failover/switcher.rs` (**§6**): `sanitize_and_heal_adguard_yaml_with_mode` / `heal_adguard_live_config_for_mode` / `heal_all_adguard_yaml_configs_with_mode` очищают `1.1.1.1`/`8.8.8.8`/`dns.google` при активном БС (`is_whitelist_mode_or_bs_server`) и мигрируют `upstream_mode` на `parallel`.
+  - `backend/src/multiwan/routing.rs` (**§7** + **M-16**): поддержаны link-scoped `/32` WAN без шлюза (`build_wan_table_route_cmds`, `build_ecmp_route_args`, `build_routing_plan_full`); проверки `inspect_routing_integrity` переведены в `spawn_blocking`.
+  - `backend/src/vkturn/tunnel.rs` (**§9**): добавлена группа `🛡️ VK-VPS UDP` и правило `NETWORK,UDP` для каскада на IP самого VPS через не-`vkturn` провайдеры (с очисткой в `remove_rules`).
+  - `backend/src/api/domains.rs`, `backend/src/api/system_ssh.rs`, `backend/src/bot.rs`, `backend/src/api/routing/gaming.rs` (**H-08**): клонирование `cfg` и `drop(tx)` до `override_sync::sync_from_config`.
+  - `backend/src/config.rs`, `backend/src/vkturn/auth.rs` (**H-10**): сохранён авто-режим `streams == 0` при `sync_vkturn_active_profile_mirror`, учтён `exact_workers` (в пределах `threads_limit`).
+  - `backend/src/multiwan/autotune.rs` (**H-12**): поддержка `vk_hash_mode`/`vk.ru`/`threads_limit` и закрытие временных звонков через `vkturn::finish_vk_calls_batch`.
+  - `backend/src/api/servers/subscriptions.rs`, `backend/src/api/servers/mod.rs`, `backend/src/subscription_parser.rs` (**H-13**, **L-04**): отключён `-L` в `curl`, валидация YAML в `import_node` (`add_file_provider_to_yaml`), ограниченный парсер подписок и очистка `#fragment`/`?query` в `parse_vmess_uri`.
+- **Волна 2 (`[DONE]` — Medium M-01..M-19, Low L-01..L-07 + Lite idempotency):**
+  - Исправлены `safe_http.rs` (DNS-пининг `resolve_to_addrs`, **M-01**), `clash_proxy.rs` (`normalize_clash_path` + host guard, **M-02**), `transaction.rs` (**M-03**), `rci.rs` (`get_devices` с reauth, **M-04**), `bot.rs` (`escape_html` + `server_callback_key` <= 64B, **M-05**), `failover/{mod,quarantine}.rs` (**M-06**, **M-09**), `api/zapret/firewall.rs` (dedup `-w` + `ip6tables` wrapper, **M-07**), `api/vkturn.rs` + `vkturn/{auth,health}.rs` (**M-10**..**M-12**), `direct_traffic.rs` + `traffic.rs` (**M-13**, **L-03**), `antigravity.rs` (`is_disallowed_ip` + `JoinHandle`, **M-15**), `api/status.rs` (`spawn_blocking`, **M-16**), `updater.rs` + `api/backups.rs` (**L-01**, **L-02**), `routing/presets.rs` (идемпотентность `rule-providers:` при `is_flash_safe_mode` в Lite), `FreeSubCard.tsx` (**M-18**), `Settings.tsx` (последовательная очередь `enqueueFailoverPut`, **M-19**), `VkTurn.tsx` + `vkturnHelpers.ts` (`AbortSignal` в `waitForCoreInstall`, **L-07**).
+- **Волна 3 (`[DONE]` — Тесты, релиз `v1.18.1-beta.5`):**
+  - Добавлены анти-регрессионные тесты в `watchdog.rs`, `adguard/mod.rs`, `multiwan/tests.rs`, `vkturn/tests.rs`, `api/clash_proxy.rs`, `bot.rs`, `antigravity.rs`, `subscription_parser.rs`, `traffic.rs`, `api/servers/subscriptions.rs`, `FreeSubCard.test.tsx`, `VkTurn.test.tsx`.
+  - Пройден полный прогон: `cargo test` Full (`1044/1044`), `cargo test --no-default-features --features lite` (`1044/1044`), `cargo clippy --all-targets` (`0` ошибок), `tools/fleet-sign cargo test` (`1/1`), `frontend npm test -- --run` (`56` файлов / `427` тестов), `npm run build` (`OK`).
+  - Проверены источники `WHITELIST_SOURCES` / `VPN_SOURCES` (включая `https://disk.yandex.ru/i/xXnBLHAuIfFpSA` -> HTTP 200), обновлены `backend/Cargo.toml`, `frontend/package.json` и `DEVELOPMENT.md` (`## v1.18.1-beta.5`).
 
-### [NEXT]
-- Ожидание разрешения пользователя на коммит («Можно ли делать коммит?») и подтверждения версии (`v1.18.1-beta.4`).
-- **[NEXT]**:
-  - Фикс #3 (`backend/src/fleet/agent.rs`, `backend/src/fleet/ota.rs`)
-  - Фикс #4 (`backend/src/vkturn/health.rs`)
-  - Фикс #6 (`backend/src/ru_cloud.rs`, `backend/src/free_sub/mod.rs`)
-  - Фикс #7 (`backend/src/api/backups.rs`, `backend/src/api/system_ssh.rs`, `.gitignore`, удаление `node_modules/`)
-  - Фикс #5 (`frontend/src/styles/base-header.css`, `frontend/src/components/FleetBanner.tsx`)
-  - Полная верификация + Playwright скриншоты
+### Следующие шаги `[NEXT]`
+- Завершён релизный коммит и тег `v1.18.1-beta.5` на ветку `dev`.
 
 ---
 

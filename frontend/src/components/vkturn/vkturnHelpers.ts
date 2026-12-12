@@ -96,16 +96,25 @@ export async function waitForCoreInstall(
   onStatus: (s: VkTurnStatus) => void,
   pollMs = 1500,
   maxWaitMs = 16 * 60 * 1000,
+  signal?: AbortSignal,
 ): Promise<void> {
   const deadline = Date.now() + maxWaitMs
   while (Date.now() < deadline) {
-    if (pollMs > 0) await new Promise((r) => setTimeout(r, pollMs))
+    if (signal?.aborted) return
+    if (pollMs > 0) {
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, pollMs)
+        signal?.addEventListener('abort', () => { clearTimeout(t); r() }, { once: true })
+      })
+    }
+    if (signal?.aborted) return
     let st: VkTurnStatus
     try {
       st = await fetchStatus()
     } catch {
       continue // роутер мог на секунду не ответить — продолжаем ждать
     }
+    if (signal?.aborted) return
     onStatus(st)
     if (st.install?.running) continue
     if (st.install?.error) throw new Error(`Не удалось скачать компонент: ${st.install.error}`)

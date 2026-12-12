@@ -1292,6 +1292,9 @@ pub async fn apply_with_confirmation(
     tx.commit_and_reload().await?;
     let yaml_path = tx.yaml_path.clone();
     let json_path = tx.json_path.clone();
+    // M-03: снимаем фактический applied-снимок ДО освобождения блокировки ConfigTx
+    let applied_yaml = tokio::fs::read_to_string(&yaml_path).await.ok();
+    let applied_json = tokio::fs::read_to_string(&json_path).await.ok();
     drop(tx);
 
     if rollback_seconds == 0 {
@@ -1309,8 +1312,6 @@ pub async fn apply_with_confirmation(
     }
 
     // Баг 131: что именно записала транзакция — для слияния с чужими изменениями при откате
-    let applied_yaml = tokio::fs::read_to_string(&yaml_path).await.ok();
-    let applied_json = tokio::fs::read_to_string(&json_path).await.ok();
     let persisted = PersistedPendingCommit {
         tx_id: tx_id.clone(),
         yaml_path: yaml_path.display().to_string(),

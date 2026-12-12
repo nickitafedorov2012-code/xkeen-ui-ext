@@ -364,7 +364,22 @@ if command iptables -w -L -n >/dev/null 2>&1; then
 fi
 
 iptables() {
-  command $IPTABLES_CMD "$@"
+  case " $* " in
+    *" -w "*) command iptables "$@" ;;
+    *) command $IPTABLES_CMD "$@" ;;
+  esac
+}
+
+IP6TABLES_CMD="ip6tables"
+if command ip6tables -w -L -n >/dev/null 2>&1; then
+  IP6TABLES_CMD="ip6tables -w"
+fi
+
+ip6tables() {
+  case " $* " in
+    *" -w "*) command ip6tables "$@" ;;
+    *) command $IP6TABLES_CMD "$@" ;;
+  esac
 }
 
 PIDFILE="/opt/var/run/zapret.pid"

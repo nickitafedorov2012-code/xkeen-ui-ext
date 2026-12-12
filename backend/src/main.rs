@@ -731,7 +731,14 @@ async fn main() {
             || cfg.adblock_enabled
             || (!cfg.adguard.integration_choice_locked && is_running_protected);
         if agh_status.running {
-            let _ = adguard::heal_adguard_live_config(&adguard_sync_state.http, &cfg.adguard, Some(&cfg.rci.host)).await;
+            let is_wl_bs = crate::failover::is_whitelist_mode_or_bs_server(&cfg);
+            let _ = adguard::heal_adguard_live_config_for_mode(
+                &adguard_sync_state.http,
+                &cfg.adguard,
+                Some(&cfg.rci.host),
+                is_wl_bs,
+            )
+            .await;
         }
         if is_enabled {
             let active_port = adguard::detect_adguard_dns_port().unwrap_or(if agh_status.dns_port > 0 { agh_status.dns_port } else { cfg.adguard.dns_port });

@@ -178,4 +178,84 @@ describe('FreeSubCard', () => {
       })
     }
   })
+
+  it('prevents overlapping status polls while in-flight and cleans up interval on unmount (M-18)', async () => {
+    vi.useFakeTimers()
+    let resolvePending: ((v: any) => void) | null = null
+    let statusCalls = 0
+    vi.mocked(api.apiGet).mockImplementation(async (url: string) => {
+      if (url.includes('free-sub/status')) {
+        statusCalls += 1
+        if (statusCalls === 2) {
+          return new Promise((res) => {
+            resolvePending = res
+          })
+        }
+        return {
+          status: {
+            running: true,
+            mode: 'vpn',
+            stage: 'tcp',
+            stage_label: 'Проверка узлов…',
+            progress: 40,
+            ttff_ms: null,
+            stats: null,
+            active_node: null,
+            preserved_active: false,
+            source_used: null,
+            error: null,
+            updated_at: 1700000002,
+          },
+        }
+      }
+      return {}
+    })
+
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(<FreeSubCard notify={vi.fn()} />)
+      })
+      expect(statusCalls).toBe(1)
+      // Advance 600ms -> triggers call #2 (which hangs), then another 1200ms -> inFlight blocks overlap
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600)
+      })
+      expect(statusCalls).toBe(2)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1200)
+      })
+      expect(statusCalls).toBe(2)
+
+      // Finish call #2 with completed state -> polling stops afterwards
+      await act(async () => {
+        resolvePending?.({
+          status: {
+            running: false,
+            mode: 'vpn',
+            stage: 'done',
+            stage_label: 'Готово',
+            progress: 100,
+            ttff_ms: 120,
+            stats: null,
+            active_node: null,
+            preserved_active: false,
+            source_used: null,
+            error: null,
+            updated_at: 1700000003,
+          },
+        })
+      })
+      const callsAfterDone = statusCalls
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000)
+      })
+      expect(statusCalls).toBe(callsAfterDone)
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      vi.useRealTimers()
+    }
+  })
 })

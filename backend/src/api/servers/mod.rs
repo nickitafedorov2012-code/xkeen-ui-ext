@@ -1349,6 +1349,9 @@ pub async fn import_node(
             let _ = tokio::fs::create_dir_all(parent).await;
         }
 
+        if let Err(e) = crate::transaction::validate_yaml_syntax(yaml) {
+            return api_err(format!("Синтаксическая ошибка YAML ноды: {e}"));
+        }
         let mut current_content = tokio::fs::read_to_string(&path).await.unwrap_or_else(|_| "proxies:\n".to_string());
         if current_content.contains("proxies: []") {
             current_content = current_content.replace("proxies: []", "proxies:");
@@ -1358,6 +1361,9 @@ pub async fn import_node(
         current_content.push('\n');
         current_content.push_str(yaml);
         current_content.push('\n');
+        if let Err(e) = crate::transaction::validate_yaml_syntax(&current_content) {
+            return api_err(format!("Итоговый файл провайдера невалиден по YAML: {e}"));
+        }
 
         if let Err(e) = tx.set_extra_file(&path, current_content, true).await {
             return api_err(e);
@@ -1372,10 +1378,10 @@ pub async fn import_node(
         if !existing_provs.iter().any(|p| p.eq_ignore_ascii_case(prov_name)) {
             let health_url = tx.config().health_check_url();
             let interval = tx.config().mihomo.health_check_interval;
-            if let Ok(new_yaml) = crate::routing::add_provider_to_yaml(
+            if let Ok(new_yaml) = crate::routing::add_file_provider_to_yaml(
                 &updated_yaml,
-                &prov_name,
-                &format!("file:///opt/etc/mihomo/providers/{}.yaml", prov_name),
+                prov_name,
+                &format!("./providers/{}.yaml", prov_name),
                 Some(health_url),
                 Some(interval),
             ) {
@@ -1440,10 +1446,8 @@ mod tests {
     async fn regression_bug_82b_refresh_mobile_sub_curl_args_and_atomic_write() {
         let args = build_curl_args();
         assert!(args.iter().any(|a| a == "-f"), "curl must fail on HTTP errors (-f)");
-        assert!(args.iter().any(|a| a == "-L"), "curl must follow redirects (-L)");
-        assert!(args.iter().any(|a| a == "--max-redirs"), "curl must cap redirects");
+        assert!(!args.iter().any(|a| a == "-L"), "H-13: curl must NOT blindly follow redirects (-L) to prevent SSRF");
         assert!(args.windows(2).any(|w| w == ["--proto", "=http,https"]), "curl must restrict protocols");
-        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=http,https"]), "curl must restrict redirect protocols");
         assert!(args.windows(2).any(|w| w == ["--max-filesize", "5242880"]), "curl must cap max-filesize to 5 MiB");
         assert!(args.windows(2).any(|w| w == ["--max-time", "8"]), "curl must set max-time <= 8s");
         assert!(args.windows(2).any(|w| w == ["-K", "-"]), "curl must read config from stdin (-K -)");

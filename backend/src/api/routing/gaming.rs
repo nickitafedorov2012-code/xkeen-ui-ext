@@ -1375,15 +1375,19 @@ pub async fn save_gaming_config(
         return api_err(e);
     }
 
-    // Синхронизируем ipset geo_override ядра Keenetic: очищаем от старых доменов при выключении/переключении
-    let _ = crate::override_sync::sync_from_config(tx.config(), &[]).await;
+    let cfg_for_override = tx.config().clone();
+    let gaming_saved = tx.config().gaming.clone();
 
     if let Err(e) = tx.commit().await {
         return api_err(format!("Ошибка сохранения config.json: {e}"));
     }
+    drop(tx);
+
+    // Синхронизируем ipset geo_override ядра Keenetic после освобождения ConfigTx (H-08)
+    let _ = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await;
 
     log_i!("Настройки игрового режима успешно сохранены и применены");
-    api_ok(json!({ "saved": true, "config": tx.config().gaming }))
+    api_ok(json!({ "saved": true, "config": gaming_saved }))
 }
 
 #[derive(Deserialize)]
@@ -1543,13 +1547,17 @@ pub async fn toggle_gaming(
         return api_err(e);
     }
 
-    // Синхронизируем ipset geo_override ядра Keenetic: очищаем от старых доменов при выключении/переключении
-    let _ = crate::override_sync::sync_from_config(tx.config(), &[]).await;
+    let cfg_for_override = tx.config().clone();
+    let effective_enabled = tx.config().gaming.enabled;
 
     if let Err(e) = tx.commit().await {
         return api_err(format!("Ошибка сохранения config.json: {e}"));
     }
-    let effective_enabled = tx.config().gaming.enabled;
+    drop(tx);
+
+    // Синхронизируем ipset geo_override ядра Keenetic после освобождения ConfigTx (H-08)
+    let _ = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await;
+
     log_i!("Игровой режим {}", if effective_enabled { "включен" } else { "отключен" });
     api_ok(json!({ "enabled": effective_enabled, "saved": true }))
 }

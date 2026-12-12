@@ -8,7 +8,7 @@ pub fn parse_call_link(raw: &str) -> Result<String, String> {
     if s.to_ascii_lowercase().contains("telemost.yandex") {
         return Err("Ядро csqtt работает только со звонками ВКонтакте — ссылка Телемоста не подойдёт".into());
     }
-    let link_re = regex_lite::Regex::new(r"^(?:https://)?(?:m\.)?vk\.(?:com|ru)/call/join/([^?#/\s]+)/?(?:[?#][^\s]*)?$").unwrap();
+    let link_re = regex_lite::Regex::new(r"(?i)^(?:https://)?(?:(?:www|m)\.)?vk\.(?:com|ru)/call/join/([^?#/\s]+)/?(?:[?#][^\s]*)?$").unwrap();
     let hash = if let Some(c) = link_re.captures(s) {
         c[1].to_string()
     } else if hash_re.is_match(s) {
@@ -357,10 +357,17 @@ pub fn active_profile(cfg: &VkTurnConfig) -> Option<&crate::config::VkTurnProfil
     cfg.profiles.iter().find(|p| p.id == id)
 }
 
-/// Число потоков для `-n` с учётом активного профиля и его `threads_limit`.
+/// Число потоков для `-n` с учётом активного профиля, `exact_workers` и `threads_limit`.
 pub fn effective_workers(cfg: &VkTurnConfig) -> u32 {
     if let Some(prof) = active_profile(cfg) {
         let base = if cfg.streams > 0 { cfg.streams } else { prof.power };
+        if cfg.exact_workers {
+            let capped = prof
+                .threads_limit
+                .map(|lim| base.min(lim.max(3)))
+                .unwrap_or(base);
+            return (capped as u32).clamp(3, MAX_WORKERS);
+        }
         return WorkerLimits::normalize_count(base, prof.threads_limit) as u32;
     }
     let wanted = if cfg.streams == 0 {

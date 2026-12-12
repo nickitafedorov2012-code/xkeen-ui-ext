@@ -195,6 +195,16 @@ export default function Settings({ notify, status, refresh }: Props) {
   const loadedSettingsRef = useRef<AppSettings | null>(null)
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const failoverPutQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+
+  const enqueueFailoverPut = useCallback((failoverPatch: unknown) => {
+    const next = failoverPutQueueRef.current.then(
+      () => apiPut('settings', { failover: failoverPatch }),
+      () => apiPut('settings', { failover: failoverPatch }),
+    )
+    failoverPutQueueRef.current = next.catch(() => {})
+    return next
+  }, [])
 
   // --- Пресеты Failover слотов ---
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null)
@@ -379,12 +389,13 @@ export default function Settings({ notify, status, refresh }: Props) {
     setAutoSaveStatus('saving')
 
     autoSaveTimerRef.current = setTimeout(async () => {
+      autoSaveTimerRef.current = null
       try {
         const currentFailover = JSON.parse(failoverJson)
         const savedFailover = initialFailoverRef.current ? JSON.parse(initialFailoverRef.current) : {}
         const changed = diffSettings(savedFailover, currentFailover)
         if (changed !== undefined) {
-          await apiPut('settings', { failover: changed })
+          await enqueueFailoverPut(changed)
         }
         initialFailoverRef.current = failoverJson
         if (loadedSettingsRef.current) loadedSettingsRef.current.failover = currentFailover
@@ -403,6 +414,19 @@ export default function Settings({ notify, status, refresh }: Props) {
     return () => {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current)
+        autoSaveTimerRef.current = null
+        // M-19: не теряем ожидающие правки Failover при переключении вкладки
+        try {
+          const currentFailover = JSON.parse(failoverJson)
+          const savedFailover = initialFailoverRef.current ? JSON.parse(initialFailoverRef.current) : {}
+          const changed = diffSettings(savedFailover, currentFailover)
+          if (changed !== undefined) {
+            initialFailoverRef.current = failoverJson
+            void enqueueFailoverPut(changed).catch(() => {})
+          }
+        } catch {
+          // ignore invalid snapshot on unmount
+        }
       }
       if (savedTimerRef.current) {
         clearTimeout(savedTimerRef.current)
@@ -428,7 +452,7 @@ export default function Settings({ notify, status, refresh }: Props) {
     try {
       // Только флаг: раньше сюда уходили устаревшие priority_chain (через settings/priority)
       // и весь объект failover, откатывая свежие изменения цепочек
-      await apiPut('settings', { failover: { enabled } })
+      await enqueueFailoverPut({ enabled })
       if (loadedSettingsRef.current) loadedSettingsRef.current.failover.enabled = enabled
       setAutoSaveStatus('saved')
       notify(enabled ? 'Failover включён' : 'Failover выключен')

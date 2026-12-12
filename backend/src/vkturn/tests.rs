@@ -2286,3 +2286,77 @@ fn test_install_core_health_poll_policy() {
         HealthPollDecision::Failed
     );
 }
+
+#[test]
+fn regression_section9_vps_udp_rule_and_remove() {
+    let base_yaml = "\
+proxy-providers:
+  vps_main:
+    type: http
+    url: https://example.com/sub.yaml
+    path: ./providers/vps_main.yaml
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+    use:
+      - vps_main
+rules:
+  - MATCH,PROXY
+";
+    let mut cfg = crate::config::VkTurnConfig::default();
+    cfg.enabled = true;
+    cfg.peer = "203.0.113.10:443".into();
+
+    let applied = super::tunnel::apply_rules(base_yaml, &cfg).expect("apply_rules must succeed");
+    assert!(
+        applied.contains("🛡️ VK-VPS UDP"),
+        "expected VPS UDP group for vkturn->VPS cascade:\n{applied}"
+    );
+    assert!(
+        applied.contains("AND,((IP-CIDR,203.0.113.10/32,no-resolve),(NETWORK,UDP)),🛡️ VK-VPS UDP"),
+        "expected UDP cascade rule for vkturn peer:\n{applied}"
+    );
+
+    let cleaned = super::tunnel::remove_rules(&applied);
+    assert!(!cleaned.contains("🛡️ VK-VPS UDP"), "remove_rules must remove VK-VPS UDP group and rules:\n{cleaned}");
+    assert!(!cleaned.contains("NETWORK,UDP"), "remove_rules must remove vkturn UDP cascade rule:\n{cleaned}");
+}
+
+#[test]
+fn regression_h10_m11_effective_workers_streams_zero_and_vk_ru_links() {
+    let mut cfg = crate::config::VkTurnConfig::default();
+    cfg.profiles.push(crate::config::VkTurnProfile {
+        id: "p1".into(),
+        name: "Test".into(),
+        peer: "203.0.113.10:443".into(),
+        password: "secret".into(),
+        power: 30,
+        threads_limit: Some(8),
+        token: None,
+        sub_uuid: None,
+        subscription_url: None,
+    });
+    cfg.active_profile_id = Some("p1".into());
+    cfg.exact_workers = true;
+    cfg.streams = 5;
+    assert_eq!(super::auth::effective_workers(&cfg), 5);
+    cfg.streams = 16;
+    assert_eq!(super::auth::effective_workers(&cfg), 8, "exact_workers must be capped by threads_limit");
+
+    cfg.streams = 0; // auto streams mode must not be overwritten to 16
+    crate::config::sync_vkturn_active_profile_mirror(&mut cfg);
+    assert_eq!(cfg.streams, 0, "streams == 0 auto mode must be preserved on mirror sync");
+
+    // M-11: vk.ru / www / m / uppercase https call links (while keeping http:// rejected)
+    assert_eq!(
+        super::auth::parse_call_link("HTTPS://WWW.VK.RU/call/join/AbCdEf_123?foo=bar").unwrap(),
+        "AbCdEf_123"
+    );
+    assert_eq!(
+        super::auth::parse_call_link("https://m.vk.com/call/join/XYZ-789012").unwrap(),
+        "XYZ-789012"
+    );
+    assert!(super::auth::parse_call_link("http://m.vk.com/call/join/XYZ-789012").is_err());
+}

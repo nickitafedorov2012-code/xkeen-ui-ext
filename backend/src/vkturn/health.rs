@@ -316,6 +316,7 @@ impl VkTurnManager {
                         Err(e) => crate::log_w!("[VK-туннель] Автообновление ядра не удалось: {e}"),
                     }
                     if result.is_ok() {
+                        let _update_guard = st.vkturn.config_update_lock.lock().await;
                         let cfg = st.config.read().await.vkturn.clone();
                         if cfg.enabled {
                             st.vkturn.restart(cfg, st.clone()).await;
@@ -328,6 +329,7 @@ impl VkTurnManager {
         }
 
         crate::log_i!("[VK-туннель] Однократный перезапуск csqtt-client для активации --wan-marks");
+        let _update_guard = state.vkturn.config_update_lock.lock().await;
         let cfg = state.config.read().await.vkturn.clone();
         if cfg.enabled {
             state.vkturn.restart(cfg, state.clone()).await;

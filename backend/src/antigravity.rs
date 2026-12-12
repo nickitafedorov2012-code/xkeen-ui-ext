@@ -52,29 +52,16 @@ pub struct AntigravityStatus {
     pub router_ip: Option<String>,
 }
 
-/// Проверка, является ли IP адрес внутренним, loopback, link-local, unspecified или SSRF-уязвимым
+/// Проверка, является ли IP адрес внутренним, loopback, link-local, CGNAT, multicast или SSRF-уязвимым (M-15).
 pub fn is_ssrf_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(ipv4) => {
-            ipv4.is_loopback()
-                || ipv4.is_private()
-                || ipv4.is_link_local()
-                || ipv4.is_unspecified()
-                || ipv4.is_broadcast()
-        }
-        std::net::IpAddr::V6(ipv6) => {
-            ipv6.is_loopback()
-                || ipv6.is_unspecified()
-                || ((ipv6.segments()[0] & 0xfe00) == 0xfc00) // ULA fc00::/7
-                || ((ipv6.segments()[0] & 0xffc0) == 0xfe80) // Link-local fe80::/10
-        }
-    }
+    crate::safe_http::is_disallowed_ip(ip)
 }
 
 pub struct AntigravityManager {
     pub config: Arc<RwLock<Arc<crate::config::AppConfig>>>,
     pub state: Arc<RwLock<AntigravityInternalState>>,
     pub proxy_cancel_tx: Arc<tokio::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    pub proxy_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     http: reqwest::Client,
 }
 
@@ -286,15 +273,26 @@ impl AntigravityManager {
             config,
             state: Arc::new(RwLock::new(AntigravityInternalState::new())),
             proxy_cancel_tx: Arc::new(tokio::sync::Mutex::new(None)),
+            proxy_task: Arc::new(tokio::sync::Mutex::new(None)),
             http,
         }
     }
 
-    /// Остановка HTTP CONNECT прокси
+    /// Остановка HTTP CONNECT прокси с ожиданием завершения фоновой задачи (M-15).
     pub async fn stop_proxy(&self) {
-        let mut cancel_guard = self.proxy_cancel_tx.lock().await;
-        if let Some(old_tx) = cancel_guard.take() {
-            let _ = old_tx.send(true);
+        let old_tx = {
+            let mut cancel_guard = self.proxy_cancel_tx.lock().await;
+            cancel_guard.take()
+        };
+        if let Some(tx) = old_tx {
+            let _ = tx.send(true);
+        }
+        let handle = {
+            let mut task_guard = self.proxy_task.lock().await;
+            task_guard.take()
+        };
+        if let Some(h) = handle {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
         }
         let mut st = self.state.write().await;
         st.proxy_running = false;
@@ -303,7 +301,6 @@ impl AntigravityManager {
     /// Перезапуск HTTP CONNECT прокси на новом порту
     pub async fn restart_proxy(self: Arc<Self>, port: u16) {
         self.stop_proxy().await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         self.start_proxy(port);
     }
 
@@ -668,17 +665,18 @@ impl AntigravityManager {
 
     /// Запуск легковесного HTTP CONNECT прокси (привязка к 0.0.0.0 для доступности из LAN-клиентов)
     pub fn start_proxy(self: Arc<Self>, port: u16) {
-        tokio::spawn(async move {
+        let mgr_for_task = self.clone();
+        let handle = tokio::spawn(async move {
             let addr = format!("0.0.0.0:{port}");
             let listener = match TcpListener::bind(&addr).await {
                 Ok(l) => {
-                    let mut st = self.state.write().await;
+                    let mut st = mgr_for_task.state.write().await;
                     st.proxy_running = true;
                     st.log(format!("HTTP CONNECT прокси запущен на {addr}"), "info");
                     l
                 }
                 Err(e) => {
-                    self.state.write().await.log(format!("Не удалось запустить прокси на {port}: {e}"), "error");
+                    mgr_for_task.state.write().await.log(format!("Не удалось запустить прокси на {port}: {e}"), "error");
                     return;
                 }
             };
@@ -692,7 +690,7 @@ impl AntigravityManager {
 
             let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
             {
-                let mut guard = self.proxy_cancel_tx.lock().await;
+                let mut guard = mgr_for_task.proxy_cancel_tx.lock().await;
                 if let Some(old) = guard.take() {
                     let _ = old.send(true);
                 }
@@ -726,7 +724,7 @@ impl AntigravityManager {
                             }
                         };
 
-                        let mgr = self.clone();
+                        let mgr = mgr_for_task.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _ = tokio::time::timeout(
@@ -744,9 +742,12 @@ impl AntigravityManager {
                 }
             }
 
-            let mut st = self.state.write().await;
+            let mut st = mgr_for_task.state.write().await;
             st.proxy_running = false;
         });
+        if let Ok(mut guard) = self.proxy_task.try_lock() {
+            *guard = Some(handle);
+        }
     }
 
     /// Запуск периодического warm-loop с поддержкой graceful shutdown
@@ -1814,5 +1815,15 @@ mod tests {
             super::mask_proxy_credentials("http://1.2.3.4:8080"),
             "http://1.2.3.4:8080/"
         );
+    }
+
+    #[test]
+    fn regression_m15_ssrf_blocks_ipv4_mapped_and_cgnat() {
+        use std::net::IpAddr;
+        assert!(super::is_ssrf_ip("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(super::is_ssrf_ip("::ffff:192.168.1.1".parse::<IpAddr>().unwrap()));
+        assert!(super::is_ssrf_ip("100.64.0.1".parse::<IpAddr>().unwrap()));
+        assert!(super::is_ssrf_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!super::is_ssrf_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
     }
 }

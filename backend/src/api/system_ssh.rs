@@ -1756,8 +1756,11 @@ pub async fn save_config_file(
         }
     }
 
+    let cfg_for_override = tx.config().clone();
+    drop(tx);
+
     if body.file == "override" {
-        let _ = crate::override_sync::sync_from_config(tx.config(), &[]).await;
+        let _ = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await;
     }
 
     log_i!("Файл {} успешно сохранён через веб-редактор", path.display());

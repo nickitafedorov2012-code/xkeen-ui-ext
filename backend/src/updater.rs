@@ -2743,6 +2743,15 @@ pub async fn mihomo_releases(
     let cfg = state.cfg_snapshot().await;
     let proxy_url = cfg.mihomo_proxy_url();
     let wan_ips = state.multiwan.live_wan_ips().await;
+    // L-01: ревалидируем пути xkeen_init и mihomo_bin ДО замены бинарника на диске
+    if !crate::config::is_valid_init_script_path(&cfg.system.xkeen_init) {
+        return api_err(format!("Недопустимый путь к init-скрипту xkeen_init: '{}'", cfg.system.xkeen_init));
+    }
+    let target_bin_str = if cfg.system.mihomo_bin.is_empty() { "/opt/sbin/mihomo" } else { &cfg.system.mihomo_bin };
+    if !target_bin_str.starts_with("/opt/") || target_bin_str.contains("..") {
+        return api_err(format!("Недопустимый путь к бинарнику mihomo_bin: '{target_bin_str}'"));
+    }
+
     let arch = detect_mihomo_arch().await;
 
     // Определяем текущую установленную версию Mihomo (не спавним бинарник, если есть свежий кэш)
@@ -2924,6 +2933,15 @@ pub async fn mihomo_install(
 
     let cfg = state.config.read().await.clone();
     let proxy_url = cfg.mihomo_proxy_url();
+    // L-01: ревалидируем пути xkeen_init и mihomo_bin ДО замены бинарника на диске
+    if !crate::config::is_valid_init_script_path(&cfg.system.xkeen_init) {
+        return api_err(format!("Недопустимый путь к init-скрипту xkeen_init: '{}'", cfg.system.xkeen_init));
+    }
+    let target_bin_str = if cfg.system.mihomo_bin.is_empty() { "/opt/sbin/mihomo" } else { &cfg.system.mihomo_bin };
+    if !target_bin_str.starts_with("/opt/") || target_bin_str.contains("..") {
+        return api_err(format!("Недопустимый путь к бинарнику mihomo_bin: '{target_bin_str}'"));
+    }
+
     let arch = detect_mihomo_arch().await;
 
     // Безопасность (AUDIT-001): не принимаем клиентский req.sha256 — берём хэш только из официального релиза
@@ -3010,9 +3028,9 @@ pub async fn mihomo_install(
                 }
             };
 
-            let mut file = match tokio::fs::File::create(&gz_path).await {
+            let mut file = match open_private_staging_file(&gz_path).await {
                 Ok(f) => f,
-                Err(e) => return api_err(format!("Ошибка создания временного файла: {e}")),
+                Err(e) => return api_err(format!("Ошибка создания приватного временного файла: {e}")),
             };
 
             let mut hasher = sha2::Sha256::new();
@@ -3164,7 +3182,6 @@ pub async fn mihomo_install(
     }
 
     // Бэкап и атомарная замена mihomo (через .new в той же директории во избежание ETXTBSY)
-    let target_bin_str = if cfg.system.mihomo_bin.is_empty() { "/opt/sbin/mihomo" } else { &cfg.system.mihomo_bin };
     let target_bin = Path::new(target_bin_str);
     let staged_bin_buf = target_bin.with_extension("new");
     let bak_bin_buf = target_bin.with_extension("bak");
@@ -3209,10 +3226,6 @@ pub async fn mihomo_install(
         let _ = tokio::fs::set_permissions(target_bin, std::fs::Permissions::from_mode(0o755)).await;
     }
 
-    // Перезапуск службы XKeen / Mihomo (AUD-06: ревалидация init-скрипта перед запуском)
-    if !crate::config::is_valid_init_script_path(&cfg.system.xkeen_init) {
-        return api_err(format!("Недопустимый путь к init-скрипту xkeen_init: '{}'", cfg.system.xkeen_init));
-    }
     let restart_status = tokio::process::Command::new("sh")
         .arg(&cfg.system.xkeen_init)
         .arg("restart")

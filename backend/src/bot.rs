@@ -12,6 +12,24 @@ use tokio::time::sleep;
 
 use crate::{log_i, log_w, AppState};
 
+pub fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn server_callback_key(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let mut out = String::from("srv:");
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct TelegramUser {
@@ -561,14 +579,25 @@ async fn handle_callback(
         return;
     }
 
-    if let Some(srv_name) = data.strip_prefix("srv:") {
-        match crate::api::execute_server_switch_workflow(state, srv_name).await {
+    if let Some(srv_key) = data.strip_prefix("srv:") {
+        let cfg = state.cfg_snapshot().await;
+        let resolved_id = match crate::mihomo::get_servers(&state.http, &cfg, &cfg.failover.priority_chain).await {
+            Ok(list) => list
+                .into_iter()
+                .find(|s| s.id == srv_key || server_callback_key(&s.id) == data)
+                .map(|s| s.id)
+                .unwrap_or_else(|| srv_key.to_string()),
+            Err(_) => srv_key.to_string(),
+        };
+        match crate::api::execute_server_switch_workflow(state, &resolved_id).await {
             Ok(_) => {
-                let _ = answer_callback(http, token, cb_id, Some("✓ Сервер переключен")).await;
+                let _ = answer_callback(http, token, cb_id, Some("✓ Сервер переключён")).await;
                 send_servers_menu(state, http, token, &chat_id, Some(msg_id)).await;
             }
             Err(e) => {
-                let _ = answer_callback(http, token, cb_id, Some(&format!("Ошибка: {}", e))).await;
+                let msg = format!("Ошибка: {e}");
+                let truncated: String = msg.chars().take(180).collect();
+                let _ = answer_callback(http, token, cb_id, Some(&truncated)).await;
             }
         }
         return;
@@ -1020,7 +1049,7 @@ async fn send_servers_menu(
         let btn_text = format!("{prefix}{}", s.name);
         keyboard.push(vec![InlineKeyboardButton {
             text: btn_text,
-            callback_data: format!("srv:{}", s.id),
+            callback_data: server_callback_key(&s.id),
         }]);
     }
 
@@ -1028,11 +1057,16 @@ async fn send_servers_menu(
         InlineKeyboardButton { text: "◀️ В меню".into(), callback_data: "cb:menu".into() },
     ]);
 
+    let safe_name = if act_name.is_empty() {
+        "Не выбран".to_string()
+    } else {
+        escape_html(&act_name)
+    };
     let text = format!(
         "🔄 <b>Выбор активного VPN-узла</b>\n\n\
         Текущий сервер: <code>{}</code>\n\
         <i>Нажмите на кнопку с сервером для мгновенного переключения:</i>",
-        if act_name.is_empty() { "Не выбран" } else { &act_name }
+        safe_name
     );
 
     let kb = InlineKeyboardMarkup { inline_keyboard: keyboard };
@@ -1401,7 +1435,9 @@ async fn bot_add_force_domain(state: &AppState, domain: &str) -> Result<(), Stri
         .map_err(|e| format!("Ошибка роутинга: {e}"))?;
     tx.set_yaml(new_yaml)?;
     tx.commit_and_reload().await?;
-    let _ = crate::override_sync::sync_from_config(tx.config(), &[]).await;
+    let cfg_snap = tx.config().clone();
+    drop(tx);
+    let _ = crate::override_sync::sync_from_config(&cfg_snap, &[]).await;
     Ok(())
 }
 
@@ -1416,7 +1452,9 @@ async fn bot_add_direct_domain(state: &AppState, domain: &str) -> Result<(), Str
         .map_err(|e| format!("Ошибка роутинга: {e}"))?;
     tx.set_yaml(new_yaml)?;
     tx.commit_and_reload().await?;
-    let _ = crate::override_sync::sync_from_config(tx.config(), &[]).await;
+    let cfg_snap = tx.config().clone();
+    drop(tx);
+    let _ = crate::override_sync::sync_from_config(&cfg_snap, &[]).await;
     Ok(())
 }
 
@@ -1429,7 +1467,9 @@ async fn bot_remove_domain_rules(state: &AppState, domain: &str) -> Result<(), S
         .map_err(|e| format!("Ошибка роутинга: {e}"))?;
     tx.set_yaml(new_yaml)?;
     tx.commit_and_reload().await?;
-    let _ = crate::override_sync::sync_from_config(tx.config(), &[]).await;
+    let cfg_snap = tx.config().clone();
+    drop(tx);
+    let _ = crate::override_sync::sync_from_config(&cfg_snap, &[]).await;
     Ok(())
 }
 
@@ -1873,5 +1913,17 @@ mod tests {
         assert!(!is_zapret_running().await);
         assert!(!crate::zapret::is_zapret_cmdline_ours("nfqws --daemon --qnum=999"));
         assert!(crate::zapret::is_zapret_cmdline_ours("nfqws --daemon --qnum=200"));
+    }
+
+    #[test]
+    fn regression_m05_escape_html_and_short_callback_keys() {
+        assert_eq!(
+            escape_html("<b>Node & \"1\"</b>"),
+            "&lt;b&gt;Node &amp; &quot;1&quot;&lt;/b&gt;"
+        );
+        let long_id = "sub_provider:Очень длинное название сервера с эмодзи 🇩🇪 и суффиксом [VIP-100Gbps]";
+        let key = server_callback_key(long_id);
+        assert!(key.starts_with("srv:"));
+        assert!(key.len() <= 64, "Telegram callback_data must be <= 64 bytes, got {}", key.len());
     }
 }

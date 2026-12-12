@@ -148,18 +148,31 @@ export function FreeSubCard({ notify, onConnected }: FreeSubCardProps) {
 
   useEffect(() => {
     if (!status?.running) return
+    let active = true
+    let inFlight = false
     const timer = setInterval(async () => {
-      const next = await fetchStatus()
-      if (next && !next.running) {
-        if (next.stage === 'connected') {
-          notify(`Подключено: ${next.active_node ?? 'рабочий узел'}${next.ttff_ms ? ` (${next.ttff_ms} мс)` : ''}`)
-          onConnected?.()
-        } else if (next.stage === 'error' && next.error) {
-          notify(next.error, true)
+      if (inFlight) return
+      inFlight = true
+      try {
+        const next = await fetchStatus()
+        if (!active) return
+        if (next && !next.running) {
+          clearInterval(timer)
+          if (next.stage === 'connected') {
+            notify(`Подключено: ${next.active_node ?? 'рабочий узел'}${next.ttff_ms ? ` (${next.ttff_ms} мс)` : ''}`)
+            onConnected?.()
+          } else if (next.stage === 'error' && next.error) {
+            notify(next.error, true)
+          }
         }
+      } finally {
+        inFlight = false
       }
     }, 500)
-    return () => clearInterval(timer)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
   }, [status?.running, fetchStatus, notify, onConnected])
 
   const handleConnect = async () => {

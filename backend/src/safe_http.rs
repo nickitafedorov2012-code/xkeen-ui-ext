@@ -86,9 +86,13 @@ pub fn validate_public_url(url: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-/// Построить безопасный `reqwest::Client` с таймаутом и политикой редиректов (до 5 хопов),
-/// повторно проверяющей каждый hop на публичность URL (строковая проверка хоста/схемы/IP без блокирующего DNS).
-pub fn build_safe_client(timeout_secs: u64, allow_private: bool) -> Result<reqwest::Client, String> {
+/// Построить безопасный `reqwest::Client` с таймаутом, политикой редиректов (до 5 хопов)
+/// и опциональной DNS-привязкой IP (`pinned_resolve`) против TOCTOU DNS-rebinding (M-01).
+pub fn build_safe_client_with_resolve(
+    timeout_secs: u64,
+    allow_private: bool,
+    pinned_resolve: Option<(&str, &[std::net::SocketAddr])>,
+) -> Result<reqwest::Client, String> {
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error(std::io::Error::new(
@@ -107,12 +111,22 @@ pub fn build_safe_client(timeout_secs: u64, allow_private: bool) -> Result<reqwe
         attempt.follow()
     });
 
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(timeout_secs.min(5).max(1)))
         .timeout(Duration::from_secs(timeout_secs.max(1)))
-        .redirect(policy)
+        .redirect(policy);
+    if let Some((host, addrs)) = pinned_resolve {
+        if !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+    }
+    builder
         .build()
         .map_err(|e| format!("Ошибка инициализации HTTP-клиента: {e}"))
+}
+
+pub fn build_safe_client(timeout_secs: u64, allow_private: bool) -> Result<reqwest::Client, String> {
+    build_safe_client_with_resolve(timeout_secs, allow_private, None)
 }
 
 async fn send_safe_get_with_proxy(
@@ -123,6 +137,7 @@ async fn send_safe_get_with_proxy(
     headers: &[(&str, &str)],
     proxy_url: Option<&str>,
 ) -> Result<reqwest::Response, String> {
+    let mut pinned_dns: Option<(String, Vec<std::net::SocketAddr>)> = None;
     let parsed = if allow_private {
         let u = reqwest::Url::parse(url.trim())
             .map_err(|e| format!("Некорректный URL: {e}"))?;
@@ -148,16 +163,17 @@ async fn send_safe_get_with_proxy(
                 .await
                 .map_err(|_| "Таймаут DNS-резолва".to_string())?;
                 let addrs = dns_res.map_err(|e| format!("Ошибка DNS-резолва: {e}"))?;
-                let mut count = 0usize;
+                let mut resolved_addrs = Vec::new();
                 for addr in addrs {
-                    count += 1;
                     if is_disallowed_ip(addr.ip()) {
                         return Err(format!("DNS вернул запрещённый IP-адрес: {}", addr.ip()));
                     }
+                    resolved_addrs.push(addr);
                 }
-                if count == 0 {
+                if resolved_addrs.is_empty() {
                     return Err("DNS не вернул ни одного IP-адреса".to_string());
                 }
+                pinned_dns = Some((host, resolved_addrs));
             }
         }
         u
@@ -190,7 +206,10 @@ async fn send_safe_get_with_proxy(
             .build()
             .map_err(|e| format!("Ошибка инициализации HTTP-клиента с прокси: {e}"))?
     } else {
-        build_safe_client(timeout_secs, allow_private)?
+        let pinned_ref = pinned_dns
+            .as_ref()
+            .map(|(h, a)| (h.as_str(), a.as_slice()));
+        build_safe_client_with_resolve(timeout_secs, allow_private, pinned_ref)?
     };
     let mut req = client.get(parsed);
     for (k, v) in headers {

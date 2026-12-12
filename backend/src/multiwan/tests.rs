@@ -1040,3 +1040,55 @@ fn test_autotune_vk_ladder_continues_while_headroom_and_stops_on_cpu_or_plateau(
     ];
     assert_eq!(select_best_vk_step_index(&steps), Some(2));
 }
+
+#[test]
+fn regression_section7_empty_gateway_wan_builds_scope_link_plan() {
+    let w_modem = DiscoveredWan {
+        rci_id: "UsbLte0".into(),
+        name: "LTE Modem".into(),
+        kind: WanKind::Modem,
+        linux_iface: "lte_br0".into(),
+        ipv4: "10.64.12.34".into(),
+        gateway: String::new(), // P2P /32 modem interface has no gateway IP
+        keenetic_table: None,
+        slot: 0,
+        table_id: 180,
+        fwmark: 0x0100_0000,
+    };
+    let w_isp = DiscoveredWan {
+        rci_id: "GigabitEthernet1".into(),
+        name: "Fiber".into(),
+        kind: WanKind::Ethernet,
+        linux_iface: "eth3".into(),
+        ipv4: "192.168.100.5".into(),
+        gateway: "192.168.100.1".into(),
+        keenetic_table: None,
+        slot: 1,
+        table_id: 181,
+        fwmark: 0x0200_0000,
+    };
+
+    let cmds = crate::multiwan::routing::build_wan_table_route_cmds(&w_modem);
+    assert_eq!(cmds.len(), 1);
+    assert!(cmds[0].contains(&"scope".to_string()) && cmds[0].contains(&"link".to_string()));
+    assert!(!cmds[0].contains(&"via".to_string()));
+
+    let plan = crate::multiwan::routing::build_routing_plan_full(
+        vec![
+            crate::multiwan::routing::ActiveWanRoute { wan: w_modem.clone(), weight: 60 },
+            crate::multiwan::routing::ActiveWanRoute { wan: w_isp.clone(), weight: 40 },
+        ],
+        vec![],
+        vec![],
+        vec![],
+        true,
+        true,
+        vec![],
+    );
+    assert_eq!(plan.active_wans.len(), 2, "empty-gateway /32 LTE WAN must NOT be dropped from ECMP plan");
+
+    let ecmp_args = crate::multiwan::routing::build_ecmp_route_args(&plan.active_wans);
+    let ecmp_joined = ecmp_args.join(" ");
+    assert!(ecmp_joined.contains("nexthop dev lte_br0 weight"), "ECMP must omit 'via' for empty-gateway iface: {ecmp_joined}");
+    assert!(ecmp_joined.contains("nexthop via 192.168.100.1 dev eth3 weight"), "ECMP must keep 'via <gw>' for normal gateway: {ecmp_joined}");
+}

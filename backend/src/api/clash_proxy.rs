@@ -11,8 +11,27 @@ use crate::{mihomo, AppState};
 
 const MAX_CLASH_PROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+pub fn normalize_clash_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
 pub fn is_streaming_clash_path(path: &str) -> bool {
-    let trimmed = path.trim_end_matches('/');
+    let norm = normalize_clash_path(path);
+    let trimmed = norm.trim_end_matches('/');
     matches!(trimmed, "/logs" | "/traffic" | "/memory")
         || trimmed.starts_with("/logs/")
         || trimmed.starts_with("/traffic/")
@@ -40,8 +59,9 @@ pub async fn clash_proxy(
         )
             .into_response();
     }
-    let path = req.uri().path().strip_prefix("/clash").unwrap_or("");
-    if is_streaming_clash_path(path) {
+    let raw_path = req.uri().path().strip_prefix("/clash").unwrap_or("");
+    let path = normalize_clash_path(raw_path);
+    if is_streaming_clash_path(&path) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "success": false, "error": "Потоковые эндпоинты (/logs, /traffic, /memory) не поддерживаются через HTTP-прокси" })),
@@ -129,6 +149,13 @@ pub async fn clash_proxy(
 /// GET /api/connections — список активных соединений Mihomo
 pub async fn get_connections(State(state): State<AppState>) -> Response {
     let cfg = state.cfg_snapshot().await;
+    if !crate::config::is_allowed_mihomo_host(&cfg.mihomo.host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "success": false, "error": "Запрещённый хост Mihomo" })),
+        )
+            .into_response();
+    }
     let url = format!("{}/connections", cfg.mihomo_url());
     let mut req = state.http.get(&url);
     if !cfg.mihomo.secret.is_empty() {
@@ -219,6 +246,13 @@ pub async fn post_traffic_reset(
 /// GET /api/rules — список активных правил маршрутизации
 pub async fn get_rules(State(state): State<AppState>) -> Response {
     let cfg = state.cfg_snapshot().await;
+    if !crate::config::is_allowed_mihomo_host(&cfg.mihomo.host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "success": false, "error": "Запрещённый хост Mihomo" })),
+        )
+            .into_response();
+    }
     let url = format!("{}/rules", cfg.mihomo_url());
     let mut req = state.http.get(&url);
     if !cfg.mihomo.secret.is_empty() {
@@ -716,6 +750,17 @@ mod tests {
         assert!(!is_valid_connection_id("../proxies"));
         assert!(!is_valid_connection_id("id?foo=bar"));
         assert!(!is_valid_connection_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn regression_m02_normalize_clash_path_prevents_stream_bypass() {
+        assert_eq!(normalize_clash_path("//logs"), "/logs");
+        assert_eq!(normalize_clash_path("/./traffic/"), "/traffic");
+        assert_eq!(normalize_clash_path("/proxies/../memory"), "/memory");
+        assert!(is_streaming_clash_path(&normalize_clash_path("//logs")));
+        assert!(is_streaming_clash_path(&normalize_clash_path("/./traffic/")));
+        assert!(is_streaming_clash_path(&normalize_clash_path("/proxies/../memory")));
+        assert!(!is_streaming_clash_path(&normalize_clash_path("/logs/../proxies")));
     }
 }
 

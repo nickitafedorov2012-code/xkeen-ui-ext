@@ -104,7 +104,17 @@ pub fn read_direct_bytes() -> Option<(u64, u64)> {
             // Детект потери перехода из FORWARD и автовосстановление на лету (баг 71)
             let _ = ensure_forward_jump_active();
             let s = String::from_utf8_lossy(&out.stdout);
-            return parse_iptables_direct_bytes(&s);
+            if let Some(parsed) = parse_iptables_direct_bytes(&s) {
+                return Some(parsed);
+            }
+            // M-13: цепочка существует, но пуста (например, после внешнего iptables -F XKEEN_DIRECT) -> восстанавливаем
+            if init_direct_iptables() {
+                if let Ok(re_out) = crate::system::run_iptables(&["-t", "filter", "-L", DIRECT_CHAIN, "-v", "-n", "-x"]) {
+                    let s2 = String::from_utf8_lossy(&re_out.stdout);
+                    return parse_iptables_direct_bytes(&s2);
+                }
+            }
+            return None;
         }
 
         // Если цепочка слетела (например, полный сброс правил Netfilter в KeeneticOS ndm),

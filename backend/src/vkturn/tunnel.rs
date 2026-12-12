@@ -1018,8 +1018,89 @@ pub fn parse_peer_host_port(raw: &str) -> Option<(String, u16)> {
     Some((clean_host.to_string(), port))
 }
 
-/// Правила DIRECT в начало `rules:`, чтобы трафик к TURN, VK API и к порту VPS никогда не ушёл в туннель или петлю.
-pub fn rules_block(cfg: &VkTurnConfig) -> String {
+pub const VPS_UDP_GROUP_NAME: &str = "🛡️ VK-VPS UDP";
+pub const VPS_UDP_GROUP_BEGIN: &str = "# --- AUTO-VKTURN-UDP-BEGIN ---";
+pub const VPS_UDP_GROUP_END: &str = "# --- AUTO-VKTURN-UDP-END ---";
+
+fn non_vkturn_udp_providers(yaml: &str) -> Vec<String> {
+    crate::routing::parse_provider_names(yaml)
+        .into_iter()
+        .filter(|p| {
+            !p.eq_ignore_ascii_case(PROVIDER_ID)
+                && !p.eq_ignore_ascii_case("__free_sub_probe")
+        })
+        .collect()
+}
+
+fn remove_vps_udp_group(yaml: &str) -> String {
+    let eol = if yaml.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = Vec::new();
+    let mut skip = false;
+    for line in yaml.lines() {
+        let t = line.trim();
+        if t == VPS_UDP_GROUP_BEGIN {
+            skip = true;
+            continue;
+        }
+        if t == VPS_UDP_GROUP_END {
+            skip = false;
+            continue;
+        }
+        if !skip {
+            out.push(line);
+        }
+    }
+    let mut joined = out.join(eol);
+    if yaml.ends_with('\n') && !joined.ends_with(eol) {
+        joined.push_str(eol);
+    }
+    joined
+}
+
+fn apply_vps_udp_group(yaml: &str, providers: &[String]) -> Result<String, String> {
+    crate::routing::validate_marker_pair(yaml, VPS_UDP_GROUP_BEGIN, VPS_UDP_GROUP_END)?;
+    let cleaned = remove_vps_udp_group(yaml);
+    if providers.is_empty() {
+        return Ok(cleaned);
+    }
+    let eol = if cleaned.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut block_lines = vec![
+        format!("  {VPS_UDP_GROUP_BEGIN}"),
+        format!("  - name: \"{VPS_UDP_GROUP_NAME}\""),
+        "    type: url-test".to_string(),
+        "    url: https://www.gstatic.com/generate_204".to_string(),
+        "    interval: 180".to_string(),
+        "    tolerance: 100".to_string(),
+        "    use:".to_string(),
+    ];
+    for p in providers {
+        block_lines.push(format!("      - {p}"));
+    }
+    block_lines.push(format!("  {VPS_UDP_GROUP_END}"));
+    let block = block_lines.join(eol);
+
+    let mut out = Vec::new();
+    let mut inserted = false;
+    for line in cleaned.lines() {
+        out.push(line.to_string());
+        if !inserted && line.trim_end() == "proxy-groups:" {
+            out.push(block.clone());
+            inserted = true;
+        }
+    }
+    if !inserted {
+        return Ok(cleaned);
+    }
+    let mut joined = out.join(eol);
+    if cleaned.ends_with('\n') && !joined.ends_with(eol) {
+        joined.push_str(eol);
+    }
+    Ok(joined)
+}
+
+/// Правила DIRECT в начало `rules:`, чтобы трафик к TURN, VK API и к порту VPS никогда не ушёл в туннель или петлю,
+/// а UDP-сервисы на IP самого VPS (при наличии `udp_target`) шли через резервный UDP-провайдер вместо `vkturn` (`udp: false`).
+pub fn rules_block_with_udp_target(cfg: &VkTurnConfig, udp_target: Option<&str>) -> String {
     let mut lines = vec![format!("  {RULES_BEGIN}")];
     for c in VK_TURN_CIDRS {
         lines.push(format!("  - IP-CIDR,{c},DIRECT,no-resolve"));
@@ -1032,30 +1113,58 @@ pub fn rules_block(cfg: &VkTurnConfig) -> String {
             lines.push(format!(
                 "  - AND,((IP-CIDR,{clean_host}/32,no-resolve),(DST-PORT,{port})),DIRECT"
             ));
+            if let Some(target) = udp_target {
+                lines.push(format!(
+                    "  - AND,((IP-CIDR,{clean_host}/32,no-resolve),(NETWORK,UDP)),{target}"
+                ));
+            }
         } else if clean_host.parse::<std::net::Ipv6Addr>().is_ok() {
             lines.push(format!(
                 "  - AND,((IP-CIDR6,{clean_host}/128,no-resolve),(DST-PORT,{port})),DIRECT"
             ));
+            if let Some(target) = udp_target {
+                lines.push(format!(
+                    "  - AND,((IP-CIDR6,{clean_host}/128,no-resolve),(NETWORK,UDP)),{target}"
+                ));
+            }
         } else if is_valid_rule_host(&clean_host) {
             lines.push(format!(
                 "  - AND,((DOMAIN,{clean_host}),(DST-PORT,{port})),DIRECT"
             ));
+            if let Some(target) = udp_target {
+                lines.push(format!(
+                    "  - AND,((DOMAIN,{clean_host}),(NETWORK,UDP)),{target}"
+                ));
+            }
         }
     }
     lines.push(format!("  {RULES_END}"));
     lines.join("\n")
 }
 
+/// Правила DIRECT в начало `rules:`, чтобы трафик к TURN, VK API и к порту VPS никогда не ушёл в туннель или петлю.
+pub fn rules_block(cfg: &VkTurnConfig) -> String {
+    rules_block_with_udp_target(cfg, None)
+}
+
 /// Сделано по образцу apply_rules в routing.rs:
 /// идемпотентно, с validate_marker_pair, с сохранением CRLF, блок вставляется сразу после строки `rules:`.
 pub fn apply_rules(yaml: &str, cfg: &VkTurnConfig) -> Result<String, String> {
     crate::routing::validate_marker_pair(yaml, RULES_BEGIN, RULES_END)?;
-    let cleaned = remove_rules(yaml);
+    let mut cleaned = remove_rules(yaml);
     if !cfg.enabled {
         return Ok(cleaned);
     }
+    let fallback_providers = non_vkturn_udp_providers(&cleaned);
+    let has_groups_section = cleaned.lines().any(|l| l.trim_end() == "proxy-groups:");
+    let udp_target = if !fallback_providers.is_empty() && has_groups_section {
+        cleaned = apply_vps_udp_group(&cleaned, &fallback_providers)?;
+        Some(VPS_UDP_GROUP_NAME)
+    } else {
+        None
+    };
     let eol = if cleaned.contains("\r\n") { "\r\n" } else { "\n" };
-    let block = rules_block(cfg).replace('\n', eol);
+    let block = rules_block_with_udp_target(cfg, udp_target).replace('\n', eol);
     let mut out = Vec::new();
     let mut inserted = false;
     for line in cleaned.lines() {
@@ -1072,10 +1181,11 @@ pub fn apply_rules(yaml: &str, cfg: &VkTurnConfig) -> Result<String, String> {
 }
 
 pub fn remove_rules(yaml: &str) -> String {
-    let eol = if yaml.contains("\r\n") { "\r\n" } else { "\n" };
+    let without_group = remove_vps_udp_group(yaml);
+    let eol = if without_group.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = Vec::new();
     let mut skip = false;
-    for line in yaml.lines() {
+    for line in without_group.lines() {
         let t = line.trim();
         if t == RULES_BEGIN {
             skip = true;

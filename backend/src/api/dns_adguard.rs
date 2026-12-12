@@ -559,7 +559,14 @@ pub async fn adguard_set_protection(
                     let _ = crate::adguard::set_protection(&state.http, &cfg.adguard, false).await;
                     return api_err(format!("Ошибка настройки DNS-редиректа iptables для AdGuard: {e}"));
                 }
-                let _ = crate::adguard::heal_adguard_live_config(&state.http, &cfg.adguard, Some(&cfg.rci.host)).await;
+                let is_wl_bs = crate::failover::is_whitelist_mode_or_bs_server(&cfg);
+                let _ = crate::adguard::heal_adguard_live_config_for_mode(
+                    &state.http,
+                    &cfg.adguard,
+                    Some(&cfg.rci.host),
+                    is_wl_bs,
+                )
+                .await;
             } else {
                 let mihomo_path = cfg.mihomo.config_path.clone();
                 let rm_res = tokio::task::spawn_blocking(move || {

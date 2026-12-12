@@ -122,7 +122,7 @@ pub fn build_routing_plan_full(
 ) -> RoutingPlan {
     let mut filtered: Vec<ActiveWanRoute> = active_wans
         .into_iter()
-        .filter(|w| w.weight > 0 && !w.wan.gateway.is_empty() && !w.wan.ipv4.is_empty())
+        .filter(|w| w.weight > 0 && !w.wan.linux_iface.is_empty() && !w.wan.ipv4.is_empty())
         .collect();
     filtered.sort_by_key(|w| w.wan.slot);
     if lan_cidrs.is_empty() {
@@ -582,6 +582,59 @@ pub async fn flush_conntrack_for_dropped_wan(wan_ip: &str, fwmark: u32) {
 #[cfg(not(unix))]
 pub async fn flush_conntrack_for_dropped_wan(_wan_ip: &str, _fwmark: u32) {}
 
+/// Формирует команды `ip route replace` для таблицы канала WAN, поддерживая link-scoped `/32` маршруты без `via <gateway>`.
+pub fn build_wan_table_route_cmds(w: &crate::multiwan::discovery::DiscoveredWan) -> Vec<Vec<String>> {
+    let tbl = w.table_id.to_string();
+    let gw = w.gateway.trim();
+    if gw.is_empty() {
+        vec![vec![
+            "route".into(), "replace".into(), "default".into(),
+            "dev".into(), w.linux_iface.clone(),
+            "scope".into(), "link".into(),
+            "src".into(), w.ipv4.clone(),
+            "table".into(), tbl,
+        ]]
+    } else {
+        vec![
+            vec![
+                "route".into(), "replace".into(), gw.to_string(),
+                "dev".into(), w.linux_iface.clone(),
+                "scope".into(), "link".into(),
+                "table".into(), tbl.clone(),
+            ],
+            vec![
+                "route".into(), "replace".into(), "default".into(),
+                "via".into(), gw.to_string(),
+                "dev".into(), w.linux_iface.clone(),
+                "src".into(), w.ipv4.clone(),
+                "table".into(), tbl,
+            ],
+        ]
+    }
+}
+
+/// Формирует аргументы `ip route replace default ...` для ECMP таблицы 189 (без `via` для link-scoped `/32` WAN).
+pub fn build_ecmp_route_args(active_wans: &[ActiveWanRoute]) -> Vec<String> {
+    let ecmp_tbl = ECMP_ROUTE_TABLE.to_string();
+    let mut ecmp_args: Vec<String> = vec![
+        "route".into(), "replace".into(), "default".into(),
+        "scope".into(), "global".into(), "table".into(), ecmp_tbl,
+    ];
+    for item in active_wans {
+        ecmp_args.push("nexthop".into());
+        let gw = item.wan.gateway.trim();
+        if !gw.is_empty() {
+            ecmp_args.push("via".into());
+            ecmp_args.push(gw.to_string());
+        }
+        ecmp_args.push("dev".into());
+        ecmp_args.push(item.wan.linux_iface.clone());
+        ecmp_args.push("weight".into());
+        ecmp_args.push(item.weight.max(1).to_string());
+    }
+    ecmp_args
+}
+
 #[cfg(unix)]
 async fn apply_wan_table_and_rules(item: &ActiveWanRoute) -> Result<(), String> {
     let w = &item.wan;
@@ -589,19 +642,9 @@ async fn apply_wan_table_and_rules(item: &ActiveWanRoute) -> Result<(), String> 
     let _ = run_cmd("sysctl", &["-w", &sysctl_key]).await;
 
     let tbl = w.table_id.to_string();
-    let _ = run_cmd(
-        "ip",
-        &["route", "replace", &w.gateway, "dev", &w.linux_iface, "scope", "link", "table", &tbl],
-    )
-    .await;
-    let _ = run_cmd(
-        "ip",
-        &[
-            "route", "replace", "default", "via", &w.gateway, "dev", &w.linux_iface,
-            "src", &w.ipv4, "table", &tbl,
-        ],
-    )
-    .await;
+    for route_args in build_wan_table_route_cmds(w) {
+        let _ = run_cmd_str("ip", &route_args).await;
+    }
 
     // fwmark-маршрутизация (pref 60..67) должна срабатывать ДО source-policy (pref 70..77)
     let legacy_src_pref = (50 + u32::from(w.slot)).to_string();
@@ -632,19 +675,7 @@ async fn apply_wan_table_and_rules(item: &ActiveWanRoute) -> Result<(), String> 
 #[cfg(unix)]
 async fn apply_ecmp_table_and_rule(plan: &RoutingPlan) {
     let ecmp_tbl = ECMP_ROUTE_TABLE.to_string();
-    let mut ecmp_args: Vec<String> = vec![
-        "route".into(), "replace".into(), "default".into(),
-        "scope".into(), "global".into(), "table".into(), ecmp_tbl.clone(),
-    ];
-    for item in &plan.active_wans {
-        ecmp_args.push("nexthop".into());
-        ecmp_args.push("via".into());
-        ecmp_args.push(item.wan.gateway.clone());
-        ecmp_args.push("dev".into());
-        ecmp_args.push(item.wan.linux_iface.clone());
-        ecmp_args.push("weight".into());
-        ecmp_args.push(item.weight.max(1).to_string());
-    }
+    let ecmp_args = build_ecmp_route_args(&plan.active_wans);
     let _ = run_cmd_str("ip", &ecmp_args).await;
     let _ = run_cmd("ip", &["rule", "del", "pref", "68"]).await;
     let lan_mark = mark_masked(LAN_DIRECT_MARK);
@@ -914,16 +945,23 @@ pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
     if plan.active_wans.is_empty() {
         return check_routing_integrity_full(plan, true, true, true, true, true, true, "", "");
     }
-    let out_jump_ok = crate::system::run_iptables_ok(&["-t", "mangle", "-C", "OUTPUT", "-j", CHAIN_OUT]);
-    let pre_jump_ok = crate::system::run_iptables_ok(&["-t", "mangle", "-C", "PREROUTING", "-j", CHAIN_PRE]);
-    let out_chain_ok = crate::system::run_iptables_ok(&["-t", "mangle", "-L", CHAIN_OUT, "-n"]);
-    let pre_chain_ok = crate::system::run_iptables_ok(&["-t", "mangle", "-L", CHAIN_PRE, "-n"]);
-    let nat_jump_ok = crate::system::run_iptables_ok(&["-t", "nat", "-C", "POSTROUTING", "-j", CHAIN_NAT]);
-    let nat_chain_ok = crate::system::run_iptables_ok(&["-t", "nat", "-L", CHAIN_NAT, "-n"]);
-    let (ip_rule_out, ip_route_all_out) = tokio::join!(
+    let ipt_future = tokio::task::spawn_blocking(|| {
+        (
+            crate::system::run_iptables_ok(&["-t", "mangle", "-C", "OUTPUT", "-j", CHAIN_OUT]),
+            crate::system::run_iptables_ok(&["-t", "mangle", "-C", "PREROUTING", "-j", CHAIN_PRE]),
+            crate::system::run_iptables_ok(&["-t", "mangle", "-L", CHAIN_OUT, "-n"]),
+            crate::system::run_iptables_ok(&["-t", "mangle", "-L", CHAIN_PRE, "-n"]),
+            crate::system::run_iptables_ok(&["-t", "nat", "-C", "POSTROUTING", "-j", CHAIN_NAT]),
+            crate::system::run_iptables_ok(&["-t", "nat", "-L", CHAIN_NAT, "-n"]),
+        )
+    });
+    let (ipt_res, ip_rule_out, ip_route_all_out) = tokio::join!(
+        ipt_future,
         run_cmd_stdout_local("ip", &["rule", "show"]),
         run_cmd_stdout_local("ip", &["-4", "route", "show", "table", "all"]),
     );
+    let (out_jump_ok, pre_jump_ok, out_chain_ok, pre_chain_ok, nat_jump_ok, nat_chain_ok) =
+        ipt_res.unwrap_or((false, false, false, false, false, false));
     check_routing_integrity_full(
         plan,
         out_jump_ok,

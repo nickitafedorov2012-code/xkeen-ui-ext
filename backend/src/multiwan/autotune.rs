@@ -640,7 +640,11 @@ impl AutoTuneManager {
             .await;
 
             // Ждём готовность текущего csq0 и снимаем базу
-            let base_streams = (crate::vkturn::effective_workers(orig_vk) as u8).max(10);
+            let threads_limit = crate::vkturn::active_profile(orig_vk).and_then(|p| p.threads_limit);
+            let base_streams = effective_autotune_vk_streams(
+                (crate::vkturn::effective_workers(orig_vk) as u8).max(10),
+                threads_limit,
+            );
             let base_connected = self.wait_vk_ready(state, base_streams, gen).await;
             let base_sample = self
                 .run_bench_script(
@@ -693,18 +697,27 @@ impl AutoTuneManager {
             vk_steps.push(base_step.clone());
 
             let mut working_links = orig_vk.links.clone();
+            let mut created_calls: Vec<(String, String)> = Vec::new();
             let vk_token = crate::vkturn::selected_vk_token(orig_vk).map(|s| s.to_string());
             let mut prev_best_mbps = base_step.csq0_mbps;
             let mut prev_cpu = base_step.cpu_max_core_pct;
             let mut step_links_map: Vec<Vec<String>> = vec![working_links.clone()];
+            let mut tested_pairs: Vec<(usize, u8)> = vec![(base_step.links_count, base_step.streams)];
 
             // Идём по динамической лестнице пока остаются ресурсы CPU и скорость растёт
             for (s_idx, cand) in VK_LADDER_STEPS.iter().enumerate() {
                 if self.is_cancelled(gen) {
+                    if let Some(ref tok) = vk_token {
+                        let cids: Vec<String> = created_calls.iter().map(|(_, id)| id.clone()).collect();
+                        crate::vkturn::finish_vk_calls_batch(&state.http, tok, &cids).await;
+                    }
                     return Err("cancelled".to_string());
                 }
-                // Пропускаем ступени, которые не превосходят текущую базу по ссылкам и потокам
-                if cand.links <= base_step.links_count && cand.streams <= base_step.streams {
+                let cand_streams = effective_autotune_vk_streams(cand.streams, threads_limit);
+                // Пропускаем ступени, которые не превосходят текущую базу или уже замерены после ограничения threads_limit
+                if (cand.links <= base_step.links_count && cand_streams <= base_step.streams)
+                    || tested_pairs.contains(&(cand.links, cand_streams))
+                {
                     continue;
                 }
                 // Если уже упёрлись в CPU на предыдущем шаге — останавливаемся
@@ -739,8 +752,11 @@ impl AutoTuneManager {
                         None,
                     )
                     .await;
-                    match create_vk_call_link(&state.http, tok).await {
-                        Ok(link) => {
+                    match crate::vkturn::start_vk_call(&state.http, tok).await {
+                        Ok((link, call_id)) => {
+                            if !call_id.trim().is_empty() {
+                                created_calls.push((link.clone(), call_id));
+                            }
                             working_links.push(link);
                             let mut st = self.status.write().await;
                             push_log(
@@ -749,7 +765,7 @@ impl AutoTuneManager {
                             );
                             tokio::time::sleep(Duration::from_millis(600)).await;
                         }
-                        Err(e) => {
+                        Err((_, e)) => {
                             let mut st = self.status.write().await;
                             push_log(&mut st.log_lines, format!("  Не удалось создать ссылку VK: {e}"));
                             break;
@@ -770,6 +786,7 @@ impl AutoTuneManager {
                     break;
                 }
 
+                tested_pairs.push((cand.links, cand_streams));
                 let step_links = working_links[..cand.links].to_vec();
                 let pct = (58 + (s_idx as u8) * 7).min(90);
                 self.update_progress(
@@ -777,11 +794,11 @@ impl AutoTuneManager {
                     pct,
                     format!(
                         "VK-туннель: запуск {} ссыл. / {} потоков…",
-                        cand.links, cand.streams
+                        cand.links, cand_streams
                     ),
                     Some(format!(
                         "  Шаг VK: {} ссыл. / {} пот. (extra_threads={})",
-                        cand.links, cand.streams, cand.extra_threads
+                        cand.links, cand_streams, cand.extra_threads
                     )),
                 )
                 .await;
@@ -789,14 +806,18 @@ impl AutoTuneManager {
                 apply_vkturn_step(
                     state,
                     &step_links,
-                    cand.streams,
+                    cand_streams,
                     cand.extra_threads,
                     cand.allow_hash_redistribution,
                 )
                 .await?;
 
-                let connected = self.wait_vk_ready(state, cand.streams, gen).await;
+                let connected = self.wait_vk_ready(state, cand_streams, gen).await;
                 if self.is_cancelled(gen) {
+                    if let Some(ref tok) = vk_token {
+                        let cids: Vec<String> = created_calls.iter().map(|(_, id)| id.clone()).collect();
+                        crate::vkturn::finish_vk_calls_batch(&state.http, tok, &cids).await;
+                    }
                     return Err("cancelled".to_string());
                 }
 
@@ -805,13 +826,13 @@ impl AutoTuneManager {
                     (pct + 3).min(92),
                     format!(
                         "VK-туннель: замер {} ссыл. / {} потоков ({} с)…",
-                        cand.links, cand.streams, dur
+                        cand.links, cand_streams, dur
                     ),
                     None,
                 )
                 .await;
 
-                let sample = self
+                let sample = match self
                     .run_bench_script(
                         &script_path,
                         Some(crate::vkturn::TUN_IFACE),
@@ -821,12 +842,22 @@ impl AutoTuneManager {
                         TUNNEL_URLS,
                         gen,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Some(ref tok) = vk_token {
+                            let cids: Vec<String> = created_calls.iter().map(|(_, id)| id.clone()).collect();
+                            crate::vkturn::finish_vk_calls_batch(&state.http, tok, &cids).await;
+                        }
+                        return Err(e);
+                    }
+                };
 
                 let step_res = VkStepBenchResult {
-                    label: format!("{} ссыл. / {} пот.", cand.links, cand.streams),
+                    label: format!("{} ссыл. / {} пот.", cand.links, cand_streams),
                     links_count: cand.links,
-                    streams: cand.streams,
+                    streams: cand_streams,
                     extra_threads: cand.extra_threads,
                     allow_hash_redistribution: cand.allow_hash_redistribution,
                     connected_streams: connected,
@@ -888,6 +919,23 @@ impl AutoTuneManager {
                 best_vk_redist = Some(best.allow_hash_redistribution);
                 let mut st = self.status.write().await;
                 st.vk_steps = vk_steps.clone();
+            }
+
+            // H-12: закрываем временные звонки VK, которые не вошли в финальный применяемый профиль
+            if let Some(ref tok) = vk_token {
+                let kept_links: Vec<String> = if req.auto_apply {
+                    best_vk_links.clone().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let to_close: Vec<String> = created_calls
+                    .into_iter()
+                    .filter(|(lnk, _)| !kept_links.iter().any(|k| k == lnk))
+                    .map(|(_, id)| id)
+                    .collect();
+                if !to_close.is_empty() {
+                    crate::vkturn::finish_vk_calls_batch(&state.http, tok, &to_close).await;
+                }
             }
         }
 
@@ -1132,38 +1180,20 @@ pub fn select_best_vk_step_index(steps: &[VkStepBenchResult]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// Ограничение числа потоков шага автотюна с учётом `threads_limit` активного профиля (H-12).
+pub fn effective_autotune_vk_streams(requested: u8, threads_limit: Option<u8>) -> u8 {
+    match threads_limit {
+        Some(lim) if lim > 0 => requested.min(lim.max(5)).max(5),
+        _ => requested.max(5),
+    }
+}
+
 /// Создаёт новую ссылку звонка VK через официальный метод calls.start (без логирования токена).
 pub async fn create_vk_call_link(http: &reqwest::Client, vk_token: &str) -> Result<String, String> {
-    let tok = vk_token.trim();
-    if tok.is_empty() {
-        return Err("Токен VK отсутствует".to_string());
-    }
-    let resp = http
-        .post("https://api.vk.com/method/calls.start")
-        .timeout(Duration::from_secs(12))
-        .form(&[("v", "5.199"), ("access_token", tok)])
-        .send()
+    crate::vkturn::start_vk_call(http, vk_token)
         .await
-        .map_err(|e| format!("Сетевая ошибка VK API: {e}"))?;
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Некорректный JSON от VK API: {e}"))?;
-    if let Some(link) = val
-        .get("response")
-        .and_then(|r| r.get("join_link"))
-        .and_then(|l| l.as_str())
-    {
-        if link.starts_with("https://vk.com/call/join/") {
-            return Ok(link.to_string());
-        }
-    }
-    let err_msg = val
-        .get("error")
-        .and_then(|e| e.get("error_msg"))
-        .and_then(|m| m.as_str())
-        .unwrap_or("неизвестный ответ VK API");
-    Err(format!("VK API calls.start: {err_msg}"))
+        .map(|(link, _)| link)
+        .map_err(|(_, e)| e)
 }
 
 async fn deploy_bench_script() -> Result<std::path::PathBuf, String> {
@@ -1222,7 +1252,11 @@ async fn apply_vkturn_step(
     let _guard = state.vkturn.config_update_lock.lock().await;
     let l = links.to_vec();
     let saved = crate::vkturn::commit_vkturn(state, move |v| {
-        v.links = l;
+        if !l.is_empty() {
+            v.links = l;
+            v.vk_hash_mode = "manual".to_string();
+            v.auth_mode = "manual".to_string();
+        }
         crate::config::set_vkturn_streams(v, streams);
         v.extra_threads = extra_threads;
         v.allow_hash_redistribution = allow_hash_redistribution;

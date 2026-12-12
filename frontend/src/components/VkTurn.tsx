@@ -66,6 +66,14 @@ export default function VkTurn({ notify }: VkTurnProps) {
   const [testingPing, setTestingPing] = useState(false)
   const [testResult, setTestResult] = useState<{ delay: number | null; at: Date } | null>(null)
   const authAutoFocusedRef = useRef(false)
+  const installAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    return () => {
+      installAbortRef.current?.abort()
+      installAbortRef.current = null
+    }
+  }, [])
 
   const handleSelectTab = useCallback((tab: VkTurnSubTab) => {
     setActiveTab(tab)
@@ -164,6 +172,9 @@ export default function VkTurn({ notify }: VkTurnProps) {
   }
 
   const handleInstallCore = async () => {
+    installAbortRef.current?.abort()
+    const abortCtrl = new AbortController()
+    installAbortRef.current = abortCtrl
     setActionPending(true)
     try {
       await vkTurnAction('install_core')
@@ -172,14 +183,22 @@ export default function VkTurn({ notify }: VkTurnProps) {
         getVkTurnStatus,
         (st) => setStatus(st),
         vkTurnTiming.installPollMs,
+        undefined,
+        abortCtrl.signal,
       )
       notify('Ядро focsq успешно установлено')
       await fetchStatus()
     } catch (err) {
+      if (abortCtrl.signal.aborted) return
       notify(errMessage(err, 'Ошибка установки ядра focsq'), true)
       await fetchStatus()
     } finally {
-      setActionPending(false)
+      if (installAbortRef.current === abortCtrl) {
+        installAbortRef.current = null
+      }
+      if (!abortCtrl.signal.aborted) {
+        setActionPending(false)
+      }
     }
   }
 

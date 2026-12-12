@@ -568,9 +568,14 @@ pub fn parse_ss_uri(uri: &str) -> Option<Value> {
     parse_ss_uri_checked(uri).ok()
 }
 
-/// Парсинг ссылки VMess: `vmess://BASE64(JSON)`
+/// Парсинг ссылки VMess: `vmess://BASE64(JSON)[?query][#fragment]` (L-04).
 pub fn parse_vmess_uri(uri: &str) -> Option<Value> {
-    let b64 = uri.strip_prefix("vmess://")?;
+    let raw_b64 = uri.strip_prefix("vmess://")?.trim();
+    let b64 = raw_b64
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(raw_b64)
+        .trim();
     let decoded_bytes = base64_decode(b64).ok()?;
     let json_val: Value = serde_json::from_slice(&decoded_bytes).ok()?;
 
@@ -1313,68 +1318,13 @@ pub fn convert_subscription_to_mihomo_yaml(raw_content: &str) -> Result<(String,
     Ok((yaml, count))
 }
 
-/// Преобразование подписки в YAML с возвратом списка отклонённых узлов `(строка/имя, причина)` (баг 79).
+pub const MAX_SUBSCRIPTION_PROXIES: usize = 512;
+
+/// Преобразование подписки в YAML с возвратом списка отклонённых узлов `(строка/имя, причина)` (баг 79 / H-13).
 pub fn convert_subscription_to_mihomo_yaml_with_report(
     raw_content: &str,
 ) -> Result<(String, usize, Vec<(String, String)>), String> {
-    let decoded_text = if let Ok(bytes) = base64_decode(raw_content.trim()) {
-        if let Ok(text) = String::from_utf8(bytes) {
-            let t = text.trim();
-            if t.contains("://") || (t.starts_with('[') && t.contains("\"remarks\"")) {
-                text
-            } else {
-                raw_content.to_string()
-            }
-        } else {
-            raw_content.to_string()
-        }
-    } else {
-        raw_content.to_string()
-    };
-
-    let mut proxies = Vec::new();
-    let mut rejected: Vec<(String, String)> = Vec::new();
-    let trimmed = decoded_text.trim();
-
-    // 1. Попытка распарсить как Xray/V2Ray JSON-массив подписки
-    if trimmed.starts_with('[') {
-        if let Ok(profiles) = serde_json::from_str::<Vec<Value>>(trimmed) {
-            for p in &profiles {
-                if let Some(proxy_val) = parse_xray_json_profile(p) {
-                    proxies.push(proxy_val);
-                } else {
-                    let hint = p
-                        .get("remarks")
-                        .and_then(|r| r.as_str())
-                        .unwrap_or("xray-json-profile")
-                        .to_string();
-                    rejected.push((hint, "неподдерживаемый или неполный Xray JSON-профиль".to_string()));
-                }
-            }
-        }
-    }
-
-    // 2. Если не JSON, парсим построчно (VLESS/Hysteria2/Trojan/SS/VMess URI ссылки)
-    if proxies.is_empty() {
-        for line in decoded_text.lines() {
-            let trimmed_line = line.trim();
-            if trimmed_line.is_empty() || trimmed_line.starts_with('#') || trimmed_line.starts_with("//") {
-                continue;
-            }
-            match parse_v2ray_line_checked(trimmed_line) {
-                Ok(proxy_val) => proxies.push(proxy_val),
-                Err(reason) => {
-                    let label = trimmed_line
-                        .split_once('#')
-                        .map(|(_, f)| percent_decode(f))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| trimmed_line.chars().take(48).collect());
-                    rejected.push((label, reason));
-                }
-            }
-        }
-    }
-
+    let (proxies, rejected) = parse_subscription_nodes_bounded(raw_content, MAX_SUBSCRIPTION_PROXIES);
     if proxies.is_empty() {
         return Err("Не удалось распарсить ни одного сервера из подписки V2Ray/Base64/JSON".into());
     }
@@ -1746,5 +1696,25 @@ mod tests {
         assert!(parse_vless_uri_checked("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:99999#BadPort").is_err());
         assert!(parse_vless_uri_checked("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:abc#BadPort").is_err());
         assert!(parse_vless_uri_checked("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:0#ZeroPort").is_err());
+    }
+
+    #[test]
+    fn regression_l04_parse_vmess_uri_strips_fragment_and_query() {
+        use base64::Engine as _;
+        let payload = serde_json::json!({
+            "v": "2",
+            "ps": "VmessFragmentTest",
+            "add": "1.2.3.4",
+            "port": "443",
+            "id": "11111111-1111-1111-1111-111111111111",
+            "aid": "0"
+        })
+        .to_string();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload.as_bytes());
+        let uri = format!("vmess://{b64}?type=ws#VmessFragment");
+        let parsed = parse_vmess_uri(&uri).expect("vmess URI with query and fragment must parse");
+        assert_eq!(parsed["server"], "1.2.3.4");
+        assert_eq!(parsed["port"], 443);
+        assert_eq!(parsed["name"], "VmessFragmentTest");
     }
 }

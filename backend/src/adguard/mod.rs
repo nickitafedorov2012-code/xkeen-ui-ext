@@ -1804,4 +1804,36 @@ mod regression_bug_115_tests {
         assert!(src.contains("fetch_to_file_bounded_with_proxy"), "must stream download directly to disk");
         assert!(src.contains("pub async fn start_adguard_install("), "must support async background install with progress");
     }
+
+    #[test]
+    fn regression_section6_adguard_bs_mode_strips_foreign_upstreams_and_sets_parallel() {
+        let legacy_yaml = "\
+dns:
+  port: 5353
+  upstream_mode: load_balance
+  upstream_dns:
+    - https://dns.google/dns-query
+    - 1.1.1.1
+    - 8.8.8.8
+    - https://common.dot.dns.yandex.net/dns-query
+  bootstrap_dns:
+    - 1.1.1.1
+    - 77.88.8.8
+";
+        let (healed_bs, changed_bs) =
+            super::yaml::sanitize_and_heal_adguard_yaml_with_mode(legacy_yaml, 5354, 7892, true);
+        assert!(changed_bs);
+        assert!(healed_bs.contains("port: 5354"));
+        assert!(healed_bs.contains("upstream_mode: parallel"), "must migrate load_balance to parallel:\n{healed_bs}");
+        assert!(!healed_bs.contains("dns.google"), "BS mode must strip blocked dns.google:\n{healed_bs}");
+        assert!(!healed_bs.contains("1.1.1.1"), "BS mode must strip blocked 1.1.1.1:\n{healed_bs}");
+        assert!(!healed_bs.contains("8.8.8.8"), "BS mode must strip blocked 8.8.8.8:\n{healed_bs}");
+        assert!(healed_bs.contains("dns.yandex.net") || healed_bs.contains("77.88.8.8"), "must preserve reachable RU/fallback DNS:\n{healed_bs}");
+
+        let (healed_normal, changed_normal) =
+            super::yaml::sanitize_and_heal_adguard_yaml_with_mode(legacy_yaml, 5354, 7892, false);
+        assert!(changed_normal);
+        assert!(healed_normal.contains("upstream_mode: parallel"), "must still migrate load_balance to parallel:\n{healed_normal}");
+        assert!(healed_normal.contains("dns.google"), "non-BS mode preserves custom user upstreams (Bug 114):\n{healed_normal}");
+    }
 }

@@ -1473,7 +1473,14 @@ pub fn spawn_adguard_monitor(state: AppState) {
 
             // Автономное устранение петель (1053) через live API
             if agh_status.running {
-                let _ = crate::adguard::heal_adguard_live_config(&state.http, &adguard_cfg, Some(&router_ip)).await;
+                let is_wl_bs = crate::failover::is_whitelist_mode_or_bs_server(state.cfg_snapshot().await.as_ref());
+                let _ = crate::adguard::heal_adguard_live_config_for_mode(
+                    &state.http,
+                    &adguard_cfg,
+                    Some(&router_ip),
+                    is_wl_bs,
+                )
+                .await;
             }
 
             // G-02: десятки синхронных iptables-вызовов внутри is_adguard_iptables_active
@@ -1491,15 +1498,18 @@ pub fn spawn_adguard_monitor(state: AppState) {
                 if iptables_active {
                     let _ = crate::adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
                 }
-                let mut proc_running = agh_status.running;
+                #[cfg(not(target_os = "linux"))]
+                let proc_running = agh_status.running;
                 #[cfg(target_os = "linux")]
-                if !proc_running {
-                    proc_running = tokio::task::spawn_blocking(|| {
+                let proc_running = if !agh_status.running {
+                    tokio::task::spawn_blocking(|| {
                         crate::system::is_process_running("AdGuardHome")
                     })
                     .await
-                    .unwrap_or(false);
-                }
+                    .unwrap_or(false)
+                } else {
+                    true
+                };
                 if should_stop_idle_adguard(
                     enabled,
                     adguard_cfg.integration_choice_locked,
@@ -1590,7 +1600,7 @@ pub fn spawn_adguard_monitor(state: AppState) {
                                     "[WATCHDOG] ⚠️ Удалён недоступный AdGuard DNS (127.0.0.1:{}) из Mihomo config.yaml, перезагружаем Mihomo...",
                                     dns_port
                                 );
-                                if let Err(e) = tx.commit().await {
+                                if let Err(e) = tx.commit_and_reload().await {
                                     log_w!("[WATCHDOG] Не удалось атомарно удалить AdGuard DNS из config.yaml: {}", e);
                                 }
                             }
@@ -1608,7 +1618,7 @@ pub fn spawn_adguard_monitor(state: AppState) {
                                         "[WATCHDOG] ✓ AdGuard DNS (127.0.0.1:{}) восстановлен в Mihomo config.yaml, перезагружаем Mihomo...",
                                         dns_port
                                     );
-                                    if let Err(e) = tx.commit().await {
+                                    if let Err(e) = tx.commit_and_reload().await {
                                         log_w!("[WATCHDOG] Не удалось атомарно восстановить AdGuard DNS в config.yaml: {}", e);
                                     }
                                 }
@@ -2275,7 +2285,7 @@ pub async fn run_flow_auto_select_tick(state: &AppState) {
         if crate::mihomo::switch_flow_server(state, &target).await.is_ok() {
             if let Ok(mut tx) = crate::transaction::ConfigTx::begin(state).await {
                 tx.config_mut().flow_server = Some(target.clone());
-                let _ = tx.commit().await;
+                let _ = tx.commit_without_reload().await;
             }
             log_i!("[FLOW-AUTO] Фоновый автоподбор переключил Google AI на '{target}'");
         }
@@ -3558,5 +3568,37 @@ mod structural_regression_tests {
         let (st, prog, _) = super::compute_service_status(false, true);
         assert_eq!(st, "running");
         assert_eq!(prog, 100);
+    }
+
+    #[test]
+    fn regression_c01_watchdog_persists_adguard_and_flow_config_on_disk() {
+        let src = include_str!("watchdog.rs");
+        let agh_section = src
+            .split("pub fn spawn_adguard_monitor(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn spawn_mihomo_health_monitor(").next())
+            .expect("spawn_adguard_monitor must exist");
+        assert!(
+            !agh_section.contains("tx.commit().await"),
+            "C-01: spawn_adguard_monitor must NOT use RAM-only tx.commit().await"
+        );
+        assert!(
+            agh_section.contains("tx.commit_and_reload().await"),
+            "C-01: spawn_adguard_monitor must persist config changes via commit_and_reload()"
+        );
+
+        let flow_section = src
+            .split("pub async fn run_flow_auto_select_tick(")
+            .nth(1)
+            .and_then(|s| s.split("pub fn spawn_flow_auto_select_loop(").next())
+            .expect("run_flow_auto_select_tick must exist");
+        assert!(
+            !flow_section.contains("tx.commit().await"),
+            "C-01: run_flow_auto_select_tick must NOT use RAM-only tx.commit().await"
+        );
+        assert!(
+            flow_section.contains("commit_without_reload()"),
+            "C-01: run_flow_auto_select_tick must persist flow_server via commit_without_reload()"
+        );
     }
 }

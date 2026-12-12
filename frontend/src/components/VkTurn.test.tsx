@@ -456,4 +456,23 @@ describe('VkTurn 4-tab UI (focsq)', () => {
     expect(toggleBtn).not.toBeNull()
     expect(toggleBtn.disabled).toBe(true)
   })
+
+  it('aborts core install polling promptly when AbortSignal triggers (L-07)', async () => {
+    const ac = new AbortController()
+    let calls = 0
+    const poll = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) {
+        ac.abort()
+      }
+      return makeStatus({
+        installed: false,
+        install: { running: true, downloaded: 1024, total: 10240, error: null },
+      })
+    })
+    await expect(
+      waitForCoreInstall(poll as any, () => {}, 10, 10000, ac.signal),
+    ).resolves.toBeUndefined()
+    expect(calls).toBe(1)
+  })
 })

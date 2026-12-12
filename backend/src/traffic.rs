@@ -246,7 +246,13 @@ pub fn load_stats_from_disk(path: &std::path::Path) {
 static LAST_SAVED_TRAFFIC: std::sync::OnceLock<std::sync::Mutex<Option<(u64, u64, u64, std::collections::HashMap<String, u64>)>>> =
     std::sync::OnceLock::new();
 
+static STATS_SAVE_MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+static STATS_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn save_stats_to_disk() {
+    let _save_guard = STATS_SAVE_MUTEX
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock();
     let path_opt = {
         let lock = STATS_PATH.read().ok();
         lock.and_then(|guard| guard.clone())
@@ -284,10 +290,15 @@ pub fn save_stats_to_disk() {
         provider_deltas: deltas.clone(),
     };
     if let Ok(json_str) = serde_json::to_string_pretty(&stats) {
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, json_str.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = Some((direct_bytes, proxy_bytes, whitelist_bytes, deltas));
+        let seq = STATS_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        if std::fs::write(&tmp, json_str.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, &path).is_ok() {
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((direct_bytes, proxy_bytes, whitelist_bytes, deltas));
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
@@ -301,15 +312,19 @@ pub fn reset_traffic(target: &str) -> TrafficSnapshot {
         }
         "proxy" | "vps" => {
             TOTAL_PROXY_BYTES.store(0, Ordering::Relaxed);
+            TOTAL_PROXY_DOWN_BYTES.store(0, Ordering::Relaxed);
         }
         "whitelist" | "bs" => {
             TOTAL_WHITELIST_BYTES.store(0, Ordering::Relaxed);
+            TOTAL_WHITELIST_DOWN_BYTES.store(0, Ordering::Relaxed);
         }
         _ => {
             // "all"
             TOTAL_DIRECT_BYTES.store(0, Ordering::Relaxed);
             TOTAL_PROXY_BYTES.store(0, Ordering::Relaxed);
             TOTAL_WHITELIST_BYTES.store(0, Ordering::Relaxed);
+            TOTAL_PROXY_DOWN_BYTES.store(0, Ordering::Relaxed);
+            TOTAL_WHITELIST_DOWN_BYTES.store(0, Ordering::Relaxed);
         }
     }
     save_stats_to_disk();
@@ -821,6 +836,7 @@ async fn run_wan_polling() {
 
     let mut prev_direct_rx = 0u64;
     let mut prev_direct_tx = 0u64;
+    let mut prev_direct_time = Instant::now();
     let mut direct_initialized = false;
 
     let mut interval = tokio::time::interval(Duration::from_millis(1000));
@@ -870,6 +886,9 @@ async fn run_wan_polling() {
             .await
             .ok()
             .flatten();
+        let direct_now = Instant::now();
+        let dir_dt = direct_now.duration_since(prev_direct_time).as_secs_f64().max(0.1);
+        prev_direct_time = direct_now;
         let (d_down, d_up, is_hw) = if let Some((cur_dir_rx, cur_dir_tx)) = direct_sample {
             if !direct_initialized {
                 prev_direct_rx = cur_dir_rx;
@@ -882,8 +901,8 @@ async fn run_wan_polling() {
                 prev_direct_rx = cur_dir_rx;
                 prev_direct_tx = cur_dir_tx;
 
-                let dir_down_speed = (delta_rx as f64 / dt) as u64;
-                let dir_up_speed = (delta_tx as f64 / dt) as u64;
+                let dir_down_speed = (delta_rx as f64 / dir_dt) as u64;
+                let dir_up_speed = (delta_tx as f64 / dir_dt) as u64;
                 TOTAL_DIRECT_BYTES.fetch_add(delta_rx + delta_tx, Ordering::Relaxed);
                 (dir_down_speed, dir_up_speed, true)
             }
@@ -891,7 +910,8 @@ async fn run_wan_polling() {
             // Безопасный fallback (Windows-среда разработки или при недоступности iptables)
             let d_down = wan_rx_speed.saturating_sub(total_proxy_down);
             let d_up = wan_tx_speed.saturating_sub(total_proxy_up);
-            TOTAL_DIRECT_BYTES.fetch_add(d_down + d_up, Ordering::Relaxed);
+            let delta_bytes = ((d_down + d_up) as f64 * dt).round() as u64;
+            TOTAL_DIRECT_BYTES.fetch_add(delta_bytes, Ordering::Relaxed);
             (d_down, d_up, false)
         };
 
@@ -1471,5 +1491,22 @@ mod tests {
         assert_eq!(d_closed.proxy_bytes, 1000);
         assert_eq!(d_closed.provider_deltas.get("sub_a"), Some(&1000));
         reset_traffic("all");
+    }
+
+    #[test]
+    fn regression_l03_reset_traffic_clears_down_byte_totals() {
+        TOTAL_PROXY_BYTES.store(100, Ordering::Relaxed);
+        TOTAL_PROXY_DOWN_BYTES.store(80, Ordering::Relaxed);
+        TOTAL_WHITELIST_BYTES.store(200, Ordering::Relaxed);
+        TOTAL_WHITELIST_DOWN_BYTES.store(150, Ordering::Relaxed);
+
+        reset_traffic("vps");
+        assert_eq!(TOTAL_PROXY_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL_PROXY_DOWN_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL_WHITELIST_DOWN_BYTES.load(Ordering::Relaxed), 150);
+
+        reset_traffic("whitelist");
+        assert_eq!(TOTAL_WHITELIST_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL_WHITELIST_DOWN_BYTES.load(Ordering::Relaxed), 0);
     }
 }

@@ -159,14 +159,14 @@ fn strip_empty_rule_providers_header(yaml: &str) -> String {
 }
 
 fn sync_zxc_rule_providers(yaml: &str, enable: bool, proxy_target: &str) -> String {
-    let cleaned = strip_empty_rule_providers_header(&strip_marker_block(yaml, ZXC_PROVIDERS_BEGIN, ZXC_PROVIDERS_END));
+    let without_auto = strip_marker_block(yaml, ZXC_PROVIDERS_BEGIN, ZXC_PROVIDERS_END);
     if !enable {
-        return cleaned;
+        return strip_empty_rule_providers_header(&without_auto);
     }
 
     let eol = if yaml.contains("\r\n") { "\r\n" } else { "\n" };
     let had_trailing = yaml.ends_with('\n');
-    let lines: Vec<&str> = cleaned.lines().collect();
+    let lines: Vec<&str> = without_auto.lines().collect();
     let existing = collect_existing_rule_provider_names(&lines);
 
     let mut block: Vec<String> = Vec::new();
@@ -180,7 +180,7 @@ fn sync_zxc_rule_providers(yaml: &str, enable: bool, proxy_target: &str) -> Stri
 
     // Если все провайдеры уже прописаны вручную, ничего не дублируем
     if block.len() <= 2 {
-        return cleaned;
+        return strip_empty_rule_providers_header(&without_auto);
     }
 
     let rp_pos = lines.iter().position(|l| !l.starts_with(' ') && l.trim() == "rule-providers:");

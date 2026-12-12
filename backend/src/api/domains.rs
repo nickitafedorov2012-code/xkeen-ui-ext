@@ -271,8 +271,11 @@ pub async fn force_add_domain(
         return api_err(e);
     }
 
+    let cfg_for_override = tx.config().clone();
+    drop(tx);
+
     if sync_override {
-        let _ = crate::override_sync::sync_from_config(tx.config(), &[]).await;
+        let _ = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await;
     }
 
     // Если передан ID конкретного соединения — закрываем его немедленно

@@ -646,21 +646,12 @@ pub async fn get_devices(
     current_client_ip: &str,
 ) -> Result<Vec<Device>, String> {
     let token = ensure_auth(http, cfg).await?;
-    let base = cfg.base_url();
-    let tk = token.clone();
 
     let mk_get = |path: &'static str| {
         let http = http.clone();
-        let base = base.clone();
-        let tk = tk.clone();
-        async move {
-            let mut req = http.get(format!("{base}{path}")).timeout(std::time::Duration::from_secs(4));
-            if !tk.is_empty() {
-                req = req.header("X-Ndma-Tkn", &tk);
-            }
-            let resp = req.send().await.ok()?;
-            resp.json::<Value>().await.ok()
-        }
+        let cfg_cl = cfg.clone();
+        let tk = token.clone();
+        async move { rci_get(&http, &cfg_cl, &tk, path).await.ok() }
     };
 
     let (hotspot_cfg, shape, runtime) = tokio::join!(

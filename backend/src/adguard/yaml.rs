@@ -52,8 +52,54 @@ pub fn detect_agh_loop_risk(
     (false, None)
 }
 
-/// Очистка списка upstream_dns AdGuard Home от локальных петель; запасные резолверы — только если список опустел
+/// Определяет, относится ли upstream DNS к заблокированным за белыми списками публичным резолверам (Косяк #6).
+pub fn is_whitelist_blocked_upstream(upstream: &str) -> bool {
+    let low = upstream.trim().to_ascii_lowercase();
+    if low.is_empty() || low.starts_with('#') {
+        return false;
+    }
+    const BLOCKED_HOSTS: &[&str] = &[
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8",
+        "8.8.4.4",
+        "9.9.9.9",
+        "149.112.112.112",
+        "dns.google",
+        "cloudflare-dns.com",
+        "dns.quad9.net",
+        "94.140.14.14",
+        "94.140.15.15",
+        "dns.adguard.com",
+        "dns.adguard-dns.com",
+    ];
+    let stripped = low
+        .strip_prefix("https://")
+        .or_else(|| low.strip_prefix("http://"))
+        .or_else(|| low.strip_prefix("tls://"))
+        .or_else(|| low.strip_prefix("quic://"))
+        .or_else(|| low.strip_prefix("h3://"))
+        .or_else(|| low.strip_prefix("sdns://"))
+        .unwrap_or(&low);
+    let host_port = stripped.split('/').next().unwrap_or(stripped);
+    let host = if let Some(h) = host_port.strip_prefix('[') {
+        h.split(']').next().unwrap_or(h)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    BLOCKED_HOSTS.iter().any(|b| host == *b)
+}
+
+/// Очистка списка upstream_dns AdGuard Home от локальных петель (и недоступных за БС апстримов при `whitelist_mode`).
 pub fn clean_adguard_upstreams(upstreams: &[String], router_ip: Option<&str>) -> (Vec<String>, bool) {
+    clean_adguard_upstreams_with_mode(upstreams, router_ip, false)
+}
+
+pub fn clean_adguard_upstreams_with_mode(
+    upstreams: &[String],
+    router_ip: Option<&str>,
+    whitelist_mode: bool,
+) -> (Vec<String>, bool) {
     let r_ip = router_ip.map(str::trim).filter(|s| !s.is_empty());
     let mut modified = false;
 
@@ -85,6 +131,10 @@ pub fn clean_adguard_upstreams(upstreams: &[String], router_ip: Option<&str>) ->
                     return false;
                 }
             }
+            if whitelist_mode && is_whitelist_blocked_upstream(s) {
+                modified = true;
+                return false;
+            }
             true
         })
         .collect();
@@ -101,6 +151,14 @@ pub fn clean_adguard_upstreams(upstreams: &[String], router_ip: Option<&str>) ->
 
 /// Очистка bootstrap_dns AdGuard Home от локальных петель
 pub fn clean_adguard_bootstrap_dns(bootstrap: &[String], router_ip: Option<&str>) -> (Vec<String>, bool) {
+    clean_adguard_bootstrap_dns_with_mode(bootstrap, router_ip, false)
+}
+
+pub fn clean_adguard_bootstrap_dns_with_mode(
+    bootstrap: &[String],
+    router_ip: Option<&str>,
+    whitelist_mode: bool,
+) -> (Vec<String>, bool) {
     let r_ip = router_ip.map(str::trim).filter(|s| !s.is_empty());
     let mut modified = false;
 
@@ -121,6 +179,10 @@ pub fn clean_adguard_bootstrap_dns(bootstrap: &[String], router_ip: Option<&str>
                     return false;
                 }
             }
+            if whitelist_mode && is_whitelist_blocked_upstream(s) {
+                modified = true;
+                return false;
+            }
             true
         })
         .collect();
@@ -135,17 +197,23 @@ pub fn clean_adguard_bootstrap_dns(bootstrap: &[String], router_ip: Option<&str>
 
 /// Лечение всех найденных файлов AdGuardHome.yaml на диске
 pub async fn heal_all_adguard_yaml_configs(dns_port: u16) {
+    heal_all_adguard_yaml_configs_with_mode(dns_port, false).await;
+}
+
+pub async fn heal_all_adguard_yaml_configs_with_mode(dns_port: u16, whitelist_mode: bool) {
     let standard = [
         "/opt/etc/AdGuardHome/AdGuardHome.yaml",
         "/opt/etc/AdGuardHome.yaml",
         "/opt/AdGuardHome/AdGuardHome.yaml",
         "/opt/root/AdGuardHome/AdGuardHome.yaml",
     ];
+    let mixed_port = crate::routing::mihomo_mixed_port_from_path(&crate::config::MihomoConfig::default().config_path);
     for path_str in &standard {
         let p = std::path::Path::new(path_str);
         if p.is_file() {
             if let Ok(content) = tokio::fs::read_to_string(p).await {
-                let (healed, changed) = sanitize_and_heal_adguard_yaml(&content, dns_port);
+                let (healed, changed) =
+                    sanitize_and_heal_adguard_yaml_with_mode(&content, dns_port, mixed_port, whitelist_mode);
                 if changed {
                     // Баг 115a: атомарная замена — без обрезанного конфига при обрыве
                     let _ = crate::api::atomic_write_file(p, &healed).await;
@@ -156,11 +224,20 @@ pub async fn heal_all_adguard_yaml_configs(dns_port: u16) {
     }
 }
 
-/// Автономное живое устранение DNS-петель в AdGuard Home через REST API и дисковые конфиги
+/// Автономное живое устранение DNS-петель и залипаний в AdGuard Home через REST API и дисковые конфиги
 pub async fn heal_adguard_live_config(
     http: &reqwest::Client,
     cfg: &AdGuardConfig,
     router_ip: Option<&str>,
+) -> Result<bool, String> {
+    heal_adguard_live_config_for_mode(http, cfg, router_ip, false).await
+}
+
+pub async fn heal_adguard_live_config_for_mode(
+    http: &reqwest::Client,
+    cfg: &AdGuardConfig,
+    router_ip: Option<&str>,
+    whitelist_mode: bool,
 ) -> Result<bool, String> {
     let dns_info = match agh_request(http, cfg, reqwest::Method::GET, "/control/dns_info", None, 3).await {
         Ok(v) => v,
@@ -185,10 +262,18 @@ pub async fn heal_adguard_live_config(
         }
     }
 
-    let (cleaned_upstreams, upstreams_modified) = clean_adguard_upstreams(&current_upstreams, router_ip);
-    let (cleaned_bootstrap, bootstrap_modified) = clean_adguard_bootstrap_dns(&current_bootstrap, router_ip);
+    let (cleaned_upstreams, upstreams_modified) =
+        clean_adguard_upstreams_with_mode(&current_upstreams, router_ip, whitelist_mode);
+    let (cleaned_bootstrap, bootstrap_modified) =
+        clean_adguard_bootstrap_dns_with_mode(&current_bootstrap, router_ip, whitelist_mode);
+    let cur_mode = dns_info
+        .get("upstream_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let mode_needs_parallel = cur_mode.is_empty() || cur_mode.eq_ignore_ascii_case("load_balance");
 
-    if upstreams_modified || bootstrap_modified {
+    if upstreams_modified || bootstrap_modified || mode_needs_parallel {
         let mut new_config = dns_info.clone();
         if let Some(obj) = new_config.as_object_mut() {
             if upstreams_modified {
@@ -203,6 +288,12 @@ pub async fn heal_adguard_live_config(
                     serde_json::to_value(&cleaned_bootstrap).unwrap_or_default(),
                 );
             }
+            if mode_needs_parallel {
+                obj.insert(
+                    "upstream_mode".to_string(),
+                    serde_json::Value::String("parallel".to_string()),
+                );
+            }
         }
         let _ = agh_request(
             http,
@@ -214,13 +305,14 @@ pub async fn heal_adguard_live_config(
         )
         .await?;
         crate::log_i!(
-            "[ADGUARD] ✓ Автономное устранение DNS-петли: параметры DNS успешно очищены и обновлены через Live API"
+            "[ADGUARD] ✓ Автономное лечение DNS (режим БС={}): параметры upstream и parallel обновлены через Live API",
+            whitelist_mode
         );
     }
 
-    heal_all_adguard_yaml_configs(cfg.dns_port).await;
+    heal_all_adguard_yaml_configs_with_mode(cfg.dns_port, whitelist_mode).await;
 
-    Ok(upstreams_modified || bootstrap_modified)
+    Ok(upstreams_modified || bootstrap_modified || mode_needs_parallel)
 }
 
 /// Чтение DNS-порта AdGuard Home из YAML с безопасным стандартным значением DEFAULT_ADGUARD_PORT (5353).
@@ -426,6 +518,15 @@ pub fn sanitize_and_heal_adguard_yaml_with_proxy_port(
     target_port: u16,
     mixed_port: u16,
 ) -> (String, bool) {
+    sanitize_and_heal_adguard_yaml_with_mode(content, target_port, mixed_port, false)
+}
+
+pub fn sanitize_and_heal_adguard_yaml_with_mode(
+    content: &str,
+    target_port: u16,
+    mixed_port: u16,
+    whitelist_mode: bool,
+) -> (String, bool) {
     let mut changed = false;
     let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
 
@@ -517,31 +618,95 @@ pub fn sanitize_and_heal_adguard_yaml_with_proxy_port(
         changed = true;
     }
 
-    // 4. Устранение циклического DNS-лупа (Mihomo nameserver <-> AdGuard upstream):
-    // Удаляем 127.0.0.1:<mihomo_port> и 127.0.0.1:53 из upstream_dns, гарантируя прямые чистые резолверы.
+    // 4. Устранение циклического DNS-лупа (Mihomo nameserver <-> AdGuard upstream)
+    // и вычищение недоступных за БС апстримов (1.1.1.1 / 8.8.8.8 / dns.google) при whitelist_mode.
     let mihomo_port = crate::routing::mihomo_dns_port_from_path(&crate::config::MihomoConfig::default().config_path);
     let loop_ip_line = format!("- 127.0.0.1:{mihomo_port}");
     let loop_host_line = format!("- localhost:{mihomo_port}");
+    let mut in_dns_block = false;
+    let mut current_subkey = "";
     lines.retain(|l| {
         let t = l.trim();
+        if t == "dns:" {
+            in_dns_block = true;
+            current_subkey = "";
+            return true;
+        }
+        if in_dns_block && !l.starts_with(' ') && !l.starts_with('\t') && !t.is_empty() && !t.starts_with('#') {
+            in_dns_block = false;
+            current_subkey = "";
+        }
+        if in_dns_block {
+            if t == "upstream_dns:" {
+                current_subkey = "upstream_dns";
+            } else if t == "bootstrap_dns:" {
+                current_subkey = "bootstrap_dns";
+            } else if t == "fallback_dns:" {
+                current_subkey = "fallback_dns";
+            } else if !t.starts_with('-') && !t.is_empty() && !t.starts_with('#') && t.contains(':') {
+                current_subkey = "";
+            }
+        }
         if t == loop_ip_line || t == "- 127.0.0.1:53" || t == loop_host_line || t == "- localhost:53" {
             changed = true;
-            false
-        } else {
-            true
+            return false;
         }
+        if whitelist_mode && matches!(current_subkey, "upstream_dns" | "bootstrap_dns" | "fallback_dns") {
+            if let Some(entry) = t.strip_prefix("- ") {
+                if is_whitelist_blocked_upstream(entry.trim_matches('"').trim_matches('\'')) {
+                    changed = true;
+                    return false;
+                }
+            }
+        }
+        true
     });
 
-    // Баг 114: запасные резолверы вставляются, только если блок upstream_dns остался пустым.
-    if let Some(pos) = lines.iter().position(|l| l.trim() == "upstream_dns:") {
-        let has_entries = lines[pos + 1..]
-            .iter()
-            .take_while(|l| l.trim().is_empty() || l.trim().starts_with("- ") || l.trim().starts_with('#'))
-            .any(|l| l.trim().starts_with("- "));
-        if !has_entries {
-            for (i, up) in FALLBACK_UPSTREAMS.iter().enumerate() {
-                lines.insert(pos + 1 + i, format!("    - {up}"));
+    // Баг 114: запасные резолверы вставляются, только если блок upstream_dns (или bootstrap_dns) остался пустым.
+    for section in ["upstream_dns:", "bootstrap_dns:"] {
+        if let Some(pos) = lines.iter().position(|l| l.trim() == section) {
+            let has_entries = lines[pos + 1..]
+                .iter()
+                .take_while(|l| l.trim().is_empty() || l.trim().starts_with("- ") || l.trim().starts_with('#'))
+                .any(|l| l.trim().starts_with("- "));
+            if !has_entries {
+                for (i, up) in FALLBACK_UPSTREAMS.iter().enumerate() {
+                    lines.insert(pos + 1 + i, format!("    - {up}"));
+                }
+                changed = true;
             }
+        }
+    }
+
+    // 4.1 Миграция режима апстримов (Косяк #6): Load Balancing ("" / load_balance) вешает DNS на 8-16с при БС.
+    // Гарантируем upstream_mode: parallel в секции dns:.
+    let mut has_dns_section = false;
+    let mut has_upstream_mode = false;
+    let mut dns_header_idx: Option<usize> = None;
+    let mut in_dns_for_mode = false;
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        if trimmed == "dns:" {
+            has_dns_section = true;
+            in_dns_for_mode = true;
+            dns_header_idx = Some(idx);
+            continue;
+        }
+        if in_dns_for_mode && !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            in_dns_for_mode = false;
+        }
+        if in_dns_for_mode && trimmed.starts_with("upstream_mode:") {
+            has_upstream_mode = true;
+            let val = trimmed.strip_prefix("upstream_mode:").unwrap_or("").trim().trim_matches('"').trim_matches('\'');
+            if val.is_empty() || val.eq_ignore_ascii_case("load_balance") {
+                *line = "  upstream_mode: parallel".to_string();
+                changed = true;
+            }
+        }
+    }
+    if has_dns_section && !has_upstream_mode {
+        if let Some(idx) = dns_header_idx {
+            lines.insert(idx + 1, "  upstream_mode: parallel".to_string());
             changed = true;
         }
     }

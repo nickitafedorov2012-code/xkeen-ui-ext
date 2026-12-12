@@ -102,7 +102,9 @@ pub async fn status(State(state): State<AppState>) -> Response {
     let service_running = !service_stopped && mihomo_ver.is_some();
     let (service_state, service_progress, service_phase_label) =
         crate::watchdog::compute_service_status(service_stopped, mihomo_available);
-    let stack_memory = crate::system::get_stack_memory_info();
+    let stack_memory = tokio::task::spawn_blocking(crate::system::get_stack_memory_info)
+        .await
+        .unwrap_or_else(|_| crate::system::get_stack_memory_info());
     let active_id = active.as_ref().and_then(|a| a.get("id")).and_then(|v| v.as_str()).unwrap_or("");
     let active_prov = active.as_ref().and_then(|a| a.get("provider")).and_then(|v| v.as_str()).unwrap_or("");
     let active_name = active.as_ref().and_then(|a| a.get("name")).and_then(|v| v.as_str()).unwrap_or("");
@@ -171,7 +173,8 @@ pub async fn status(State(state): State<AppState>) -> Response {
             && cfg.zapret.latest_version.as_deref().is_some_and(|lat| crate::updater::is_newer(lat, &zapret_ver)),
         "latest_version": cfg.zapret.latest_version,
     });
-    let match_direct_without_zapret = std::fs::read_to_string(&cfg.mihomo.config_path)
+    let match_direct_without_zapret = tokio::fs::read_to_string(&cfg.mihomo.config_path)
+        .await
         .ok()
         .map(|y| crate::routing::has_match_direct_catchall_without_zapret(&y, &cfg))
         .unwrap_or(false);
@@ -236,7 +239,9 @@ pub async fn get_system_processes(State(_state): State<AppState>) -> Response {
 
 /// GET /api/system/stack-memory — физическая память (RSS) ключевых процессов стека
 pub async fn get_stack_memory(State(_state): State<AppState>) -> Response {
-    let stack_info = crate::system::get_stack_memory_info();
+    let stack_info = tokio::task::spawn_blocking(crate::system::get_stack_memory_info)
+        .await
+        .unwrap_or_else(|_| crate::system::get_stack_memory_info());
     api_ok(serde_json::to_value(stack_info).unwrap_or_default()).into_response()
 }
 
@@ -352,25 +357,36 @@ pub async fn get_system_diagnostics(
 
     // Порты
     let mihomo_dns_port = crate::routing::mihomo_dns_port(&cfg);
-    let ports = crate::system::detect_listening_ports(agh_port, cfg.mihomo.mixed_port, mihomo_dns_port);
-
-    // Iptables
+    let (ports, agh_ipt_active, storage_diag, mem_info, uptime_sec) = tokio::task::spawn_blocking({
+        let mixed_port = cfg.mihomo.mixed_port;
+        move || {
+            let ports = crate::system::detect_listening_ports(agh_port, mixed_port, mihomo_dns_port);
+            let agh_ipt_active = crate::adguard::is_adguard_iptables_active(agh_port);
+            let storage_diag = crate::system::check_opt_storage();
+            let (mem_total, mem_free, _, _) = crate::system::read_meminfo();
+            let uptime_sec = match std::fs::read_to_string("/proc/uptime") {
+                Ok(s) => s.split_whitespace().next().and_then(|u| u.parse::<f64>().ok()).map(|u| u as u64).unwrap_or(0),
+                Err(_) => 0,
+            };
+            (ports, agh_ipt_active, storage_diag, (mem_total, mem_free), uptime_sec)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            crate::system::detect_listening_ports(agh_port, cfg.mihomo.mixed_port, mihomo_dns_port),
+            crate::adguard::is_adguard_iptables_active(agh_port),
+            crate::system::check_opt_storage(),
+            (0, 0),
+            0,
+        )
+    });
     let iptables_diag = crate::system::IptablesDiagnostics {
-        redirect_active: crate::adguard::is_adguard_iptables_active(agh_port),
-        adguard_chain_active: crate::adguard::is_adguard_iptables_active(agh_port),
+        redirect_active: agh_ipt_active,
+        adguard_chain_active: agh_ipt_active,
         zapret_chain_active: zapret_running,
     };
-
-    // Хранилище /opt
-    let storage_diag = crate::system::check_opt_storage();
-
-    // Память и аптайм
-    let (mem_total, mem_free, _, _) = crate::system::read_meminfo();
-    let sys_resources = (mem_total / 1024, (mem_total.saturating_sub(mem_free)) / 1024);
-    let uptime_sec = match std::fs::read_to_string("/proc/uptime") {
-        Ok(s) => s.split_whitespace().next().and_then(|u| u.parse::<f64>().ok()).map(|u| u as u64).unwrap_or(0),
-        Err(_) => 0,
-    };
+    let sys_resources = (mem_info.0 / 1024, (mem_info.0.saturating_sub(mem_info.1)) / 1024);
 
     let match_direct_without_zapret = tokio::fs::read_to_string(&cfg.mihomo.config_path)
         .await
@@ -541,7 +557,7 @@ pub async fn logs_ws(
 
 async fn ws_logs_stream(mut socket: axum::extract::ws::WebSocket, history_lines: usize) {
     // 1. Сначала — хвост истории.
-    if let Ok(text) = crate::logger::tail(history_lines) {
+    if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || crate::logger::tail(history_lines)).await {
         for line in text.lines() {
             if socket.send(axum::extract::ws::Message::text(line)).await.is_err() {
                 return;
@@ -589,7 +605,11 @@ async fn ws_logs_stream(mut socket: axum::extract::ws::WebSocket, history_lines:
 
 /// POST /api/logs/clear — очистить журнал.
 pub async fn logs_clear() -> Response {
-    match crate::logger::clear() {
+    let res = tokio::task::spawn_blocking(crate::logger::clear)
+        .await
+        .map_err(|e| format!("Ошибка задачи очистки журнала: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(_) => {
             log_i!("Журнал очищен");
             api_ok(json!({ "cleared": true }))

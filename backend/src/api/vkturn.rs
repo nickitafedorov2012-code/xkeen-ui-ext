@@ -645,8 +645,14 @@ pub async fn vkturn_action(
                 };
                 return save_vkturn_config(State(state), Json(req)).await;
             }
-            let cfg = state.cfg_snapshot().await.vkturn.clone();
-            state.vkturn.restart(cfg, state.clone()).await;
+            if act == "restart" {
+                let _update_guard = state.vkturn.config_update_lock.lock().await;
+                let cfg = state.cfg_snapshot().await.vkturn.clone();
+                state.vkturn.restart(cfg, state.clone()).await;
+            } else {
+                let cfg = state.cfg_snapshot().await.vkturn.clone();
+                state.vkturn.restart(cfg, state.clone()).await;
+            }
             api_ok(json!({
                 "success": true,
                 "message": "VK-туннель перезапущен"
@@ -805,7 +811,13 @@ pub async fn save_vkturn_auth(
         "Аккаунт VK подключён".to_string()
     };
 
-    let auth_mode = body.auth_mode.unwrap_or_else(|| "oauth".to_string());
+    let auth_mode = match body.auth_mode.as_deref() {
+        Some(am) => match crate::vkturn::parse_auth_mode(am) {
+            Ok(norm) => norm.to_string(),
+            Err(e) => return api_err(e),
+        },
+        None => "oauth".to_string(),
+    };
     let token_for_save = parsed_token.clone();
     let name_for_save = user_name.clone();
 
@@ -1446,7 +1458,7 @@ pub async fn save_vkturn_profile(
     };
 
     if saved.enabled && (is_active_changed || auto_started) {
-        state.vkturn.restart(saved, state.clone()).await;
+        state.vkturn.restart(saved.clone(), state.clone()).await;
     }
 
     let message = if auto_started {
@@ -1460,7 +1472,7 @@ pub async fn save_vkturn_profile(
     api_ok(json!({
         "success": true,
         "profile": saved_profile,
-        "active_profile_id": profile_id,
+        "active_profile_id": saved.active_profile_id,
         "auto_started": auto_started,
         "auto_start_hint": auto_start_hint,
         "message": message
@@ -1568,13 +1580,13 @@ pub async fn import_vkturn_subscription(
     State(state): State<AppState>,
     Json(body): Json<ImportVkTurnSubscriptionReq>,
 ) -> Response {
-    let _update_guard = state.vkturn.config_update_lock.lock().await;
     let snap = state.cfg_snapshot().await;
     let allow_http = snap.vkturn.allow_insecure_http_sub;
     let proxy_url = snap.mihomo_proxy_url();
     let auto_apply_hashes = body.auto_apply_hashes.unwrap_or(false);
     let want_auto_connect = body.auto_connect.unwrap_or(true);
 
+    // M-10: сетевую загрузку выполняем БЕЗ удержания config_update_lock
     let parsed = match crate::vkturn::fetch_subscription_with_fallback(
         &body.url,
         Some(&proxy_url),
@@ -1586,6 +1598,7 @@ pub async fn import_vkturn_subscription(
         Err(e) => return api_err(e),
     };
 
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
     let url_for_tx = body.url.clone();
     let core_installed = crate::vkturn::VkTurnManager::core_installed();
     let mut summary_opt = None;
@@ -1653,7 +1666,6 @@ pub async fn refresh_vkturn_subscription(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let _update_guard = state.vkturn.config_update_lock.lock().await;
     let snap = state.cfg_snapshot().await;
     let allow_http = snap.vkturn.allow_insecure_http_sub;
     let proxy_url = snap.mihomo_proxy_url();
@@ -1674,6 +1686,7 @@ pub async fn refresh_vkturn_subscription(
     let mut fetched: Vec<(String, bool, crate::vkturn::ParsedSubscription)> = Vec::new();
     let mut errors: Vec<serde_json::Value> = Vec::new();
 
+    // M-10: сетевые запросы выполняем ДО захвата config_update_lock
     for sub in &targets {
         match crate::vkturn::fetch_subscription_with_fallback(
             &sub.url,
@@ -1700,6 +1713,7 @@ pub async fn refresh_vkturn_subscription(
         return api_err(first_err);
     }
 
+    let _update_guard = state.vkturn.config_update_lock.lock().await;
     let mut summaries: Vec<crate::vkturn::SubscriptionMergeSummary> = Vec::new();
     let saved = match crate::vkturn::commit_vkturn(&state, |v| {
         for (url, auto_apply, parsed) in &fetched {

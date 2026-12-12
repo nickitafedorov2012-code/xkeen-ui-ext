@@ -52,6 +52,12 @@ pub fn gaming_enable_blocked_by_bs(cfg: &crate::config::AppConfig, active: Optio
     }
 }
 
+/// Возвращает `true`, если система работает в режиме белых списков, через БС-сервер или VK-туннель.
+/// В таком режиме зарубежные DoH/DNS-серверы (`1.1.1.1`, `8.8.8.8`, `dns.google`) заблокированы мобильной сетью.
+pub fn is_whitelist_mode_or_bs_server(cfg: &crate::config::AppConfig) -> bool {
+    cfg.whitelist.enabled || cfg.whitelist.gaming_suspended || cfg.vkturn.enabled
+}
+
 /// Синхронизация селекторной группы '🛡️ Whitelist' в ядре Mihomo при переключении узла.
 pub async fn sync_whitelist_on_switch(
     http: &reqwest::Client,

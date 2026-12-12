@@ -812,16 +812,17 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                     if ping > 0 && ping <= hyst {
                         // Кандидат ответил на базовый пинг в пределах гистерезиса.
                         // CANARY SOAK TEST: не переключаемся сразу, проверяем стабильность!
-                        let mut canary_guard = CANARY_STAGE.lock().await;
-                        let is_same_target = canary_guard
-                            .as_ref()
-                            .map_or(false, |c| c.target_id == pri.id && c.from_id == active.id);
+                        let is_same_target = {
+                            let canary_guard = CANARY_STAGE.lock().await;
+                            canary_guard
+                                .as_ref()
+                                .map_or(false, |c| c.target_id == pri.id && c.from_id == active.id)
+                        };
 
                         if !is_same_target {
-                            // Переключаем селектор-группу Canary на кандидата без сброса сокетов клиентов
+                            // M-06: не удерживаем CANARY_STAGE.lock().await на время сетевых загрузок
                             let _ = mihomo::switch_selector(&state.http, &cfg, mihomo::CANARY_PROBE_GROUP_NAME, &pri.id).await;
 
-                            // Выполняем реальную загрузку тестового блока 64 КБ полезной нагрузки через локальный слушатель Canary Probe
                             let canary_url = canary_payload_url(&cfg);
                             let download_res = perform_canary_download_with_url(canary_payload_port(), &canary_url, CANARY_PROBE_BYTES, ping_timeout.max(5000)).await;
 
@@ -858,18 +859,20 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                                 }
                             };
 
-                            // Инициализация новой стадии Canary-теста: фиксируем старт, клиенты остаются на стабильном сервере
-                            *canary_guard = Some(CanaryState {
-                                target_id: pri.id.clone(),
-                                target_name: pri.name.clone(),
-                                from_id: active.id.clone(),
-                                from_name: active.name.clone(),
-                                started_at: Instant::now(),
-                                probes_passed: 1,
-                                total_bytes: downloaded_bytes,
-                                duration_secs: effective_canary_duration_secs,
-                            });
-                            drop(canary_guard);
+                            // Инициализация новой стадии Canary-теста: фиксируем старт под коротким lock
+                            {
+                                let mut canary_guard = CANARY_STAGE.lock().await;
+                                *canary_guard = Some(CanaryState {
+                                    target_id: pri.id.clone(),
+                                    target_name: pri.name.clone(),
+                                    from_id: active.id.clone(),
+                                    from_name: active.name.clone(),
+                                    started_at: Instant::now(),
+                                    probes_passed: 1,
+                                    total_bytes: downloaded_bytes,
+                                    duration_secs: effective_canary_duration_secs,
+                                });
+                            }
                             let note = if is_active_bs && should_restore_smart {
                                 format!(
                                     "Canary Soak Test (Умный фейловер): обычный VPS сервер '{}' ответил на пинг ({} мс, порог {} мс). Загружено {} КБ ({:.1} кбит/с). Запущен укороченный {}-секундный тест стабильности для возврата с сервера белых списков '{}'",
@@ -886,8 +889,10 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                         }
 
                         // Тест уже запущен: контрольный L7-опрос стабильности кандидата
-                        let elapsed_secs = canary_guard.as_ref().map_or(0, |c| c.started_at.elapsed().as_secs());
-                        drop(canary_guard);
+                        let elapsed_secs = {
+                            let canary_guard = CANARY_STAGE.lock().await;
+                            canary_guard.as_ref().map_or(0, |c| c.started_at.elapsed().as_secs())
+                        };
 
                         let probe_ms = run_canary_probe(&state.http, &cfg, &pri.id, ping_timeout).await;
                         let mut canary_guard = CANARY_STAGE.lock().await;
@@ -945,18 +950,23 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                             return Ok(note);
                         }
 
-                        // Финальная квалификационная загрузка 64 КБ полезной нагрузки
+                        // Финальная квалификационная загрузка 64 КБ полезной нагрузки без удержания CANARY_STAGE (M-06)
+                        let mut probes_count = canary.probes_passed;
+                        let mut total_bytes_acc = canary.total_bytes;
+                        drop(canary_guard);
+
                         let canary_url = canary_payload_url(&cfg);
                         if let Ok((final_bytes, _)) = perform_canary_download_with_url(canary_payload_port(), &canary_url, CANARY_PROBE_BYTES, ping_timeout.max(5000)).await {
-                            canary.total_bytes += final_bytes;
-                            canary.probes_passed += 1;
+                            total_bytes_acc += final_bytes;
+                            probes_count += 1;
                         }
 
                         // УСПЕШНОЕ ОКОНЧАНИЕ ТЕСТА СТАБИЛЬНОСТИ БЕЗ ЕДИНОГО СБОЯ!
-                        let probes_count = canary.probes_passed;
-                        let total_kb = canary.total_bytes / 1024;
-                        *canary_guard = None;
-                        drop(canary_guard);
+                        let total_kb = total_bytes_acc / 1024;
+                        {
+                            let mut canary_guard = CANARY_STAGE.lock().await;
+                            *canary_guard = None;
+                        }
 
                         let now_str = Local::now().format("%H:%M:%S").to_string();
                         set_canary_last_result(CanaryLastResult {

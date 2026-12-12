@@ -288,20 +288,16 @@ fn curl_escape_value(v: &str) -> String {
 }
 
 /// Аргументы запуска curl для загрузки мобильной подписки без утечки URL/HWID в argv (`ps`).
+/// H-13: без `-L` (редиректы на внутренние IP пресекаются, при 3xx используется `safe_http`).
 pub fn build_curl_args() -> Vec<String> {
     vec![
         "-s".to_string(),
         "-i".to_string(),
         "-f".to_string(),
-        "-L".to_string(),
         "--proto".to_string(),
-        "=http,https".to_string(),
-        "--proto-redir".to_string(),
         "=http,https".to_string(),
         "--max-filesize".to_string(),
         "5242880".to_string(),
-        "--max-redirs".to_string(),
-        "5".to_string(),
         "--max-time".to_string(),
         "8".to_string(),
         "-K".to_string(),
@@ -384,7 +380,16 @@ pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Opt
         if let Ok(out) = curl_output {
             if out.status.success() && !out.stdout.is_empty() {
                 let full_str = String::from_utf8_lossy(&out.stdout).to_string();
-                split_curl_response(&full_str)
+                let is_redirect = full_str
+                    .lines()
+                    .next()
+                    .is_some_and(|l| l.starts_with("HTTP/") && (l.contains(" 301 ") || l.contains(" 302 ") || l.contains(" 303 ") || l.contains(" 307 ") || l.contains(" 308 ")));
+                if is_redirect {
+                    // H-13: 3xx передаём в safe_http, который проверяет каждый хоп через validate_public_url
+                    (None, String::new())
+                } else {
+                    split_curl_response(&full_str)
+                }
             } else {
                 (None, String::new())
             }
@@ -1173,5 +1178,12 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&yaml_path).unwrap(), orig_yaml);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_h13_build_curl_args_disables_unvalidated_redirects() {
+        let args = super::build_curl_args();
+        assert!(!args.iter().any(|a| a == "-L"), "curl must NOT follow unvalidated redirects");
+        assert!(!args.iter().any(|a| a == "--max-redirs"), "curl must hand 3xx to safe_http");
     }
 }

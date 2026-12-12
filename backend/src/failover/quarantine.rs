@@ -151,11 +151,21 @@ pub async fn save_quarantine_to_file(
     crate::api::atomic_write_file(path.as_ref(), &json).await
 }
 
-/// Асинхронное фоновое сохранение снимка карантина
+static QUARANTINE_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Асинхронное фоновое сохранение снимка карантина (M-09: строгий порядок поколений)
 pub fn spawn_quarantine_save(snapshot: std::collections::HashMap<String, PersistentQuarantineEntry>) {
+    let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let path = get_quarantine_path();
     tokio::spawn(async move {
-        if let Err(e) = save_quarantine_to_file(&path, &snapshot).await {
+        let _file_guard = QUARANTINE_SAVE_LOCK.lock().await;
+        if seq < QUARANTINE_SAVE_SEQ.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let Ok(json) = serde_json::to_string_pretty(&snapshot) else {
+            return;
+        };
+        if let Err(e) = crate::api::atomic_write_file(&path, &json).await {
             crate::log_w!("Failover: ошибка сохранения карантина в {}: {e}", path.display());
         }
     });

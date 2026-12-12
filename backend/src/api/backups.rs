@@ -334,7 +334,7 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
 
     let src_hosts = dir.join("zapret-hosts.txt");
     if src_hosts.is_file() {
-        let h_content = match tokio::fs::read_to_string(&src_hosts).await {
+        let h_content = match read_regular_file_string(&src_hosts).await {
             Ok(c) => c,
             Err(e) => return api_err(format!("Ошибка чтения zapret-hosts.txt из бэкапа: {e}")),
         };
@@ -354,7 +354,7 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
 
     let src_override = dir.join("ru_exclude_override.lst");
     if src_override.is_file() {
-        let ov_content = match tokio::fs::read_to_string(&src_override).await {
+        let ov_content = match read_regular_file_string(&src_override).await {
             Ok(c) => c,
             Err(e) => return api_err(format!("Ошибка чтения ru_exclude_override.lst из бэкапа: {e}")),
         };
@@ -368,7 +368,7 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
 
     let src_agh = dir.join("AdGuardHome.yaml");
     if src_agh.is_file() {
-        let agh_content = match tokio::fs::read_to_string(&src_agh).await {
+        let agh_content = match read_regular_file_string(&src_agh).await {
             Ok(c) => c,
             Err(e) => return api_err(format!("Ошибка чтения AdGuardHome.yaml из бэкапа: {e}")),
         };
@@ -412,7 +412,7 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
                     {
                         continue;
                     }
-                    let content = match tokio::fs::read_to_string(&p).await {
+                    let content = match read_regular_file_string(&p).await {
                         Ok(c) => c,
                         Err(e) => return api_err(format!("Ошибка чтения провайдера {fname}: {e}")),
                     };

@@ -879,7 +879,10 @@ pub fn sync_vkturn_active_profile_mirror(cfg: &mut VkTurnConfig) {
     p.power = normalize_vkturn_power(p.power, p.threads_limit);
     cfg.peer = p.peer.trim().to_string();
     cfg.password = p.password.clone();
-    cfg.streams = p.power;
+    // H-10: streams == 0 означает авто-масштабирование потоков (Multi-WAN / TCP auto-cap) и не должно перезатираться.
+    if cfg.streams != 0 {
+        cfg.streams = p.power;
+    }
     cfg.profile_token = p.token.clone().filter(|t| !t.trim().is_empty());
 }
 
