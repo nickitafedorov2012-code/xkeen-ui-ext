@@ -364,6 +364,54 @@ jobs:
           pattern: xkeen-route-*
           merge-multiple: true
           path: artifacts
+      - name: Prepare the verified embedded core for its release
+        id: pinned_core
+        if: needs.prepare.outputs.rebuild_core != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import gzip, hashlib, pathlib, re, shutil
+
+          base = pathlib.Path("backend/src/vkturn")
+          text = (base / "mod.rs").read_text(encoding="utf-8")
+          tag = re.search(r'pub const CORE_TAG: &str = "([^"]+)"', text).group(1)
+          if not tag.startswith("csqtt-core-"):
+              raise SystemExit(0)
+          commit = re.search(r'pub const CORE_UPSTREAM_COMMIT: &str = "([a-f0-9]{40})"', text).group(1)
+          assert tag.endswith(commit[:7]), "Core tag does not match the pinned source commit"
+          expected = re.search(r'\("csqtt-client-linux-arm64",\s*"([a-f0-9]{64})"\)', text).group(1)
+          asset = base / "assets" / "csqtt-client-linux-arm64.gz"
+          raw = gzip.decompress(asset.read_bytes())
+          assert hashlib.sha256(raw).hexdigest() == expected, "Embedded core SHA-256 mismatch"
+
+          out = pathlib.Path("core-release")
+          out.mkdir()
+          (out / "csqtt-client-linux-arm64").write_bytes(raw)
+          shutil.copyfile(asset, out / asset.name)
+          shutil.copyfile(base / "assets" / "LICENSE-csqttr.md", out / "LICENSE-csqttr.md")
+          (out / "SHA256SUMS").write_text(f"{expected}  csqtt-client-linux-arm64\n", encoding="ascii")
+          pathlib.Path("core-release-tag").write_text(tag, encoding="ascii")
+          PY
+          if [ -f core-release-tag ]; then
+            tag="$(cat core-release-tag)"
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "csqtt-client-linux-arm64" --dir existing-core
+              cmp core-release/csqtt-client-linux-arm64 existing-core/csqtt-client-linux-arm64
+            else
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Publish the verified core for Lite installations
+        if: steps.pinned_core.outputs.tag != ''
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ steps.pinned_core.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: core-release/*
       - name: Extract release notes from DEVELOPMENT.md
         env:
           RELEASE_VER: ${{ needs.prepare.outputs.version || inputs.version || github.ref_name }}

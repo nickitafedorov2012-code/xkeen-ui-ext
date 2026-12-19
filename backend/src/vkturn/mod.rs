@@ -26,10 +26,10 @@ use tokio::sync::RwLock;
 use crate::config::VkTurnConfig;
 
 /// Тег релиза xkeen-ui-ext, в котором опубликованы бинарники ядра (см. scripts/build-csqtt-core.sh).
-pub const CORE_TAG: &str = "focsq-core-30bcdcb";
+pub const CORE_TAG: &str = "csqtt-core-roc-v1-3e43c8a";
 /// Репозиторий и коммит, из которых собрано ядро.
-pub const CORE_UPSTREAM: &str = "luminescq/focsq";
-pub const CORE_UPSTREAM_COMMIT: &str = "30bcdcbfd20d26e1436b029d0604c3901fb2eea2";
+pub const CORE_UPSTREAM: &str = "nickitafedorov2012-code/csqttr";
+pub const CORE_UPSTREAM_COMMIT: &str = "3e43c8a498e0e3776b6128f0027f285c943eba5d";
 pub const CORE_RELEASES: &str = "https://github.com/nickitafedorov2012-code/xkeen-ui-ext/releases/download";
 
 // OAuth параметры официального приложения VK для звонков (CSQTT).
@@ -302,7 +302,7 @@ pub const CAPTCHA_NO_WEBVIEW_REPLY: &str = "CAPTCHA_RESULT|error:webview unavail
 
 /// SHA-256 бинарников CORE_TAG (вывод scripts/build-csqtt-core.sh).
 pub const CORE_SHA256: &[(&str, &str)] = &[
-    ("csqtt-client-linux-arm64", "1e390a3e4acb3af469395138a161a90bf4fe520bbb483aa8259bf74a7fab3fca"),
+    ("csqtt-client-linux-arm64", "02f3b961b3b56c3e1b772822e6464d1e160828b92e8a026b8b4fc9374d909441"),
 ];
 
 /// Встроенный сжатый (gzip) бинарник ядра `csqtt-client` для полной сборки на `aarch64`.
