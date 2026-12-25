@@ -54,6 +54,7 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
   const isFormExpanded = !hasToken || authRequired || showTokenForm
   const currentAuthMode = status.vk_auth_mode || 'auto_js'
   const currentHashMode = status.vk_hash_mode || 'auto_js'
+  const isVkTeams = currentAuthMode === 'vk_teams'
 
   const handleSaveToken = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -174,7 +175,8 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
 
   return (
     <div data-testid="vkturn-tab-auth" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-      {/* Блок 1: Токен VK + QR-код OAuth */}
+      {/* Блок 1: Токен VK + QR-код OAuth (скрыт в гостевом режиме VK Teams) */}
+      {!isVkTeams && (
       <div className="card" style={{ padding: 16 }}>
         <div
           style={{
@@ -339,6 +341,7 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
           </>
         )}
       </div>
+      )}
 
       {/* Блок 2: Режимы авторизации и хешей */}
       <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -346,10 +349,11 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
               <strong style={{ fontSize: 13.5 }}>Режим авторизации ядра</strong>
-              <HelpTip text="«Авто ВК» (auto_js) — встроенная авторизация и ротация звонков ядра focsq. «Звонки» (vkcalls) — классическое подключение по звонкам. «Legacy» (legacy) — старый режим совместимости." />
+              <HelpTip text="«VK Teams (без аккаунта)» (vk_teams) — гостевое подключение без аккаунта ВК, ссылок и капчи. «Авто ВК» (auto_js) — встроенная авторизация и ротация звонков ядра focsq. «Звонки» (vkcalls) — классическое подключение по звонкам. «Legacy» (legacy) — старый режим совместимости." />
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {[
+                { id: 'vk_teams', label: 'VK Teams (без аккаунта)' },
                 { id: 'auto_js', label: 'Авто ВК (рекомендуется)' },
                 { id: 'vkcalls', label: 'Звонки' },
                 { id: 'legacy', label: 'Legacy (старый)' },
@@ -368,6 +372,7 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
             </div>
           </div>
 
+          {!isVkTeams && (
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
               <strong style={{ fontSize: 13.5 }}>Источник хешей звонков</strong>
@@ -392,10 +397,27 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
               ))}
             </div>
           </div>
+          )}
         </div>
 
+        {isVkTeams && (
+          <div
+            style={{
+              padding: '10px 12px',
+              borderRadius: 8,
+              background: 'rgba(34, 197, 94, 0.1)',
+              border: '1px solid rgba(34, 197, 94, 0.35)',
+              fontSize: 12.5,
+              color: 'var(--text-primary)',
+            }}
+          >
+            Гостевой режим <strong>VK Teams</strong> активен: аккаунт ВКонтакте, OAuth-токен, ручные ссылки на звонки и капча не требуются.
+            Достаточно указать адрес сервера, пароль и параметры потоков/транспорта во вкладках «Профили» и «Настройки ядра».
+          </div>
+        )}
+
         {/* Ручные ссылки при manual */}
-        {currentHashMode === 'manual' && (
+        {!isVkTeams && currentHashMode === 'manual' && (
           <div style={{ paddingTop: 12, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <strong style={{ fontSize: 13.5 }}>

@@ -36,7 +36,9 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
     salt: &str,
 ) -> Vec<String> {
     let tr = if transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
-    let (auth_mode, hash_mode) = if cfg.auth_mode == "manual" {
+    let (auth_mode, hash_mode) = if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "vk_teams" {
+        ("vk_teams", "manual")
+    } else if cfg.auth_mode == "manual" {
         let hm = normalize_vk_hash_mode(&cfg.vk_hash_mode);
         let am = normalize_vk_auth_mode(&cfg.vk_auth_mode);
         if hm == "auto_js" {
@@ -108,7 +110,7 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
             args.push(norm_fp);
         }
     }
-    if hash_mode != "auto_js" {
+    if hash_mode != "auto_js" && auth_mode != "vk_teams" {
         let mut clean_hashes: Vec<String> = Vec::new();
         for h in hashes {
             let trimmed = h.trim();
@@ -1873,6 +1875,39 @@ pub async fn sync_vkturn_after_restore(state: &crate::AppState) {
     } else {
         state.vkturn.stop().await;
         evacuate_vkturn_selectors(state).await;
+    }
+}
+
+#[cfg(test)]
+mod vk_teams_tests {
+    use super::*;
+
+    #[test]
+    fn vk_teams_validation_and_client_args_do_not_require_token_or_links() {
+        let mut cfg = VkTurnConfig::default();
+        cfg.vk_auth_mode = "vk_teams".to_string();
+        cfg.vk_hash_mode = "auto_js".to_string();
+        cfg.vk_token = None;
+        cfg.vk_js_bootstrap.clear();
+        cfg.links.clear();
+        cfg.peer = "144.31.78.99:46100".to_string();
+
+        assert!(validate_auth_source(&cfg).is_ok());
+        assert!(format_vk_js_bootstrap_stdin_line(&cfg).is_none());
+        assert!(VK_API_HOSTS.contains(&"u.myteam.vmailru.net"));
+        assert!(VK_API_HOSTS.contains(&"myteam.mail.ru"));
+        assert!(VK_API_HOSTS.contains(&"calls.okcdn.ru"));
+
+        let args = build_client_args_for_uds_with_transport_and_salt(
+            &cfg,
+            &["unused_hash".to_string()],
+            "xkeen_test_uds",
+            "tcp",
+            "salt123",
+        );
+        let auth_idx = args.iter().position(|a| a == "-vk-auth-mode").expect("-vk-auth-mode missing");
+        assert_eq!(args.get(auth_idx + 1).map(String::as_str), Some("vk_teams"));
+        assert!(!args.iter().any(|a| a == "-vk"), "vk_teams must not pass -vk hashes");
     }
 }
 

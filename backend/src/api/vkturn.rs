@@ -1127,9 +1127,10 @@ pub async fn probe_vkturn(State(state): State<AppState>) -> Response {
     #[cfg(unix)]
     {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let is_auto_js = crate::vkturn::normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js";
+        let is_vk_teams = crate::vkturn::normalize_vk_auth_mode(&cfg.vk_auth_mode) == "vk_teams";
+        let is_auto_js = !is_vk_teams && crate::vkturn::normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js";
         let mut temp_call_ids: Vec<String> = Vec::new();
-        let hashes = if is_auto_js {
+        let hashes = if is_vk_teams || is_auto_js {
             Vec::new()
         } else if let Some(tok) = crate::vkturn::selected_vk_token(&cfg) {
             match crate::vkturn::start_vk_call(&state.http, tok).await {

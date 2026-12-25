@@ -121,7 +121,7 @@ export function VkTurnCoreSettingsTab({
 
   const linksCount = Math.max(status.links_count || 1, 1)
   const overFiftyWarning = power > 50
-  const perLinkWarning = status.vk_hash_mode !== 'auto_js' && power > linksCount * 10
+  const perLinkWarning = status.vk_auth_mode !== 'vk_teams' && status.vk_hash_mode !== 'auto_js' && power > linksCount * 10
 
   return (
     <form

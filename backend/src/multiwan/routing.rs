@@ -541,13 +541,14 @@ async fn sync_ipset(set_name: &str, ips: &[String]) {
 }
 
 #[cfg(unix)]
-async fn write_ndm_hooks(port: u16) {
-    let script = format_ndm_hook_script(port);
-    for path in [NDM_NETFILTER_HOOK, NDM_IFSTATE_HOOK] {
+async fn write_ndm_hooks(plan: &RoutingPlan, port: u16) {
+    let nf_script = format_ndm_netfilter_hook_script(plan, port);
+    let if_script = format_ndm_hook_script(port);
+    for (path, script) in [(NDM_NETFILTER_HOOK, &nf_script), (NDM_IFSTATE_HOOK, &if_script)] {
         if let Some(parent) = std::path::Path::new(path).parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        if tokio::fs::write(path, &script).await.is_ok() {
+        if tokio::fs::write(path, script).await.is_ok() {
             use std::os::unix::fs::PermissionsExt;
             let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).await;
         }
@@ -555,10 +556,91 @@ async fn write_ndm_hooks(port: u16) {
 }
 
 #[cfg(any(unix, test))]
+fn format_iptables_shell_cmd(args: &[String]) -> String {
+    let mut out = String::from("mw_ipt");
+    for arg in args {
+        out.push(' ');
+        if arg.contains(' ') || arg.contains('$') || arg.contains('"') || arg.contains('\'') || arg == "!" {
+            out.push('\'');
+            out.push_str(&arg.replace('\'', "'\\''"));
+            out.push('\'');
+        } else {
+            out.push_str(arg);
+        }
+    }
+    out
+}
+
+/// Генерирует NDM netfilter.d хук (`070-xkeen-multiwan.sh`), который при сбросе таблиц
+/// `mangle` / `nat` со стороны KeeneticOS ndm немедленно восстанавливает цепочки и jump-правила
+/// напрямую через `iptables` (без зависимости от `/opt/bin/curl`, который может падать с SIGILL).
+#[cfg(any(unix, test))]
+pub(crate) fn format_ndm_netfilter_hook_script(plan: &RoutingPlan, _port: u16) -> String {
+    let mut mangle_out = Vec::new();
+    let mut mangle_pre = Vec::new();
+    for args in build_iptables_mangle_commands(plan) {
+        if args.iter().any(|a| a == CHAIN_OUT) {
+            mangle_out.push(format_iptables_shell_cmd(&args));
+        } else if args.iter().any(|a| a == CHAIN_PRE) {
+            mangle_pre.push(format_iptables_shell_cmd(&args));
+        }
+    }
+    let nat_cmds: Vec<String> = build_iptables_nat_commands(plan)
+        .iter()
+        .map(|args| format_iptables_shell_cmd(args))
+        .collect();
+
+    format!(
+        "#!/bin/sh\n\
+        [ \"${{type:-iptables}}\" = \"ip6tables\" ] && exit 0\n\
+        case \"${{table:-}}\" in \"\"|mangle|nat) ;; *) exit 0 ;; esac\n\
+        {lock}\n\
+        mw_ipt() {{ iptables -w \"$@\" 2>/dev/null || true; }}\n\
+        if [ -z \"${{table:-}}\" ] || [ \"${{table:-}}\" = \"mangle\" ]; then\n\
+          if ! iptables -w -t mangle -L {chain_out} -n >/dev/null 2>&1; then\n\
+            {out_rules}\n\
+          fi\n\
+          if ! iptables -w -t mangle -L {chain_pre} -n >/dev/null 2>&1; then\n\
+            {pre_rules}\n\
+          fi\n\
+          iptables -w -t mangle -C OUTPUT -j {chain_out} 2>/dev/null || mw_ipt -t mangle -A OUTPUT -j {chain_out}\n\
+          iptables -w -t mangle -C PREROUTING -j {chain_pre} 2>/dev/null || mw_ipt -t mangle -A PREROUTING -j {chain_pre}\n\
+        fi\n\
+        if [ -z \"${{table:-}}\" ] || [ \"${{table:-}}\" = \"nat\" ]; then\n\
+          if ! iptables -w -t nat -L {chain_nat} -n >/dev/null 2>&1; then\n\
+            {nat_rules}\n\
+          fi\n\
+          iptables -w -t nat -C POSTROUTING -j {chain_nat} 2>/dev/null || mw_ipt -t nat -I POSTROUTING 1 -j {chain_nat}\n\
+        fi\n\
+        exit 0\n",
+        lock = crate::system::NDM_NETFILTER_LOCK_SNIPPET,
+        chain_out = CHAIN_OUT,
+        chain_pre = CHAIN_PRE,
+        chain_nat = CHAIN_NAT,
+        out_rules = mangle_out.join("\n    "),
+        pre_rules = mangle_pre.join("\n    "),
+        nat_rules = nat_cmds.join("\n    "),
+    )
+}
+
+/// Генерирует NDM ifstatechanged.d хук (`070-xkeen-multiwan.sh`) для вызова `/api/multiwan/reconcile`.
+/// Использует BusyBox-совместимый `wget` в приоритете (с fallback на `curl`), т.к. Entware `curl`
+/// может падать с `Illegal instruction` на части ARM64-роутеров.
+#[cfg(any(unix, test))]
 pub(crate) fn format_ndm_hook_script(port: u16) -> String {
     format!(
-        "#!/bin/sh\n{}\n(curl -fsS --max-time 5 -X POST -H 'Origin: http://127.0.0.1:{port}' http://127.0.0.1:{port}/api/multiwan/reconcile >/dev/null 2>&1 || true) &\n",
-        crate::system::NDM_NETFILTER_LOCK_SNIPPET
+        "#!/bin/sh\n{lock}\n\
+        URL=\"http://127.0.0.1:{port}/api/multiwan/reconcile\"\n\
+        ORIGIN=\"Origin: http://127.0.0.1:{port}\"\n\
+        (\n\
+          if command -v wget >/dev/null 2>&1; then\n\
+            wget -qO /dev/null --header=\"$ORIGIN\" --post-data=\"\" \"$URL\" >/dev/null 2>&1 && exit 0\n\
+          fi\n\
+          if command -v curl >/dev/null 2>&1; then\n\
+            curl -fsS --max-time 5 -X POST -H \"$ORIGIN\" \"$URL\" >/dev/null 2>&1 || true\n\
+          fi\n\
+        ) &\n",
+        lock = crate::system::NDM_NETFILTER_LOCK_SNIPPET,
     )
 }
 
@@ -753,7 +835,7 @@ pub async fn apply_routing_plan(plan: &RoutingPlan, panel_port: u16) -> Result<(
     ensure_nat_jump_rule().await;
 
     // 5. NDM-хуки
-    write_ndm_hooks(panel_port).await;
+    write_ndm_hooks(plan, panel_port).await;
     Ok(())
 }
 
@@ -1049,7 +1131,7 @@ pub async fn repair_routing_in_place(
     if !integrity.nat_jump_ok {
         ensure_nat_jump_rule().await;
     }
-    write_ndm_hooks(panel_port).await;
+    write_ndm_hooks(plan, panel_port).await;
     Ok(())
 }
 

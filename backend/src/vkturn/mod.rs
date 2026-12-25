@@ -257,6 +257,8 @@ pub const VK_API_HOSTS: &[&str] = &[
     "oauth.vk.ru",
     "oauth.vk.com",
     "calls.okcdn.ru",
+    "u.myteam.vmailru.net",
+    "myteam.mail.ru",
     "api.ok.ru",
 ];
 pub const RULES_BEGIN: &str = "# BEGIN xkeen-route vkturn";
@@ -302,7 +304,7 @@ pub const CAPTCHA_NO_WEBVIEW_REPLY: &str = "CAPTCHA_RESULT|error:webview unavail
 
 /// SHA-256 бинарников CORE_TAG (вывод scripts/build-csqtt-core.sh).
 pub const CORE_SHA256: &[(&str, &str)] = &[
-    ("csqtt-client-linux-arm64", "02f3b961b3b56c3e1b772822e6464d1e160828b92e8a026b8b4fc9374d909441"),
+    ("csqtt-client-linux-arm64", "aa1b1331c9ad374741cd19e22eef0ce8d15a1b052e218ec058cabf15fcac3376"),
 ];
 
 /// Встроенный сжатый (gzip) бинарник ядра `csqtt-client` для полной сборки на `aarch64`.
@@ -356,6 +358,7 @@ pub fn normalize_vk_auth_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "legacy" => "legacy",
         "auto_js" => "auto_js",
+        "vk_teams" => "vk_teams",
         _ => "vkcalls",
     }
 }
@@ -365,7 +368,8 @@ pub fn parse_vk_auth_mode(raw: &str) -> Result<&'static str, String> {
         "" | "vkcalls" => Ok("vkcalls"),
         "legacy" => Ok("legacy"),
         "auto_js" => Ok("auto_js"),
-        other => Err(format!("Некорректный режим vk_auth_mode: {other} (ожидается vkcalls, legacy или auto_js)")),
+        "vk_teams" => Ok("vk_teams"),
+        other => Err(format!("Некорректный режим vk_auth_mode: {other} (ожидается vkcalls, legacy, auto_js или vk_teams)")),
     }
 }
 

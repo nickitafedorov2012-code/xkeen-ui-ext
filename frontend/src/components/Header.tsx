@@ -16,6 +16,16 @@ import {
   IconZap,
 } from './ui/Icons'
 
+export function shouldHighlightZapretPill(
+  zapret: StatusInfo['zapret'] | undefined,
+  updateAvailableOverride: boolean | null,
+): boolean {
+  if (!zapret?.installed || !zapret?.running) return false
+  return updateAvailableOverride !== null
+    ? updateAvailableOverride
+    : Boolean(zapret.update_available)
+}
+
 export function is5AmCheckDue(lastCheckMs: number, nowMs?: number): boolean {
   const now = nowMs !== undefined ? new Date(nowMs) : new Date()
   if (now.getFullYear() < 2024) return false
@@ -233,10 +243,9 @@ export default function Header({
   const [zapretVersion, setZapretVersion] = useState('')
   const [zapretEngine, setZapretEngine] = useState<'v1' | 'v2'>('v1')
 
-  const effectiveZapretUpdate =
-    zapretUpdateAvailable !== null
-      ? zapretUpdateAvailable
-      : Boolean(status?.zapret?.update_available)
+  const zapretInstalled = Boolean(status?.zapret?.installed)
+  const zapretRunning = Boolean(status?.zapret?.running)
+  const effectiveZapretUpdate = shouldHighlightZapretPill(status?.zapret, zapretUpdateAvailable)
 
   const effectiveZapretLatest =
     zapretLatestVersion !== null
@@ -810,7 +819,11 @@ export default function Header({
               onSwitchTab('zapret')
             }}
             title={
-              effectiveZapretUpdate
+              !zapretInstalled
+                ? 'Zapret не установлен. Нажмите для установки и настройки'
+                : !zapretRunning
+                ? `${zapretEngineLabel} ${zapretVersionDisplay} (остановлен). Нажмите для управления Zapret`
+                : effectiveZapretUpdate
                 ? `Доступно обновление Zapret до ${effectiveZapretLatest || 'новой версии'}! Нажмите для перехода`
                 : `${zapretEngineLabel} ${zapretVersionDisplay}. Нажмите для управления Zapret`
             }

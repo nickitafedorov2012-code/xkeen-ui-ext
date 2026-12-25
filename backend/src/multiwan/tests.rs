@@ -381,6 +381,34 @@ fn ndm_hook_script_includes_csrf_origin_header() {
     let script = crate::multiwan::routing::format_ndm_hook_script(1001);
     assert!(script.contains("Origin: http://127.0.0.1:1001"));
     assert!(script.contains("http://127.0.0.1:1001/api/multiwan/reconcile"));
+    assert!(
+        script.contains("wget -qO /dev/null") && script.contains("--post-data="),
+        "ifstatechanged hook must support BusyBox wget as primary HTTP client (curl may SIGILL on ARM64)"
+    );
+    assert!(
+        !script.contains("wget --timeout"),
+        "BusyBox wget does not support --timeout flag"
+    );
+}
+
+#[test]
+fn regression_bug5_ndm_netfilter_hook_restores_chains_directly_without_curl() {
+    let w1 = test_wan("WifiMaster1/WifiStation0", "apcli1", 0);
+    let plan = crate::multiwan::routing::build_routing_plan(
+        vec![ActiveWanRoute { wan: w1, weight: 100 }],
+        vec!["192.168.1.0/24".into()],
+        vec![],
+        true,
+    );
+    let script = crate::multiwan::routing::format_ndm_netfilter_hook_script(&plan, 1001);
+    assert!(script.contains("ip6tables"), "must skip ip6tables events");
+    assert!(script.contains("XKEEN_MULTIWAN_OUT"), "must restore mangle OUTPUT chain directly");
+    assert!(script.contains("XKEEN_MULTIWAN_PRE"), "must restore mangle PREROUTING chain directly");
+    assert!(script.contains("XKEEN_MULTIWAN_NAT"), "must restore nat POSTROUTING chain directly");
+    assert!(
+        !script.contains("curl "),
+        "netfilter.d hook must restore iptables directly without relying on curl (which SIGILLs on WBR3000UAX)"
+    );
 }
 
 #[test]

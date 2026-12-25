@@ -690,8 +690,11 @@ impl VkTurnManager {
         self.stop_locked(&mut slot).await;
         // Старые исключения снимаются всегда: адрес VPS мог смениться. Надзор поставит актуальные.
         remove_exemptions().await;
-        let is_auto_js = normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js";
-        let has_auth = if is_auto_js {
+        let is_vk_teams = normalize_vk_auth_mode(&cfg.vk_auth_mode) == "vk_teams";
+        let is_auto_js = !is_vk_teams && normalize_vk_hash_mode(&cfg.vk_hash_mode) == "auto_js";
+        let has_auth = if is_vk_teams {
+            true
+        } else if is_auto_js {
             !cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(&cfg).is_some()
         } else {
             selected_vk_token(&cfg).is_some() || !call_hashes(&cfg).is_empty()
@@ -801,12 +804,15 @@ impl VkTurnManager {
             let known_turn = self.rt.read().await.turn_ips.clone();
             apply_exemptions(&cfg.peer, &known_turn).await;
 
-            let hash_mode = if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "auto_js" {
+            let is_vk_teams = normalize_vk_auth_mode(&cfg.vk_auth_mode) == "vk_teams";
+            let hash_mode = if is_vk_teams {
+                "manual"
+            } else if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "auto_js" {
                 "auto_js"
             } else {
                 normalize_vk_hash_mode(&cfg.vk_hash_mode)
             };
-            let is_auto_js = hash_mode == "auto_js";
+            let is_auto_js = !is_vk_teams && hash_mode == "auto_js";
 
             // Завершаем прошлые авто-звонки, если были
             if let Some(tok) = selected_vk_token(&cfg) {
@@ -822,7 +828,7 @@ impl VkTurnManager {
             // - auto_api: создаём через VkAutoCallsManager (80/202 мс, защита от спама при tokenInvalid);
             // - manual: берём из cfg.links.
             let mut batch_needs_redistribution = false;
-            let hashes = if is_auto_js {
+            let hashes = if is_vk_teams || is_auto_js {
                 Vec::new()
             } else if hash_mode == "auto_api" {
                 if let Some(tok) = selected_vk_token(&cfg) {

@@ -747,7 +747,7 @@ pub struct VkTurnConfig {
     /// Подтверждение пользователем предупреждения о риске бана при работе с аккаунтом VK.
     #[serde(default)]
     pub ban_disclaimer_accepted: bool,
-    /// Режим авторизации ядра VK: "auto_js" | "vkcalls" | "legacy".
+    /// Режим авторизации ядра VK: "auto_js" | "vk_teams" | "vkcalls" | "legacy".
     #[serde(default = "default_vk_auth_mode")]
     pub vk_auth_mode: String,
     /// Режим SRTP: "auto" | "dtls-srtp" | "wrap-srtp".
@@ -986,6 +986,7 @@ pub fn migrate_legacy_vkturn_config(cfg: &mut VkTurnConfig) {
     // Нормализация vk_auth_mode
     cfg.vk_auth_mode = match cfg.vk_auth_mode.trim().to_ascii_lowercase().as_str() {
         "auto_js" => "auto_js".to_string(),
+        "vk_teams" => "vk_teams".to_string(),
         "legacy" => "legacy".to_string(),
         "vkcalls" => "vkcalls".to_string(),
         "" => if has_vk_token { "auto_js" } else { "vkcalls" }.to_string(),
@@ -2903,5 +2904,29 @@ mod tests {
         let legacy: ZapretConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
         assert!(legacy.enabled);
         assert_eq!(legacy.device_mode, "all_except_excluded");
+    }
+
+    #[test]
+    fn test_vkturn_vk_teams_mode_migration_and_serialization() {
+        let mut cfg: VkTurnConfig = serde_json::from_str(r#"{
+            "enabled": true,
+            "peer": "144.31.78.99:46100",
+            "password": "secret-password",
+            "vk_auth_mode": "vk_teams"
+        }"#).unwrap();
+        migrate_legacy_vkturn_config(&mut cfg);
+        assert_eq!(cfg.vk_auth_mode, "vk_teams");
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        let reloaded: VkTurnConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reloaded.vk_auth_mode, "vk_teams");
+
+        // Существующие конфиги auto_js и vkcalls не должны сбрасываться
+        let mut old_auto: VkTurnConfig = serde_json::from_str(r#"{
+            "vk_auth_mode": "auto_js",
+            "vk_token": "tok_123"
+        }"#).unwrap();
+        migrate_legacy_vkturn_config(&mut old_auto);
+        assert_eq!(old_auto.vk_auth_mode, "auto_js");
+        assert_eq!(old_auto.vk_hash_mode, "auto_js");
     }
 }

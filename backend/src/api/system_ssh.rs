@@ -765,6 +765,11 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
         .await
     } else if is_start_action {
         // AUDIT-080 / AUDIT-122: fallback если S05xkeen отсутствует (как на стенде WBR3000UAX)
+        log_w!(
+            "[CORE] Init-скрипт '{}' отсутствует — запускаю mihomo напрямую (конфиг: {})",
+            init_script,
+            cfg.mihomo.config_path
+        );
         let mut fallback_proc = tokio::process::Command::new("sh");
         fallback_proc.kill_on_drop(true).arg("-c").arg(&fallback_mihomo_cmd);
         tokio::time::timeout(
@@ -785,11 +790,18 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
             api_err(format!("Ошибка запуска скрипта '{}': {}", init_script, e))
         }
         Ok(Ok(o)) => {
-            log_i!(
-                "Сервис XKeen: {} (код {})",
-                action,
-                o.status.code().unwrap_or(-1)
-            );
+            let exit_code = o.status.code().unwrap_or(-1);
+            log_i!("Сервис XKeen: {} (код {})", action, exit_code);
+            if !o.status.success() {
+                let diag = crate::system::format_core_cmd_failure(
+                    "API",
+                    init_script,
+                    exit_code,
+                    &o.stdout,
+                    &o.stderr,
+                );
+                log_w!("{diag}");
+            }
             if action == "start" || action == "restart" || action == "restart_all" {
                 crate::watchdog::set_service_transition("applying", 55, "Применение маршрутов…");
                 // Восстанавливаем правила маршрутизации в config.yaml через ConfigTx и перезапускаем Zapret (если он включен)

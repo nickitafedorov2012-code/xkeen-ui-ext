@@ -1820,22 +1820,17 @@ pub fn spawn_mihomo_health_monitor(state: AppState) {
                     restart_attempts = restart_attempts.saturating_add(1);
                     #[cfg(target_os = "linux")]
                     {
-                        tokio::spawn(async {
-                            let _ = run_cmd_bounded(
-                                "sh",
-                                &[
-                                    "-c",
-                                    "if [ -x /opt/etc/init.d/S99mihomo ]; then \
-                                        /opt/etc/init.d/S99mihomo restart >/dev/null 2>&1; \
-                                     elif [ -x /opt/etc/init.d/S05xkeen ]; then \
-                                        /opt/etc/init.d/S05xkeen restart >/dev/null 2>&1; \
-                                     elif [ -x /opt/sbin/xkeen ]; then \
-                                        /opt/sbin/xkeen -restart >/dev/null 2>&1; \
-                                     fi",
-                                ],
-                                30,
+                        let cfg_restart = cfg.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = crate::system::start_or_restart_mihomo_core(
+                                &cfg_restart,
+                                "restart",
+                                "WATCHDOG",
                             )
-                            .await;
+                            .await
+                            {
+                                log_w!("[WATCHDOG] Не удалось перезапустить ядро Mihomo: {e}");
+                            }
                         });
                     }
                 } else {

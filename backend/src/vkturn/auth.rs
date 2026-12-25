@@ -441,6 +441,9 @@ pub fn selected_vk_token(cfg: &VkTurnConfig) -> Option<&str> {
 
 /// Строгая проверка источника звонков в зависимости от выбранного режима `vk_hash_mode` / `auth_mode`.
 pub fn validate_auth_source(cfg: &VkTurnConfig) -> Result<(), String> {
+    if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "vk_teams" {
+        return Ok(());
+    }
     let hm = normalize_vk_hash_mode(&cfg.vk_hash_mode);
     if cfg.auth_mode == "manual" {
         if hm == "auto_js" && (!cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(cfg).is_some()) {
@@ -726,6 +729,9 @@ pub fn format_vk_bootstrap_line(token: &str, user_id: u64) -> String {
 /// Формирует валидную строку `VK_JS_BOOTSTRAP:<base64-json>\n` для stdin csqtt-client (`vk_js_calls::Bootstrap`).
 /// Принимает как сохранённый `vk_js_bootstrap` (префикс, base64, JSON или токен), так и OAuth-токен при `auto_js`.
 pub fn format_vk_js_bootstrap_stdin_line(cfg: &VkTurnConfig) -> Option<String> {
+    if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "vk_teams" {
+        return None;
+    }
     use base64::Engine;
     let raw = cfg.vk_js_bootstrap.trim();
     if !raw.is_empty() {

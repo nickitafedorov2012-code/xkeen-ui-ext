@@ -2478,3 +2478,119 @@ fn regression_reload_config_retries_once_on_transient_transport_error() {
     clear_proxies_cache_for_test();
     });
 }
+
+#[test]
+fn regression_bug1_whitelist_vkturn_autoselect_from_direct_and_active_server() {
+    with_proxies_cache_lock(async {
+        use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        clear_proxies_cache_for_test();
+
+        // 1. desired_tunnel_server_for_cfg при whitelist.enabled + vkturn.enabled без других серверов
+        //    должен выбирать 📞 VK-туннель [БС].
+        let mut cfg = AppConfig::default();
+        cfg.whitelist.enabled = true;
+        cfg.whitelist.target_server = None;
+        cfg.failover.priority_server.clear();
+        cfg.failover.priority_chain.clear();
+        cfg.failover.bs_priority_chain.clear();
+        cfg.vkturn.enabled = true;
+        assert_eq!(
+            desired_tunnel_server_for_cfg(&cfg, None).as_deref(),
+            Some(crate::vkturn::PROXY_NAME),
+            "vkturn must be auto-selected when whitelist mode is enabled and no other server is configured"
+        );
+
+        // 2. resolve_active_leaf должен находить 📞 VK-туннель [БС] из 🛡️ Whitelist,
+        //    даже если PROXY стоит на DIRECT или Fastest -> COMPATIBLE.
+        let mut proxies_map = BTreeMap::new();
+        proxies_map.insert(
+            "PROXY".into(),
+            json!({"type": "Selector", "now": "Fastest", "all": ["DIRECT", "Fastest", crate::vkturn::PROXY_NAME]}),
+        );
+        proxies_map.insert(
+            "Fastest".into(),
+            json!({"type": "URLTest", "now": "COMPATIBLE", "all": ["COMPATIBLE"]}),
+        );
+        proxies_map.insert(
+            crate::routing::WHITELIST_GROUP_NAME.into(),
+            json!({"type": "Selector", "now": crate::vkturn::PROXY_NAME, "all": ["DIRECT", crate::vkturn::PROXY_NAME]}),
+        );
+        proxies_map.insert(
+            crate::vkturn::PROXY_NAME.into(),
+            json!({"type": "Direct"}),
+        );
+        assert_eq!(resolve_active_leaf(&proxies_map), crate::vkturn::PROXY_NAME);
+
+        // 3. restore_active_selectors_after_reload при старте с PROXY=DIRECT и 🛡️ Whitelist=DIRECT
+        //    в режиме whitelist_mode + vkturn обязан переключить обе группы на 📞 VK-туннель [БС],
+        //    а get_active_server после этого возвращает Some(📞 VK-туннель [БС]), не None.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.mihomo.host = "127.0.0.1".into();
+        cfg.mihomo.port = listener.local_addr().unwrap().port();
+        cfg.vkturn.peer = "144.31.78.99:46000".into();
+
+        let state_now: Arc<Mutex<(String, String)>> =
+            Arc::new(Mutex::new(("DIRECT".to_string(), "DIRECT".to_string())));
+        let state_srv = state_now.clone();
+
+        let app = Router::new().fallback(move |req: Request| {
+            let state_srv = state_srv.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let body_bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap_or_default();
+                let body_name = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                    .ok()
+                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string));
+
+                match (method, path.as_str()) {
+                    (axum::http::Method::GET, "/proxies") => {
+                        let (p_now, w_now) = state_srv.lock().unwrap().clone();
+                        Json(json!({
+                            "proxies": {
+                                "PROXY": { "type": "Selector", "now": p_now, "all": ["DIRECT", "Fastest", "Fallback", crate::vkturn::PROXY_NAME] },
+                                "🛡️ Whitelist": { "type": "Selector", "now": w_now, "all": ["PROXY", "DIRECT", crate::vkturn::PROXY_NAME] },
+                                "📞 VK-туннель [БС]": { "type": "Direct", "alive": true, "history": [{"delay": 120}] }
+                            }
+                        }))
+                        .into_response()
+                    }
+                    (axum::http::Method::GET, "/providers/proxies") => {
+                        Json(json!({ "providers": {} })).into_response()
+                    }
+                    (axum::http::Method::PUT, "/proxies/PROXY") => {
+                        if let Some(name) = body_name {
+                            state_srv.lock().unwrap().0 = name;
+                        }
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    (axum::http::Method::PUT, p) if p.contains("Whitelist") => {
+                        if let Some(name) = body_name {
+                            state_srv.lock().unwrap().1 = name;
+                        }
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    _ => StatusCode::NO_CONTENT.into_response(),
+                }
+            }
+        });
+        let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+
+        restore_active_selectors_after_reload(&http, &cfg, Some("DIRECT")).await;
+        let (proxy_after, wl_after) = state_now.lock().unwrap().clone();
+        assert_eq!(proxy_after, crate::vkturn::PROXY_NAME, "PROXY must be auto-switched from DIRECT to VK-туннель [БС]");
+        assert_eq!(wl_after, crate::vkturn::PROXY_NAME, "🛡️ Whitelist must be auto-switched from DIRECT to VK-туннель [БС]");
+
+        invalidate_proxies_cache();
+        let active = get_active_server(&http, &cfg).await.expect("get_active_server must succeed");
+        let active = active.expect("active_server must NOT be None for vkturn");
+        assert_eq!(active.id, crate::vkturn::PROXY_NAME);
+        assert_eq!(active.provider.as_deref(), Some(crate::vkturn::PROVIDER_ID));
+
+        mock.abort();
+        clear_proxies_cache_for_test();
+    });
+}

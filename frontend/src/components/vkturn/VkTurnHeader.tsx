@@ -46,7 +46,8 @@ export function VkTurnHeader({
   const installRunning = Boolean(status.install?.running)
   const needsCoreAction = !status.installed || Boolean(status.core_update_required)
   const hasToken = Boolean(status.vk_token_present ?? status.has_token)
-  const authRequired = status.phase === 'auth_required'
+  const isVkTeams = status.vk_auth_mode === 'vk_teams'
+  const authRequired = !isVkTeams && status.phase === 'auth_required'
   const transportLabel = (status.active_transport || status.turn_transport || 'auto').toUpperCase()
 
   return (
@@ -102,7 +103,7 @@ export function VkTurnHeader({
               flexShrink: 0,
             }}
           >
-            {hashModeBadgeLabel(status.vk_hash_mode)}
+            {isVkTeams ? 'VK Teams' : hashModeBadgeLabel(status.vk_hash_mode)}
           </span>
           <span
             data-testid="vkturn-token-badge"
@@ -110,19 +111,21 @@ export function VkTurnHeader({
               fontSize: 12,
               padding: '3px 8px',
               borderRadius: 6,
-              background: hasToken && !authRequired ? 'rgba(34,197,94,0.12)' : 'rgba(245,158,11,0.12)',
-              color: hasToken && !authRequired ? '#22c55e' : '#f59e0b',
+              background: (isVkTeams || (hasToken && !authRequired)) ? 'rgba(34,197,94,0.12)' : 'rgba(245,158,11,0.12)',
+              color: (isVkTeams || (hasToken && !authRequired)) ? '#22c55e' : '#f59e0b',
               whiteSpace: 'nowrap',
               flexShrink: 0,
             }}
           >
-            {authRequired
-              ? hasToken
-                ? '⚠️ Токен VK устарел'
-                : '⚠️ Требуется вход VK'
-              : hasToken
-                ? 'VK подключён'
-                : 'Нет токена VK'}
+            {isVkTeams
+              ? 'Без аккаунта'
+              : authRequired
+                ? hasToken
+                  ? '⚠️ Токен VK устарел'
+                  : '⚠️ Требуется вход VK'
+                : hasToken
+                  ? 'VK подключён'
+                  : 'Нет токена VK'}
           </span>
         </div>
 

@@ -1,7 +1,43 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DIRECT_CHAIN: &str = "XKEEN_DIRECT";
+pub const NDM_DIRECT_HOOK: &str = "/opt/etc/ndm/netfilter.d/075-xkeen-direct.sh";
 pub static DIRECT_IPTABLES_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Генерирует NDM netfilter.d хук (`075-xkeen-direct.sh`) для автоматического восстановления
+/// перехода `FORWARD -> XKEEN_DIRECT` без сброса накопленных счётчиков (`-F`) при сбросе filter со стороны ndm.
+pub fn format_direct_ndm_hook_script() -> String {
+    format!(
+        "#!/bin/sh\n\
+        [ \"${{type:-iptables}}\" = \"ip6tables\" ] && exit 0\n\
+        case \"${{table:-}}\" in \"\"|filter) ;; *) exit 0 ;; esac\n\
+        if ! iptables -w -t filter -L {chain} -n >/dev/null 2>&1; then\n\
+          iptables -w -t filter -N {chain} 2>/dev/null || true\n\
+          iptables -w -t filter -A {chain} ! -i br+ -o br+ -m comment --comment xkeen_direct_in -j RETURN 2>/dev/null || iptables -w -t filter -A {chain} ! -i br+ -o br+ -j RETURN 2>/dev/null || true\n\
+          iptables -w -t filter -A {chain} -i br+ ! -o br+ -m comment --comment xkeen_direct_out -j RETURN 2>/dev/null || iptables -w -t filter -A {chain} -i br+ ! -o br+ -j RETURN 2>/dev/null || true\n\
+        fi\n\
+        iptables -w -t filter -C FORWARD -j {chain} 2>/dev/null || iptables -w -t filter -I FORWARD 1 -j {chain} 2>/dev/null || true\n\
+        exit 0\n",
+        chain = DIRECT_CHAIN,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn write_direct_ndm_hook() {
+    let path = std::path::Path::new(NDM_DIRECT_HOOK);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(path, format_direct_ndm_hook_script()).is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_direct_ndm_hook() {
+    let _ = std::fs::remove_file(NDM_DIRECT_HOOK);
+}
 
 /// Инициализация цепочки прямого трафика в iptables (таблица filter, цепочка FORWARD).
 /// Создает выделенную цепочку XKEEN_DIRECT с двумя неблокирующими правилами-счётчиками:
@@ -17,13 +53,18 @@ pub fn init_direct_iptables() -> bool {
         let _ = crate::system::run_iptables_ok(&["-t", "filter", "-F", DIRECT_CHAIN]);
 
         // 3. Правило 1: Входящий прямой трафик (! -i br+ -o br+)
+        // Fallback без -m comment на ядрах без загруженного xt_comment.ko
         let r1 = crate::system::run_iptables_ok(&[
             "-t", "filter", "-A", DIRECT_CHAIN, "!", "-i", "br+", "-o", "br+", "-m", "comment", "--comment", "xkeen_direct_in", "-j", "RETURN",
+        ]) || crate::system::run_iptables_ok(&[
+            "-t", "filter", "-A", DIRECT_CHAIN, "!", "-i", "br+", "-o", "br+", "-j", "RETURN",
         ]);
 
         // 4. Правило 2: Исходящий прямой трафик (-i br+ ! -o br+)
         let r2 = crate::system::run_iptables_ok(&[
             "-t", "filter", "-A", DIRECT_CHAIN, "-i", "br+", "!", "-o", "br+", "-m", "comment", "--comment", "xkeen_direct_out", "-j", "RETURN",
+        ]) || crate::system::run_iptables_ok(&[
+            "-t", "filter", "-A", DIRECT_CHAIN, "-i", "br+", "!", "-o", "br+", "-j", "RETURN",
         ]);
 
         if r1 && r2 {
@@ -34,6 +75,7 @@ pub fn init_direct_iptables() -> bool {
             }
 
             DIRECT_IPTABLES_ACTIVE.store(true, Ordering::Release);
+            write_direct_ndm_hook();
             crate::log_i!("[TRAFFIC] ✓ Аппаратный учёт прямого трафика Netfilter/iptables активирован (цепочка XKEEN_DIRECT)");
             return true;
         }
@@ -55,6 +97,7 @@ pub fn cleanup_direct_iptables() {
         let _ = crate::system::run_iptables_ok(&["-t", "filter", "-D", "FORWARD", "-j", DIRECT_CHAIN]);
         let _ = crate::system::run_iptables_ok(&["-t", "filter", "-F", DIRECT_CHAIN]);
         let _ = crate::system::run_iptables_ok(&["-t", "filter", "-X", DIRECT_CHAIN]);
+        remove_direct_ndm_hook();
         DIRECT_IPTABLES_ACTIVE.store(false, Ordering::Release);
         crate::log_i!("[TRAFFIC] Цепочка XKEEN_DIRECT в iptables снята");
     }
@@ -168,6 +211,9 @@ pub fn ensure_forward_jump_active() -> bool {
     {
         if is_direct_iptables_active() {
             DIRECT_IPTABLES_ACTIVE.store(true, Ordering::Release);
+            if !std::path::Path::new(NDM_DIRECT_HOOK).exists() {
+                write_direct_ndm_hook();
+            }
             return true;
         }
 
@@ -176,6 +222,9 @@ pub fn ensure_forward_jump_active() -> bool {
         let ok = crate::system::run_iptables_ok(&["-t", "filter", "-I", "FORWARD", "1", "-j", DIRECT_CHAIN]);
         DIRECT_IPTABLES_ACTIVE.store(ok, Ordering::Release);
         if ok {
+            if !std::path::Path::new(NDM_DIRECT_HOOK).exists() {
+                write_direct_ndm_hook();
+            }
             crate::log_i!("[TRAFFIC] ✓ Переход FORWARD -> XKEEN_DIRECT успешно восстановлен на лету");
         } else {
             crate::log_w!("[TRAFFIC] ⚠ Не удалось восстановить переход FORWARD -> XKEEN_DIRECT");
@@ -273,5 +322,21 @@ Chain XKEEN_DIRECT (1 references)
         let mut hits = Vec::new();
         scan(&src_dir, needle, &mut hits);
         assert!(hits.is_empty(), "Found hardcoded iptables -w 2 calls:\n{}", hits.join("\n"));
+    }
+
+    #[test]
+    fn regression_bug5_direct_ndm_hook_restores_forward_jump_without_flushing_counters() {
+        let script = format_direct_ndm_hook_script();
+        assert!(script.contains("ip6tables"), "must skip ip6tables events");
+        assert!(script.contains("filter"), "must filter for filter table");
+        assert!(script.contains("XKEEN_DIRECT"), "must ensure XKEEN_DIRECT chain and jump");
+        assert!(
+            script.contains("-C FORWARD -j XKEEN_DIRECT") && script.contains("-I FORWARD 1 -j XKEEN_DIRECT"),
+            "must idempotently restore FORWARD -> XKEEN_DIRECT jump"
+        );
+        assert!(
+            !script.contains("-F XKEEN_DIRECT"),
+            "must never flush existing XKEEN_DIRECT counters"
+        );
     }
 }

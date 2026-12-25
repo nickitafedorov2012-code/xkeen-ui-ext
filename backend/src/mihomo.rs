@@ -1328,6 +1328,39 @@ pub fn resolve_active_leaf(proxies: &BTreeMap<String, Value>) -> String {
             _ => break,
         }
     }
+    // Если основная цепочка (например, PROXY -> DIRECT или Fastest -> COMPATIBLE) не дала
+    // живого узла, пробуем разрешить конкретный лист из группы 🛡️ Whitelist.
+    if cur.is_empty() || cur.eq_ignore_ascii_case("DIRECT") || is_placeholder_proxy_target(&cur) {
+        if let Some(wl_now) = proxies
+            .get(crate::routing::WHITELIST_GROUP_NAME)
+            .and_then(|p| p.get("now"))
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DIRECT") && !is_placeholder_proxy_target(s))
+        {
+            let mut wl_cur = wl_now.to_string();
+            let mut wl_visited = std::collections::HashSet::new();
+            while let Some(sub) = proxies.get(&wl_cur) {
+                if wl_visited.len() >= 32 || wl_visited.contains(&wl_cur) {
+                    break;
+                }
+                wl_visited.insert(wl_cur.clone());
+                let typ = sub.get("type").and_then(|t| t.as_str()).unwrap_or("").to_lowercase();
+                if typ != "fallback" && typ != "urltest" && typ != "selector" {
+                    break;
+                }
+                match sub.get("now").and_then(|n| n.as_str()) {
+                    Some(next) if !next.is_empty() && next != wl_cur => wl_cur = next.to_string(),
+                    _ => break,
+                }
+            }
+            if !wl_cur.is_empty()
+                && !wl_cur.eq_ignore_ascii_case("DIRECT")
+                && !is_placeholder_proxy_target(&wl_cur)
+            {
+                return wl_cur;
+            }
+        }
+    }
     cur
 }
 
@@ -3346,6 +3379,9 @@ pub fn desired_tunnel_server_for_cfg(
     {
         return Some(first_bs.to_string());
     }
+    if cfg.vkturn.enabled {
+        return Some(crate::vkturn::PROXY_NAME.to_string());
+    }
     None
 }
 
@@ -3375,7 +3411,9 @@ pub async fn restore_active_selectors_after_reload(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    if pre_reload_proxy_now.is_some_and(|p| p.trim().eq_ignore_ascii_case("DIRECT")) {
+    if !cfg.whitelist.enabled
+        && pre_reload_proxy_now.is_some_and(|p| p.trim().eq_ignore_ascii_case("DIRECT"))
+    {
         let direct_in_primary = primary_all.is_empty()
             || primary_all.iter().any(|x| x.eq_ignore_ascii_case("DIRECT"));
         if direct_in_primary && !primary_now.eq_ignore_ascii_case("DIRECT") {
@@ -3390,7 +3428,9 @@ pub async fn restore_active_selectors_after_reload(
         return;
     }
 
-    let candidate = desired_tunnel_server_for_cfg(cfg, pre_reload_proxy_now);
+    let effective_pre_reload = pre_reload_proxy_now
+        .filter(|p| !(cfg.whitelist.enabled && p.trim().eq_ignore_ascii_case("DIRECT")));
+    let candidate = desired_tunnel_server_for_cfg(cfg, effective_pre_reload);
     let desired_for_primary = match candidate {
         Some(ref c) if primary_all.is_empty() || primary_all.iter().any(|x| x == c) => Some(c.clone()),
         _ => desired_tunnel_server_for_cfg(cfg, None)
@@ -3438,7 +3478,13 @@ pub async fn restore_active_selectors_after_reload(
                 .filter(|c| is_concrete_server_candidate(c))
                 .filter(|c| wl_all.is_empty() || wl_all.iter().any(|x| x == *c))
                 .cloned()
-                .or_else(|| configured_wl.filter(|c| wl_all.is_empty() || wl_all.iter().any(|x| x == c)));
+                .or_else(|| configured_wl.filter(|c| wl_all.is_empty() || wl_all.iter().any(|x| x == c)))
+                .or_else(|| {
+                    cfg.vkturn
+                        .enabled
+                        .then(|| crate::vkturn::PROXY_NAME.to_string())
+                        .filter(|c| wl_all.is_empty() || wl_all.iter().any(|x| x == c))
+                });
 
             if let Some(ref target) = wl_target {
                 if wl_now != target {

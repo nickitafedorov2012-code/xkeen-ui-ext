@@ -592,53 +592,12 @@ async fn main() {
             return;
         }
         let cfg = mihomo_autostart_state.config.read().await.clone();
-        let init_script = cfg.system.xkeen_init.trim();
-        let has_init = !init_script.is_empty()
-            && crate::config::is_valid_init_script_path(init_script)
-            && std::path::Path::new(init_script).exists();
-        let flash_safe = crate::system::is_flash_safe_mode();
-        if flash_safe {
+        if crate::system::is_flash_safe_mode() {
             let _ = tokio::fs::create_dir_all("/tmp/xkeen-route").await;
         }
         log_i!("[STARTUP] Mihomo не запущен и service_stopped=false — выполняем автозапуск ядра...");
-        if has_init {
-            let mut cmd = tokio::process::Command::new("sh");
-            cmd.arg(init_script)
-                .arg("start")
-                .arg("on")
-                .env("fd_out", "true")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            if flash_safe {
-                cmd.env("SAFE_PATHS", "/tmp/xkeen-route");
-            }
-            let _ = cmd.output().await;
-        } else if std::path::Path::new("/opt/sbin/xkeen").exists() {
-            let mut cmd = tokio::process::Command::new("/opt/sbin/xkeen");
-            cmd.arg("-start")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            if flash_safe {
-                cmd.env("SAFE_PATHS", "/tmp/xkeen-route");
-            }
-            let _ = cmd.output().await;
-        } else if std::path::Path::new("/opt/sbin/mihomo").exists() {
-            let mut cmd = tokio::process::Command::new("/opt/sbin/mihomo");
-            cmd.arg("-d")
-                .arg("/opt/etc/mihomo")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            if flash_safe {
-                cmd.env("SAFE_PATHS", "/tmp/xkeen-route");
-            }
-            if let Ok(mut child) = cmd.spawn() {
-                tokio::spawn(async move {
-                    let _ = child.wait().await;
-                });
-            }
+        if let Err(e) = crate::system::start_or_restart_mihomo_core(&cfg, "start", "STARTUP").await {
+            log_w!("[STARTUP] Автозапуск ядра завершился с ошибкой: {e}");
         }
     });
 
@@ -881,7 +840,10 @@ async fn main() {
                         .iter()
                         .find_map(|g| p.get(*g).and_then(|v| v.get("now")).and_then(|n| n.as_str()).map(str::to_string))
                 });
-            mihomo::restore_active_selectors_after_reload(&wl_sync_state.http, &cfg_after, current_primary_now.as_deref()).await;
+            let effective_startup_primary = current_primary_now
+                .as_deref()
+                .filter(|s| !(cfg_after.whitelist.enabled && s.trim().eq_ignore_ascii_case("DIRECT")));
+            mihomo::restore_active_selectors_after_reload(&wl_sync_state.http, &cfg_after, effective_startup_primary).await;
             active_srv = match mihomo::get_active_server(&wl_sync_state.http, &cfg_after).await {
                 Ok(s) => s,
                 Err(_) => active_srv,

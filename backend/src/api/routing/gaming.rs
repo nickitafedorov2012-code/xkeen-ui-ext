@@ -341,7 +341,7 @@ fi".to_string()
 #[cfg(any(target_os = "linux", test))]
 fn tproxy_kernel_modules_load_script() -> String {
     "KVER=$(uname -r 2>/dev/null); \
-for mod in nf_tproxy_core xt_socket xt_TPROXY; do \
+for mod in nf_tproxy_core xt_socket xt_TPROXY xt_comment xt_connmark; do \
   modprobe \"$mod\" 2>/dev/null || { [ -n \"$KVER\" ] && [ -f \"/lib/modules/$KVER/$mod.ko\" ] && insmod \"/lib/modules/$KVER/$mod.ko\" 2>/dev/null; } || true; \
 done".to_string()
 }
@@ -683,10 +683,10 @@ ip6tables -w -X XKEEN_BS6 2>/dev/null || true".to_string();
     setup_cmds.push(tproxy_kernel_modules_load_script());
     setup_cmds.push("iptables -t nat -N XKEEN_BS -w 2>/dev/null || true".to_string());
     setup_cmds.push("iptables -t mangle -N XKEEN_BS -w 2>/dev/null || true".to_string());
-    // Внешний хук проброса портов уже выставляет CONNMARK для ответов через csq0.
-    // При пересоздании XKEEN_BS восстановить исключение только при наличии
-    // соответствующего правила и fail-closed policy rule этого хука.
-    setup_cmds.push("if iptables -w -t mangle -C PREROUTING -i br0 -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j CONNMARK --restore-mark 2>/dev/null && ip rule show | grep -q '^154:.*fwmark 0x5151 blackhole'; then for table in nat mangle; do iptables -w -t \"$table\" -C XKEEN_BS -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j RETURN 2>/dev/null || iptables -w -t \"$table\" -I XKEEN_BS 1 -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j RETURN; done; fi".to_string());
+    // Внешний хук проброса портов (080-xkeen-portfwd.sh) выставляет CONNMARK 0x5151
+    // для ответов локальных устройств через csq0 и ip rule 151: fwmark 0x5151 lookup 151.
+    // При пересоздании XKEEN_BS гарантируем возврат исключения 0x5151 до включения перехвата.
+    setup_cmds.push("if [ -f /opt/etc/xkeen-portfwd.conf ] || iptables -w -t mangle -C PREROUTING -i br0 -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j CONNMARK --restore-mark 2>/dev/null || ip rule show | grep -qE '^(151|154):.*fwmark 0x5151'; then for table in nat mangle; do iptables -w -t \"$table\" -C XKEEN_BS -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j RETURN 2>/dev/null || iptables -w -t \"$table\" -I XKEEN_BS 1 -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j RETURN; done; fi".to_string());
     setup_cmds.push("for iface in br+ Bridge+ ra+; do iptables -w -t nat -C PREROUTING -i \"$iface\" -j XKEEN_BS 2>/dev/null || iptables -w -t nat -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; iptables -w -t mangle -C PREROUTING -i \"$iface\" -j XKEEN_BS 2>/dev/null || iptables -w -t mangle -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; done".to_string());
     // AUD-15: сохраняем вызов XKEEN_VKTURN на 1-й позиции XKEEN_BS без перезаписи самой цепочки XKEEN_VKTURN
     setup_cmds.push("iptables -w -t nat -nL XKEEN_VKTURN >/dev/null 2>&1 && iptables -w -t nat -I XKEEN_BS 1 -j XKEEN_VKTURN || true".to_string());
@@ -801,6 +801,13 @@ ip6tables -w -X XKEEN_BS6 2>/dev/null || true".to_string();
             quic_fwd_cmds.join("; ")
         ));
     }
+
+    // Повторно применяем внешний хук проброса портов (080-xkeen-portfwd.sh), чтобы
+    // DNAT, CONNMARK 0x5151, XKEEN_BS RETURN и FORWARD ACCEPT переживали пересоздание XKEEN_BS.
+    setup_cmds.push(
+        "if [ -x /opt/etc/ndm/netfilter.d/080-xkeen-portfwd.sh ] && [ -f /opt/etc/xkeen-portfwd.conf ]; then table=\"\" type=\"iptables\" /opt/etc/ndm/netfilter.d/080-xkeen-portfwd.sh 2>/dev/null || true; fi"
+            .to_string(),
+    );
 
     // Баг 41 / AUD-16: IPv6 не проходит через Mihomo и обходил БС. Пересылаемый из LAN внешний IPv6
     // и IPv6 INPUT DNS (порт 53) отклоняются, с учётом режима Devices (только выбранные MAC) и ra+.
@@ -1713,12 +1720,18 @@ mod tests {
         let restore = setup.iter().position(|cmd| {
             cmd.contains("-I XKEEN_BS 1 -m connmark --mark 0x5151")
                 && cmd.contains("for table in nat mangle")
-                && cmd.contains("-C PREROUTING")
-                && cmd.contains("fwmark 0x5151 blackhole")
-        }).expect("restore guarded port-forward reply exemption");
+                && cmd.contains("/opt/etc/xkeen-portfwd.conf")
+                && cmd.contains("^(151|154):.*fwmark 0x5151")
+                && !cmd.contains("fwmark 0x5151 blackhole")
+        }).expect("restore guarded port-forward reply exemption using real 151:/0x5151 signature");
         let jump = setup.iter().position(|cmd| cmd.contains("-I PREROUTING 1 -i") && cmd.contains("-j XKEEN_BS"))
             .expect("install whitelist ingress jump");
         assert!(restore < jump, "restore exemption before enabling interception");
+        let hook_invoke = setup.iter().position(|cmd| {
+            cmd.contains("/opt/etc/ndm/netfilter.d/080-xkeen-portfwd.sh")
+                && cmd.contains("/opt/etc/xkeen-portfwd.conf")
+        }).expect("061-xkeen-bs.sh must re-apply 080-xkeen-portfwd.sh when present");
+        assert!(hook_invoke > jump, "re-apply 080-xkeen-portfwd.sh after XKEEN_BS setup");
     }
 
     #[test]

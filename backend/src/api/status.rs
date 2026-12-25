@@ -21,6 +21,25 @@ where
     }
 }
 
+/// Единая функция выбора эффективного движка Zapret для `/api/status`, `/api/zapret/status`
+/// и `/api/system/diagnostics`, чтобы не было рассинхрона при неустановленном Zapret.
+pub(crate) fn resolve_effective_zapret_engine(
+    configured_engine: &str,
+    v1_installed: bool,
+    v2_installed: bool,
+) -> &'static str {
+    let normalized = normalize_engine_choice(configured_engine);
+    if normalized == "v1" {
+        "v1"
+    } else if v2_installed {
+        "v2"
+    } else if v1_installed {
+        "v1"
+    } else {
+        normalized
+    }
+}
+
 /// GET /api/status — сводка: панель + роутер + активный сервер Mihomo.
 pub async fn status(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().await.clone();
@@ -76,15 +95,9 @@ pub async fn status(State(state): State<AppState>) -> Response {
         (None, std::collections::HashMap::new())
     };
 
-    let zapret_engine = if normalize_engine_choice(&cfg.zapret.engine) == "v1" {
-        "v1"
-    } else if is_nfqws2_available() {
-        "v2"
-    } else if is_nfqws1_available() {
-        "v1"
-    } else {
-        normalize_engine_choice(&cfg.zapret.engine)
-    };
+    let zapret_v1 = is_nfqws1_available();
+    let zapret_v2 = is_nfqws2_available();
+    let zapret_engine = resolve_effective_zapret_engine(&cfg.zapret.engine, zapret_v1, zapret_v2);
     let zapret_ver = if zapret_engine == "v2" {
         detect_installed_zapret2_version().await
     } else {
@@ -96,7 +109,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
         format!("Zapret 1 {zapret_ver}")
     };
     let zapret_installed = std::path::Path::new("/opt/etc/init.d/S51zapret").exists()
-        && (is_nfqws2_available() || is_nfqws1_available());
+        && (zapret_v2 || zapret_v1);
     let zapret_pid_alive = zapret_installed && crate::zapret::find_our_zapret_pid().await.is_some();
     let service_stopped = crate::watchdog::is_service_stopped();
     let service_running = !service_stopped && mihomo_ver.is_some();
@@ -328,13 +341,7 @@ pub async fn get_system_diagnostics(
     if std::path::Path::new("/opt/sbin/tpws").exists() { z_bins.push("tpws".to_string()); }
     let zapret_installed = std::path::Path::new("/opt/etc/init.d/S51zapret").exists() && (z_v1 || z_v2);
     let zapret_running = zapret_installed && crate::zapret::find_our_zapret_pid().await.is_some();
-    let zapret_engine = if normalize_engine_choice(&cfg.zapret.engine) == "v1" {
-        "v1"
-    } else if z_v2 {
-        "v2"
-    } else {
-        "v1"
-    };
+    let zapret_engine = resolve_effective_zapret_engine(&cfg.zapret.engine, z_v1, z_v2);
     let zapret_ver = if zapret_engine == "v2" {
         detect_installed_zapret2_version().await
     } else {

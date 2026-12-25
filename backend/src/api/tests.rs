@@ -4225,4 +4225,15 @@ ADGUARD_ENABLED=\"1\"
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn regression_bug3_zapret_engine_unified_across_status_and_diagnostics() {
+        // При неустановленном Zapret (v1=false, v2=false) и конфиге engine="v2"
+        // оба эндпоинта (/api/status и /api/system/diagnostics) обязаны возвращать "v2", а не "v1".
+        assert_eq!(crate::api::status::resolve_effective_zapret_engine("v2", false, false), "v2");
+        assert_eq!(crate::api::status::resolve_effective_zapret_engine("v1", false, false), "v1");
+        assert_eq!(crate::api::status::resolve_effective_zapret_engine("v2", false, true), "v2");
+        assert_eq!(crate::api::status::resolve_effective_zapret_engine("v2", true, false), "v1");
+        assert_eq!(crate::api::status::resolve_effective_zapret_engine("v1", true, true), "v1");
+    }
 }

@@ -2531,6 +2531,175 @@ pub fn is_tun_active() -> bool {
         || std::path::Path::new("/sys/class/net/tun0").exists()
 }
 
+/// Форматирует диагностическое сообщение о сбое запуска/перезапуска ядра с кодом возврата и stderr.
+pub fn format_core_cmd_failure(
+    context: &str,
+    cmd_label: &str,
+    code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> String {
+    let err_txt = String::from_utf8_lossy(stderr).trim().to_string();
+    let out_txt = String::from_utf8_lossy(stdout).trim().to_string();
+    let detail = if !err_txt.is_empty() {
+        err_txt
+    } else if !out_txt.is_empty() {
+        out_txt
+    } else {
+        "без вывода stderr/stdout".to_string()
+    };
+    let truncated: String = detail.chars().take(400).collect();
+    format!("[CORE] ({context}) Сбой '{cmd_label}' (код {code}): {truncated}")
+}
+
+/// Генерирует shell-скрипт прямого запуска Mihomo (fallback при отсутствии `/opt/etc/init.d/S05xkeen`).
+/// Не использует `/opt/sbin/xkeen -start/-restart`, т.к. тот вызывает отсутствующий S05xkeen.
+pub fn build_direct_mihomo_fallback_script(
+    cfg: &crate::config::AppConfig,
+    mem_mb: u32,
+    gogc: u32,
+    flash_safe: bool,
+    kill_existing: bool,
+) -> String {
+    let mihomo_log_path = if flash_safe {
+        "/tmp/xkeen-route/mihomo.log"
+    } else {
+        "/opt/var/log/mihomo.log"
+    };
+    let config_path = cfg.mihomo.config_path.trim();
+    let config_path = if config_path.is_empty() {
+        "/opt/etc/mihomo/config.yaml"
+    } else {
+        config_path
+    };
+    let config_dir = std::path::Path::new(config_path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/opt/etc/mihomo");
+    let custom_bin = cfg.system.mihomo_bin.trim();
+    let custom_bin_check = if !custom_bin.is_empty()
+        && !custom_bin.contains('\'')
+        && !custom_bin.contains('"')
+        && !custom_bin.contains(';')
+    {
+        format!("if [ -x '{custom_bin}' ]; then MIHOMO_BIN='{custom_bin}'; ")
+    } else {
+        "if false; then :; ".to_string()
+    };
+    let kill_block = if kill_existing {
+        "killall -15 mihomo 2>/dev/null || true\nsleep 1\n"
+    } else {
+        ""
+    };
+    let safe_env = if flash_safe {
+        "export SAFE_PATHS=/tmp/xkeen-route\n"
+    } else {
+        ""
+    };
+    format!(
+        "mkdir -p /tmp/xkeen-route /opt/var/log 2>/dev/null || true\n\
+        if [ ! -f '{config_path}' ]; then\n\
+          echo \"Конфиг Mihomo '{config_path}' не найден\" >&2\n\
+          exit 1\n\
+        fi\n\
+        {kill_block}\
+        export GOMEMLIMIT={mem_mb}MiB\n\
+        export GOGC={gogc}\n\
+        {safe_env}\
+        MIHOMO_BIN=\"\"\n\
+        {custom_bin_check}elif [ -x /opt/sbin/mihomo ]; then MIHOMO_BIN=/opt/sbin/mihomo; \
+        elif [ -x /opt/bin/mihomo ]; then MIHOMO_BIN=/opt/bin/mihomo; \
+        elif command -v mihomo >/dev/null 2>&1; then MIHOMO_BIN=$(command -v mihomo); fi\n\
+        if [ -z \"$MIHOMO_BIN\" ]; then\n\
+          echo \"Ни S05xkeen, ни бинарник mihomo не найдены\" >&2\n\
+          exit 1\n\
+        fi\n\
+        nohup \"$MIHOMO_BIN\" -d '{config_dir}' </dev/null >'{mihomo_log_path}' 2>&1 &\n"
+    )
+}
+
+/// Единый запуск/перезапуск ядра Mihomo с логированием exit code + stderr и fallback без S05xkeen.
+pub async fn start_or_restart_mihomo_core(
+    cfg: &crate::config::AppConfig,
+    action: &str,
+    context: &str,
+) -> Result<i32, String> {
+    let init_script = cfg.system.xkeen_init.trim();
+    let has_init = !init_script.is_empty()
+        && crate::config::is_valid_init_script_path(init_script)
+        && std::path::Path::new(init_script).exists();
+    let flash_safe = is_flash_safe_mode();
+    let (mem_mb, gogc) = sync_mihomo_memory_profile(cfg);
+    let mem_limit_val = format!("{mem_mb}MiB");
+    let gogc_val = gogc.to_string();
+
+    if has_init {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.kill_on_drop(true)
+            .env("fd_out", "true")
+            .env("GOMEMLIMIT", &mem_limit_val)
+            .env("GOGC", &gogc_val)
+            .arg(init_script)
+            .arg(action)
+            .arg("on");
+        if flash_safe {
+            cmd.env("SAFE_PATHS", "/tmp/xkeen-route");
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => return Ok(out.status.code().unwrap_or(0)),
+            Ok(Ok(out)) => {
+                let code = out.status.code().unwrap_or(-1);
+                let msg = format_core_cmd_failure(context, init_script, code, &out.stdout, &out.stderr);
+                crate::log_w!("{msg}");
+                // Если init-скрипт упал, но бинарник mihomo и конфиг на месте — пробуем прямой fallback
+            }
+            Ok(Err(e)) => {
+                crate::log_w!("[CORE] ({context}) Ошибка запуска '{}': {}", init_script, e);
+            }
+            Err(_) => {
+                crate::log_w!("[CORE] ({context}) Таймаут (15 с) выполнения '{} {}'", init_script, action);
+            }
+        }
+    } else {
+        crate::log_w!(
+            "[CORE] ({context}) Init-скрипт '{}' отсутствует — запускаю mihomo напрямую (конфиг: {})",
+            init_script,
+            cfg.mihomo.config_path
+        );
+    }
+
+    let kill_existing = action == "restart";
+    let script = build_direct_mihomo_fallback_script(cfg, mem_mb, gogc, flash_safe, kill_existing);
+    let mut fallback = tokio::process::Command::new("sh");
+    fallback.kill_on_drop(true).arg("-c").arg(&script);
+    match tokio::time::timeout(std::time::Duration::from_secs(15), fallback.output()).await {
+        Ok(Ok(out)) => {
+            let code = out.status.code().unwrap_or(-1);
+            if out.status.success() {
+                crate::log_i!(
+                    "[CORE] ({context}) Прямой запуск mihomo выполнен (код {code}, GOMEMLIMIT={mem_limit_val})"
+                );
+                Ok(code)
+            } else {
+                let msg = format_core_cmd_failure(context, "mihomo-direct-fallback", code, &out.stdout, &out.stderr);
+                crate::log_e!("{msg}");
+                Err(msg)
+            }
+        }
+        Ok(Err(e)) => {
+            let msg = format!("[CORE] ({context}) Ошибка прямого запуска mihomo: {e}");
+            crate::log_e!("{msg}");
+            Err(msg)
+        }
+        Err(_) => {
+            let msg = format!("[CORE] ({context}) Таймаут (15 с) прямого запуска mihomo");
+            crate::log_e!("{msg}");
+            Err(msg)
+        }
+    }
+}
+
 #[cfg(test)]
 mod diagnostics_tests {
     use super::*;
@@ -2897,5 +3066,30 @@ Filesystem           1K-blocks      Used Available Use% Mounted on
         assert_eq!(json_val["swap_total_mb"], 512);
         assert_eq!(json_val["swap_file_path"], "/opt/swapfile");
         assert_eq!(json_val["swappiness"], 10);
+    }
+
+    #[test]
+    fn regression_bug4_core_fallback_and_stderr_logging() {
+        let cfg = crate::config::AppConfig::default();
+        let script = build_direct_mihomo_fallback_script(&cfg, 96, 20, false, true);
+        assert!(
+            !script.contains("/opt/sbin/xkeen -start") && !script.contains("/opt/sbin/xkeen -restart"),
+            "direct fallback must not invoke /opt/sbin/xkeen when S05xkeen is absent"
+        );
+        assert!(script.contains("GOMEMLIMIT=96MiB"));
+        assert!(script.contains("GOGC=20"));
+        assert!(script.contains("-d '/opt/etc/mihomo'"));
+        assert!(script.contains("/opt/etc/mihomo/config.yaml"));
+        assert!(script.contains("/opt/var/log/mihomo.log"));
+
+        let diag = format_core_cmd_failure(
+            "STARTUP",
+            "/opt/etc/init.d/S05xkeen",
+            127,
+            b"",
+            b"sh: /opt/etc/init.d/S05xkeen: not found\n",
+        );
+        assert!(diag.contains("код 127"), "must include exit code: {diag}");
+        assert!(diag.contains("not found"), "must include stderr: {diag}");
     }
 }
