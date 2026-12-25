@@ -411,11 +411,9 @@ fn apply_stream_line(rt: &mut VkTurnRuntime, payload: &str) {
                 rt.dtls_ok_streams = rt.dtls_ok_workers.len() as u32;
                 rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
             }
-            "error" | "timeout" | "fallback" => {
-                if !rt.dtls_ok_workers.contains(&worker) {
-                    rt.dtls_fallback_workers.insert(worker);
-                    rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
-                }
+            "error" | "timeout" | "fallback" if !rt.dtls_ok_workers.contains(&worker) => {
+                rt.dtls_fallback_workers.insert(worker);
+                rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
             }
             _ => {}
         }
@@ -1544,6 +1542,7 @@ ip route del default dev {TUN_IFACE} table {ROUTE_TABLE} 2>/dev/null || true"
     )
 }
 
+#[cfg(test)]
 pub(super) async fn apply_tun_config<F, Fut>(
     rt: &RwLock<VkTurnRuntime>, ip: Ipv4Addr, dns: Option<String>, apply: F,
 ) -> Result<(), String>

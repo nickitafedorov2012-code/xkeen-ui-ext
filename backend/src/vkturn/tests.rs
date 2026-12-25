@@ -337,9 +337,11 @@ fn test_turn_transport_fallback_and_tcp_mtu() {
     assert_eq!(TUN_TCP_MSS, 840);
     assert_eq!(TUN_MTU_TCP, 1280);
     assert_eq!(TUN_TCP_MSS_TCP, 1220);
-    assert!(TUN_MTU_TCP <= 1280, "MTU для TCP не должен превышать порог фрагментации csqttr (1280)");
-    assert!(TUN_TCP_MSS_TCP + 52 <= 1280, "MSS + 52 (IPv4 + TCP с timestamps) должен укладываться в 1280");
-    assert!(TUN_TCP_MSS_TCP + 60 <= TUN_MTU_TCP, "MSS + 60 должен укладываться в MTU TUN");
+    const _: () = {
+        assert!(TUN_MTU_TCP <= 1280, "MTU для TCP не должен превышать порог фрагментации csqttr (1280)");
+        assert!(TUN_TCP_MSS_TCP + 52 <= 1280, "MSS + 52 (IPv4 + TCP с timestamps) должен укладываться в 1280");
+        assert!(TUN_TCP_MSS_TCP + 60 <= TUN_MTU_TCP, "MSS + 60 должен укладываться в MTU TUN");
+    };
     assert!(tcp_args.windows(2).any(|w| w == ["-obfs", "audio"]));
 
     let ip: std::net::Ipv4Addr = "10.66.67.2".parse().unwrap();
@@ -584,8 +586,10 @@ const S_GETCONF_OK: &str = r#"__CSQTT_STREAM__|{"attempt":1,"elapsed_ms":90,"rea
 #[test]
 fn regression_vk_getconf_timeouts_do_not_prove_wrong_password() {
     let now = Instant::now();
-    let mut rt = VkTurnRuntime::default();
-    rt.phase = VkTurnPhase::Authorizing;
+    let mut rt = VkTurnRuntime {
+        phase: VkTurnPhase::Authorizing,
+        ..Default::default()
+    };
     for _ in 0..3 {
         apply_log_line(&mut rt, S_GETCONF_TIMEOUT, now);
     }
@@ -602,8 +606,10 @@ fn regression_vk_getconf_timeouts_do_not_prove_wrong_password() {
 #[test]
 fn silent_getconf_after_dtls_reports_unreachable_server() {
     let now = Instant::now();
-    let mut rt = VkTurnRuntime::default();
-    rt.phase = VkTurnPhase::Authorizing;
+    let mut rt = VkTurnRuntime {
+        phase: VkTurnPhase::Authorizing,
+        ..Default::default()
+    };
     apply_log_line(&mut rt, S_DTLS_OK, now);
     apply_log_line(&mut rt, S_GETCONF_START, now);
     apply_log_line(&mut rt, S_GETCONF_TIMEOUT, now);
@@ -622,8 +628,10 @@ fn silent_getconf_after_dtls_reports_unreachable_server() {
 #[test]
 fn getconf_answer_resets_silence_counter() {
     let now = Instant::now();
-    let mut rt = VkTurnRuntime::default();
-    rt.phase = VkTurnPhase::Authorizing;
+    let mut rt = VkTurnRuntime {
+        phase: VkTurnPhase::Authorizing,
+        ..Default::default()
+    };
     apply_log_line(&mut rt, S_GETCONF_TIMEOUT, now);
     apply_log_line(&mut rt, S_GETCONF_TIMEOUT, now);
     apply_log_line(&mut rt, S_GETCONF_OK, now);
@@ -632,9 +640,11 @@ fn getconf_answer_resets_silence_counter() {
     assert_eq!(rt.phase, VkTurnPhase::Authorizing, "сервер ответил — пароль верный, редкие потери не считаются");
 
     // При живых потоках потерянный GETCONF не объявляет пароль неверным
-    let mut rt2 = VkTurnRuntime::default();
-    rt2.connected_streams = 3;
-    rt2.phase = VkTurnPhase::Connected;
+    let mut rt2 = VkTurnRuntime {
+        connected_streams: 3,
+        phase: VkTurnPhase::Connected,
+        ..Default::default()
+    };
     for _ in 0..5 {
         apply_log_line(&mut rt2, S_GETCONF_TIMEOUT, now);
     }
@@ -776,13 +786,12 @@ fn test_core_asset_for_arch() {
 /// Каждой архитектуре из сборки соответствует проверенный SHA-256 (64 hex), без заглушек.
 #[test]
 fn every_core_asset_has_a_real_hash() {
-    for arch in ["arm64"] {
-        let asset = core_asset_for_arch(arch).unwrap();
-        let hash = CORE_SHA256.iter().find(|(a, _)| *a == asset).map(|(_, h)| *h);
-        let hash = hash.unwrap_or_else(|| panic!("нет хеша для {asset}"));
-        assert_eq!(hash.len(), 64);
-        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
-    }
+    let arch = "arm64";
+    let asset = core_asset_for_arch(arch).unwrap();
+    let hash = CORE_SHA256.iter().find(|(a, _)| *a == asset).map(|(_, h)| *h);
+    let hash = hash.unwrap_or_else(|| panic!("нет хеша для {asset}"));
+    assert_eq!(hash.len(), 64);
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(CORE_TAG.ends_with(&CORE_UPSTREAM_COMMIT[..7]), "тег релиза ядра соответствует коммиту сборки");
 }
 
@@ -1800,12 +1809,14 @@ fn regression_aud27_and_aud42_rules_host_and_dtls_dedup() {
 
 #[tokio::test]
 async fn regression_auto_js_validate_auth_source_and_reset_clears_vk_js_bootstrap() {
-    let mut cfg = VkTurnConfig::default();
-    cfg.enabled = true;
-    cfg.peer = "1.2.3.4:46000".into();
-    cfg.password = "secret".into();
-    cfg.auth_mode = "manual".into();
-    cfg.vk_hash_mode = "auto_js".into();
+    let mut cfg = VkTurnConfig {
+        enabled: true,
+        peer: "1.2.3.4:46000".into(),
+        password: "secret".into(),
+        auth_mode: "manual".into(),
+        vk_hash_mode: "auto_js".into(),
+        ..Default::default()
+    };
     assert!(validate_auth_source(&cfg).is_err());
 
     cfg.vk_js_bootstrap = r#"{"token":"vk1.a.BootstrapSecret"}"#.into();
@@ -1882,15 +1893,16 @@ fn test_parse_vk_auth_url_fragment_query_priority_silent_and_foreign() {
 
 #[test]
 fn test_migrate_legacy_vkturn_config_creates_profile_and_device_id() {
-    let mut cfg = VkTurnConfig::default();
-    cfg.peer = "1.2.3.4:46000".into();
-    cfg.password = "secretpass".into();
-    cfg.streams = 30;
-    cfg.vk_token = Some("vk1.a.LegacyToken".into());
-    cfg.vk_auth_mode = "vkcalls".into();
-    cfg.vk_hash_mode = "auto".into();
-    cfg.vk_auth_mode = "vkcalls".into();
-    cfg.device_id.clear();
+    let mut cfg = VkTurnConfig {
+        peer: "1.2.3.4:46000".into(),
+        password: "secretpass".into(),
+        streams: 30,
+        vk_token: Some("vk1.a.LegacyToken".into()),
+        vk_auth_mode: "vkcalls".into(),
+        vk_hash_mode: "auto".into(),
+        device_id: String::new(),
+        ..Default::default()
+    };
 
     crate::config::migrate_legacy_vkturn_config(&mut cfg);
 
@@ -1928,8 +1940,10 @@ fn test_subscriptions_merge_idempotent_clamp_orphan_and_delete_rules() {
     let parsed_v1 = parse_subscription_body(body_v1, "fallback").expect("parse v1");
     assert_eq!(parsed_v1.nodes.len(), 2);
 
-    let mut cfg = VkTurnConfig::default();
-    cfg.enabled = true;
+    let mut cfg = VkTurnConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let s1 = merge_subscription_into_config(&mut cfg, sub_url, &parsed_v1, true);
     assert_eq!(s1.added, 2);
     assert_eq!(s1.updated, 0);
@@ -1997,16 +2011,18 @@ fn test_worker_limits_normalization() {
 
 #[test]
 fn test_focsq_v250_cli_args_no_gooby_and_has_device_id() {
-    let mut cfg = VkTurnConfig::default();
-    cfg.peer = "10.0.0.1:46000".into();
-    cfg.password = "pw".into();
-    cfg.device_id = "11111111-2222-4333-8444-555555555555".into();
-    cfg.vk_auth_mode = "auto_js".into();
-    cfg.vk_hash_mode = "auto_js".into();
-    cfg.allow_hash_redistribution = true;
-    cfg.exact_workers = true;
-    cfg.extra_threads = true;
-    cfg.gooby_enabled = true; // legacy flag must NOT emit --gooby
+    let cfg = VkTurnConfig {
+        peer: "10.0.0.1:46000".into(),
+        password: "pw".into(),
+        device_id: "11111111-2222-4333-8444-555555555555".into(),
+        vk_auth_mode: "auto_js".into(),
+        vk_hash_mode: "auto_js".into(),
+        allow_hash_redistribution: true,
+        exact_workers: true,
+        extra_threads: true,
+        gooby_enabled: true, // legacy flag must NOT emit --gooby
+        ..Default::default()
+    };
 
     let args = build_client_args_for_uds_with_transport_and_salt(
         &cfg,
@@ -2150,8 +2166,10 @@ async fn regression_stop_clears_stale_vk_error_banner() {
 
 #[test]
 fn regression_focsq_plain_text_getconf_timeout_triggers_server_unreachable() {
-    let mut rt = VkTurnRuntime::default();
-    rt.phase = VkTurnPhase::Authorizing;
+    let mut rt = VkTurnRuntime {
+        phase: VkTurnPhase::Authorizing,
+        ..Default::default()
+    };
     let now = Instant::now();
 
     for _ in 0..GETCONF_SILENT_THRESHOLD {
@@ -2167,8 +2185,10 @@ fn regression_focsq_plain_text_getconf_timeout_triggers_server_unreachable() {
     assert!(rt.last_error.as_deref().unwrap_or("").contains("не ответил"));
 
     // Также проверяем строку [GETCONF][RETRY]
-    let mut rt2 = VkTurnRuntime::default();
-    rt2.phase = VkTurnPhase::Authorizing;
+    let mut rt2 = VkTurnRuntime {
+        phase: VkTurnPhase::Authorizing,
+        ..Default::default()
+    };
     for _ in 0..GETCONF_SILENT_THRESHOLD {
         apply_log_line(
             &mut rt2,
@@ -2307,9 +2327,11 @@ proxy-groups:
 rules:
   - MATCH,PROXY
 ";
-    let mut cfg = crate::config::VkTurnConfig::default();
-    cfg.enabled = true;
-    cfg.peer = "203.0.113.10:443".into();
+    let cfg = crate::config::VkTurnConfig {
+        enabled: true,
+        peer: "203.0.113.10:443".into(),
+        ..Default::default()
+    };
 
     let applied = super::tunnel::apply_rules(base_yaml, &cfg).expect("apply_rules must succeed");
     assert!(
@@ -2414,7 +2436,7 @@ fn regression_account_safety_breaker_and_api18_ban_message() {
     let eff = apply_log_line(&mut rt, "VK API error: API 18: User was deleted or banned", t0);
     assert_eq!(eff, LineEffect::FatalStop);
     assert_eq!(rt.phase, VkTurnPhase::AuthRequired);
-    assert_eq!(rt.error_reason.as_deref(), Some("account_banned"));
+    assert_eq!(rt.error_reason, Some("account_banned"));
     assert!(rt.last_error.as_deref().unwrap_or("").contains("48 часов"));
 }
 
@@ -2459,26 +2481,26 @@ fn regression_log_diagnostics_stun486_api1104_device_mismatch_invalid_workers() 
     let mut rt1 = VkTurnRuntime::default();
     let eff1 = apply_log_line(&mut rt1, "[TURN] STUN error 486: Allocation Quota Reached", now);
     assert_eq!(eff1, LineEffect::StunQuota486);
-    assert_eq!(rt1.error_reason.as_deref(), Some("stun_quota_486"));
+    assert_eq!(rt1.error_reason, Some("stun_quota_486"));
 
     let mut rt2 = VkTurnRuntime::default();
     let eff2 = apply_log_line(&mut rt2, "[VK JS] API 1104 VCHAT_EXTERNAL_API_ERROR", now);
     assert_eq!(eff2, LineEffect::VkApiTempError);
     assert_eq!(rt2.phase, VkTurnPhase::Backoff);
-    assert_eq!(rt2.error_reason.as_deref(), Some("api_temp_error"));
+    assert_eq!(rt2.error_reason, Some("api_temp_error"));
     assert_ne!(rt2.phase, VkTurnPhase::AuthRequired);
 
     let mut rt3 = VkTurnRuntime::default();
     let eff3 = apply_log_line(&mut rt3, "FATAL_AUTH DENIED:device_mismatch", now);
     assert_eq!(eff3, LineEffect::FatalStop);
     assert_eq!(rt3.phase, VkTurnPhase::AuthFailed);
-    assert_eq!(rt3.error_reason.as_deref(), Some("device_mismatch"));
+    assert_eq!(rt3.error_reason, Some("device_mismatch"));
 
     let mut rt4 = VkTurnRuntime::default();
     let eff4 = apply_log_line(&mut rt4, "ERROR: invalid_worker_count", now);
     assert_eq!(eff4, LineEffect::FatalStop);
     assert_eq!(rt4.phase, VkTurnPhase::Crashed);
-    assert_eq!(rt4.error_reason.as_deref(), Some("invalid_worker_count"));
+    assert_eq!(rt4.error_reason, Some("invalid_worker_count"));
 }
 
 #[test]

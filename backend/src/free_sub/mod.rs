@@ -33,8 +33,6 @@ use crate::subscription_parser::{
     is_forbidden_ip, node_dedup_key, parse_free_subscription_nodes_bounded,
     proxies_to_mihomo_yaml, sanitize_free_proxy_value, sanitize_proxy_value,
 };
-#[allow(unused_imports)]
-use crate::subscription_parser::parse_subscription_nodes_bounded;
 use crate::transaction::ConfigTx;
 use crate::{log_e, log_i, log_w, mihomo, AppState};
 
@@ -71,17 +69,12 @@ pub const MAX_PER_ENDPOINT_IN_POOL: usize = 2;
 pub const REAL_TRAFFIC_PRIORITY_BYTES: u64 = 1_048_576;
 pub const MAX_SESSION_HISTORY: usize = 20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FreeSubMode {
+    #[default]
     Vpn,
     Whitelist,
-}
-
-impl Default for FreeSubMode {
-    fn default() -> Self {
-        Self::Vpn
-    }
 }
 
 impl FreeSubMode {
@@ -100,9 +93,10 @@ impl FreeSubMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FreeSubStage {
+    #[default]
     Idle,
     Sources,
     Prefilter,
@@ -110,12 +104,6 @@ pub enum FreeSubStage {
     Publishing,
     Connected,
     Error,
-}
-
-impl Default for FreeSubStage {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -582,18 +570,6 @@ pub fn is_yandex_disk_public_url(url: &str) -> bool {
         || lower.starts_with("https://yadi.sk/")
 }
 
-#[allow(dead_code)]
-fn trim_partial_utf8_lines(buf: &[u8]) -> Option<Vec<u8>> {
-    if buf.len() < 16 * 1024 || buf.starts_with(b"PK\x03\x04") {
-        return None;
-    }
-    let last_nl = buf.iter().rposition(|&b| b == b'\n')?;
-    if last_nl == 0 {
-        return None;
-    }
-    Some(buf[..=last_nl].to_vec())
-}
-
 /// Строгая проверка URL скачивания, возвращаемого Yandex Disk API (`https://` + доверенный домен Яндекса).
 pub fn validate_yandex_disk_download_href(href: &str) -> Result<String, String> {
     let trimmed = href.trim();
@@ -842,10 +818,10 @@ pub fn extract_docx_text(docx_bytes: &[u8]) -> Result<String, String> {
                     out.push_str(&unescape_xml_entities(raw_text));
                     pos += end_rel + "</w:t>".len();
                 }
-            } else if tag_name == "/w:p" || tag_name == "w:br" || tag_name == "w:cr" {
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
+            } else if (tag_name == "/w:p" || tag_name == "w:br" || tag_name == "w:cr")
+                && !out.ends_with('\n')
+            {
+                out.push('\n');
             }
         } else {
             break;
@@ -878,16 +854,6 @@ pub async fn fetch_bounded_text_with_proxy(
     };
     let buf = fetch_bounded_bytes(proxy_url, &target_url, max_bytes, timeout_secs).await?;
     Ok(decode_subscription_bytes(&buf))
-}
-
-#[allow(dead_code)]
-pub async fn fetch_bounded_text(
-    _client: &reqwest::Client,
-    url: &str,
-    max_bytes: usize,
-    timeout_secs: u64,
-) -> Result<String, String> {
-    fetch_bounded_text_with_proxy(None, url, max_bytes, timeout_secs).await
 }
 
 #[derive(Clone, Debug)]
@@ -1088,7 +1054,7 @@ pub fn apply_soft_subnet_quota(
     prefer_ru_sni: bool,
 ) -> (Vec<CandidateNode>, Vec<CandidateNode>) {
     if prefer_ru_sni {
-        candidates.sort_by(|a, b| b.ru_sni_score.cmp(&a.ru_sni_score));
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.ru_sni_score));
     }
 
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -1822,7 +1788,8 @@ pub fn parse_existing_provider_nodes(yaml_content: &str) -> Vec<Value> {
 }
 
 /// `(mode, node_name, start_down_bytes, start_up_bytes)`
-static ACTIVE_SESSION_TRAFFIC_BASE: std::sync::LazyLock<Mutex<Option<(FreeSubMode, String, u64, u64)>>> =
+type ActiveSessionTrafficBase = (FreeSubMode, String, u64, u64);
+static ACTIVE_SESSION_TRAFFIC_BASE: std::sync::LazyLock<Mutex<Option<ActiveSessionTrafficBase>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 static STALL_WATCHDOG_STREAK: std::sync::LazyLock<Mutex<(Option<String>, u8)>> =
     std::sync::LazyLock::new(|| Mutex::new((None, 0)));
@@ -3114,17 +3081,17 @@ async fn run_free_sub_job_inner(
                         bg_now,
                     );
                     if !remaining_for_bg.is_empty() && current_mode_generation(mode) == my_gen {
-                        run_background_l7_refill(
+                        run_background_l7_refill(BgL7RefillParams {
                             bg_state,
                             bg_cfg,
                             bg_cache_path,
                             mode,
                             my_gen,
-                            true,
-                            fast_verified,
+                            auto_connect: true,
+                            verified_nodes: fast_verified,
                             remaining_for_bg,
-                            Vec::new(),
-                        )
+                            unchecked_candidates: Vec::new(),
+                        })
                         .await;
                     }
                 });
@@ -3620,7 +3587,7 @@ async fn run_free_sub_job_inner(
         let mut bg_extra_candidates = unchecked_tcp_candidates;
         bg_extra_candidates.extend(timed_out_candidates);
         tokio::spawn(async move {
-            run_background_l7_refill(
+            run_background_l7_refill(BgL7RefillParams {
                 bg_state,
                 bg_cfg,
                 bg_cache_path,
@@ -3629,8 +3596,8 @@ async fn run_free_sub_job_inner(
                 auto_connect,
                 verified_nodes,
                 remaining_for_bg,
-                bg_extra_candidates,
-            )
+                unchecked_candidates: bg_extra_candidates,
+            })
             .await;
         });
     }
@@ -3638,23 +3605,58 @@ async fn run_free_sub_job_inner(
     Ok(get_status_for(mode).await)
 }
 
-/// Вспомогательная проверка L7-кандидатов партиями с инкрементальной публикацией, авто-апгрейдом и записью пингов в кэш.
-#[allow(clippy::too_many_arguments)]
-async fn run_bg_l7_chunks(
-    bg_state: &AppState,
-    bg_cache_path: &Path,
+struct BgL7Context<'a> {
+    bg_state: &'a AppState,
+    bg_cache_path: &'a Path,
     mode: FreeSubMode,
     my_gen: u64,
     auto_connect: bool,
     bg_started: Instant,
+}
+
+struct BgL7State {
+    extra: Vec<Value>,
+    seen_eps: HashSet<String>,
+    metrics_by_key: HashMap<String, mihomo::L7ProbeMetrics>,
+    cur_active_score: i64,
+    cur_active_is_quic: bool,
+    last_published_len: usize,
+}
+
+struct BgL7RefillParams {
+    bg_state: AppState,
+    bg_cfg: Arc<AppConfig>,
+    bg_cache_path: PathBuf,
+    mode: FreeSubMode,
+    my_gen: u64,
+    auto_connect: bool,
+    verified_nodes: Vec<(Value, mihomo::L7ProbeMetrics)>,
+    remaining_for_bg: Vec<Value>,
+    unchecked_candidates: Vec<CandidateNode>,
+}
+
+/// Вспомогательная проверка L7-кандидатов партиями с инкрементальной публикацией, авто-апгрейдом и записью пингов в кэш.
+async fn run_bg_l7_chunks(
+    ctx: &BgL7Context<'_>,
     proxies: &[Value],
-    extra: &mut Vec<Value>,
-    seen_eps: &mut HashSet<String>,
-    metrics_by_key: &mut HashMap<String, mihomo::L7ProbeMetrics>,
-    cur_active_score: &mut i64,
-    cur_active_is_quic: &mut bool,
-    last_published_len: &mut usize,
+    state: &mut BgL7State,
 ) {
+    let BgL7Context {
+        bg_state,
+        bg_cache_path,
+        mode,
+        my_gen,
+        auto_connect,
+        bg_started,
+    } = *ctx;
+    let BgL7State {
+        extra,
+        seen_eps,
+        metrics_by_key,
+        cur_active_score,
+        cur_active_is_quic,
+        last_published_len,
+    } = state;
     for chunk in proxies.chunks(L7_BATCH_SIZE) {
         if current_mode_generation(mode) != my_gen
             || extra.len() >= BACKGROUND_BACKUP_TARGET
@@ -3775,18 +3777,18 @@ async fn run_bg_l7_chunks(
 /// 1) остаток TCP-проверенных узлов Wave 1;
 /// 2) все оставшиеся непроверенные кандидаты (снятие 24-IP потолка);
 /// 3) дозагрузка всех источников (`wait_all=true`), если в пуле всё ещё < 20 уникальных серверов.
-#[allow(clippy::too_many_arguments)]
-async fn run_background_l7_refill(
-    bg_state: AppState,
-    bg_cfg: Arc<AppConfig>,
-    bg_cache_path: PathBuf,
-    mode: FreeSubMode,
-    my_gen: u64,
-    auto_connect: bool,
-    verified_nodes: Vec<(Value, mihomo::L7ProbeMetrics)>,
-    remaining_for_bg: Vec<Value>,
-    unchecked_candidates: Vec<CandidateNode>,
-) {
+async fn run_background_l7_refill(params: BgL7RefillParams) {
+    let BgL7RefillParams {
+        bg_state,
+        bg_cfg,
+        bg_cache_path,
+        mode,
+        my_gen,
+        auto_connect,
+        verified_nodes,
+        remaining_for_bg,
+        unchecked_candidates,
+    } = params;
     let _bg_active_guard = BgRefillActiveGuard::acquire(mode);
     let bg_started = Instant::now();
     let mut extra: Vec<Value> = verified_nodes.iter().map(|(n, _)| n.clone()).collect();
@@ -3808,46 +3810,48 @@ async fn run_background_l7_refill(
         }
     }
     let initial_extra_len = extra.len();
-    let mut seen_eps: HashSet<String> = extra
+    let seen_eps: HashSet<String> = extra
         .iter()
         .filter_map(endpoint_blacklist_key)
         .collect();
-    let mut metrics_by_key: HashMap<String, mihomo::L7ProbeMetrics> = verified_nodes
+    let metrics_by_key: HashMap<String, mihomo::L7ProbeMetrics> = verified_nodes
         .iter()
         .map(|(n, m)| (node_dedup_key(n), *m))
         .collect();
-    let mut cur_active_score = verified_nodes
+    let cur_active_score = verified_nodes
         .first()
         .map(|(_, m)| m.quality_score)
         .unwrap_or(999);
-    let mut cur_active_is_quic = verified_nodes
+    let cur_active_is_quic = verified_nodes
         .first()
         .is_some_and(|(n, _)| is_quic_udp_node(n));
-    let mut last_published_len = extra.len();
+    let last_published_len = extra.len();
+
+    let bg_ctx = BgL7Context {
+        bg_state: &bg_state,
+        bg_cache_path: &bg_cache_path,
+        mode,
+        my_gen,
+        auto_connect,
+        bg_started,
+    };
+    let mut bg_l7_state = BgL7State {
+        extra,
+        seen_eps,
+        metrics_by_key,
+        cur_active_score,
+        cur_active_is_quic,
+        last_published_len,
+    };
 
     // Фаза 1: уже прошедшие TCP-предфильтр кандидаты из Wave 1
     if !remaining_for_bg.is_empty() {
-        run_bg_l7_chunks(
-            &bg_state,
-            &bg_cache_path,
-            mode,
-            my_gen,
-            auto_connect,
-            bg_started,
-            &remaining_for_bg,
-            &mut extra,
-            &mut seen_eps,
-            &mut metrics_by_key,
-            &mut cur_active_score,
-            &mut cur_active_is_quic,
-            &mut last_published_len,
-        )
-        .await;
+        run_bg_l7_chunks(&bg_ctx, &remaining_for_bg, &mut bg_l7_state).await;
     }
 
     // Фаза 2: все непроверенные из-за раннего стопа TCP на 24 IP кандидаты (без 24-IP потолка)
     if current_mode_generation(mode) == my_gen
-        && extra.len() < BACKGROUND_BACKUP_TARGET
+        && bg_l7_state.extra.len() < BACKGROUND_BACKUP_TARGET
         && !unchecked_candidates.is_empty()
         && bg_started.elapsed() < Duration::from_secs(BACKGROUND_REFILL_BUDGET_SECS)
     {
@@ -3855,7 +3859,7 @@ async fn run_background_l7_refill(
             .into_iter()
             .filter(|c| {
                 endpoint_blacklist_key(&c.proxy)
-                    .map(|ep| !seen_eps.contains(&ep))
+                    .map(|ep| !bg_l7_state.seen_eps.contains(&ep))
                     .unwrap_or(true)
             })
             .collect();
@@ -3895,29 +3899,14 @@ async fn run_background_l7_refill(
                 chrono::Utc::now().timestamp(),
             );
             if !ordered.is_empty() {
-                run_bg_l7_chunks(
-                    &bg_state,
-                    &bg_cache_path,
-                    mode,
-                    my_gen,
-                    auto_connect,
-                    bg_started,
-                    &ordered,
-                    &mut extra,
-                    &mut seen_eps,
-                    &mut metrics_by_key,
-                    &mut cur_active_score,
-                    &mut cur_active_is_quic,
-                    &mut last_published_len,
-                )
-                .await;
+                run_bg_l7_chunks(&bg_ctx, &ordered, &mut bg_l7_state).await;
             }
         }
     }
 
     // Фаза 3: если всё ещё < 20 серверов — догружаем ВСЕ источники (wait_all=true) и проверяем новые
     if current_mode_generation(mode) == my_gen
-        && extra.len() < BACKGROUND_BACKUP_TARGET
+        && bg_l7_state.extra.len() < BACKGROUND_BACKUP_TARGET
         && bg_started.elapsed() < Duration::from_secs(BACKGROUND_REFILL_BUDGET_SECS)
     {
         let bg_now = chrono::Utc::now().timestamp();
@@ -3933,7 +3922,7 @@ async fn run_background_l7_refill(
                     return false;
                 }
                 endpoint_blacklist_key(p)
-                    .map(|ep| !seen_eps.contains(&ep))
+                    .map(|ep| !bg_l7_state.seen_eps.contains(&ep))
                     .unwrap_or(true)
             })
             .collect();
@@ -4002,33 +3991,18 @@ async fn run_background_l7_refill(
                 chrono::Utc::now().timestamp(),
             );
             if !ordered.is_empty() {
-                run_bg_l7_chunks(
-                    &bg_state,
-                    &bg_cache_path,
-                    mode,
-                    my_gen,
-                    auto_connect,
-                    bg_started,
-                    &ordered,
-                    &mut extra,
-                    &mut seen_eps,
-                    &mut metrics_by_key,
-                    &mut cur_active_score,
-                    &mut cur_active_is_quic,
-                    &mut last_published_len,
-                )
-                .await;
+                run_bg_l7_chunks(&bg_ctx, &ordered, &mut bg_l7_state).await;
             }
         }
     }
 
-    let added_in_bg = extra.len().saturating_sub(initial_extra_len);
+    let added_in_bg = bg_l7_state.extra.len().saturating_sub(initial_extra_len);
     if current_mode_generation(mode) == my_gen {
         if added_in_bg > 0 {
             clear_bg_refill_failure(mode);
-        } else if extra.len() < BACKGROUND_BACKUP_TARGET {
+        } else if bg_l7_state.extra.len() < BACKGROUND_BACKUP_TARGET {
             record_bg_refill_failure(mode, chrono::Utc::now().timestamp());
-            let final_count = extra.len();
+            let final_count = bg_l7_state.extra.len();
             update_status(mode, |st| {
                 if !st.running {
                     st.stats.working_count = final_count;
@@ -4044,7 +4018,7 @@ async fn run_background_l7_refill(
 
     log_i!(
         "[FREE-SUB] Фоновый добор завершён: {}/{} уникальных рабочих узлов (новых={}, mode={:?})",
-        extra.len(),
+        bg_l7_state.extra.len(),
         BACKGROUND_BACKUP_TARGET,
         added_in_bg,
         mode
@@ -4922,10 +4896,10 @@ pub fn pick_faster_pool_candidate(
         if cand_score <= 0 {
             continue;
         }
-        if should_upgrade_active_node(active_score, active_is_quic, cand_score, cand_is_quic) {
-            if best.as_ref().is_none_or(|(_, b)| cand_score < *b) {
-                best = Some((nm.to_string(), cand_score));
-            }
+        if should_upgrade_active_node(active_score, active_is_quic, cand_score, cand_is_quic)
+            && best.as_ref().is_none_or(|(_, b)| cand_score < *b)
+        {
+            best = Some((nm.to_string(), cand_score));
         }
     }
     best
@@ -5316,7 +5290,31 @@ pub async fn check_free_sub_stall_watchdog(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subscription_parser::parse_vless_uri;
+    use crate::subscription_parser::{parse_subscription_nodes_bounded, parse_vless_uri};
+
+    fn trim_partial_utf8_lines(buf: &[u8]) -> Option<Vec<u8>> {
+        if buf.len() < 16 * 1024 || buf.starts_with(b"PK\x03\x04") {
+            return None;
+        }
+        let last_nl = buf.iter().rposition(|&b| b == b'\n')?;
+        if last_nl == 0 {
+            return None;
+        }
+        Some(buf[..=last_nl].to_vec())
+    }
+
+    fn with_proxies_cache_lock<F: std::future::Future<Output = ()>>(fut: F) {
+        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::mihomo::invalidate_proxies_cache();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(fut);
+        crate::mihomo::invalidate_proxies_cache();
+    }
 
     #[tokio::test]
     async fn test_1_rejects_loopback_lan_private_ips_and_allows_ports_below_80() {
@@ -5404,7 +5402,7 @@ mod tests {
         assert_eq!(primary.len(), 3, "primary must take 2 from 45.10.10.0/24 and 1 from 46.20.20.0/24");
         assert_eq!(primary[0].name, "S2-a", "RU SNI weak signal prioritizes S2-a in primary queue");
         assert_eq!(deferred.len(), 2, "excess nodes from saturated /24 go to deferred queue, not discarded");
-        assert!(TCP_SLOW_TIMEOUT_MS >= 1500, "retry timeout must be >= 1500ms (RFC 6298 initial RTO)");
+        const _: () = assert!(TCP_SLOW_TIMEOUT_MS >= 1500, "retry timeout must be >= 1500ms (RFC 6298 initial RTO)");
     }
 
     #[test]
@@ -5634,7 +5632,7 @@ mod tests {
 
     #[test]
     fn test_13_no_hijack_and_backup_target_contract() {
-        assert!(BACKGROUND_BACKUP_TARGET >= 20);
+        const _: () = assert!(BACKGROUND_BACKUP_TARGET >= 20);
         let src = include_str!("mod.rs");
         let fn_start = src.find("async fn publish_and_connect(").expect("publish_and_connect");
         let fn_end = src[fn_start..].find("async fn record_session_start(").map(|o| fn_start + o).unwrap_or(src.len());
@@ -5662,7 +5660,7 @@ mod tests {
                 }
             }
         });
-        let yaml = proxies_to_mihomo_yaml(&[original.clone()]).expect("serialize yaml");
+        let yaml = proxies_to_mihomo_yaml(std::slice::from_ref(&original)).expect("serialize yaml");
         let parsed = parse_existing_provider_nodes(&yaml);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0]["name"], "a\"b");
@@ -5822,12 +5820,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn regression_stall_watchdog_resolves_virtual_pool_leaf_blacklists_and_switches() {
+    #[test]
+    fn regression_stall_watchdog_resolves_virtual_pool_leaf_blacklists_and_switches() {
+        with_proxies_cache_lock(async {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::mihomo::invalidate_proxies_cache();
 
         crate::mihomo::invalidate_proxies_cache();
         *STALL_WATCHDOG_STREAK.lock().await = (None, 0);
@@ -5858,8 +5855,7 @@ mod tests {
         let switched_srv = switched_to.clone();
 
         let srv_handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { return };
+            while let Ok((mut socket, _)) = listener.accept().await {
                 let leaf_probe_srv = leaf_probe_srv.clone();
                 let bad_pool_srv = bad_pool_srv.clone();
                 let switched_srv = switched_srv.clone();
@@ -5985,17 +5981,13 @@ mod tests {
             "мёртвый узел dead-leaf должен попасть в 24ч blacklist"
         );
         let _ = std::fs::remove_dir_all(&dir);
-        crate::mihomo::invalidate_proxies_cache();
+        });
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn regression_get_pool_and_history_resolves_virtual_pool_active_leaf() {
+    #[test]
+    fn regression_get_pool_and_history_resolves_virtual_pool_active_leaf() {
+        with_proxies_cache_lock(async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::mihomo::invalidate_proxies_cache();
 
         let dir = std::env::temp_dir().join(format!("xkeen_free_sub_pool_leaf_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6022,8 +6014,7 @@ proxies:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv_handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break };
+            while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -6099,7 +6090,7 @@ proxies:
         assert_eq!(nodes[1].get("is_active").and_then(|v| v.as_bool()), Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
-        crate::mihomo::invalidate_proxies_cache();
+        });
     }
 
     #[test]
@@ -6193,16 +6184,15 @@ proxies:
         assert_eq!(merged_names, vec!["Clone-A", "Other-Node"]);
     }
 
-    #[tokio::test]
-    async fn regression_stall_watchdog_triggers_on_trickle_traffic_and_switch_pool_resolves_leaf() {
+    #[test]
+    fn regression_stall_watchdog_triggers_on_trickle_traffic_and_switch_pool_resolves_leaf() {
+        with_proxies_cache_lock(async {
         assert!(is_stall_watchdog_tick(true, 4, 350, 180));
         assert!(is_stall_watchdog_tick(false, 0, 5000, 5000));
         assert!(!is_stall_watchdog_tick(true, 4, 2048, 128));
         assert!(!is_stall_watchdog_tick(true, 0, 0, 0));
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::mihomo::invalidate_proxies_cache();
         let dir = std::env::temp_dir().join(format!("xkeen_free_sub_switch_leaf_{}", std::process::id()));
         let prov_dir = dir.join("providers");
         let _ = std::fs::create_dir_all(&prov_dir);
@@ -6221,8 +6211,7 @@ proxies:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv_handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break };
+            while let Ok((mut socket, _)) = listener.accept().await {
                 let sw = switched_clone.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
@@ -6306,7 +6295,7 @@ proxies:
         assert!(calls.iter().any(|c| c == "node-b"), "calls={calls:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
-        crate::mihomo::invalidate_proxies_cache();
+        });
     }
 
     #[test]
@@ -6345,12 +6334,11 @@ proxies:
         assert_eq!(picked, Some(("fast-vless".to_string(), 280)));
     }
 
-    #[tokio::test]
-    async fn regression_switch_pool_node_never_switches_to_same_node_or_writes_fake_history() {
+    #[test]
+    fn regression_switch_pool_node_never_switches_to_same_node_or_writes_fake_history() {
+        with_proxies_cache_lock(async {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::mihomo::invalidate_proxies_cache();
 
         let dir = std::env::temp_dir().join(format!("xkeen_no_self_switch_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6370,8 +6358,7 @@ proxies:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv_handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break };
+            while let Ok((mut socket, _)) = listener.accept().await {
                 let pc = put_srv.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
@@ -6450,13 +6437,12 @@ proxies:
         assert!(cache.mode_ref(FreeSubMode::Whitelist).sessions.is_empty(), "не должно создаваться фейковых записей в history");
 
         let _ = std::fs::remove_dir_all(&dir);
-        crate::mihomo::invalidate_proxies_cache();
+        });
     }
 
-    #[tokio::test]
-    async fn regression_blacklist_and_next_last_node_triggers_refill_and_never_preserves_banned() {
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::mihomo::invalidate_proxies_cache();
+    #[test]
+    fn regression_blacklist_and_next_last_node_triggers_refill_and_never_preserves_banned() {
+        with_proxies_cache_lock(async {
         drop(run_lock(FreeSubMode::Whitelist).lock().await);
         reset_mode_status_idle(FreeSubMode::Whitelist).await;
         clear_bg_refill_failure(FreeSubMode::Whitelist);
@@ -6472,7 +6458,7 @@ proxies:
         let fresh_node = json!({"name": "fresh-leaf", "type": "vless", "server": "5.6.7.8", "port": 443, "uuid": "u2"});
         std::fs::write(
             prov_dir.join("free_wl.yaml"),
-            proxies_to_mihomo_yaml(&[banned_node.clone()]).unwrap(),
+            proxies_to_mihomo_yaml(std::slice::from_ref(&banned_node)).unwrap(),
         )
         .unwrap();
 
@@ -6481,7 +6467,7 @@ proxies:
         blacklist_node_in_cache(&mut mc, Some(&banned_node), "banned-leaf", now_ts);
         let (merged, preserved) = merge_verified_with_active_session_checked(
             vec![fresh_node.clone()],
-            &[banned_node.clone()],
+            std::slice::from_ref(&banned_node),
             Some("banned-leaf"),
             &mc,
             now_ts + 5,
@@ -6518,9 +6504,8 @@ proxies:
         assert!(res.refill_started, "при исчерпании пула должен автоматически запускаться подбор нового узла");
         bump_mode_generation(FreeSubMode::Whitelist);
         reset_mode_status_idle(FreeSubMode::Whitelist).await;
-        crate::mihomo::invalidate_proxies_cache();
-
         let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[tokio::test]
@@ -6563,8 +6548,7 @@ proxies:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break };
+            while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let _ = socket.read(&mut buf).await;
@@ -6612,9 +6596,9 @@ proxies:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn regression_stall_watchdog_skips_while_job_is_running_and_uses_short_ttl() {
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[test]
+    fn regression_stall_watchdog_skips_while_job_is_running_and_uses_short_ttl() {
+        with_proxies_cache_lock(async {
         update_status(FreeSubMode::Whitelist, |st| {
             st.running = true;
         })
@@ -6649,13 +6633,13 @@ proxies:
         blacklist_node_in_cache_ttl(&mut mc, Some(&node), "wd-node", now, WATCHDOG_BLACKLIST_TTL_SECS);
         assert!(is_node_blacklisted(&mc, &node, "wd-node", now + 300));
         assert!(!is_node_blacklisted(&mc, &node, "wd-node", now + WATCHDOG_BLACKLIST_TTL_SECS + 1));
+        });
     }
 
-    #[tokio::test]
-    async fn regression_explicit_switch_pool_node_unblacklists_manual_reconnect() {
+    #[test]
+    fn regression_explicit_switch_pool_node_unblacklists_manual_reconnect() {
+        with_proxies_cache_lock(async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::mihomo::invalidate_proxies_cache();
 
         let dir = std::env::temp_dir().join(format!("xkeen_unblacklist_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6678,8 +6662,7 @@ proxies:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break };
+            while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -6755,7 +6738,7 @@ proxies:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-        crate::mihomo::invalidate_proxies_cache();
+        });
     }
 
     #[test]
@@ -6811,11 +6794,9 @@ proxies:
         assert_eq!(picked_disk, Some(("uncached-vless".to_string(), 300)));
     }
 
-    #[tokio::test]
-    async fn regression_get_pool_and_history_uses_disk_delay_when_ping_cache_expired() {
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::mihomo::invalidate_proxies_cache();
-
+    #[test]
+    fn regression_get_pool_and_history_uses_disk_delay_when_ping_cache_expired() {
+        with_proxies_cache_lock(async {
         let dir = std::env::temp_dir().join(format!("xkeen_pool_ping_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let prov_dir = dir.join("providers");
@@ -6825,7 +6806,7 @@ proxies:
         std::fs::write(&yaml_path, "proxies: []\n").unwrap();
 
         let node_a = json!({"name": "disk-node-a", "type": "vless", "server": "11.22.33.44", "port": 443});
-        let yaml = crate::subscription_parser::proxies_to_mihomo_yaml(&[node_a.clone()]).unwrap();
+        let yaml = crate::subscription_parser::proxies_to_mihomo_yaml(std::slice::from_ref(&node_a)).unwrap();
         std::fs::write(prov_dir.join("free_wl.yaml"), yaml).unwrap();
 
         let cp = cache_file_path(&cfg_path);
@@ -6868,11 +6849,12 @@ proxies:
         assert_eq!(nodes_arr[0].get("ping_ms").and_then(|v| v.as_i64()), Some(615));
 
         let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
-    #[tokio::test]
-    async fn regression_vpn_and_whitelist_status_and_run_locks_are_isolated() {
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[test]
+    fn regression_vpn_and_whitelist_status_and_run_locks_are_isolated() {
+        with_proxies_cache_lock(async {
         let dir = std::env::temp_dir().join(format!("xkeen_free_sub_iso_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6965,6 +6947,7 @@ proxies:
         assert!(!after_wl.running && after_wl.stage == FreeSubStage::Idle && after_wl.mode == FreeSubMode::Whitelist);
 
         let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
@@ -7212,9 +7195,9 @@ proxies:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn regression_bg_refill_failure_and_cancellation_do_not_clobber_active_status() {
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[test]
+    fn regression_bg_refill_failure_and_cancellation_do_not_clobber_active_status() {
+        with_proxies_cache_lock(async {
         let _lock = run_lock(FreeSubMode::Whitelist).lock().await;
         clear_bg_refill_failure(FreeSubMode::Whitelist);
         reset_mode_status_idle(FreeSubMode::Whitelist).await;
@@ -7276,6 +7259,7 @@ proxies:
         assert!(!idle.running);
         assert_eq!(idle.active_node, None);
         assert_eq!(idle.error, None);
+        });
     }
 
     #[test]
@@ -7461,17 +7445,15 @@ proxies:
         assert!(sw_body.contains(".working_nodes") && sw_body.contains("merge_verified_with_pool_checked"));
     }
 
-    #[tokio::test]
-    async fn regression_disconnect_free_sub_preserves_bs_fallback_and_ignores_inactive_mode() {
+    #[test]
+    fn regression_disconnect_free_sub_preserves_bs_fallback_and_ignores_inactive_mode() {
+        with_proxies_cache_lock(async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::mihomo::invalidate_proxies_cache();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv_handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { return };
+            while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -7539,8 +7521,8 @@ proxies:
         assert!(d_body.contains("fallback_is_bs"), "При возврате на другой [БС]-сервер нельзя выключать БС");
         assert!(d_body.contains("sync_mode_whitelist_state(state, FreeSubMode::Vpn, None).await?"), "Ошибка sync_mode_whitelist_state не должна проглатываться");
         srv_handle.abort();
-        crate::mihomo::invalidate_proxies_cache();
         let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
@@ -7686,7 +7668,7 @@ proxies:
         st.stats.l7_target = 32;
         st.stats.l7_checked = 16;
         let p_l7 = compute_free_sub_progress(&st);
-        assert!(p_l7 >= 70 && p_l7 <= 93, "p_l7={p_l7}");
+        assert!((70..=93).contains(&p_l7), "p_l7={p_l7}");
         st.stage = FreeSubStage::Publishing;
         assert_eq!(compute_free_sub_progress(&st), 96);
         st.stage = FreeSubStage::Connected;

@@ -87,7 +87,7 @@ pub fn is_whitelist_blocked_upstream(upstream: &str) -> bool {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    BLOCKED_HOSTS.iter().any(|b| host == *b)
+    BLOCKED_HOSTS.contains(&host)
 }
 
 /// Очистка списка upstream_dns AdGuard Home от локальных петель (и недоступных за БС апстримов при `whitelist_mode`).
@@ -100,10 +100,24 @@ pub fn clean_adguard_upstreams_with_mode(
     router_ip: Option<&str>,
     whitelist_mode: bool,
 ) -> (Vec<String>, bool) {
+    clean_adguard_upstreams_with_mode_and_mihomo_path(
+        upstreams,
+        router_ip,
+        whitelist_mode,
+        &crate::config::MihomoConfig::default().config_path,
+    )
+}
+
+pub fn clean_adguard_upstreams_with_mode_and_mihomo_path(
+    upstreams: &[String],
+    router_ip: Option<&str>,
+    whitelist_mode: bool,
+    mihomo_config_path: &str,
+) -> (Vec<String>, bool) {
     let r_ip = router_ip.map(str::trim).filter(|s| !s.is_empty());
     let mut modified = false;
 
-    let mihomo_port = crate::routing::mihomo_dns_port_from_path(&crate::config::MihomoConfig::default().config_path);
+    let mihomo_port = crate::routing::mihomo_dns_port_from_path(mihomo_config_path);
     let loop_ip = format!("127.0.0.1:{mihomo_port}");
     let loop_host = format!("localhost:{mihomo_port}");
     let loop_suffix = format!(":{mihomo_port}");
@@ -201,19 +215,37 @@ pub async fn heal_all_adguard_yaml_configs(dns_port: u16) {
 }
 
 pub async fn heal_all_adguard_yaml_configs_with_mode(dns_port: u16, whitelist_mode: bool) {
+    heal_all_adguard_yaml_configs_with_mode_and_mihomo_path(
+        dns_port,
+        whitelist_mode,
+        &crate::config::MihomoConfig::default().config_path,
+    )
+    .await;
+}
+
+pub async fn heal_all_adguard_yaml_configs_with_mode_and_mihomo_path(
+    dns_port: u16,
+    whitelist_mode: bool,
+    mihomo_config_path: &str,
+) {
     let standard = [
         "/opt/etc/AdGuardHome/AdGuardHome.yaml",
         "/opt/etc/AdGuardHome.yaml",
         "/opt/AdGuardHome/AdGuardHome.yaml",
         "/opt/root/AdGuardHome/AdGuardHome.yaml",
     ];
-    let mixed_port = crate::routing::mihomo_mixed_port_from_path(&crate::config::MihomoConfig::default().config_path);
+    let mixed_port = crate::routing::mihomo_mixed_port_from_path(mihomo_config_path);
     for path_str in &standard {
         let p = std::path::Path::new(path_str);
         if p.is_file() {
             if let Ok(content) = tokio::fs::read_to_string(p).await {
-                let (healed, changed) =
-                    sanitize_and_heal_adguard_yaml_with_mode(&content, dns_port, mixed_port, whitelist_mode);
+                let (healed, changed) = sanitize_and_heal_adguard_yaml_with_mode_and_mihomo_path(
+                    &content,
+                    dns_port,
+                    mixed_port,
+                    whitelist_mode,
+                    mihomo_config_path,
+                );
                 if changed {
                     // Баг 115a: атомарная замена — без обрезанного конфига при обрыве
                     let _ = crate::api::atomic_write_file(p, &healed).await;
@@ -376,8 +408,6 @@ pub fn parse_adguard_dns_port_from_yaml(yaml: &str) -> Option<u16> {
     None
 }
 
-/// Генерация автономного скрипта инициализации /opt/etc/init.d/S99adguardhome
-
 /// Генерация готовой стандартной конфигурации AdGuardHome.yaml
 /// Задает schema_version: 29 для полного пропуска мастера первичной настройки (setup wizard)
 pub fn generate_default_adguard_yaml(dns_port: u16, http_port: u16) -> String {
@@ -509,8 +539,26 @@ schema_version: 29
 /// 6. Защита от DoH-обхода в браузерах (chrome.cloudflare-dns.com, mozilla.cloudflare-dns.com) и блокировка рекламы в user_rules.
 /// 7. Внедрение AdGuard Russian Filter и HaGeZi Multi Pro в список подписок filters.
 pub fn sanitize_and_heal_adguard_yaml(content: &str, target_port: u16) -> (String, bool) {
-    let mixed_port = crate::routing::mihomo_mixed_port_from_path(&crate::config::MihomoConfig::default().config_path);
-    sanitize_and_heal_adguard_yaml_with_proxy_port(content, target_port, mixed_port)
+    sanitize_and_heal_adguard_yaml_for_mihomo_path(
+        content,
+        target_port,
+        &crate::config::MihomoConfig::default().config_path,
+    )
+}
+
+pub fn sanitize_and_heal_adguard_yaml_for_mihomo_path(
+    content: &str,
+    target_port: u16,
+    mihomo_config_path: &str,
+) -> (String, bool) {
+    let mixed_port = crate::routing::mihomo_mixed_port_from_path(mihomo_config_path);
+    sanitize_and_heal_adguard_yaml_with_mode_and_mihomo_path(
+        content,
+        target_port,
+        mixed_port,
+        false,
+        mihomo_config_path,
+    )
 }
 
 pub fn sanitize_and_heal_adguard_yaml_with_proxy_port(
@@ -526,6 +574,22 @@ pub fn sanitize_and_heal_adguard_yaml_with_mode(
     target_port: u16,
     mixed_port: u16,
     whitelist_mode: bool,
+) -> (String, bool) {
+    sanitize_and_heal_adguard_yaml_with_mode_and_mihomo_path(
+        content,
+        target_port,
+        mixed_port,
+        whitelist_mode,
+        &crate::config::MihomoConfig::default().config_path,
+    )
+}
+
+pub fn sanitize_and_heal_adguard_yaml_with_mode_and_mihomo_path(
+    content: &str,
+    target_port: u16,
+    mixed_port: u16,
+    whitelist_mode: bool,
+    mihomo_config_path: &str,
 ) -> (String, bool) {
     let mut changed = false;
     let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
@@ -620,7 +684,7 @@ pub fn sanitize_and_heal_adguard_yaml_with_mode(
 
     // 4. Устранение циклического DNS-лупа (Mihomo nameserver <-> AdGuard upstream)
     // и вычищение недоступных за БС апстримов (1.1.1.1 / 8.8.8.8 / dns.google) при whitelist_mode.
-    let mihomo_port = crate::routing::mihomo_dns_port_from_path(&crate::config::MihomoConfig::default().config_path);
+    let mihomo_port = crate::routing::mihomo_dns_port_from_path(mihomo_config_path);
     let loop_ip_line = format!("- 127.0.0.1:{mihomo_port}");
     let loop_host_line = format!("- localhost:{mihomo_port}");
     let mut in_dns_block = false;

@@ -286,7 +286,12 @@ export default function Gaming({ notify }: GamingProps) {
         devices.find((d) => d.is_current_device)?.mac ||
         devices[0]?.mac ||
         undefined
-      const payload: any = {
+      const payload: {
+        enabled: boolean
+        mode: GamingConfig['mode']
+        device_mac?: string
+        target_server?: string
+      } = {
         enabled: val,
         mode: targetMode,
       }
@@ -431,7 +436,8 @@ export default function Gaming({ notify }: GamingProps) {
         custom_domains: uniqueDomains,
       }
 
-      const { ignored_game_conns, enabled: _omitEnabled, ...patchFields } = newCfg
+      // Не отправляем enabled (управляется отдельно через gaming/toggle); devices оставляем, т.к. бэкенд merge_gaming_patch сохраняет DHCP IP
+      const { ignored_game_conns: _omitIgnored, enabled: _omitEnabled, ...patchFields } = newCfg
       await apiPost('gaming/save', { gaming: patchFields })
       setCfg(newCfg)
       notify('✓ Настройки игрового режима успешно сохранены и применены')
@@ -542,12 +548,12 @@ export default function Gaming({ notify }: GamingProps) {
             ? 'linear-gradient(135deg, rgba(34, 197, 94, 0.08) 0%, rgba(14, 165, 233, 0.05) 100%)'
             : cfg.enabled
             ? 'linear-gradient(135deg, rgba(234, 179, 8, 0.08) 0%, rgba(239, 68, 68, 0.05) 100%)'
-            : 'rgba(255, 255, 255, 0.02)',
+            : 'var(--bg-grouped)',
           border: isActuallyActive
             ? '1px solid rgba(34, 197, 94, 0.35)'
             : cfg.enabled
             ? '1px solid rgba(234, 179, 8, 0.35)'
-            : '1px solid rgba(255, 255, 255, 0.08)',
+            : '1px solid var(--separator)',
           boxShadow: isActuallyActive ? '0 0 24px rgba(34, 197, 94, 0.12)' : 'none',
           position: 'relative',
           overflow: 'hidden',
@@ -854,8 +860,8 @@ export default function Gaming({ notify }: GamingProps) {
                 style={{
                   padding: '8px 10px',
                   borderRadius: 6,
-                  background: 'rgba(255, 255, 255, 0.03)',
-                  border: '1px solid rgba(255, 255, 255, 0.06)',
+                  background: 'var(--bg-grouped)',
+                  border: '1px solid var(--separator)',
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
@@ -925,7 +931,7 @@ export default function Gaming({ notify }: GamingProps) {
           <div style={{ overflowX: 'auto', maxHeight: 240, overflowY: 'auto' }}>
             <table style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
               <thead>
-                <tr style={{ textAlign: 'left', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', color: '#94a3b8' }}>
+                <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--separator)', color: 'var(--muted)' }}>
                   <th style={{ padding: '6px 8px' }}>Устройство</th>
                   <th style={{ padding: '6px 8px' }}>Хост / Назначение</th>
                   <th style={{ padding: '6px 8px' }}>Протокол</th>
@@ -938,7 +944,7 @@ export default function Gaming({ notify }: GamingProps) {
                 {filteredRealConns.map((c: GamingRealConnection, idx: number) => (
                   <tr
                     key={c.id || idx}
-                    style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.04)', height: 32 }}
+                    style={{ borderBottom: '1px solid var(--separator)', height: 32 }}
                   >
                     <td style={{ padding: '6px 8px', fontSize: 11 }}>
                       <span style={{ color: '#38bdf8', fontWeight: 600 }}>
@@ -1026,8 +1032,8 @@ export default function Gaming({ notify }: GamingProps) {
                   transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
                   background: isChecked
                     ? 'linear-gradient(135deg, rgba(56, 189, 248, 0.12) 0%, rgba(14, 165, 233, 0.05) 100%)'
-                    : 'rgba(255, 255, 255, 0.02)',
-                  border: isChecked ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid rgba(255, 255, 255, 0.06)',
+                    : 'var(--bg-grouped)',
+                  border: isChecked ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid var(--separator)',
                   boxShadow: isChecked ? '0 0 16px rgba(56, 189, 248, 0.18), inset 0 0 10px rgba(56, 189, 248, 0.08)' : 'none',
                   display: 'flex',
                   alignItems: 'flex-start',

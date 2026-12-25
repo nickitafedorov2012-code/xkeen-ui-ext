@@ -197,10 +197,12 @@ export default function Header({
   const [mihomoLatestVersion, setMihomoLatestVersion] = useState('')
 
   useEffect(() => {
-    if (!showZapretPill) return
+    // Проверка ядра Mihomo не зависит от установки Zapret (Lite-редакция)
     let active = true
+    let inFlight = false
     const checkMihomoUpdate = async () => {
-      if (document.hidden) return
+      if (document.hidden || inFlight) return
+      inFlight = true
       try {
         const res = await apiGet<{ current_version: string; latest_version: string }>('mihomo/releases?light=1')
         if (active && res) {
@@ -212,6 +214,8 @@ export default function Header({
         }
       } catch {
         /* игнорируем ошибку сети */
+      } finally {
+        inFlight = false
       }
     }
 
@@ -221,7 +225,7 @@ export default function Header({
       active = false
       clearInterval(timer)
     }
-  }, [showZapretPill])
+  }, [])
 
   // Запрет статус и обновление (проверка в 5:00 утра раз в сутки)
   const [zapretUpdateAvailable, setZapretUpdateAvailable] = useState<boolean | null>(null)
@@ -353,9 +357,13 @@ export default function Header({
   useEffect(() => {
     if (!pending) return
     let active = true
+    let inFlight = false
+    const controller = new AbortController()
     const poll = async () => {
+      if (document.hidden || inFlight) return
+      inFlight = true
       try {
-        const st = await apiGet<StatusInfo>('status')
+        const st = await apiGet<StatusInfo>('status', controller.signal)
         if (!active || !st) return
         if (st.service_state) {
           setLiveTransition({
@@ -366,6 +374,8 @@ export default function Header({
         }
       } catch {
         /* ignore transient poll error during restart */
+      } finally {
+        inFlight = false
       }
     }
     const timer = window.setInterval(() => {
@@ -373,6 +383,7 @@ export default function Header({
     }, 450)
     return () => {
       active = false
+      controller.abort()
       window.clearInterval(timer)
     }
   }, [pending])

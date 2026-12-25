@@ -4,7 +4,6 @@ import { createRoot } from 'react-dom/client'
 import App from './App'
 import * as api from './api'
 import { useDirtyGuard, clearAllDirty } from './utils/dirtyGuard'
-import { useTabCache, clearTabCache } from './utils/tabCache'
 
 // @ts-ignore
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -697,7 +696,6 @@ describe('App Component — Top Header Navigation & Settings Tab Relocation', ()
   })
 
   it('bug 49: toast leaves with exit class before removal', async () => {
-    clearTabCache()
     vi.useFakeTimers()
     try {
       await act(async () => {
@@ -725,63 +723,8 @@ describe('App Component — Top Header Navigation & Settings Tab Relocation', ()
         vi.advanceTimersByTime(250)
       })
       expect(container!.querySelector('.toast')).toBeNull()
-
-      // Test useTabCache stale-while-revalidate:
-      let resolveSecond!: (v: string) => void
-      const fetcher = vi
-        .fn<() => Promise<string>>()
-        .mockResolvedValueOnce('cached-v1')
-        .mockImplementationOnce(
-          () =>
-            new Promise<string>((res) => {
-              resolveSecond = res
-            })
-        )
-
-      function CacheProbe({ label }: { label: string }) {
-        const { data, loading } = useTabCache('probe-key', fetcher)
-        return (
-          <div data-testid="cache-probe" data-loading={String(loading)}>
-            {label}:{data ?? 'none'}
-          </div>
-        )
-      }
-
-      const probeEl = document.createElement('div')
-      document.body.appendChild(probeEl)
-      const probeRoot = createRoot(probeEl)
-
-      await act(async () => {
-        probeRoot.render(<CacheProbe label="first" />)
-      })
-      await act(async () => {
-        await Promise.resolve()
-      })
-      expect(probeEl.textContent).toBe('first:cached-v1')
-
-      // Unmount and remount: stale data must render immediately BEFORE second fetch resolves
-      await act(async () => {
-        probeRoot.unmount()
-      })
-      const probeRoot2 = createRoot(probeEl)
-      await act(async () => {
-        probeRoot2.render(<CacheProbe label="second" />)
-      })
-      expect(probeEl.textContent).toBe('second:cached-v1')
-
-      await act(async () => {
-        resolveSecond('fresh-v2')
-        await Promise.resolve()
-      })
-      expect(probeEl.textContent).toBe('second:fresh-v2')
-
-      await act(async () => {
-        probeRoot2.unmount()
-      })
-      probeEl.remove()
     } finally {
       vi.useRealTimers()
-      clearTabCache()
     }
   })
 

@@ -70,6 +70,10 @@ const inflightPosts = new Map<string, Promise<unknown>>()
 function getInflightPostKey(cleanPath: string, options: RequestInit): string | null {
   const method = (options.method ?? 'GET').toUpperCase()
   if (method !== 'POST') return null
+  // Запросы с внешним signal или нестроковым телом (FormData и т.п.) не дедуплицируем:
+  // отмена одного вызывающего не должна отклонять чужой запрос.
+  if (options.signal) return null
+  if (options.body !== undefined && options.body !== null && typeof options.body !== 'string') return null
   const body = typeof options.body === 'string' ? options.body : ''
   return `${method}:${cleanPath}:${body}`
 }

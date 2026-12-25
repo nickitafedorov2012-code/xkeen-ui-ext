@@ -92,12 +92,6 @@ pub fn get_quarantine_path() -> std::path::PathBuf {
     }
 }
 
-#[cfg(test)]
-pub fn set_quarantine_path_override(path: Option<std::path::PathBuf>) {
-    let mut guard = QUARANTINE_PATH_OVERRIDE.lock().unwrap();
-    *guard = path;
-}
-
 /// Загрузка записей карантина из файла с авто-очисткой просроченных записей старше 12 часов.
 pub async fn load_quarantine_from_file(
     path: impl AsRef<std::path::Path>,
@@ -141,6 +135,7 @@ pub async fn load_quarantine_from_file_at(
 }
 
 /// Атомарное сохранение записей карантина на диск через временный файл и rename
+#[cfg(test)]
 pub async fn save_quarantine_to_file(
     path: impl AsRef<std::path::Path>,
     entries: &std::collections::HashMap<String, PersistentQuarantineEntry>,
@@ -169,17 +164,6 @@ pub fn spawn_quarantine_save(snapshot: std::collections::HashMap<String, Persist
             crate::log_w!("Failover: ошибка сохранения карантина в {}: {e}", path.display());
         }
     });
-}
-
-/// Принудительный сброс текущего состояния карантина на диск (для shutdown / тестов)
-#[cfg(test)]
-pub async fn flush_quarantine_to_disk() -> Result<(), String> {
-    let path = get_quarantine_path();
-    let snapshot = {
-        let q = SERVER_QUARANTINE.lock().await;
-        q.clone()
-    };
-    save_quarantine_to_file(&path, &snapshot).await
 }
 
 /// Инициализация подсистемы карантина при старте сервиса
@@ -352,7 +336,7 @@ pub async fn quarantine_status() -> Vec<QuarantineInfo> {
             reason: v.reason.clone(),
         })
         .collect();
-    res.sort_by(|a, b| a.remaining_secs.cmp(&b.remaining_secs));
+    res.sort_by_key(|a| a.remaining_secs);
     res
 }
 
@@ -369,4 +353,26 @@ pub async fn record_manual_switch(target_id: &str) {
     *LAST_ACTIVATED_SERVER.lock().await = Some((target_id.to_string(), now, true));
     reset_canary().await;
     clear_quarantine(target_id).await;
+}
+
+#[cfg(test)]
+pub use quarantine_test_helpers::{flush_quarantine_to_disk, set_quarantine_path_override};
+
+#[cfg(test)]
+mod quarantine_test_helpers {
+    use super::*;
+
+    pub fn set_quarantine_path_override(path: Option<std::path::PathBuf>) {
+        let mut guard = QUARANTINE_PATH_OVERRIDE.lock().unwrap();
+        *guard = path;
+    }
+
+    pub async fn flush_quarantine_to_disk() -> Result<(), String> {
+        let path = get_quarantine_path();
+        let snapshot = {
+            let q = SERVER_QUARANTINE.lock().await;
+            q.clone()
+        };
+        save_quarantine_to_file(&path, &snapshot).await
+    }
 }

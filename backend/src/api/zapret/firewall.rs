@@ -345,15 +345,6 @@ pub fn build_zapret_firewall_script_with_queue(
         .replace("__ZAPRET_GAMING_UDP_EXEMPTIONS__", &gaming_exemptions)
 }
 
-/// Сборка S51zapret с учётом DNS-порта Mihomo и исключений игровых IP от Discord Voice NFQUEUE (баг 33).
-pub fn build_zapret_firewall_script(dns_port: u16, gaming_ips: &[String]) -> String {
-    build_zapret_firewall_script_with_queue(dns_port, gaming_ips, &QueueSpec::default())
-}
-
-pub fn render_s51_zapret_script_with_dns_port(dns_port: u16) -> String {
-    build_zapret_firewall_script(dns_port, &[])
-}
-
 pub const S51ZAPRET_SCRIPT: &str = r#"#!/bin/sh
 PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -1135,8 +1126,20 @@ esac
 "#;
 
 #[cfg(test)]
+pub use tests::{build_zapret_firewall_script, render_s51_zapret_script_with_dns_port};
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Сборка S51zapret с учётом DNS-порта Mihomo и исключений игровых IP от Discord Voice NFQUEUE (баг 33).
+    pub fn build_zapret_firewall_script(dns_port: u16, gaming_ips: &[String]) -> String {
+        build_zapret_firewall_script_with_queue(dns_port, gaming_ips, &QueueSpec::default())
+    }
+
+    pub fn render_s51_zapret_script_with_dns_port(dns_port: u16) -> String {
+        build_zapret_firewall_script(dns_port, &[])
+    }
 
     #[test]
     fn test_aud07_aud16_aud38_s51_zapret_hardening() {

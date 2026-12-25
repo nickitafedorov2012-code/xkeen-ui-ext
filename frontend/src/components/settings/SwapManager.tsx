@@ -174,7 +174,11 @@ export function cleanServerDisplayName(name: string): string {
   return name.trim()
 }
 
-export function formatActiveServerStatus(statusText?: string, activeServer?: any, chain?: string[]): string {
+export function formatActiveServerStatus(
+  statusText?: string,
+  activeServer?: { id?: string; name?: string } | null,
+  chain?: string[]
+): string {
   if (chain && chain.length > 0 && activeServer?.id) {
     const idx = chain.indexOf(activeServer.id)
     if (idx === 0) {

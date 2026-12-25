@@ -63,7 +63,15 @@ pub fn set_current_operation_state(state: ZapretOperationState) {
     }
 }
 
-/// Межпроцессный и внутрипроцессный Lock Guard для Zapret (Z-01)
+/// Жёсткий лимит итераций цикла захвата межпроцессной блокировки Zapret (Zero infinite loops).
+pub const ZAPRET_LOCK_MAX_ITERATIONS: usize = 256;
+/// Задержка (backoff) при неудачной попытке удалить stale lockdir, чтобы не крутить 100% CPU.
+pub const ZAPRET_STALE_LOCK_BACKOFF_MS: u64 = 50;
+
+/// Межпроцессный и внутрипроцессный Lock Guard для Zapret (Z-01).
+/// При вызове `/opt/etc/init.d/S51zapret` файловую блокировку `lock_dir` необходимо освобождать
+/// (`release_fs_lock()` или использовать `acquire_in_process()`), так как `S51zapret` сам
+/// захватывает тот же `/opt/var/run/xkeen-zapret.lock.d` и иначе зависнет на 15с на PID панели.
 pub struct ZapretLockGuard {
     _in_process_guard: tokio::sync::OwnedMutexGuard<()>,
     lock_dir: PathBuf,
@@ -71,67 +79,110 @@ pub struct ZapretLockGuard {
     acquired_fs: bool,
 }
 
+async fn acquire_fs_lock_with_limits<F>(
+    lock_dir: &std::path::Path,
+    lock_file: &std::path::Path,
+    timeout_secs: u64,
+    max_iterations: usize,
+    mut remove_stale_dir: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&std::path::Path) -> std::io::Result<()>,
+{
+    let pid_file = lock_dir.join("pid");
+    let start = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    let cap = max_iterations.max(1);
+    let mut iterations = 0usize;
+
+    while iterations < cap && (iterations == 0 || start.elapsed() < timeout) {
+        iterations += 1;
+        // Атомарное создание каталога блокировки (единый протокол с S51zapret: lockdir/pid)
+        match std::fs::create_dir(lock_dir) {
+            Ok(_) => {
+                let _ = std::fs::write(&pid_file, std::process::id().to_string());
+                let _ = std::fs::write(lock_file, std::process::id().to_string());
+                return Ok(iterations);
+            }
+            Err(_) => {
+                // Каталог уже существует — проверяем, жив ли держатель блокировки
+                let holder_pid = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .or_else(|| std::fs::read_to_string(lock_file).ok())
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                // Z-14: lockdir БЕЗ читаемого pid-файла (краш между mkdir и write)
+                // старше 60 секунд считаем мусором — раньше он блокировал операции
+                // навсегда (до таймаута каждой попытки)
+                let stale = match holder_pid {
+                    Some(pid) => !is_pid_alive(pid),
+                    None => std::fs::metadata(lock_dir)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                        .map(|age| age.as_secs() > 60)
+                        .unwrap_or(false),
+                };
+                if stale {
+                    let remove_failed = remove_stale_dir(lock_dir).is_err();
+                    let _ = std::fs::remove_file(lock_file);
+                    if remove_failed {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            ZAPRET_STALE_LOCK_BACKOFF_MS,
+                        ))
+                        .await;
+                    }
+                    continue;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
+    }
+
+    Err(format!(
+        "Не удалось захватить межпроцессную блокировку Zapret за {} сек (попыток: {}, занята другим процессом)",
+        timeout_secs, iterations
+    ))
+}
+
 impl ZapretLockGuard {
-    /// Захват блокировки с таймаутом (в секундах)
+    /// Захват внутрипроцессной и межпроцессной блокировки с таймаутом (в секундах).
     pub async fn acquire(
         in_process_lock: Arc<Mutex<()>>,
         op_state: ZapretOperationState,
         timeout_secs: u64,
     ) -> Result<Self, String> {
+        Self::acquire_at(
+            in_process_lock,
+            op_state,
+            get_lock_dir_path(),
+            get_lock_file_path(),
+            timeout_secs,
+        )
+        .await
+    }
+
+    /// Захват блокировки с явными путями lock_dir / lock_file (для тестов и изолированных сценариев).
+    pub async fn acquire_at(
+        in_process_lock: Arc<Mutex<()>>,
+        op_state: ZapretOperationState,
+        lock_dir: PathBuf,
+        lock_file: PathBuf,
+        timeout_secs: u64,
+    ) -> Result<Self, String> {
         let guard = in_process_lock.lock_owned().await;
         set_current_operation_state(op_state);
 
-        let lock_dir = get_lock_dir_path();
-        let lock_file = get_lock_file_path();
-        let pid_file = lock_dir.join("pid");
-
-        let start = std::time::Instant::now();
-        let timeout = std::time::Duration::from_secs(timeout_secs);
-        let mut acquired = false;
-
-        while start.elapsed() < timeout {
-            // Атомарное создание каталога блокировки (единый протокол с S51zapret: lockdir/pid)
-            match std::fs::create_dir(&lock_dir) {
-                Ok(_) => {
-                    acquired = true;
-                    let _ = std::fs::write(&pid_file, std::process::id().to_string());
-                    let _ = std::fs::write(&lock_file, std::process::id().to_string());
-                    break;
-                }
-                Err(_) => {
-                    // Каталог уже существует — проверяем, жив ли держатель блокировки
-                    let holder_pid = std::fs::read_to_string(&pid_file)
-                        .ok()
-                        .or_else(|| std::fs::read_to_string(&lock_file).ok())
-                        .and_then(|s| s.trim().parse::<u32>().ok());
-                    // Z-14: lockdir БЕЗ читаемого pid-файла (краш между mkdir и write)
-                    // старше 60 секунд считаем мусором — раньше он блокировал операции
-                    // навсегда (до таймаута каждой попытки)
-                    let stale = match holder_pid {
-                        Some(pid) => !is_pid_alive(pid),
-                        None => std::fs::metadata(&lock_dir)
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
-                            .map(|age| age.as_secs() > 60)
-                            .unwrap_or(false),
-                    };
-                    if stale {
-                        let _ = std::fs::remove_dir_all(&lock_dir);
-                        let _ = std::fs::remove_file(&lock_file);
-                        continue;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                }
-            }
-        }
-
-        if !acquired {
+        if let Err(e) = acquire_fs_lock_with_limits(
+            &lock_dir,
+            &lock_file,
+            timeout_secs,
+            ZAPRET_LOCK_MAX_ITERATIONS,
+            |p| std::fs::remove_dir_all(p),
+        )
+        .await
+        {
             set_current_operation_state(ZapretOperationState::Idle);
-            return Err(format!(
-                "Не удалось захватить межпроцессную блокировку Zapret за {} сек (занята другим процессом)",
-                timeout_secs
-            ));
+            return Err(e);
         }
 
         Ok(Self {
@@ -141,14 +192,42 @@ impl ZapretLockGuard {
             acquired_fs: true,
         })
     }
+
+    /// Захват только внутрипроцессного мьютекса и операционного статуса БЕЗ создания lockdir в ФС.
+    /// Используется непосредственно вокруг вызова `/opt/etc/init.d/S51zapret`, который сам владеет
+    /// файловой блокировкой `/opt/var/run/xkeen-zapret.lock.d`.
+    pub async fn acquire_in_process(
+        in_process_lock: Arc<Mutex<()>>,
+        op_state: ZapretOperationState,
+    ) -> Self {
+        let guard = in_process_lock.lock_owned().await;
+        set_current_operation_state(op_state);
+        Self {
+            _in_process_guard: guard,
+            lock_dir: get_lock_dir_path(),
+            lock_file: get_lock_file_path(),
+            acquired_fs: false,
+        }
+    }
+
+    /// Явно освобождает файловый lockdir (сохраняя внутрипроцессный мьютекс и `operation_state`).
+    /// Обязательно вызывать перед запуском `/opt/etc/init.d/S51zapret`, чтобы избежать self-deadlock.
+    pub fn release_fs_lock(&mut self) {
+        if self.acquired_fs {
+            let _ = std::fs::remove_dir_all(&self.lock_dir);
+            let _ = std::fs::remove_file(&self.lock_file);
+            self.acquired_fs = false;
+        }
+    }
+
+    pub fn has_fs_lock(&self) -> bool {
+        self.acquired_fs
+    }
 }
 
 impl Drop for ZapretLockGuard {
     fn drop(&mut self) {
-        if self.acquired_fs {
-            let _ = std::fs::remove_dir_all(&self.lock_dir);
-            let _ = std::fs::remove_file(&self.lock_file);
-        }
+        self.release_fs_lock();
         set_current_operation_state(ZapretOperationState::Idle);
     }
 }
@@ -702,13 +781,12 @@ pub async fn verify_zapret_failsafe(
 
 /// Симметричная сериализация zapret.conf (Z-07, баг 35: единый сериализатор с параметром config_path)
 pub fn serialize_zapret_conf(cfg: &crate::config::ZapretConfig, config_path: &std::path::Path) -> String {
-    let cfg_adguard = config_path
-        .exists()
-        .then(|| {
-            let c = crate::config::load(config_path);
-            c.adguard.enabled || c.adblock_enabled
-        })
-        .unwrap_or(false);
+    let cfg_adguard = if config_path.exists() {
+        let c = crate::config::load(config_path);
+        c.adguard.enabled || c.adblock_enabled
+    } else {
+        false
+    };
     serialize_zapret_conf_with_adguard(cfg, cfg_adguard)
 }
 
@@ -961,11 +1039,13 @@ mod tests {
 
     #[test]
     fn test_zapret_conf_symmetric_roundtrip() {
-        let mut cfg = crate::config::ZapretConfig::default();
-        cfg.engine = "v2".to_string();
-        cfg.smart_tv_mode = false;
-        cfg.discord_voice_udp = true;
-        cfg.excluded_devices = vec!["192.168.1.50".to_string(), "00:11:22:33:44:55".to_string()];
+        let cfg = crate::config::ZapretConfig {
+            engine: "v2".to_string(),
+            smart_tv_mode: false,
+            discord_voice_udp: true,
+            excluded_devices: vec!["192.168.1.50".to_string(), "00:11:22:33:44:55".to_string()],
+            ..Default::default()
+        };
 
         let serialized = serialize_zapret_conf(&cfg, std::path::Path::new("/opt/etc/xkeen-route/config.json"));
         assert!(serialized.contains("SMART_TV_MODE=\"0\""));
@@ -973,8 +1053,10 @@ mod tests {
         assert!(serialized.contains("EXCLUDED_IPS=\"192.168.1.50\""));
         assert!(serialized.contains("EXCLUDED_MACS=\"00:11:22:33:44:55\""));
 
-        let mut cfg_inc = crate::config::ZapretConfig::default();
-        cfg_inc.included_devices = vec!["192.168.1.77".to_string(), "AA:BB:CC:DD:EE:FF".to_string()];
+        let cfg_inc = crate::config::ZapretConfig {
+            included_devices: vec!["192.168.1.77".to_string(), "AA:BB:CC:DD:EE:FF".to_string()],
+            ..Default::default()
+        };
         let ser_inc = serialize_zapret_conf(&cfg_inc, std::path::Path::new("/opt/etc/xkeen-route/config.json"));
         assert!(ser_inc.contains("INCLUDED_IPS=\"192.168.1.77\""));
         assert!(ser_inc.contains("INCLUDED_MACS=\"AA:BB:CC:DD:EE:FF\""));
@@ -984,8 +1066,8 @@ mod tests {
 
         let parsed = parse_zapret_conf(&serialized, &crate::config::ZapretConfig::default());
         assert_eq!(parsed.engine, "v2");
-        assert_eq!(parsed.smart_tv_mode, false);
-        assert_eq!(parsed.discord_voice_udp, true);
+        assert!(!parsed.smart_tv_mode);
+        assert!(parsed.discord_voice_udp);
         assert_eq!(parsed.excluded_devices.len(), 2);
         assert!(parsed.excluded_devices.contains(&"192.168.1.50".to_string()));
         assert!(parsed.excluded_devices.contains(&"00:11:22:33:44:55".to_string()));
@@ -993,17 +1075,19 @@ mod tests {
 
     #[test]
     fn test_serialize_zapret_conf_filters_injections_and_invalid_devices() {
-        let mut cfg = crate::config::ZapretConfig::default();
-        cfg.excluded_devices = vec![
-            "192.168.1.50".to_string(),
-            "10.0.0.0/24".to_string(),
-            "00:11:22:33:44:55".to_string(),
-            "00-11-22-33-44-66".to_string(),
-            "192.168.1.1; rm -rf /".to_string(),
-            "00:11:22:33:44:GG".to_string(),
-            "invalid_host".to_string(),
-            "  ".to_string(),
-        ];
+        let cfg = crate::config::ZapretConfig {
+            excluded_devices: vec![
+                "192.168.1.50".to_string(),
+                "10.0.0.0/24".to_string(),
+                "00:11:22:33:44:55".to_string(),
+                "00-11-22-33-44-66".to_string(),
+                "192.168.1.1; rm -rf /".to_string(),
+                "00:11:22:33:44:GG".to_string(),
+                "invalid_host".to_string(),
+                "  ".to_string(),
+            ],
+            ..Default::default()
+        };
 
         let serialized = serialize_zapret_conf(&cfg, std::path::Path::new("/opt/etc/xkeen-route/config.json"));
         assert!(serialized.contains("EXCLUDED_IPS=\"192.168.1.50 10.0.0.0/24\""));
@@ -1054,9 +1138,8 @@ mod tests {
         };
         let conf_str = "ZAPRET_ENGINE=\"v2\"\nBLOCK_QUIC=\"0\"\n";
         let parsed = parse_zapret_conf(conf_str, &base);
-        assert_eq!(
-            parsed.smart_tv_mode,
-            false,
+        assert!(
+            !parsed.smart_tv_mode,
             "BLOCK_QUIC=0 without SMART_TV_MODE must symmetrically set smart_tv_mode to false"
         );
     }
@@ -1069,7 +1152,7 @@ mod tests {
         };
         let conf_str = "ZAPRET_ENGINE=\"v2\"\nSMART_TV_MODE=\"0\"\nBLOCK_QUIC=\"0\"\n";
         let parsed = parse_zapret_conf(conf_str, &base);
-        assert_eq!(parsed.smart_tv_mode, false, "SMART_TV_MODE=0 must symmetrically disable smart_tv_mode");
+        assert!(!parsed.smart_tv_mode, "SMART_TV_MODE=0 must symmetrically disable smart_tv_mode");
     }
 
     #[tokio::test]
@@ -1265,6 +1348,105 @@ mod tests {
         assert!(!cmd.contains("eval "));
         assert!(!cmd.contains("$del_cmd"));
         assert!(cmd.contains("--line-numbers"));
+    }
+
+    #[tokio::test]
+    async fn regression_stale_lockdir_backoff_and_iteration_cap() {
+        let base = std::env::temp_dir().join(format!(
+            "xkeen_stale_lock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let lock_dir = base.join("xkeen-zapret.lock.d");
+        let lock_file = base.join("xkeen-zapret.lock");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        // Записываем несуществующий PID (0 — всегда мёртвый по is_pid_alive(0) == false)
+        std::fs::write(lock_dir.join("pid"), "0").unwrap();
+
+        let mut remove_attempts = 0usize;
+        let started = std::time::Instant::now();
+        let res = acquire_fs_lock_with_limits(&lock_dir, &lock_file, 10, 4, |_| {
+            remove_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated unremovable stale lockdir",
+            ))
+        })
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(res.is_err(), "unremovable stale lockdir must fail when iteration cap is reached");
+        assert_eq!(remove_attempts, 4, "loop must stop at hard iteration cap");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(ZAPRET_STALE_LOCK_BACKOFF_MS * 3),
+            "stale removal failure must sleep with backoff instead of spinning (elapsed={:?})",
+            elapsed
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn regression_zapret_lock_guard_release_fs_lock_allows_s51zapret() {
+        let base = std::env::temp_dir().join(format!(
+            "xkeen_rel_lock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let lock_dir = base.join("xkeen-zapret.lock.d");
+        let lock_file = base.join("xkeen-zapret.lock");
+
+        let mutex = Arc::new(Mutex::new(()));
+        let mut guard = ZapretLockGuard::acquire_at(
+            mutex.clone(),
+            ZapretOperationState::Restarting,
+            lock_dir.clone(),
+            lock_file.clone(),
+            2,
+        )
+        .await
+        .expect("acquire_at must succeed");
+
+        assert!(guard.has_fs_lock());
+        assert!(lock_dir.exists());
+        assert_eq!(get_current_operation_state(), ZapretOperationState::Restarting);
+        assert!(mutex.try_lock().is_err(), "in-process mutex must be held");
+
+        // Освобождаем файловую блокировку перед вызовом S51zapret
+        guard.release_fs_lock();
+        assert!(!guard.has_fs_lock());
+        assert!(!lock_dir.exists(), "lockdir must be removed so S51zapret does not self-deadlock");
+        assert!(mutex.try_lock().is_err(), "in-process mutex must remain held until guard drops");
+        assert_eq!(get_current_operation_state(), ZapretOperationState::Restarting);
+
+        // Симулируем S51zapret: `mkdir "$LOCKDIR"` должен немедленно пройти без блокировки
+        std::fs::create_dir(&lock_dir).expect("S51zapret mkdir lockdir must succeed immediately");
+        std::fs::remove_dir_all(&lock_dir).unwrap();
+
+        drop(guard);
+        assert_eq!(get_current_operation_state(), ZapretOperationState::Idle);
+        assert!(mutex.try_lock().is_ok(), "in-process mutex must be released on drop");
+
+        // Также проверяем acquire_in_process: не создаёт lockdir, но держит mutex и op_state
+        let in_proc = ZapretLockGuard::acquire_in_process(
+            mutex.clone(),
+            ZapretOperationState::Starting,
+        )
+        .await;
+        assert!(!in_proc.has_fs_lock());
+        assert!(mutex.try_lock().is_err());
+        assert_eq!(get_current_operation_state(), ZapretOperationState::Starting);
+        drop(in_proc);
+        assert_eq!(get_current_operation_state(), ZapretOperationState::Idle);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

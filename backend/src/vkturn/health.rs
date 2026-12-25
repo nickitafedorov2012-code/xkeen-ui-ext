@@ -20,7 +20,7 @@ impl ClientLogTasks {
     /// Дожидается EOF stdout/stderr (до `timeout`), чтобы не потерять финальный `FATAL_AUTH`/`FATAL_PROTOCOL`,
     /// и только затем прерывает оставшиеся задачи.
     async fn drain_or_stop(&mut self, timeout: Duration) {
-        let tasks: Vec<_> = self.0.drain(..).collect();
+        let tasks = std::mem::take(&mut self.0);
         if tasks.is_empty() {
             return;
         }
@@ -1111,8 +1111,7 @@ impl VkTurnManager {
                                 last_stun486_at = Some(Instant::now());
                                 let cur_target = {
                                     let rt = self.rt.read().await;
-                                    let base = if rt.target_workers > 0 { rt.target_workers } else { configured_workers };
-                                    base
+                                    if rt.target_workers > 0 { rt.target_workers } else { configured_workers }
                                 };
                                 let reduced = (cur_target / 2).max(10);
                                 if reduced < cur_target {
@@ -1190,7 +1189,7 @@ impl VkTurnManager {
                                 && started.elapsed() > Duration::from_secs(STARTUP_DIAGNOSTIC_SECS)
                                 && rt.last_progress_at.is_none()
                                 && !is_sticky(rt.phase)
-                                && ticks % 3 == 0;
+                                && ticks.is_multiple_of(3);
                             let active_now = rt.connected_streams;
                             let target_now = rt.target_workers;
                             let recovery_action = rt.worker_recovery.observe(active_now, target_now, Instant::now());
@@ -1198,13 +1197,13 @@ impl VkTurnManager {
                         };
 
                         // раз в минуту (или при новых адресах TURN) восстанавливаем исключения
-                        if ticks % 6 == 0 || turn_now != exempted_turn {
+                        if ticks.is_multiple_of(6) || turn_now != exempted_turn {
                             apply_exemptions(&cfg.peer, &turn_now).await;
                             exempted_turn = turn_now;
                         }
 
                         // Мониторинг RSS-памяти дочернего csqtt-client раз в 60 с
-                        if ticks % 6 == 0 {
+                        if ticks.is_multiple_of(6) {
                             if let Some(p) = pid {
                                 if let Some(rss_kb) = read_pid_vm_rss_kb(p) {
                                     self.rt.write().await.rss_kb = Some(rss_kb);
@@ -1222,7 +1221,7 @@ impl VkTurnManager {
                         }
 
                         // Zero-CPU Blackhole Detector + Idle Auto-Scaling + детекция шейпинга TCP + возврат TCP -> UDP:
-                        if is_connected && ticks % 3 == 0 {
+                        if is_connected && ticks.is_multiple_of(3) {
                             let (cur_rx, cur_tx) = read_tun_interface_bytes(TUN_IFACE);
                             if last_tun_rx > 0 || last_tun_tx > 0 {
                                 let tx_delta = cur_tx.saturating_sub(last_tun_tx);
@@ -1472,7 +1471,7 @@ impl VkTurnManager {
             while let Ok(Some(line)) = lines.next_line().await {
                 let mut rt = me.rt.write().await;
                 if eff_tx.is_closed() { break; }
-                let eff = apply_log_line_with_source(&mut *rt, &line, Instant::now(), source);
+                let eff = apply_log_line_with_source(&mut rt, &line, Instant::now(), source);
                 drop(rt);
                 if eff != LineEffect::None { let _ = eff_tx.send(eff); }
             }
@@ -1627,7 +1626,8 @@ async fn notify_user(state: &crate::AppState, text: &str) {
             &msg,
         )
         .await;
-    });
+    })
+    .await;
 }
 
 // ---------- Установка ядра ----------

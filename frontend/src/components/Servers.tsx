@@ -214,13 +214,16 @@ export default function Servers({ notify, status, refresh }: Props) {
     const onSync = () => load()
     window.addEventListener('xr:data-changed', onSync)
     window.addEventListener('xr:refresh-status', onSync)
-    // Фоновое обновление статуса пулов и серверов каждые 10 секунд с защитой от наложения и фоновой вкладки
+    // Фоновое обновление статуса пулов и серверов каждые 10 секунд с защитой от наложения, фоновой вкладки и размонтирования
+    let bgActive = true
     let bgInFlight = false
+    const bgController = new AbortController()
     const bgTimer = setInterval(() => {
       if (document.hidden || bgInFlight) return
       bgInFlight = true
-      apiGet<{ servers: ServerInfo[] }>('servers')
+      apiGet<{ servers: ServerInfo[] }>('servers', bgController.signal)
         .then((data) => {
+          if (!bgActive) return
           if (Array.isArray(data?.servers)) {
             const freshById = new Map(data.servers.map((f) => [f.id, f]))
             setServers((prev) => {
@@ -241,6 +244,8 @@ export default function Servers({ notify, status, refresh }: Props) {
         })
     }, 10000)
     return () => {
+      bgActive = false
+      bgController.abort()
       window.removeEventListener('xr:data-changed', onSync)
       window.removeEventListener('xr:refresh-status', onSync)
       clearInterval(bgTimer)
@@ -269,16 +274,19 @@ export default function Servers({ notify, status, refresh }: Props) {
         searchInputRef.current?.select()
       }
     }
-    const handleFocusSearch = () => {
+    const handleFocusSearch = (e: Event) => {
+      e.preventDefault()
       searchInputRef.current?.focus()
       searchInputRef.current?.select()
     }
-    const handlePingAll = () => {
+    const handlePingAll = (e: Event) => {
+      e.preventDefault()
       pingAll()
     }
     window.addEventListener('keydown', handleKeyDown)
     window.addEventListener('xr:focus-search', handleFocusSearch)
     window.addEventListener('xr:ping-all', handlePingAll)
+    window.dispatchEvent(new CustomEvent('xr:servers-ready'))
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('xr:focus-search', handleFocusSearch)
@@ -313,7 +321,13 @@ export default function Servers({ notify, status, refresh }: Props) {
       if (document.hidden || inFlight) return
       inFlight = true
       try {
-        const snap = await apiGet<any>('traffic/poll')
+        const snap = await apiGet<{
+          proxy?: { down: number; up: number }
+          whitelist?: { down: number; up: number }
+          whitelist_active?: boolean
+          down?: number
+          up?: number
+        }>('traffic/poll')
         if (active && snap) {
           setLiveTraffic(snap)
         }
@@ -952,7 +966,17 @@ export default function Servers({ notify, status, refresh }: Props) {
               className="select"
               value={sortMode}
               onChange={(e) => {
-                setSortMode(e.target.value as any)
+                const v = e.target.value
+                if (
+                  v === 'default' ||
+                  v === 'ping_asc' ||
+                  v === 'ping_desc' ||
+                  v === 'name_asc' ||
+                  v === 'provider_asc' ||
+                  v === 'priority_first'
+                ) {
+                  setSortMode(v)
+                }
                 setLimit(PAGE)
               }}
               style={{ height: 32, fontSize: 12, padding: '2px 8px', flex: '1 1 140px' }}

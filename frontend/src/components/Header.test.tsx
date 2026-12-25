@@ -767,4 +767,41 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     const helpTips = container?.querySelectorAll('.hig-helptip-btn')
     expect(helpTips?.length).toBeGreaterThanOrEqual(2)
   })
+
+  it('checks Mihomo core updates even when Zapret is not installed / Lite edition (regression High #1)', async () => {
+    const apiGetSpy = vi.spyOn(api, 'apiGet').mockImplementation(async (path: string) => {
+      if (path === 'mihomo/releases?light=1') {
+        return { current_version: 'v1.19.0', latest_version: 'v1.19.5' }
+      }
+      return {}
+    })
+
+    const liteStatusNoZapret: StatusInfo = {
+      ...mockStatus,
+      edition: 'lite',
+      zapret: {
+        engine: 'v1',
+        version: '',
+        label: '',
+        installed: false,
+        running: false,
+        update_available: false,
+      },
+    }
+
+    await act(async () => {
+      root!.render(
+        <Header
+          status={liteStatusNoZapret}
+          notify={notifyMock}
+          refresh={refreshMock}
+          onSwitchTab={onSwitchTabMock}
+          activeTab="dashboard"
+        />
+      )
+    })
+
+    expect(apiGetSpy).toHaveBeenCalledWith('mihomo/releases?light=1')
+    expect(apiGetSpy).not.toHaveBeenCalledWith('zapret/update/check')
+  })
 })

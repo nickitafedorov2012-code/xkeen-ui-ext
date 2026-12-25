@@ -1085,7 +1085,7 @@ pub async fn sync_zapret_files_with_config_path(
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
                 .collect();
             if !comm_domains.is_empty() {
-                synced_hosts.push_str("\n");
+                synced_hosts.push('\n');
                 synced_hosts.push_str(ZAPRET_COMMUNITY_MANAGED_BEGIN);
                 synced_hosts.push('\n');
                 for d in comm_domains {
@@ -1451,21 +1451,23 @@ pub fn merge_zapret_features(
 /// Сбрасывает только поля «функций» Zapret в значения по умолчанию,
 /// сохраняя `enabled`, `excluded_devices`, `custom_entries`, `engine`, метаданные и статистику.
 pub fn reset_zapret_features(cur: &crate::config::ZapretConfig) -> crate::config::ZapretConfig {
-    let mut reset = crate::config::ZapretConfig::default();
-    reset.enabled = cur.enabled;
-    reset.excluded_devices = cur.excluded_devices.clone();
-    reset.custom_entries = cur.custom_entries.clone();
-    reset.engine = cur.engine.clone();
-    reset.community_hostlist_last_updated = cur.community_hostlist_last_updated.clone();
-    reset.community_hostlist_count = cur.community_hostlist_count;
-    reset.last_update_check = cur.last_update_check.clone();
-    reset.update_available = cur.update_available;
-    reset.latest_version = cur.latest_version.clone();
-    reset.period_saved_bytes = cur.period_saved_bytes;
-    reset
+    crate::config::ZapretConfig {
+        enabled: cur.enabled,
+        excluded_devices: cur.excluded_devices.clone(),
+        custom_entries: cur.custom_entries.clone(),
+        engine: cur.engine.clone(),
+        community_hostlist_last_updated: cur.community_hostlist_last_updated.clone(),
+        community_hostlist_count: cur.community_hostlist_count,
+        last_update_check: cur.last_update_check.clone(),
+        update_available: cur.update_available,
+        latest_version: cur.latest_version.clone(),
+        period_saved_bytes: cur.period_saved_bytes,
+        ..Default::default()
+    }
 }
 
-/// Точечное применение пресета Zapret без сброса несвязанных флагов пользователя (баг 111).
+/// Точечное применение пресета Zapret без сброса или принудительного включения
+/// пользовательских флагов `bypass_github` / `bypass_torrents` / `bypass_adult` (баг 111).
 pub fn apply_zapret_preset(
     zcfg: &mut crate::config::ZapretConfig,
     p: &str,
@@ -1491,8 +1493,6 @@ pub fn apply_zapret_preset(
             zcfg.general_bypass = true;
             zcfg.aggressive_dpi = false;
             zcfg.isolated_proxy = true;
-            zcfg.bypass_github = true;
-            zcfg.bypass_torrents = true;
         }
         "aggressive" => {
             zcfg.custom_args = None;
@@ -1503,9 +1503,6 @@ pub fn apply_zapret_preset(
             zcfg.general_bypass = true;
             zcfg.aggressive_dpi = true;
             zcfg.isolated_proxy = true;
-            zcfg.bypass_github = true;
-            zcfg.bypass_torrents = true;
-            zcfg.bypass_adult = true;
         }
         "custom" => {
             if let Some(custom) = custom_args_opt {
@@ -1533,16 +1530,96 @@ pub fn apply_zapret_preset(
             zcfg.general_bypass = true;
             zcfg.aggressive_dpi = false;
             zcfg.isolated_proxy = true;
-            zcfg.bypass_github = true;
-            zcfg.bypass_torrents = true;
-            zcfg.bypass_adult = true;
         }
     }
     Ok(())
 }
 
+const ZAPRET_SYNCED_SERVICE_FILES: &[&str] = &[
+    "/opt/etc/zapret/zapret.conf",
+    "/opt/etc/zapret/zapret-hosts.txt",
+    "/opt/etc/init.d/S51zapret",
+    "/opt/etc/ndm/netfilter.d/050-zapret.sh",
+    "/opt/etc/ndm/ifstatechanged.d/050-zapret.sh",
+    "/opt/etc/ndm/wan.d/050-zapret.sh",
+];
+
+struct ZapretFilesSnapshot {
+    entries: Vec<(std::path::PathBuf, Option<String>)>,
+}
+
+impl ZapretFilesSnapshot {
+    async fn capture(paths: &[&std::path::Path]) -> Self {
+        let mut entries = Vec::with_capacity(paths.len());
+        for path in paths {
+            let content = tokio::fs::read_to_string(path).await.ok();
+            entries.push((path.to_path_buf(), content));
+        }
+        Self { entries }
+    }
+
+    async fn restore(&self) {
+        for (path, content) in &self.entries {
+            match content {
+                Some(data) => {
+                    let _ = atomic_write_file(path, data).await;
+                }
+                None => {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+            }
+        }
+    }
+}
+
+async fn commit_zapret_config_with_routing_and_sync<F, S, SFut>(
+    state: &AppState,
+    snapshot_paths: &[&std::path::Path],
+    mutate: F,
+    sync_fn: S,
+) -> Result<config::AppConfig, String>
+where
+    F: FnOnce(&mut config::ZapretConfig) -> Result<(), String>,
+    S: FnOnce(config::ZapretConfig, std::path::PathBuf) -> SFut,
+    SFut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut tx = crate::transaction::ConfigTx::begin(state).await?;
+    mutate(&mut tx.config_mut().zapret)?;
+
+    let snapshot = ZapretFilesSnapshot::capture(snapshot_paths).await;
+    if let Err(e) = sync_fn(tx.config().zapret.clone(), state.config_path.as_ref().clone()).await {
+        snapshot.restore().await;
+        return Err(format!("Ошибка синхронизации файлов Zapret: {e}"));
+    }
+
+    let commit_res = if std::path::Path::new(&tx.config().mihomo.config_path).exists() {
+        match tx.read_yaml().await {
+            Ok(raw_yaml) => {
+                let prepared_yaml = routing::ensure_default_routing_rules(&raw_yaml, tx.config());
+                match routing::apply_routing(&prepared_yaml, tx.config()) {
+                    Ok((new_yaml, _)) => match tx.set_yaml(new_yaml) {
+                        Ok(()) => tx.commit_and_reload().await,
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(format!("Ошибка формирования маршрутов Zapret: {e}")),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        tx.commit_without_reload().await
+    };
+
+    if let Err(e) = commit_res {
+        snapshot.restore().await;
+        return Err(e);
+    }
+
+    Ok(tx.config().clone())
+}
+
 /// Атомарное обновление настроек Zapret, файлов zapret.conf/S51zapret и правил config.yaml через ConfigTx.
-/// При ошибке reload Mihomo выполняется автоматический откат.
+/// При ошибке reload Mihomo выполняется автоматический откат и конфига, и файлов Zapret (баг 111).
 pub(super) async fn commit_zapret_config_with_routing<F>(
     state: &AppState,
     mutate: F,
@@ -1550,25 +1627,17 @@ pub(super) async fn commit_zapret_config_with_routing<F>(
 where
     F: FnOnce(&mut config::ZapretConfig) -> Result<(), String>,
 {
-    let mut tx = crate::transaction::ConfigTx::begin(state).await?;
-    mutate(&mut tx.config_mut().zapret)?;
-
-    sync_zapret_files_with_config_path(&tx.config().zapret, &state.config_path)
-        .await
-        .map_err(|e| format!("Ошибка синхронизации файлов Zapret: {e}"))?;
-
-    if std::path::Path::new(&tx.config().mihomo.config_path).exists() {
-        let raw_yaml = tx.read_yaml().await?;
-        let prepared_yaml = routing::ensure_default_routing_rules(&raw_yaml, tx.config());
-        let (new_yaml, _) = routing::apply_routing(&prepared_yaml, tx.config())
-            .map_err(|e| format!("Ошибка формирования маршрутов Zapret: {e}"))?;
-        tx.set_yaml(new_yaml)?;
-        tx.commit_and_reload().await?;
-    } else {
-        tx.commit_without_reload().await?;
-    }
-
-    Ok(tx.config().clone())
+    let paths: Vec<&std::path::Path> = ZAPRET_SYNCED_SERVICE_FILES
+        .iter()
+        .map(std::path::Path::new)
+        .collect();
+    commit_zapret_config_with_routing_and_sync(
+        state,
+        &paths,
+        mutate,
+        |zcfg, cfg_path| async move { sync_zapret_files_with_config_path(&zcfg, &cfg_path).await },
+    )
+    .await
 }
 
 /// Применение пресета конфигурации Zapret (используется и веб-панелью, и Telegram-ботом)
@@ -1584,6 +1653,11 @@ pub async fn apply_zapret_preset_action(
 
     #[cfg(unix)]
     {
+        let _guard = crate::zapret::ZapretLockGuard::acquire_in_process(
+            state.zapret_lock.clone(),
+            crate::zapret::ZapretOperationState::Configuring,
+        )
+        .await;
         let is_running = crate::zapret::find_our_zapret_pid().await.is_some();
         if is_running && !_cfg.zapret.enabled {
             let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret").arg("stop").output().await;
@@ -1614,31 +1688,49 @@ pub async fn zapret_set_enabled_core(state: &AppState, enabled: bool) -> Result<
             return Err("Служба Zapret (S51zapret) не установлена в /opt/etc/init.d/".to_string());
         }
         {
+            let mut guard = crate::zapret::ZapretLockGuard::acquire(
+                state.zapret_lock.clone(),
+                crate::zapret::ZapretOperationState::Starting,
+                10,
+            )
+            .await
+            .map_err(|e| format!("Служба Zapret занята другой операцией: {e}"))?;
+
             // Файлы службы пишутся с целевым флагом, но в config.json он попадает только после успешного старта
             let mut zcfg = state.config.read().await.zapret.clone();
             zcfg.enabled = true;
             sync_zapret_files_with_config_path(&zcfg, &state.config_path).await?;
-        }
-        crate::zapret::clear_zapret_disabled_marker();
-        let out = tokio::process::Command::new(init_script)
-            .arg("start")
-            .output()
-            .await
-            .map_err(|e| {
+            crate::zapret::clear_zapret_disabled_marker();
+
+            // Освобождаем файловый lockdir перед вызовом S51zapret (иначе self-deadlock на PID панели)
+            guard.release_fs_lock();
+
+            let out = tokio::process::Command::new(init_script)
+                .arg("start")
+                .output()
+                .await
+                .map_err(|e| {
+                    crate::zapret::set_zapret_disabled_marker();
+                    format!("Не удалось запустить S51zapret: {e}")
+                })?;
+            if !out.status.success() {
+                // Баг 57: неудачный старт не оставляет enabled=true в конфиге
                 crate::zapret::set_zapret_disabled_marker();
-                format!("Не удалось запустить S51zapret: {e}")
-            })?;
-        if !out.status.success() {
-            // Баг 57: неудачный старт не оставляет enabled=true в конфиге
-            crate::zapret::set_zapret_disabled_marker();
-            return Err(format!(
-                "Ошибка запуска Zapret:\n{}",
-                format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim()
-            ));
+                return Err(format!(
+                    "Ошибка запуска Zapret:\n{}",
+                    format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim()
+                ));
+            }
         }
+        // zapret_lock освобождён ДО ConfigTx (порядок блокировок I3: config_lock -> routing_lock -> zapret_lock)
         if let Err(e) = persist_zapret_enabled_strict(state, true).await {
             // Баг 58: при ошибке reload Mihomo откатываем и службу, и конфиг
             crate::zapret::set_zapret_disabled_marker();
+            let _guard = crate::zapret::ZapretLockGuard::acquire_in_process(
+                state.zapret_lock.clone(),
+                crate::zapret::ZapretOperationState::Stopping,
+            )
+            .await;
             let _ = tokio::process::Command::new(init_script).arg("stop").output().await;
             return Err(e);
         }
@@ -1649,11 +1741,19 @@ pub async fn zapret_set_enabled_core(state: &AppState, enabled: bool) -> Result<
         }
         Ok("🟢 Служба Zapret запущена".to_string())
     } else {
-        // Баг 58: сначала транзакционно обновляем конфиг и reload Mihomo; при ошибке ничего не ломаем
+        // Баг 58: сначала транзакционно обновляем конфиг и reload Mihomo (без zapret_lock — порядок I3)
         persist_zapret_enabled_strict(state, false).await?;
+        let mut guard = crate::zapret::ZapretLockGuard::acquire(
+            state.zapret_lock.clone(),
+            crate::zapret::ZapretOperationState::Stopping,
+            10,
+        )
+        .await
+        .map_err(|e| format!("Служба Zapret занята другой операцией: {e}"))?;
         crate::zapret::set_zapret_disabled_marker();
         let zcfg = state.config.read().await.zapret.clone();
         let _ = sync_zapret_files_with_config_path(&zcfg, &state.config_path).await;
+        guard.release_fs_lock();
         let _ = tokio::process::Command::new(init_script).arg("stop").output().await;
         Ok("⚪ Служба Zapret остановлена".to_string())
     }
@@ -1749,6 +1849,143 @@ mod tests {
         ] {
             assert!(validate_custom_args(bad).is_err(), "should reject: {bad}");
         }
+    }
+
+    #[test]
+    fn regression_bug_111_presets_preserve_user_bypass_flags() {
+        for preset in ["gamer", "media", "aggressive", "general", "all"] {
+            let mut zcfg_false = crate::config::ZapretConfig {
+                bypass_github: false,
+                bypass_torrents: false,
+                bypass_adult: false,
+                ..Default::default()
+            };
+
+            apply_zapret_preset(&mut zcfg_false, preset, None).unwrap();
+            assert!(
+                !zcfg_false.bypass_github,
+                "preset '{preset}' must preserve bypass_github=false"
+            );
+            assert!(
+                !zcfg_false.bypass_torrents,
+                "preset '{preset}' must preserve bypass_torrents=false"
+            );
+            assert!(
+                !zcfg_false.bypass_adult,
+                "preset '{preset}' must preserve bypass_adult=false"
+            );
+
+            let mut zcfg_true = crate::config::ZapretConfig {
+                bypass_github: true,
+                bypass_torrents: true,
+                bypass_adult: true,
+                ..Default::default()
+            };
+
+            apply_zapret_preset(&mut zcfg_true, preset, None).unwrap();
+            assert!(
+                zcfg_true.bypass_github,
+                "preset '{preset}' must preserve bypass_github=true"
+            );
+            assert!(
+                zcfg_true.bypass_torrents,
+                "preset '{preset}' must preserve bypass_torrents=true"
+            );
+            assert!(
+                zcfg_true.bypass_adult,
+                "preset '{preset}' must preserve bypass_adult=true"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_bug_111_commit_zapret_config_rolls_back_zapret_conf_on_reload_failure() {
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xkeen_bug111_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+        let zapret_conf_path = dir.join("zapret.conf");
+        let created_hook_path = dir.join("050-zapret.sh");
+
+        std::fs::write(&yaml_path, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        let original_conf = "ZAPRET_ENGINE=\"v1\"\nSMART_TV_MODE=\"0\"\n";
+        std::fs::write(&zapret_conf_path, original_conf).unwrap();
+
+        let mut cfg = config::AppConfig::default();
+        cfg.mihomo.config_path = yaml_path.to_string_lossy().to_string();
+        // Заведомо недоступный локальный порт для гарантированной ошибки commit_and_reload()
+        cfg.mihomo.host = "127.0.0.1".to_string();
+        cfg.mihomo.port = 1;
+        cfg.zapret.aggressive_dpi = false;
+        config::save(&cfg_path, &cfg).await.unwrap();
+
+        let config_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let ag = Arc::new(crate::antigravity::AntigravityManager::new(config_arc.clone()));
+        let state = AppState {
+            config: config_arc,
+            config_path: Arc::new(cfg_path.clone()),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_millis(300))
+                .build()
+                .unwrap(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let conf_for_sync = zapret_conf_path.clone();
+        let hook_for_sync = created_hook_path.clone();
+        let snapshot_paths: Vec<&std::path::Path> =
+            vec![zapret_conf_path.as_path(), created_hook_path.as_path()];
+
+        let res = commit_zapret_config_with_routing_and_sync(
+            &state,
+            &snapshot_paths,
+            |z| {
+                z.aggressive_dpi = true;
+                Ok(())
+            },
+            move |_zcfg, _cfg_path| async move {
+                atomic_write_file(&conf_for_sync, "ZAPRET_ENGINE=\"v2\"\nSMART_TV_MODE=\"1\"\n")
+                    .await?;
+                atomic_write_file(&hook_for_sync, "#!/bin/sh\n").await?;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(res.is_err(), "commit_and_reload must fail when Mihomo API is unreachable");
+        let restored_conf = std::fs::read_to_string(&zapret_conf_path).unwrap();
+        assert_eq!(
+            restored_conf, original_conf,
+            "zapret.conf must be rolled back to its snapshot when commit_and_reload fails"
+        );
+        assert!(
+            !created_hook_path.exists(),
+            "newly created service file must be removed on rollback"
+        );
+        assert!(
+            !state.cfg_snapshot().await.zapret.aggressive_dpi,
+            "in-memory AppConfig must remain unchanged after failed commit_and_reload"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

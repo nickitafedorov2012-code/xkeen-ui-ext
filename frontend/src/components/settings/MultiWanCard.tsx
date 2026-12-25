@@ -66,35 +66,56 @@ export function MultiWanCard({ notify }: Props) {
     }
   }, [])
 
-  const loadStatus = useCallback(async () => {
-    try {
-      const data = await apiGet<MultiWanStatus>('multiwan/status')
-      setMw(data)
-    } catch {
-      // Игнорируем временный сбой опроса
+  const statusInFlightRef = useRef(false)
+  const autoTuneInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
     }
   }, [])
 
-  const loadAutoTune = useCallback(async () => {
+  const loadStatus = useCallback(async (isBackground = false) => {
+    if (isBackground && document.hidden) return
+    if (statusInFlightRef.current) return
+    statusInFlightRef.current = true
     try {
-      const data = await apiGet<AutoTuneStatus>('multiwan/autotune/status')
-      setAutoTune(data)
+      const data = await apiGet<MultiWanStatus>('multiwan/status')
+      if (mountedRef.current) setMw(data)
     } catch {
       // Игнорируем временный сбой опроса
+    } finally {
+      statusInFlightRef.current = false
+    }
+  }, [])
+
+  const loadAutoTune = useCallback(async (isBackground = false) => {
+    if (isBackground && document.hidden) return
+    if (autoTuneInFlightRef.current) return
+    autoTuneInFlightRef.current = true
+    try {
+      const data = await apiGet<AutoTuneStatus>('multiwan/autotune/status')
+      if (mountedRef.current) setAutoTune(data)
+    } catch {
+      // Игнорируем временный сбой опроса
+    } finally {
+      autoTuneInFlightRef.current = false
     }
   }, [])
 
   useEffect(() => {
-    loadStatus()
-    loadAutoTune()
-    const timer = window.setInterval(loadStatus, 4000)
+    void loadStatus(false)
+    void loadAutoTune(false)
+    const timer = window.setInterval(() => void loadStatus(true), 4000)
     return () => window.clearInterval(timer)
   }, [loadStatus, loadAutoTune])
 
   useEffect(() => {
     if (!autoTune?.running) return
     const timer = window.setInterval(() => {
-      void loadAutoTune()
+      void loadAutoTune(true)
     }, 1000)
     return () => window.clearInterval(timer)
   }, [autoTune?.running, loadAutoTune])

@@ -205,6 +205,16 @@ pub const VK_LADDER_STEPS: &[VkLadderCandidate] = &[
     },
 ];
 
+struct BenchScriptParams<'a> {
+    script_path: &'a std::path::Path,
+    iface: Option<&'a str>,
+    ifaces_csv: &'a str,
+    conc: u8,
+    dur: u8,
+    urls: &'a str,
+    gen: u64,
+}
+
 pub struct AutoTuneManager {
     status: RwLock<AutoTuneStatus>,
     pending_apply: RwLock<Option<PendingApplyPayload>>,
@@ -499,15 +509,15 @@ impl AutoTuneManager {
             .await;
 
             let sample = self
-                .run_bench_script(
-                    &script_path,
-                    Some(&ch.linux_iface),
-                    &all_ifaces_csv,
-                    6,
+                .run_bench_script(BenchScriptParams {
+                    script_path: &script_path,
+                    iface: Some(&ch.linux_iface),
+                    ifaces_csv: &all_ifaces_csv,
+                    conc: 6,
                     dur,
-                    DIRECT_URLS,
+                    urls: DIRECT_URLS,
                     gen,
-                )
+                })
                 .await?;
 
             let res = WanBenchResult {
@@ -569,7 +579,7 @@ impl AutoTuneManager {
 
         // --- ЭТАП 2: Замер суммарного Direct ---
         let mut direct_result: Option<DirectBenchResult> = None;
-        if req.test_direct && active_wans.len() >= 1 {
+        if req.test_direct && !active_wans.is_empty() {
             if self.is_cancelled(gen) {
                 return Err("cancelled".to_string());
             }
@@ -582,15 +592,15 @@ impl AutoTuneManager {
             .await;
 
             let sample = self
-                .run_bench_script(
-                    &script_path,
-                    None,
-                    &all_ifaces_csv,
-                    12,
+                .run_bench_script(BenchScriptParams {
+                    script_path: &script_path,
+                    iface: None,
+                    ifaces_csv: &all_ifaces_csv,
+                    conc: 12,
                     dur,
-                    DIRECT_URLS,
+                    urls: DIRECT_URLS,
                     gen,
-                )
+                })
                 .await?;
             let sum_singles: f64 = per_wan_results.iter().map(|w| w.max_mbps).sum();
             let eff = if sum_singles > 0.1 {
@@ -647,15 +657,15 @@ impl AutoTuneManager {
             );
             let base_connected = self.wait_vk_ready(state, base_streams, gen).await;
             let base_sample = self
-                .run_bench_script(
-                    &script_path,
-                    Some(crate::vkturn::TUN_IFACE),
-                    &all_ifaces_csv,
-                    8,
+                .run_bench_script(BenchScriptParams {
+                    script_path: &script_path,
+                    iface: Some(crate::vkturn::TUN_IFACE),
+                    ifaces_csv: &all_ifaces_csv,
+                    conc: 8,
                     dur,
-                    TUNNEL_URLS,
+                    urls: TUNNEL_URLS,
                     gen,
-                )
+                })
                 .await?;
 
             let base_step = VkStepBenchResult {
@@ -833,15 +843,15 @@ impl AutoTuneManager {
                 .await;
 
                 let sample = match self
-                    .run_bench_script(
-                        &script_path,
-                        Some(crate::vkturn::TUN_IFACE),
-                        &all_ifaces_csv,
-                        8,
+                    .run_bench_script(BenchScriptParams {
+                        script_path: &script_path,
+                        iface: Some(crate::vkturn::TUN_IFACE),
+                        ifaces_csv: &all_ifaces_csv,
+                        conc: 8,
                         dur,
-                        TUNNEL_URLS,
+                        urls: TUNNEL_URLS,
                         gen,
-                    )
+                    })
                     .await
                 {
                     Ok(s) => s,
@@ -1008,14 +1018,17 @@ impl AutoTuneManager {
 
     async fn run_bench_script(
         &self,
-        script_path: &std::path::Path,
-        iface: Option<&str>,
-        ifaces_csv: &str,
-        conc: u8,
-        dur: u8,
-        urls: &str,
-        gen: u64,
+        params: BenchScriptParams<'_>,
     ) -> Result<BenchSample, String> {
+        let BenchScriptParams {
+            script_path,
+            iface,
+            ifaces_csv,
+            conc,
+            dur,
+            urls,
+            gen,
+        } = params;
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(script_path)
             .arg("--ifaces")

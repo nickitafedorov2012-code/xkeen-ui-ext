@@ -1115,11 +1115,10 @@ pub fn three_way_merge_json(original: &serde_json::Value, applied: &serde_json::
             let mut out = serde_json::Map::new();
             for k in keys {
                 match (o.get(k), a.get(k), c.get(k)) {
-                    (ov, av, cv) if cv == av => {
-                        if let Some(v) = ov {
-                            out.insert(k.clone(), v.clone());
-                        }
+                    (Some(v), av, cv) if cv == av => {
+                        out.insert(k.clone(), v.clone());
                     }
+                    (None, av, cv) if cv == av => {}
                     (Some(ov), Some(av), Some(cv)) => {
                         out.insert(k.clone(), three_way_merge_json(ov, av, cv));
                     }
@@ -1158,6 +1157,17 @@ pub fn three_way_merge_yaml(
 /// Откат неподтверждённой транзакции (баг 131): слияние config.json с изменениями других писателей,
 /// пересборка авто-блоков config.yaml под итоговую конфигурацию, reload и пересинхронизация iptables.
 pub async fn perform_commit_rollback(state: &AppState, p: &PersistedPendingCommit) -> Result<(), String> {
+    perform_commit_rollback_with_recorder(state, p, crate::watchdog::record_own_yaml_write).await
+}
+
+async fn perform_commit_rollback_with_recorder<F>(
+    state: &AppState,
+    p: &PersistedPendingCommit,
+    on_yaml_written: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&str),
+{
     let _guards = state.lock_config_and_routing().await;
     let json_path = (*state.config_path).clone();
 
@@ -1191,6 +1201,7 @@ pub async fn perform_commit_rollback(state: &AppState, p: &PersistedPendingCommi
             &final_cfg,
         );
         crate::api::atomic_write_file(&p.yaml_path, &rebuilt).await?;
+        on_yaml_written(&compute_content_hash(&rebuilt));
         final_yaml = Some(rebuilt);
     }
     *state.config.write().await = Arc::new(final_cfg.clone());
@@ -1576,11 +1587,16 @@ mod tests {
         assert_eq!(current_provider, provider_yaml);
     }
 
-    #[tokio::test]
-    async fn vkturn_manual_switch_keeps_existing_connections() {
+    #[test]
+    fn vkturn_manual_switch_keeps_existing_connections() {
+        let _cache_guard = mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
         use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
         use serde_json::json;
-        let _cache_guard = mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         mihomo::clear_proxies_cache_for_test();
 
         let root = std::env::temp_dir().join(format!("xkeen-vk-switch-{}", crate::auth::random_hex(8)));
@@ -1649,6 +1665,7 @@ mod tests {
         assert!(requests.iter().any(|(method, path)| method == axum::http::Method::DELETE && path == "/connections/conn-old-vps"));
         assert!(!requests.iter().any(|(method, path)| method == axum::http::Method::DELETE && (path == "/connections" || path == "/connections/conn-direct")));
         assert!(!requests.iter().any(|(_, path)| path.starts_with("/configs")));
+        });
     }
 
     /// Мок Mihomo: на любой запрос отвечает 204 (reload «принят»).
@@ -2142,5 +2159,103 @@ rules:
 
         let unclosed_dq = "proxies:\n  - name: \"unclosed\n";
         assert!(validate_yaml_syntax(unclosed_dq).is_err());
+    }
+
+    #[tokio::test]
+    async fn perform_commit_rollback_records_own_yaml_write_hash() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _commit_lock = COMMIT_TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!(
+            "xr-rollback-hash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+
+        // Постоянный локальный mock Mihomo API, чтобы reload_config не ждал таймаутов/ретраев.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let cfg = config::AppConfig {
+            mihomo: config::MihomoConfig {
+                config_path: yaml_path.display().to_string(),
+                host: "127.0.0.1".to_string(),
+                port: mock_port,
+                ..config::MihomoConfig::default()
+            },
+            ..config::AppConfig::default()
+        };
+
+        let orig_yaml = "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n";
+        let applied_yaml = "mixed-port: 7891\nrules:\n  - MATCH,DIRECT\n";
+        tokio::fs::write(&yaml_path, applied_yaml).await.unwrap();
+        config::save(&cfg_path, &cfg).await.unwrap();
+
+        let config_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg.clone())));
+        let state = AppState {
+            config: config_arc.clone(),
+            config_path: Arc::new(cfg_path.clone()),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: Arc::new(crate::antigravity::AntigravityManager::new(config_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let pending = PersistedPendingCommit {
+            tx_id: "tx-rollback-hash-test".to_string(),
+            json_snapshot: None,
+            yaml_snapshot: Some(orig_yaml.to_string()),
+            applied_json: None,
+            applied_yaml: Some(applied_yaml.to_string()),
+            yaml_path: yaml_path.display().to_string(),
+        };
+
+        let mut recorded_hash: Option<String> = None;
+        perform_commit_rollback_with_recorder(&state, &pending, |hash| {
+            recorded_hash = Some(hash.to_string());
+            crate::watchdog::record_own_yaml_write(hash);
+        })
+        .await
+        .unwrap();
+
+        let written = tokio::fs::read_to_string(&yaml_path).await.unwrap();
+        let expected_hash = compute_content_hash(&written);
+        assert_eq!(
+            recorded_hash.as_deref(),
+            Some(expected_hash.as_str()),
+            "perform_commit_rollback must record written config.yaml hash in watchdog"
+        );
+
+        mock_server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

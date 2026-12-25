@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { apiGet, apiPost, detectWhitelistServers, applyDetectedWhitelistServers, runWhitelistDetectorCheck } from '../api'
 import { useDirtyGuard } from '../utils/dirtyGuard'
+import { WhitelistClassifierModal } from './WhitelistClassifierModal'
 import { HelpTip } from './ui/HelpTip'
 import { ToggleSwitch } from './ui/ToggleSwitch'
 import { IconSearch, IconShield, IconSparkles } from './ui/Icons'
@@ -590,11 +591,11 @@ export default function Whitelist({ notify, status, refresh }: Props) {
         </p>
 
         {activeServer && (
-          <div style={{ marginTop: 10, fontSize: 12, color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
             <span>Активный сервер:</span>
-            <strong style={{ color: isBsServer ? '#34d399' : '#f1f5f9' }}>{activeServer}</strong>
+            <strong style={{ color: isBsServer ? 'var(--accent-green)' : 'var(--text-bright)' }}>{activeServer}</strong>
             {isBsServer && (
-              <span style={{ color: '#34d399', background: 'rgba(52, 211, 153, 0.1)', padding: '1px 6px', borderRadius: 4, fontSize: 11 }}>
+              <span style={{ color: 'var(--accent-green)', background: 'rgba(16, 185, 129, 0.12)', padding: '1px 6px', borderRadius: 4, fontSize: 11 }}>
                 🛡️ Нода белых списков [БС]
               </span>
             )}
@@ -694,7 +695,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
                 >
                   {!statusKnown ? '⚪ Нет данных' : isDetected ? '🟣 Режим БС активен' : '🟢 Штатный режим'}
                 </span>
-                <span className="badge" style={{ background: isDetectorOn ? 'rgba(34, 197, 94, 0.15)' : 'rgba(255, 255, 255, 0.05)', color: isDetectorOn ? '#4ade80' : 'var(--muted)' }}>
+                <span className="badge" style={{ background: isDetectorOn ? 'rgba(34, 197, 94, 0.15)' : 'var(--bg-grouped)', color: isDetectorOn ? '#4ade80' : 'var(--muted)' }}>
                   Автодетектор: {!detCfg ? 'нет данных' : isDetectorOn ? 'ВКЛ' : 'ВЫКЛ'}
                 </span>
               </div>
@@ -727,9 +728,9 @@ export default function Whitelist({ notify, status, refresh }: Props) {
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10, marginTop: 4 }}>
-              <div style={{ background: 'rgba(255, 255, 255, 0.02)', padding: '8px 12px', borderRadius: 6, border: '1px solid var(--border)' }}>
+              <div style={{ background: 'var(--bg-grouped)', padding: '8px 12px', borderRadius: 6, border: '1px solid var(--border)', minWidth: 0 }}>
                 <div className="muted small" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>Контролируемые узлы</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-bright)', marginTop: 2, whiteSpace: 'nowrap' }}>
+                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-bright)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>
                   {detStatus?.total_nodes
                     ? (detStatus.monitored_total_nodes && detStatus.monitored_total_nodes > detStatus.total_nodes
                         ? `${detStatus.online_nodes} из ${detStatus.total_nodes} онлайн (срез из ${detStatus.monitored_total_nodes} узлов, ${detStatus.offline_percent}% оффлайн)`
@@ -738,13 +739,13 @@ export default function Whitelist({ notify, status, refresh }: Props) {
                     : 'Нет данных о проверке'}
                 </div>
               </div>
-              <div style={{ background: 'rgba(255, 255, 255, 0.02)', padding: '8px 12px', borderRadius: 6, border: '1px solid var(--border)' }}>
+              <div style={{ background: 'var(--bg-grouped)', padding: '8px 12px', borderRadius: 6, border: '1px solid var(--border)' }}>
                 <div className="muted small" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>Последнее событие</div>
                 <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-bright)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {detStatus?.last_event || 'Событий пока нет'}
                 </div>
               </div>
-              <div style={{ background: 'rgba(255, 255, 255, 0.02)', padding: '8px 12px', borderRadius: 6, border: '1px solid var(--border)' }}>
+              <div style={{ background: 'var(--bg-grouped)', padding: '8px 12px', borderRadius: 6, border: '1px solid var(--border)' }}>
                 <div className="muted small" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>Интервал сканирования</div>
                 <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-bright)', marginTop: 2, whiteSpace: 'nowrap' }}>
                   {detCfg?.check_interval_mins ?? detStatus?.check_interval_mins
@@ -755,109 +756,21 @@ export default function Whitelist({ notify, status, refresh }: Props) {
             </div>
 
             {/* Модалка классификатора */}
-            {wlClassifierModalOpen && wlDetectedClassifier && (
-              <div
-                className="modal-backdrop"
-                style={{
-                  position: 'fixed',
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  background: 'rgba(0, 0, 0, 0.7)',
-                  backdropFilter: 'blur(3px)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  zIndex: 9999,
-                  padding: 16,
-                }}
-                onClick={() => setWlClassifierModalOpen(false)}
-              >
-                <div
-                  className="modal-content card"
-                  style={{
-                    maxWidth: 580,
-                    width: '100%',
-                    background: 'var(--card-bg, #1e293b)',
-                    border: '1px solid var(--border, rgba(255, 255, 255, 0.1))',
-                    borderRadius: 12,
-                    padding: 20,
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  data-testid="whitelist-classifier-modal"
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                    <h3 style={{ margin: 0, fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span>✨</span> Автоопределение узлов и подписок [БС]
-                    </h3>
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      onClick={() => setWlClassifierModalOpen(false)}
-                    >
-                      ✕
-                    </button>
-                  </div>
-
-                  {wlDetectedClassifier.details.length === 0 ? (
-                    <div style={{ padding: 16, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
-                      ℹ️ Теги белых списков не обнаружены среди серверов и подписок.
-                    </div>
-                  ) : (
-                    <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 16 }}>
-                      {wlDetectedClassifier.details.map((d) => (
-                        <div
-                          key={`${d.type}-${d.id}`}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 10,
-                            padding: '8px 12px',
-                            background: 'rgba(255, 255, 255, 0.03)',
-                            border: '1px solid rgba(255, 255, 255, 0.08)',
-                            borderRadius: 6,
-                            fontSize: 12,
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
-                            <span className="badge" style={{ background: d.type === 'provider' ? 'rgba(56, 189, 248, 0.2)' : 'rgba(168, 85, 247, 0.2)', color: d.type === 'provider' ? '#38bdf8' : '#c084fc', fontSize: 10 }}>
-                              {d.type === 'provider' ? 'Подписка' : 'Сервер'}
-                            </span>
-                            <b style={{ color: 'var(--text-bright)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {d.name || d.id}
-                            </b>
-                          </div>
-                          <span className="muted small" style={{ fontSize: 10.5, whiteSpace: 'nowrap' }}>
-                            {d.reason}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-                    <button
-                      type="button"
-                      className="btn ghost"
-                      onClick={() => setWlClassifierModalOpen(false)}
-                    >
-                      Отмена
-                    </button>
-                    <button
-                      type="button"
-                      className="btn primary"
-                      disabled={wlDetectedClassifier.details.length === 0 || wlClassifierApplying}
-                      onClick={handleApplyWlClassifier}
-                      data-testid="whitelist-apply-classifier-btn"
-                    >
-                      {wlClassifierApplying ? 'Применение…' : `Применить в 1 клик (${wlDetectedClassifier.details.length})`}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
+            <WhitelistClassifierModal
+              open={wlClassifierModalOpen}
+              detected={wlDetectedClassifier}
+              applying={wlClassifierApplying}
+              onClose={() => setWlClassifierModalOpen(false)}
+              onApply={handleApplyWlClassifier}
+              title={
+                <>
+                  <span>✨</span> Автоопределение узлов и подписок [БС]
+                </>
+              }
+              emptyMessage="ℹ️ Теги белых списков не обнаружены среди серверов и подписок."
+              modalTestId="whitelist-classifier-modal"
+              applyBtnTestId="whitelist-apply-classifier-btn"
+            />
           </div>
         )
       })()}
@@ -880,8 +793,8 @@ export default function Whitelist({ notify, status, refresh }: Props) {
               gap: 12,
               padding: '12px 16px',
               borderRadius: 8,
-              background: isStrictStrategy ? 'rgba(16, 185, 129, 0.12)' : 'rgba(255,255,255,0.03)',
-              border: `1px solid ${isStrictStrategy ? '#10b981' : 'rgba(255,255,255,0.1)'}`,
+              background: isStrictStrategy ? 'rgba(16, 185, 129, 0.12)' : 'var(--bg-grouped)',
+              border: `1px solid ${isStrictStrategy ? '#10b981' : 'var(--separator)'}`,
               cursor: 'pointer',
             }}
           >
@@ -895,7 +808,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
               style={{ marginTop: 3 }}
             />
             <div>
-              <div style={{ fontWeight: 600, color: isStrictStrategy ? '#34d399' : '#f1f5f9', fontSize: 14 }}>
+              <div style={{ fontWeight: 600, color: isStrictStrategy ? 'var(--accent-green)' : 'var(--text-bright)', fontSize: 14 }}>
                 🛡️ Строгий туннель (Рекомендуется)
               </div>
               <div className="muted small" style={{ marginTop: 4, lineHeight: 1.5 }}>
@@ -914,8 +827,8 @@ export default function Whitelist({ notify, status, refresh }: Props) {
               gap: 12,
               padding: '12px 16px',
               borderRadius: 8,
-              background: config.strategy === 'standard' ? 'rgba(56, 189, 248, 0.12)' : 'rgba(255,255,255,0.03)',
-              border: `1px solid ${config.strategy === 'standard' ? '#38bdf8' : 'rgba(255,255,255,0.1)'}`,
+              background: config.strategy === 'standard' ? 'rgba(56, 189, 248, 0.12)' : 'var(--bg-grouped)',
+              border: `1px solid ${config.strategy === 'standard' ? '#38bdf8' : 'var(--separator)'}`,
               cursor: 'pointer',
             }}
           >
@@ -929,7 +842,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
               style={{ marginTop: 3 }}
             />
             <div>
-              <div style={{ fontWeight: 600, color: config.strategy === 'standard' ? '#38bdf8' : '#f1f5f9', fontSize: 14 }}>
+              <div style={{ fontWeight: 600, color: config.strategy === 'standard' ? 'var(--accent-blue)' : 'var(--text-bright)', fontSize: 14 }}>
                 🌐 Стандартная схема (как у обычного сервера)
               </div>
               <div className="muted small" style={{ marginTop: 4, lineHeight: 1.5 }}>

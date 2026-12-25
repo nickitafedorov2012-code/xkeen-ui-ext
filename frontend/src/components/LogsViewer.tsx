@@ -6,6 +6,26 @@ interface LogsViewerProps {
   notify: (msg: string, error?: boolean) => void
 }
 
+export function isErrorLogLine(line: string): boolean {
+  const lower = line.toLowerCase()
+  return (
+    /\b(error|err|fatal|panic|crit)\b/.test(lower) ||
+    /level=(error|err|fatal)\b/.test(lower) ||
+    line.includes('❌') ||
+    line.includes('🔴')
+  )
+}
+
+export function isWarnLogLine(line: string): boolean {
+  const lower = line.toLowerCase()
+  return /\bwarn(ing)?\b/.test(lower) || /level=warn(ing)?\b/.test(lower) || line.includes('⚠️') || line.includes('🟡')
+}
+
+export function isInfoLogLine(line: string): boolean {
+  const lower = line.toLowerCase()
+  return /\binfo\b/.test(lower) || /level=info\b/.test(lower) || line.includes('✓') || line.includes('🟢')
+}
+
 export default function LogsViewer({ notify }: LogsViewerProps) {
   const [source, setSource] = useState<'daemon' | 'mihomo'>('daemon')
   const [lines, setLines] = useState<string[]>([])
@@ -23,60 +43,88 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
   // Загрузка логов демона или Mihomo
   useEffect(() => {
     let ws: WebSocket | null = null
-    let reconnectTimer: any = null
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    let reconnectDelayMs = 3000
     let active = true
+    let inFlight = false
+    const controller = new AbortController()
+
+    const scheduleReconnect = () => {
+      if (!active || source !== 'daemon') return
+      if (reconnectTimer) clearTimeout(reconnectTimer)
+      const delay = reconnectDelayMs
+      reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30_000)
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null
+        if (!active || source !== 'daemon') return
+        if (document.hidden) {
+          scheduleReconnect()
+          return
+        }
+        connectWs()
+      }, delay)
+    }
 
     const connectWs = () => {
-      if (!active || source !== 'daemon') return
+      if (!active || source !== 'daemon' || document.hidden) return
       try {
         const wsUrl = getWsUrl('logs/ws?lines=0')
         ws = new WebSocket(wsUrl)
+        ws.onopen = () => {
+          reconnectDelayMs = 3000
+        }
         ws.onmessage = (e) => {
           if (!pausedRef.current && active) {
-            setLines((prev) => [...prev.slice(-500), e.data])
+            setLines((prev) => [...prev.slice(-500), String(e.data)])
           }
         }
         ws.onclose = () => {
-          if (active && source === 'daemon') {
-            reconnectTimer = setTimeout(connectWs, 3000)
-          }
+          scheduleReconnect()
         }
       } catch {
-        if (active && source === 'daemon') {
-          reconnectTimer = setTimeout(connectWs, 5000)
-        }
+        scheduleReconnect()
       }
     }
 
-    const fetchLogs = async () => {
-      setLoading(true)
+    const fetchLogs = async (isBackground = false) => {
+      if (isBackground && (document.hidden || pausedRef.current)) return
+      if (inFlight) return
+      inFlight = true
+      if (!isBackground) {
+        setLoading(true)
+      }
       try {
         if (source === 'daemon') {
-          const res = await apiGet<{ text: string }>('logs?lines=300')
+          const res = await apiGet<{ text: string }>('logs?lines=300', controller.signal)
           if (active) {
             setLines(res.text ? res.text.split('\n') : [])
           }
           connectWs()
         } else {
-          const res = await apiGet<{ text: string }>('logs/mihomo?lines=300')
-          if (active) {
+          const res = await apiGet<{ text: string }>('logs/mihomo?lines=300', controller.signal)
+          if (active && (!isBackground || !pausedRef.current)) {
             setLines(res.text ? res.text.split('\n') : [])
           }
         }
-      } catch (err: any) {
-        if (active) notify('Ошибка загрузки логов: ' + err.message, true)
+      } catch (err: unknown) {
+        if (active && !controller.signal.aborted && !isBackground) {
+          const msg = err instanceof Error ? err.message : String(err)
+          notify('Ошибка загрузки логов: ' + msg, true)
+        }
       } finally {
-        if (active) setLoading(false)
+        inFlight = false
+        if (active && !isBackground) setLoading(false)
       }
     }
 
-    fetchLogs()
+    void fetchLogs(false)
 
     // Периодический опрос для Mihomo логов
-    const interval = source === 'mihomo' ? setInterval(fetchLogs, 3000) : null
+    const interval = source === 'mihomo' ? setInterval(() => void fetchLogs(true), 3000) : null
 
     return () => {
       active = false
+      controller.abort()
       if (reconnectTimer) clearTimeout(reconnectTimer)
       if (ws) ws.close()
       if (interval) clearInterval(interval)
@@ -110,24 +158,20 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
     }
   }
 
-  // Фильтрация строк
-  const isErr = (l: string) => l.toLowerCase().includes('error') || l.toLowerCase().includes('err') || l.includes('❌') || l.includes('🔴')
-  const isWarn = (l: string) => l.toLowerCase().includes('warn') || l.includes('⚠️') || l.includes('🟡')
-  const isInfo = (l: string) => l.toLowerCase().includes('info') || l.includes('✓') || l.includes('🟢')
-
+  // Фильтрация строк (единые хелперы для счётчиков, фильтра и подсветки)
   const countAll = lines.filter((l) => l.trim()).length
-  const countErr = lines.filter(isErr).length
-  const countWarn = lines.filter(isWarn).length
-  const countInfo = lines.filter(isInfo).length
+  const countErr = lines.filter(isErrorLogLine).length
+  const countWarn = lines.filter(isWarnLogLine).length
+  const countInfo = lines.filter(isInfoLogLine).length
 
   const filteredLines = lines.filter((l) => {
     if (!l.trim()) return false
     if (filterQuery && !l.toLowerCase().includes(filterQuery.toLowerCase())) {
       return false
     }
-    if (filterLevel === 'error') return isErr(l)
-    if (filterLevel === 'warn') return isWarn(l)
-    if (filterLevel === 'info') return isInfo(l)
+    if (filterLevel === 'error') return isErrorLogLine(l)
+    if (filterLevel === 'warn') return isWarnLogLine(l)
+    if (filterLevel === 'info') return isInfoLogLine(l)
     return true
   })
 
@@ -231,8 +275,8 @@ export default function LogsViewer({ notify }: LogsViewerProps) {
           <div className="logs-empty muted">(Логи отсутствуют или отфильтрованы)</div>
         ) : (
           filteredLines.map((line, idx) => {
-            const isErr = line.toLowerCase().includes('error') || line.includes('❌') || line.includes('🔴')
-            const isWarn = line.toLowerCase().includes('warn') || line.includes('⚠️') || line.includes('🟡')
+            const isErr = isErrorLogLine(line)
+            const isWarn = isWarnLogLine(line)
             const isSuccess = line.includes('✓') || line.includes('🟢')
 
             let lineClass = 'log-line'

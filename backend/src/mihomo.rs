@@ -191,17 +191,6 @@ pub async fn close_all_connections(http: &reqwest::Client, cfg: &AppConfig) -> R
     })
 }
 
-/// Возвращает количество активных соединений в ядре Mihomo.
-#[allow(dead_code)]
-pub async fn get_connections_count(http: &reqwest::Client, cfg: &AppConfig) -> Result<usize, String> {
-    let val = m_get(http, cfg, "/connections").await?;
-    Ok(val
-        .get("connections")
-        .and_then(|c| c.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0))
-}
-
 /// Возвращает количество активных соединений Mihomo, проходящих через конкретный узел.
 pub async fn get_node_connections_count(
     http: &reqwest::Client,
@@ -318,9 +307,6 @@ pub fn gaming_device_ips(gaming: &crate::config::GamingConfig) -> Vec<String> {
     if enabled.is_empty() { with_ip(false) } else { enabled }
 }
 
-/// Переключение группы 🎮 Gaming (баг 8): сбрасываются только соединения игровых устройств, чтобы они
-/// пошли по новым правилам; остальная LAN (звонки, загрузки, DIRECT) не затрагивается.
-
 /// Баг 54: id соединений, направленных к доменам Google Flow/AI (по metadata.host или rulePayload).
 pub fn connection_ids_matching_flow(val: &Value) -> Vec<String> {
     let Some(conns) = val.get("connections").and_then(|c| c.as_array()) else {
@@ -372,6 +358,8 @@ pub async fn close_flow_connections(http: &reqwest::Client, cfg: &AppConfig) -> 
     count
 }
 
+/// Переключение группы 🎮 Gaming (баг 8): сбрасываются только соединения игровых устройств, чтобы они
+/// пошли по новым правилам; остальная LAN (звонки, загрузки, DIRECT) не затрагивается.
 pub async fn switch_gaming_group(http: &reqwest::Client, cfg: &AppConfig, server: &str) -> Result<(), String> {
     switch_selector(http, cfg, crate::routing::GAMING_GROUP_NAME, server).await?;
     let ips = gaming_device_ips(&cfg.gaming);
@@ -409,6 +397,7 @@ static PROVIDER_PROXIES_FETCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex:
 static LAST_SELECTED_TUNNEL_SERVER: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 /// Возвращает последний конкретный узел туннеля, выбранный в рантайме (вручную, failover или детектором БС).
+#[cfg(test)]
 pub fn last_selected_tunnel_server() -> Option<String> {
     LAST_SELECTED_TUNNEL_SERVER
         .read()
@@ -440,6 +429,7 @@ pub fn invalidate_proxies_cache() {
 }
 
 /// Проверка наличия свежего кэша в пределах TTL (3 секунды).
+#[cfg(test)]
 pub fn get_cached_proxies_if_fresh() -> Option<BTreeMap<String, Value>> {
     let guard = PROXIES_CACHE.read().unwrap_or_else(|e| e.into_inner());
     if let Some(ref entry) = *guard {
@@ -456,7 +446,7 @@ fn get_cached_proxies_if_fresh_for(host: &str, port: u16) -> Option<BTreeMap<Str
         let ep_ok = entry
             .endpoint
             .as_ref()
-            .map_or(true, |(h, p)| h == host && *p == port);
+            .is_none_or(|(h, p)| h == host && *p == port);
         if ep_ok && entry.cached_at.elapsed() < std::time::Duration::from_secs(PROXIES_CACHE_TTL_SECS) {
             return Some(entry.data.clone());
         }
@@ -470,7 +460,7 @@ fn get_cached_provider_proxies_if_fresh_for(host: &str, port: u16) -> Option<BTr
         let ep_ok = entry
             .endpoint
             .as_ref()
-            .map_or(true, |(h, p)| h == host && *p == port);
+            .is_none_or(|(h, p)| h == host && *p == port);
         if ep_ok && entry.cached_at.elapsed() < std::time::Duration::from_secs(PROXIES_CACHE_TTL_SECS) {
             return Some(entry.data.clone());
         }
@@ -479,6 +469,7 @@ fn get_cached_provider_proxies_if_fresh_for(host: &str, port: u16) -> Option<BTr
 }
 
 /// Получение устаревшего кэша в пределах допустимого окна (до 30 секунд) при сбое сети.
+#[cfg(test)]
 pub fn get_cached_proxies_if_recent() -> Option<(BTreeMap<String, Value>, std::time::Duration)> {
     let guard = PROXIES_CACHE.read().unwrap_or_else(|e| e.into_inner());
     if let Some(ref entry) = *guard {
@@ -496,7 +487,7 @@ fn get_cached_proxies_if_recent_for(host: &str, port: u16) -> Option<(BTreeMap<S
         let ep_ok = entry
             .endpoint
             .as_ref()
-            .map_or(true, |(h, p)| h == host && *p == port);
+            .is_none_or(|(h, p)| h == host && *p == port);
         let age = entry.cached_at.elapsed();
         if ep_ok && age < std::time::Duration::from_secs(PROXIES_CACHE_MAX_STALE_SECS) {
             return Some((entry.data.clone(), age));
@@ -505,6 +496,7 @@ fn get_cached_proxies_if_recent_for(host: &str, port: u16) -> Option<(BTreeMap<S
     None
 }
 
+#[cfg(test)]
 pub fn get_cached_provider_proxies_if_recent() -> Option<(BTreeMap<String, Value>, std::time::Duration)> {
     let guard = PROVIDER_PROXIES_CACHE.read().unwrap_or_else(|e| e.into_inner());
     if let Some(ref entry) = *guard {
@@ -522,7 +514,7 @@ fn get_cached_provider_proxies_if_recent_for(host: &str, port: u16) -> Option<(B
         let ep_ok = entry
             .endpoint
             .as_ref()
-            .map_or(true, |(h, p)| h == host && *p == port);
+            .is_none_or(|(h, p)| h == host && *p == port);
         let age = entry.cached_at.elapsed();
         if ep_ok && age < std::time::Duration::from_secs(PROXIES_CACHE_MAX_STALE_SECS) {
             return Some((entry.data.clone(), age));
@@ -1063,6 +1055,7 @@ pub fn compute_l7_stable_score(
 /// 2) Throughput Gate: загрузка 50 КБ (`speed.cloudflare.com/__down?bytes=50000`, status 200, таймаут `min(timeout_ms, 3000)`) —
 ///    отсеивает зашейпленные ТСПУ узлы (2–10 КБ/с), с fallback на `cdn-cgi/trace` только при HTTP 403/5xx самого эндпоинта.
 /// 3) Проверка доступа к заблокированному в РФ ресурсу (`youtube.com/generate_204`, status 204) — отсеивает российские реле под ТСПУ.
+#[cfg(test)]
 pub async fn probe_service_provider_node_l7_stable(
     http: &reqwest::Client,
     cfg: &AppConfig,
@@ -1269,6 +1262,7 @@ pub async fn probe_service_provider_node_l7_metrics(
     })
 }
 
+#[cfg(test)]
 pub async fn probe_service_provider_node_l7_scored(
     http: &reqwest::Client,
     cfg: &AppConfig,
@@ -1768,7 +1762,7 @@ pub async fn get_servers(
                 if existing.provider.is_none()
                     || provider_id
                         .as_deref()
-                        .map_or(false, |pid| crate::failover::provider_matches_whitelist(pid, cfg))
+                        .is_some_and(|pid| crate::failover::provider_matches_whitelist(pid, cfg))
                 {
                     existing.provider = provider_id;
                     existing.provider_name = provider_name;
@@ -1948,7 +1942,7 @@ pub fn ip_groups_from_rules(rules: &Value) -> BTreeMap<String, String> {
             let ptype = r.get("type").and_then(|t| t.as_str()).unwrap_or("").to_uppercase();
             let payload = r.get("payload").and_then(|p| p.as_str()).unwrap_or("").to_string();
             let target = r.get("proxy").and_then(|p| p.as_str()).unwrap_or("").to_string();
-            let ptype_norm = ptype.replace('-', "").replace('_', "");
+            let ptype_norm = ptype.replace(['-', '_'], "");
             if ptype_norm.contains("SRCIP") && !target.is_empty() {
                 let ip = payload.split('/').next().unwrap_or("").trim().to_string();
                 if !ip.is_empty() {
@@ -2131,10 +2125,8 @@ async fn switch_server_inner(http: &reqwest::Client, cfg: &AppConfig, server_id:
             .map(|members| members.iter().any(|m| m.as_str() == Some(target.as_str())))
             .unwrap_or(false)
     });
-    if !target_in_any_group && !wl_group_has_target {
-        if groups.is_empty() {
-            return Err("Не найдено ни одной select-группы для переключения".into());
-        }
+    if !target_in_any_group && !wl_group_has_target && groups.is_empty() {
+        return Err("Не найдено ни одной select-группы для переключения".into());
     }
     let mut switched = 0usize;
     let mut skipped = 0usize;
@@ -2314,18 +2306,6 @@ pub async fn switch_flow_server(state: &AppState, server_id: &str) -> Result<Str
 
     let _ = close_flow_connections(&state.http, &cfg).await;
     Ok(format!("Выделенный маршрут Google Flow & AI переключен на '{target}'"))
-}
-
-/// Пинг всех участников селекторной группы через /group/{group}/delay (мс по каждому серверу в группе).
-/// Возвращает карту: server_id -> delay_ms.
-#[allow(dead_code)]
-pub async fn ping_group(
-    http: &reqwest::Client,
-    cfg: &AppConfig,
-    group: &str,
-    timeout_ms: u64,
-) -> BTreeMap<String, i64> {
-    ping_group_url(http, cfg, group, timeout_ms, None).await
 }
 
 /// Пинг участников группы с произвольным URL проверки.
@@ -3247,6 +3227,7 @@ pub fn evaluate_selector_auto_heal_for_group<'a>(
 
 /// Проверяет и вычисляет исправление для селектора, если его текущий узел отсутствует или невалиден.
 /// Возвращает Some(target) если селектор нужно переключить, или None если он валиден.
+#[cfg(test)]
 pub fn evaluate_selector_auto_heal<'a>(
     now: &'a str,
     all: &'a [&'a str],

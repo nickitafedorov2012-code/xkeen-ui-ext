@@ -162,6 +162,84 @@ pub async fn scan_cdn_manual(State(state): State<AppState>) -> Response {
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainRuleAction {
+    AddForce,
+    AddDirect,
+    Remove,
+}
+
+/// Чистая мутация списков `force_domains` / `direct_domains` для одного домена (Medium #13).
+/// Нормализует и валидирует домен, исключает конфликты между списками, поддерживает сортировку/дедупликацию.
+pub fn apply_domain_rule_mutation(
+    cfg: &mut config::AppConfig,
+    domain: &str,
+    action: DomainRuleAction,
+) -> Result<String, String> {
+    let clean = config::normalize_domain(domain);
+    if !config::is_valid_domain(&clean) {
+        return Err(format!("Некорректный домен: {domain}"));
+    }
+    match action {
+        DomainRuleAction::AddForce => {
+            cfg.direct_domains.retain(|d| !d.eq_ignore_ascii_case(&clean));
+            if !cfg.force_domains.iter().any(|d| d.eq_ignore_ascii_case(&clean)) {
+                cfg.force_domains.push(clean.clone());
+                cfg.force_domains.sort();
+                cfg.force_domains.dedup();
+            }
+        }
+        DomainRuleAction::AddDirect => {
+            cfg.force_domains.retain(|d| !d.eq_ignore_ascii_case(&clean));
+            if !cfg.direct_domains.iter().any(|d| d.eq_ignore_ascii_case(&clean)) {
+                cfg.direct_domains.push(clean.clone());
+                cfg.direct_domains.sort();
+                cfg.direct_domains.dedup();
+            }
+        }
+        DomainRuleAction::Remove => {
+            cfg.force_domains.retain(|d| !d.eq_ignore_ascii_case(&clean));
+            cfg.direct_domains.retain(|d| !d.eq_ignore_ascii_case(&clean));
+        }
+    }
+    Ok(clean)
+}
+
+/// Каноническое изменение глобального правила домена (Force-Proxy / Direct / Remove)
+/// через `ConfigTx` + `apply_routing` + неблокирующую фоновую синхронизацию `override_sync` (Medium #13).
+/// Используется как HTTP API, так и Telegram-ботом.
+pub async fn mutate_global_domain_rule(
+    state: &AppState,
+    domain: &str,
+    action: DomainRuleAction,
+) -> Result<String, String> {
+    let clean = config::normalize_domain(domain);
+    if !config::is_valid_domain(&clean) {
+        return Err(format!("Некорректный домен: {domain}"));
+    }
+
+    let mut tx = ConfigTx::begin(state).await?;
+    apply_domain_rule_mutation(tx.config_mut(), &clean, action)?;
+
+    let raw_yaml = tx.read_yaml().await?;
+    let (new_yaml, _) = routing::apply_routing(&raw_yaml, tx.config())
+        .map_err(|e| format!("Ошибка роутинга: {e}"))?;
+    tx.set_yaml(new_yaml)?;
+    tx.commit_and_reload().await?;
+
+    let cfg_for_override = tx.config().clone();
+    drop(tx);
+
+    // Неблокирующая фоновая синхронизация geo_override (AUDIT-083)
+    tokio::spawn(async move {
+        if let Err(e) = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await {
+            crate::log_w!("[OVERRIDE] Ошибка фоновой синхронизации geo_override: {e}");
+        }
+    });
+
+    Ok(clean)
+}
+
 #[derive(Deserialize)]
 pub struct ForceAddDomainReq {
     pub domain: String,
@@ -219,11 +297,8 @@ pub async fn force_add_domain(
         false
     } else {
         // Глобальное принудительное проксирование: исключаем конфликт с direct_domains
-        tx.config_mut().direct_domains.retain(|d| !d.eq_ignore_ascii_case(&clean_domain));
-        if !tx.config().force_domains.iter().any(|d| d.eq_ignore_ascii_case(&clean_domain)) {
-            tx.config_mut().force_domains.push(clean_domain.clone());
-            tx.config_mut().force_domains.sort();
-            tx.config_mut().force_domains.dedup();
+        if let Err(e) = apply_domain_rule_mutation(tx.config_mut(), &clean_domain, DomainRuleAction::AddForce) {
+            return api_err(e);
         }
 
         // Мгновенное добавление сопутствующих CDN из связок
@@ -275,7 +350,11 @@ pub async fn force_add_domain(
     drop(tx);
 
     if sync_override {
-        let _ = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await;
+        tokio::spawn(async move {
+            if let Err(e) = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await {
+                crate::log_w!("[OVERRIDE] Ошибка фоновой синхронизации geo_override: {e}");
+            }
+        });
     }
 
     // Если передан ID конкретного соединения — закрываем его немедленно
@@ -636,6 +715,40 @@ mod tests {
         assert!(verify_sha256_sum(payload, "").is_err());
         assert!(verify_sha256_sum(payload, "not-a-hex-digest  geoip.dat").is_err());
         assert!(verify_sha256_sum(b"tampered", &format!("{}  geoip.dat", expected)).is_err());
+    }
+
+    #[test]
+    fn regression_medium_13_apply_domain_rule_mutation_shared_core() {
+        let mut cfg = config::AppConfig::default();
+
+        // AddForce normalizes domain and avoids duplicates
+        let d = apply_domain_rule_mutation(&mut cfg, "  HTTPS://Example.COM/path ", DomainRuleAction::AddForce)
+            .expect("valid domain must succeed");
+        assert_eq!(d, "example.com");
+        assert_eq!(cfg.force_domains, vec!["example.com"]);
+        assert!(cfg.direct_domains.is_empty());
+
+        // Second AddForce is idempotent
+        apply_domain_rule_mutation(&mut cfg, "EXAMPLE.COM", DomainRuleAction::AddForce).unwrap();
+        assert_eq!(cfg.force_domains, vec!["example.com"]);
+
+        // AddDirect moves domain out of force_domains into direct_domains
+        apply_domain_rule_mutation(&mut cfg, "example.com", DomainRuleAction::AddDirect).unwrap();
+        assert!(cfg.force_domains.is_empty());
+        assert_eq!(cfg.direct_domains, vec!["example.com"]);
+
+        // AddForce moves domain back from direct_domains into force_domains
+        apply_domain_rule_mutation(&mut cfg, "example.com", DomainRuleAction::AddForce).unwrap();
+        assert_eq!(cfg.force_domains, vec!["example.com"]);
+        assert!(cfg.direct_domains.is_empty());
+
+        // Remove clears both lists
+        apply_domain_rule_mutation(&mut cfg, "example.com", DomainRuleAction::Remove).unwrap();
+        assert!(cfg.force_domains.is_empty());
+        assert!(cfg.direct_domains.is_empty());
+
+        // Invalid domain is rejected
+        assert!(apply_domain_rule_mutation(&mut cfg, "not a domain!!", DomainRuleAction::AddForce).is_err());
     }
 }
 

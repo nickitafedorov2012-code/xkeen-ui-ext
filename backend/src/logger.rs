@@ -71,6 +71,7 @@ pub fn set_level(level: &str) {
 
 struct SyslogTarget {
     socket: UdpSocket,
+    #[cfg(test)]
     dest: String,
     addr: SocketAddr,
     host: String,
@@ -91,6 +92,7 @@ fn build_syslog_target(remote_syslog: &str) -> Option<SyslogTarget> {
         let addr = dest.to_socket_addrs().ok()?.next()?;
         let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
         Some(SyslogTarget {
+            #[cfg(test)]
             dest,
             addr,
             host: host.to_string(),
@@ -116,7 +118,9 @@ fn redact_token_after_prefix(input: &str, prefix: &str, replacement: &str, case_
         let after = abs + prefix.len();
         let mut end = after;
         for (idx, ch) in input[after..].char_indices() {
-            if ch.is_whitespace() || (stop_at_amp_quote && (ch == '"' || ch == '\'' || ch == '&' || ch == '/')) {
+            if ch.is_whitespace()
+                || (stop_at_amp_quote && (ch == '"' || ch == '\'' || ch == '&' || ch == '/' || ch == ';'))
+            {
                 end = after + idx;
                 break;
             }
@@ -160,32 +164,51 @@ fn redact_telegram_bot_tokens(input: &str) -> String {
     out
 }
 
-fn redact_vless_uuid(input: &str) -> String {
+fn redact_uri_userinfo(input: &str, scheme_prefix: &str, mask_full_without_at: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut offset = 0usize;
-    while let Some(rel) = input[offset..].find("vless://") {
+    while let Some(rel) = input[offset..].find(scheme_prefix) {
         let abs = offset + rel;
         out.push_str(&input[offset..abs]);
-        let after = abs + "vless://".len();
-        if let Some(at_rel) = input[after..].find('@') {
-            let seg = &input[after..after + at_rel];
-            if !seg.chars().any(|c| c.is_whitespace()) {
-                out.push_str("vless://***@");
-                offset = after + at_rel + 1;
-                continue;
-            }
+        let after = abs + scheme_prefix.len();
+        let token_end = input[after..]
+            .char_indices()
+            .find(|&(_, c)| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ';' | '#'))
+            .map(|(i, _)| after + i)
+            .unwrap_or(input.len());
+        let seg = &input[after..token_end];
+        if let Some(at_rel) = seg.find('@') {
+            out.push_str(scheme_prefix);
+            out.push_str("***@");
+            offset = after + at_rel + 1;
+            continue;
         }
-        out.push_str("vless://");
+        if mask_full_without_at && !seg.is_empty() {
+            out.push_str(scheme_prefix);
+            out.push_str("***");
+            offset = token_end;
+            continue;
+        }
+        out.push_str(scheme_prefix);
         offset = after;
     }
     out.push_str(&input[offset..]);
     out
 }
 
-/// Маскирует секреты (токены, пароли, ссылки звонков, UUID, webhook URL) перед записью в лог.
+/// Маскирует секреты (токены, пароли, ссылки звонков, UUID, прокси-URI, cookie, Bearer, webhook URL) перед записью в лог.
 pub fn redact_sensitive(msg: &str) -> String {
     let mut out = redact_telegram_bot_tokens(msg);
-    out = redact_vless_uuid(&out);
+    for (scheme, mask_full_without_at) in [
+        ("vless://", false),
+        ("trojan://", false),
+        ("hysteria2://", false),
+        ("hy2://", false),
+        ("ss://", true),
+        ("vmess://", true),
+    ] {
+        out = redact_uri_userinfo(&out, scheme, mask_full_without_at);
+    }
     for (pat, rep, ci, stop_slash) in [
         ("vk1.a.", "vk1.a.***", false, true),
         ("vk.com/call/join/", "vk.com/call/join/***", false, true),
@@ -195,6 +218,9 @@ pub fn redact_sensitive(msg: &str) -> String {
         ("CSQTT_PASSWORD:", "CSQTT_PASSWORD=***", false, false),
         ("session_key=", "session_key=***", true, true),
         ("session_key:", "session_key=***", true, true),
+        ("authorization: bearer ", "Authorization: Bearer ***", true, true),
+        ("xr_session=", "xr_session=***", true, true),
+        ("secret=", "secret=***", true, true),
         ("https://discord.com/api/webhooks/", "https://discord.com/api/webhooks/***", false, false),
         ("https://discordapp.com/api/webhooks/", "https://discord.com/api/webhooks/***", false, false),
         ("https://hooks.slack.com/services/", "https://hooks.slack.com/services/***", false, false),
@@ -214,6 +240,7 @@ pub fn reconfigure_syslog(remote_syslog: &str) {
     }
 }
 
+#[cfg(test)]
 pub fn init(config_path: &Path, remote_syslog: &str) {
     let ram_logs = !cfg!(test) && crate::system::is_flash_safe_mode();
     init_with_mode(config_path, remote_syslog, ram_logs);
@@ -417,16 +444,6 @@ pub fn get_recent_logs(level_filter: Option<&str>, limit: usize) -> Vec<LogEntry
     }
 }
 
-#[cfg(test)]
-pub fn push_to_ring_buffer_deque(rb: &mut VecDeque<LogEntry>, entry: LogEntry) {
-    if rb.len() >= RING_BUFFER_CAP {
-        rb.pop_front();
-    }
-    rb.push_back(entry);
-}
-
-
-
 #[macro_export]
 macro_rules! log_d {
     ($($arg:tt)*) => { $crate::logger::log("DEBUG", &format!($($arg)*)) };
@@ -447,6 +464,13 @@ macro_rules! log_e {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn push_to_ring_buffer_deque(rb: &mut VecDeque<LogEntry>, entry: LogEntry) {
+        if rb.len() >= RING_BUFFER_CAP {
+            rb.pop_front();
+        }
+        rb.push_back(entry);
+    }
 
     #[test]
     fn tail_handles_multibyte_boundary() {
@@ -568,5 +592,31 @@ mod tests {
         assert!(!red.contains("550e8400-e29b-41d4-a716-446655440000"), "vless uuid leaked: {red}");
         assert!(!red.contains("12345/abcdef"), "discord webhook leaked: {red}");
         assert!(!red.contains("T00/B00/XXX"), "slack webhook leaked: {red}");
+    }
+
+    #[test]
+    fn test_redact_sensitive_masks_proxy_uris_bearer_cookie_and_clash_secret() {
+        let raw = "trojan://TrojanPass99@1.2.3.4:443?sni=example.com \
+            ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@5.6.7.8:8388#node1 \
+            ss://YmFzZTY0X3NlY3JldF9wYXlsb2Fk#node2 \
+            vmess://eyJ2IjoiMiIsImlkIjoiYWJjZDEyMzQifQ== \
+            hysteria2://Hy2SecretAuth!@9.9.9.9:443/?insecure=1 \
+            Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret \
+            Cookie: xr_session=1700000000.deadbeefcafebabe; Path=/ \
+            http://127.0.0.1:9090/logs?secret=ClashApiKey777&level=info";
+        let red = redact_sensitive(raw);
+        assert!(!red.contains("TrojanPass99"), "trojan pass leaked: {red}");
+        assert!(red.contains("trojan://***@1.2.3.4:443"), "trojan host lost: {red}");
+        assert!(!red.contains("YWVzLTI1Ni1nY206cGFzc3dvcmQ="), "ss userinfo leaked: {red}");
+        assert!(red.contains("ss://***@5.6.7.8:8388#node1"), "ss host lost: {red}");
+        assert!(!red.contains("YmFzZTY0X3NlY3JldF9wYXlsb2Fk"), "ss base64 leaked: {red}");
+        assert!(!red.contains("eyJ2IjoiMiIsImlkIjoiYWJjZDEyMzQifQ=="), "vmess payload leaked: {red}");
+        assert!(!red.contains("Hy2SecretAuth!"), "hysteria2 auth leaked: {red}");
+        assert!(red.contains("hysteria2://***@9.9.9.9:443"), "hysteria2 host lost: {red}");
+        assert!(!red.contains("eyJhbGciOiJIUzI1NiJ9.secret"), "bearer token leaked: {red}");
+        assert!(!red.contains("1700000000.deadbeefcafebabe"), "xr_session leaked: {red}");
+        assert!(red.contains("xr_session=***; Path=/"), "cookie tail lost: {red}");
+        assert!(!red.contains("ClashApiKey777"), "clash secret leaked: {red}");
+        assert!(red.contains("secret=***&level=info"), "clash query tail lost: {red}");
     }
 }

@@ -555,22 +555,44 @@ pub async fn logs_ws(
     })
 }
 
-async fn ws_logs_stream(mut socket: axum::extract::ws::WebSocket, history_lines: usize) {
+async fn ws_logs_stream(socket: axum::extract::ws::WebSocket, history_lines: usize) {
+    let history = tokio::task::spawn_blocking(move || crate::logger::tail(history_lines))
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    let rx = crate::logger::subscribe();
+    ws_logs_stream_with_rx(socket, history, rx, crate::shutdown::global().clone()).await;
+}
+
+async fn ws_logs_stream_with_rx(
+    mut socket: axum::extract::ws::WebSocket,
+    history: Option<String>,
+    rx: Option<tokio::sync::broadcast::Receiver<String>>,
+    shutdown: crate::shutdown::CancellationToken,
+) {
     // 1. Сначала — хвост истории.
-    if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || crate::logger::tail(history_lines)).await {
+    if let Some(text) = history {
         for line in text.lines() {
+            if shutdown.is_cancelled() {
+                let _ = socket.send(axum::extract::ws::Message::Close(None)).await;
+                return;
+            }
             if socket.send(axum::extract::ws::Message::text(line)).await.is_err() {
                 return;
             }
         }
     }
     // 2. Затем — живой поток новых строк.
-    let Some(mut rx) = crate::logger::subscribe() else {
+    let Some(mut rx) = rx else {
         let _ = socket.send(axum::extract::ws::Message::text("(лог не инициализирован)")).await;
         return;
     };
     loop {
         tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = socket.send(axum::extract::ws::Message::Close(None)).await;
+                break;
+            }
             client_msg = socket.recv() => {
                 match client_msg {
                     Some(Ok(axum::extract::ws::Message::Ping(payload))) => {
@@ -869,5 +891,78 @@ mod tests {
             resolve_test_webhook_url(Some("https://hooks.slack.com/services/A/B/C"), stored),
             "https://hooks.slack.com/services/A/B/C"
         );
+    }
+
+    #[tokio::test]
+    async fn ws_logs_stream_closes_cleanly_on_shutdown_cancellation() {
+        use axum::routing::get;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (log_tx, _keep_rx) = tokio::sync::broadcast::channel::<String>(16);
+        let token = crate::shutdown::CancellationToken::new();
+        let token_for_route = token.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(done_tx)));
+
+        let app = axum::Router::new().route(
+            "/ws",
+            get(move |ws: axum::extract::ws::WebSocketUpgrade| {
+                let tok = token_for_route.clone();
+                let tx = done_tx.clone();
+                let rx = log_tx.subscribe();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        ws_logs_stream_with_rx(socket, Some("history line".to_string()), Some(rx), tok).await;
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(());
+                        }
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_token = token.clone();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    server_token.cancelled().await;
+                })
+                .await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut hdr_buf = [0u8; 512];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut hdr_buf))
+            .await
+            .expect("WS handshake timed out")
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&hdr_buf[..n]);
+        assert!(resp_str.contains("101 Switching Protocols"), "unexpected WS handshake: {resp_str}");
+
+        // Отменяем токен остановки — WS-хендлер и axum::serve должны завершиться без дедлока.
+        token.cancel();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("ws_logs_stream must exit promptly on shutdown cancellation")
+            .unwrap();
+        drop(stream);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), server_handle)
+            .await
+            .expect("axum::serve must drain promptly after WS closes")
+            .unwrap();
     }
 }

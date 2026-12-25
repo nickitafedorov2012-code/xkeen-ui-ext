@@ -43,6 +43,7 @@ pub async fn perform_canary_download_with_url(
     Ok((res.bytes_downloaded, res.speed_kbps))
 }
 
+#[cfg(test)]
 pub async fn perform_canary_download(
     port: u16,
     chunk_bytes: u64,

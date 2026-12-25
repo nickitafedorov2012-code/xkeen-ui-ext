@@ -877,11 +877,6 @@ pub fn effective_workers_for_transport(cfg: &VkTurnConfig, transport: &str) -> u
     }
 }
 
-// ---------- Ссылки на звонки, адрес сервера, пароль ----------
-
-/// Строгая проверка ссылки (или голого хеша) на звонок ВК. Возвращает хеш звонка.
-/// Хеш уходит аргументом процесса и в config.json — только безопасные символы.
-
 pub mod auth;
 pub mod health;
 pub mod subscriptions;

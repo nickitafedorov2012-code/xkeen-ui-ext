@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import Dashboard from './Dashboard'
 import * as api from '../api'
+import type { StatusInfo } from '../types'
 
 // @ts-ignore
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -335,5 +336,48 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
 
     const strip = container?.querySelector('.dash-info-strip')
     expect(strip?.textContent).not.toContain('RCI 127.0.0.1:79')
+  })
+
+  it('records only genuine ping samples in history without fabricating 12 fake points (Zero Fake Metrics)', async () => {
+    localStorage.clear()
+    sessionStorage.clear()
+
+    const freshStatus: StatusInfo = {
+      ...baseStatus,
+      active_server: {
+        ...baseStatus.active_server,
+        id: 'srv_honest_ping',
+        name: 'Honest Ping Node',
+        ping_ms: 42,
+      },
+    }
+
+    await act(async () => {
+      root!.render(<Dashboard status={freshStatus} notify={notifyMock} refresh={refreshMock} />)
+    })
+
+    const raw = localStorage.getItem('xr_dash_pings_srv_honest_ping')
+    expect(raw).not.toBeNull()
+    const parsed = JSON.parse(raw!) as Array<{ ms: number; ok: boolean }>
+    expect(parsed).toEqual([{ ms: 42, ok: true }])
+    expect(parsed.length).toBe(1)
+
+    // Второй реальный замер добавляется честно
+    const secondStatus: StatusInfo = {
+      ...freshStatus,
+      active_server: {
+        ...freshStatus.active_server!,
+        ping_ms: 55,
+      },
+    }
+    await act(async () => {
+      root!.render(<Dashboard status={secondStatus} notify={notifyMock} refresh={refreshMock} />)
+    })
+
+    const parsedAfter = JSON.parse(localStorage.getItem('xr_dash_pings_srv_honest_ping')!) as Array<{ ms: number; ok: boolean }>
+    expect(parsedAfter).toEqual([
+      { ms: 42, ok: true },
+      { ms: 55, ok: true },
+    ])
   })
 })

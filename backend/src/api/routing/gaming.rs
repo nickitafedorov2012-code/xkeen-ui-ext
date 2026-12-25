@@ -157,6 +157,9 @@ pub(super) async fn apply_and_verify_gaming(
     tx: &mut ConfigTx,
 ) -> Result<(), String> {
     // Баг 5: проверяем блокировку ручного включения при активном БС
+    if tx.config().gaming.enabled && tx.config().whitelist.enabled {
+        return Err(crate::failover::GAMING_BLOCKED_BY_BS.to_string());
+    }
     let active = mihomo::get_active_server(&tx.state.http, tx.config()).await.ok().flatten();
     manual_gaming_enable_allowed(tx.config(), active.as_ref(), tx.config().gaming.enabled)?;
 
@@ -311,6 +314,7 @@ pub fn rp_filter_restore_needed(gaming_on: bool, bs_on: bool) -> bool {
 
 /// Баг 112: сохраняет текущие sysctl rp_filter в /tmp/xkeen_rp_filter.saved (если ещё не сохранены)
 /// и ослабляет до 2 только если текущее значение не равно 0 или 2.
+#[cfg(any(target_os = "linux", test))]
 pub fn rp_filter_set_script() -> String {
     "cur_all=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo 1); \
 cur_def=$(sysctl -n net.ipv4.conf.default.rp_filter 2>/dev/null || echo 1); \
@@ -334,6 +338,7 @@ fi".to_string()
 }
 
 /// Автоподгрузка модулей ядра для TPROXY (nf_tproxy_core, xt_socket, xt_TPROXY) перед созданием правил mangle.
+#[cfg(any(target_os = "linux", test))]
 fn tproxy_kernel_modules_load_script() -> String {
     "KVER=$(uname -r 2>/dev/null); \
 for mod in nf_tproxy_core xt_socket xt_TPROXY; do \
@@ -341,6 +346,7 @@ for mod in nf_tproxy_core xt_socket xt_TPROXY; do \
 done".to_string()
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn build_gaming_full_tunnel_commands(
     cfg: &config::GamingConfig,
     redir_port: u16,
@@ -677,6 +683,10 @@ ip6tables -w -X XKEEN_BS6 2>/dev/null || true".to_string();
     setup_cmds.push(tproxy_kernel_modules_load_script());
     setup_cmds.push("iptables -t nat -N XKEEN_BS -w 2>/dev/null || true".to_string());
     setup_cmds.push("iptables -t mangle -N XKEEN_BS -w 2>/dev/null || true".to_string());
+    // Внешний хук проброса портов уже выставляет CONNMARK для ответов через csq0.
+    // При пересоздании XKEEN_BS восстановить исключение только при наличии
+    // соответствующего правила и fail-closed policy rule этого хука.
+    setup_cmds.push("if iptables -w -t mangle -C PREROUTING -i br0 -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j CONNMARK --restore-mark 2>/dev/null && ip rule show | grep -q '^154:.*fwmark 0x5151 blackhole'; then for table in nat mangle; do iptables -w -t \"$table\" -C XKEEN_BS -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j RETURN 2>/dev/null || iptables -w -t \"$table\" -I XKEEN_BS 1 -m connmark --mark 0x5151 -m comment --comment xkeen-portfwd -j RETURN; done; fi".to_string());
     setup_cmds.push("for iface in br+ Bridge+ ra+; do iptables -w -t nat -C PREROUTING -i \"$iface\" -j XKEEN_BS 2>/dev/null || iptables -w -t nat -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; iptables -w -t mangle -C PREROUTING -i \"$iface\" -j XKEEN_BS 2>/dev/null || iptables -w -t mangle -I PREROUTING 1 -i \"$iface\" -j XKEEN_BS 2>/dev/null || true; done".to_string());
     // AUD-15: сохраняем вызов XKEEN_VKTURN на 1-й позиции XKEEN_BS без перезаписи самой цепочки XKEEN_VKTURN
     setup_cmds.push("iptables -w -t nat -nL XKEEN_VKTURN >/dev/null 2>&1 && iptables -w -t nat -I XKEEN_BS 1 -j XKEEN_VKTURN || true".to_string());
@@ -1313,7 +1323,8 @@ pub async fn ignore_gaming_conn(
 }
 
 /// Баг 6: частичное обновление настроек игрового режима накладывается на текущий конфиг.
-/// Поля `ignored_game_conns`, `gaming_suspended` через патч не меняются.
+/// Поля `enabled`, `ignored_game_conns`, `gaming_suspended` через патч не меняются,
+/// а актуальные (обновлённые по DHCP) IP-адреса устройств с совпадающим MAC сохраняются.
 pub fn merge_gaming_patch(
     current: &crate::config::AppConfig,
     patch: &serde_json::Value,
@@ -1330,19 +1341,42 @@ pub fn merge_gaming_patch(
     let base_obj = base_val.as_object_mut().ok_or("internal")?;
 
     for (k, v) in patch_obj {
-        // ignored_game_conns не меняются через патч формы
-        if k == "ignored_game_conns" {
+        // enabled и ignored_game_conns не меняются через патч формы /api/gaming/save
+        if k == "ignored_game_conns" || k == "enabled" {
             continue;
         }
         base_obj.insert(k.clone(), v.clone());
     }
 
-    let merged_gaming: config::GamingConfig = serde_json::from_value(base_val)
+    let mut merged_gaming: config::GamingConfig = serde_json::from_value(base_val)
         .map_err(|e| format!("Некорректные настройки игрового режима: {e}"))?;
 
-    // Сохраняем исходные ignored_game_conns и gaming_suspended
+    // Сохраняем DHCP-обновлённые IP для устройств с совпадающим MAC, если текущий IP непустой
+    for dev in &mut merged_gaming.devices {
+        let mac = dev.mac.trim();
+        if mac.is_empty() {
+            continue;
+        }
+        if let Some(existing) = current
+            .gaming
+            .devices
+            .iter()
+            .find(|d| !d.mac.trim().is_empty() && d.mac.trim().eq_ignore_ascii_case(mac))
+        {
+            let existing_ip = existing.ip.trim();
+            if !existing_ip.is_empty() {
+                dev.ip = existing_ip.to_string();
+            }
+            if dev.ipv6.is_empty() && !existing.ipv6.is_empty() {
+                dev.ipv6 = existing.ipv6.clone();
+            }
+        }
+    }
+
+    // Сохраняем исходные enabled, ignored_game_conns и gaming_suspended
+    merged_gaming.enabled = current.gaming.enabled;
+    merged_gaming.ignored_game_conns = current.gaming.ignored_game_conns.clone();
     updated.gaming = merged_gaming;
-    updated.gaming.ignored_game_conns = current.gaming.ignored_game_conns.clone();
     // gaming_suspended хранится в whitelist.gaming_suspended
     updated.whitelist.gaming_suspended = current.whitelist.gaming_suspended;
 
@@ -1385,6 +1419,8 @@ pub async fn save_gaming_config(
 
     // Синхронизируем ipset geo_override ядра Keenetic после освобождения ConfigTx (H-08)
     let _ = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await;
+    // Баг 33: при активном Zapret + Discord Voice UDP обновляем RETURN-правила UDP 50000:65535
+    crate::watchdog::sync_zapret_for_gaming_if_needed(&cfg_for_override, state.config_path.as_ref()).await;
 
     log_i!("Настройки игрового режима успешно сохранены и применены");
     api_ok(json!({ "saved": true, "config": gaming_saved }))
@@ -1557,6 +1593,8 @@ pub async fn toggle_gaming(
 
     // Синхронизируем ipset geo_override ядра Keenetic после освобождения ConfigTx (H-08)
     let _ = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await;
+    // Баг 33: при активном Zapret + Discord Voice UDP обновляем RETURN-правила UDP 50000:65535
+    crate::watchdog::sync_zapret_for_gaming_if_needed(&cfg_for_override, state.config_path.as_ref()).await;
 
     log_i!("Игровой режим {}", if effective_enabled { "включен" } else { "отключен" });
     api_ok(json!({ "enabled": effective_enabled, "saved": true }))
@@ -1619,9 +1657,11 @@ mod tests {
 
     #[test]
     fn regression_tproxy_kernel_modules_autoload_and_quic_forward_fallback() {
-        let mut g_cfg = config::GamingConfig::default();
-        g_cfg.enabled = true;
-        g_cfg.mode = config::GamingMode::Compatibility;
+        let mut g_cfg = config::GamingConfig {
+            enabled: true,
+            mode: config::GamingMode::Compatibility,
+            ..Default::default()
+        };
         g_cfg.devices.push(config::GamingDevice {
             mac: "aa:bb:cc:dd:ee:01".to_string(),
             name: "PS5".to_string(),
@@ -1666,6 +1706,22 @@ mod tests {
     }
 
     #[test]
+    fn whitelist_rebuild_preserves_portforward_reply_exemption() {
+        let mut cfg = config::AppConfig::default();
+        cfg.whitelist.enabled = true;
+        let (_, setup) = build_whitelist_full_tunnel_commands(&cfg, 10809, 10808, 1053);
+        let restore = setup.iter().position(|cmd| {
+            cmd.contains("-I XKEEN_BS 1 -m connmark --mark 0x5151")
+                && cmd.contains("for table in nat mangle")
+                && cmd.contains("-C PREROUTING")
+                && cmd.contains("fwmark 0x5151 blackhole")
+        }).expect("restore guarded port-forward reply exemption");
+        let jump = setup.iter().position(|cmd| cmd.contains("-I PREROUTING 1 -i") && cmd.contains("-j XKEEN_BS"))
+            .expect("install whitelist ingress jump");
+        assert!(restore < jump, "restore exemption before enabling interception");
+    }
+
+    #[test]
     fn test_aud15_aud16_aud31_bs_and_gaming_ipv6_and_scoping() {
         let mut cfg = config::AppConfig::default();
         cfg.whitelist.enabled = true;
@@ -1686,17 +1742,19 @@ mod tests {
         assert!(joined.contains("XKEEN_BS6_DNS"), "IPv6 BS6 must block INPUT DNS 53");
         assert!(joined.contains("-m mac --mac-source aa:bb:cc:dd:ee:01 -j REJECT"), "Devices mode must scope IPv6 REJECT to enabled MAC");
 
-        let mut gcfg = config::GamingConfig::default();
-        gcfg.enabled = true;
-        gcfg.mode = config::GamingMode::Compatibility;
-        gcfg.devices = vec![config::GamingDevice {
-            name: "PS5".into(),
-            mac: "aa:bb:cc:dd:ee:02".into(),
-            ip: "192.168.1.60".into(),
-            ipv6: vec![],
+        let gcfg = config::GamingConfig {
             enabled: true,
-            server: None,
-        }];
+            mode: config::GamingMode::Compatibility,
+            devices: vec![config::GamingDevice {
+                name: "PS5".into(),
+                mac: "aa:bb:cc:dd:ee:02".into(),
+                ip: "192.168.1.60".into(),
+                ipv6: vec![],
+                enabled: true,
+                server: None,
+            }],
+            ..Default::default()
+        };
         let (_gclean, gsetup, _) = build_gaming_full_tunnel_commands(&gcfg, 10809, 10808, 5353);
         let gjoined = gsetup.join("\n");
         assert!(gjoined.contains("ip6tables -I INPUT 1 -p udp --dport 53 -j XKEEN_GAMING"));
@@ -1727,5 +1785,81 @@ mod tests {
             wl_clean.contains("-D INPUT -m mark --mark 0x115/0x115 -p udp -j ACCEPT"),
             "cleanup должен удалять INPUT ACCEPT 0x115"
         );
+    }
+
+    #[test]
+    fn regression_reopened_bug_5_manual_gaming_enable_blocked_when_whitelist_enabled() {
+        let mut cfg = config::AppConfig::default();
+        cfg.whitelist.enabled = true;
+        cfg.whitelist.gaming_suspended = false;
+        let plain = mihomo::Server {
+            id: "de-1".into(),
+            name: "Germany 1".into(),
+            protocol: "vless".into(),
+            host: "1.2.3.4".into(),
+            port: 443,
+            is_active: true,
+            is_pool_selected: false,
+            is_priority: false,
+            ping_ms: 20,
+            provider: None,
+            provider_name: None,
+            is_pool: false,
+            resolved_ip: None,
+        };
+        assert!(manual_gaming_enable_allowed(&cfg, Some(&plain), true).is_err());
+        assert!(manual_gaming_enable_allowed(&cfg, None, true).is_err());
+        // Выключение игрового режима всегда разрешено
+        assert!(manual_gaming_enable_allowed(&cfg, Some(&plain), false).is_ok());
+    }
+
+    #[test]
+    fn regression_reopened_bug_6_merge_gaming_patch_preserves_enabled_and_dhcp_ips() {
+        let mut current = config::AppConfig::default();
+        current.gaming.enabled = false;
+        current.gaming.devices = vec![config::GamingDevice {
+            mac: "AA:BB:CC:DD:EE:01".into(),
+            ip: "192.168.1.99".into(),
+            ipv6: vec!["2001:db8::99".into()],
+            name: "PS5".into(),
+            enabled: true,
+            server: None,
+        }];
+
+        let patch = serde_json::json!({
+            "enabled": true,
+            "smart_mode": true,
+            "devices": [
+                {
+                    "mac": "aa:bb:cc:dd:ee:01",
+                    "ip": "192.168.1.50",
+                    "ipv6": [],
+                    "name": "PS5 Renamed",
+                    "enabled": true
+                },
+                {
+                    "mac": "aa:bb:cc:dd:ee:02",
+                    "ip": "192.168.1.60",
+                    "ipv6": [],
+                    "name": "New PC",
+                    "enabled": false
+                }
+            ]
+        });
+
+        let merged = merge_gaming_patch(&current, &patch).expect("merge_gaming_patch must succeed");
+        assert!(!merged.gaming.enabled, "POST /api/gaming/save must not silently toggle gaming.enabled from false to true");
+        assert!(merged.gaming.smart_mode, "other gaming fields must still update");
+        assert_eq!(merged.gaming.devices.len(), 2);
+        assert_eq!(merged.gaming.devices[0].ip, "192.168.1.99", "DHCP-updated IP for matching MAC must be preserved");
+        assert_eq!(merged.gaming.devices[0].ipv6, vec!["2001:db8::99".to_string()]);
+        assert_eq!(merged.gaming.devices[0].name, "PS5 Renamed");
+        assert_eq!(merged.gaming.devices[1].ip, "192.168.1.60", "new device IP from patch must be kept");
+
+        // Also check enabled=true cannot be silently turned off
+        current.gaming.enabled = true;
+        let patch_off = serde_json::json!({ "enabled": false, "smart_mode": false });
+        let merged_off = merge_gaming_patch(&current, &patch_off).expect("merge_gaming_patch must succeed");
+        assert!(merged_off.gaming.enabled, "POST /api/gaming/save must not silently toggle gaming.enabled from true to false");
     }
 }

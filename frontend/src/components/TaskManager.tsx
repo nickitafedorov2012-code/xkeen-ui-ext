@@ -48,17 +48,33 @@ export default function TaskManager({ notify }: TaskManagerProps) {
   const [isExpanded, setIsExpanded] = useState(false)
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const inFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const fetchProcesses = useCallback(async (isManual = false) => {
+    if (!isManual && document.hidden) return
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     if (isManual) setLoading(true)
     try {
       const data = await apiGet<TaskManagerSnapshot>('system/processes')
+      if (!mountedRef.current) return
       setSnapshot(data)
       setError(null)
-    } catch (e: any) {
-      setError(e?.message || 'Ошибка загрузки данных диспетчера задач')
+    } catch (e: unknown) {
+      if (!mountedRef.current) return
+      const msg = e instanceof Error ? e.message : 'Ошибка загрузки данных диспетчера задач'
+      setError(msg)
     } finally {
-      if (isManual) setLoading(false)
+      inFlightRef.current = false
+      if (isManual && mountedRef.current) setLoading(false)
     }
   }, [])
 
@@ -149,16 +165,18 @@ export default function TaskManager({ notify }: TaskManagerProps) {
         return true
       })
       .sort((a, b) => {
-        let valA: any = a[sortField]
-        let valB: any = b[sortField]
+        const valA = a[sortField]
+        const valB = b[sortField]
 
-        if (typeof valA === 'string') {
-          valA = valA.toLowerCase()
-          valB = (valB as string).toLowerCase()
+        if (typeof valA === 'string' && typeof valB === 'string') {
+          const cmp = valA.toLowerCase().localeCompare(valB.toLowerCase())
+          return sortOrder === 'asc' ? cmp : -cmp
         }
 
-        if (valA < valB) return sortOrder === 'asc' ? -1 : 1
-        if (valA > valB) return sortOrder === 'asc' ? 1 : -1
+        const numA = typeof valA === 'number' ? valA : 0
+        const numB = typeof valB === 'number' ? valB : 0
+        if (numA < numB) return sortOrder === 'asc' ? -1 : 1
+        if (numA > numB) return sortOrder === 'asc' ? 1 : -1
         return 0
       })
   }, [snapshot, showKernelThreads, selectedCategory, onlyActive, searchQuery, sortField, sortOrder])
@@ -306,7 +324,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
                   {res.cpu_total_percent.toFixed(1)}%
                 </span>
               </div>
-              <div style={{ height: 10, background: 'rgba(255, 255, 255, 0.08)', borderRadius: 4, overflow: 'hidden' }}>
+              <div style={{ height: 10, background: 'var(--separator)', borderRadius: 4, overflow: 'hidden' }}>
                 <div
                   style={{
                     height: '100%',
@@ -327,7 +345,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
                       <span className="muted">Ядро {core.core_id}</span>
                       <span style={{ color: getMeterColor(core.usage_percent) }}>{core.usage_percent.toFixed(1)}%</span>
                     </div>
-                    <div style={{ height: 6, background: 'rgba(255, 255, 255, 0.06)', borderRadius: 3, overflow: 'hidden' }}>
+                    <div style={{ height: 6, background: 'var(--separator)', borderRadius: 3, overflow: 'hidden' }}>
                       <div
                         style={{
                           height: '100%',
@@ -356,7 +374,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
                   <span className="muted"> / {(res.memory_total_kb / 1024).toFixed(0)} МБ ({res.memory_percent.toFixed(1)}%)</span>
                 </span>
               </div>
-              <div style={{ height: 10, background: 'rgba(255, 255, 255, 0.08)', borderRadius: 4, overflow: 'hidden' }}>
+              <div style={{ height: 10, background: 'var(--separator)', borderRadius: 4, overflow: 'hidden' }}>
                 <div
                   style={{
                     height: '100%',
@@ -375,12 +393,12 @@ export default function TaskManager({ notify }: TaskManagerProps) {
 
             {/* Сводные показатели Tasks & Load Average */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 4, fontSize: 12 }}>
-              <div style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '6px 10px', borderRadius: 4 }}>
+              <div style={{ background: 'var(--bg-grouped)', padding: '6px 10px', borderRadius: 4 }}>
                 <span className="muted">Задачи: </span>
                 <b style={{ color: 'var(--text-bright)' }}>{res.tasks_total}</b> всего,{' '}
                 <span style={{ color: '#22c55e' }}>{res.tasks_running} акт.</span>
               </div>
-              <div style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '6px 10px', borderRadius: 4 }}>
+              <div style={{ background: 'var(--bg-grouped)', padding: '6px 10px', borderRadius: 4 }}>
                 <span className="muted">Load avg: </span>
                 <span style={{ color: '#00d3f2' }}>
                   {res.load_avg_1m.toFixed(2)}, {res.load_avg_5m.toFixed(2)}, {res.load_avg_15m.toFixed(2)}
@@ -388,7 +406,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
               </div>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, background: 'rgba(255, 255, 255, 0.03)', padding: '6px 10px', borderRadius: 4 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, background: 'var(--bg-grouped)', padding: '6px 10px', borderRadius: 4 }}>
               <span className="muted">Время работы роутера (Uptime):</span>
               <span style={{ color: 'var(--text-bright)', fontWeight: 600 }}>{formatUptime(res.uptime_seconds)}</span>
             </div>
@@ -503,7 +521,7 @@ export default function TaskManager({ notify }: TaskManagerProps) {
       <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
         <table className="table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, fontFamily: 'monospace' }}>
           <thead>
-            <tr style={{ background: 'rgba(255, 255, 255, 0.04)', borderBottom: '1px solid var(--border)', textAlign: 'left' }}>
+            <tr style={{ background: 'var(--bg-grouped)', borderBottom: '1px solid var(--border)', textAlign: 'left' }}>
               <th
                 onClick={() => handleSort('pid')}
                 style={{ padding: '8px 12px', cursor: 'pointer', userSelect: 'none', width: 70 }}

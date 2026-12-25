@@ -301,10 +301,8 @@ fn save_auto_cdns_cache_to_path(path: &Path, entries: &[AutoCdnEntry]) {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), nonce));
-    if std::fs::write(&tmp, &serialized).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    if std::fs::write(&tmp, &serialized).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -433,11 +431,6 @@ pub fn sync_cached_auto_cdns_for_sources(cdns: &[String], sources: &[String]) {
     }
 }
 
-/// Обновление глобального кэша найденных CDN доменов в памяти и на диске (баг 13)
-pub fn sync_cached_auto_cdns(cdns: &[String]) {
-    sync_cached_auto_cdns_for_sources(cdns, &[]);
-}
-
 /// R53: сохраняет найденные CDN с привязкой к конкретному исходному домену.
 pub fn sync_cached_auto_cdns_by_source(
     by_source: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -446,19 +439,6 @@ pub fn sync_cached_auto_cdns_by_source(
         let cdns_vec: Vec<String> = cdns.iter().cloned().collect();
         sync_cached_auto_cdns_for_sources(&cdns_vec, std::slice::from_ref(source));
     }
-}
-
-pub fn get_cached_auto_cdns() -> Vec<String> {
-    let now = auto_cdn_now_secs();
-    CACHED_AUTO_CDNS
-        .read()
-        .map(|c| {
-            c.iter()
-                .filter(|e| e.updated_at == 0 || now.saturating_sub(e.updated_at) <= AUTO_CDN_TTL_SECS)
-                .map(|e| e.cdn.clone())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn domain_matches_any_force_domain(domain: &str, force_domains: &[String]) -> bool {
@@ -777,6 +757,25 @@ async fn sync_ipset_family(set_name: &str, family: &str) -> Result<(), String> {
         return Err(format!("ipset swap {set_name}: {e}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub fn sync_cached_auto_cdns(cdns: &[String]) {
+    sync_cached_auto_cdns_for_sources(cdns, &[]);
+}
+
+#[cfg(test)]
+pub fn get_cached_auto_cdns() -> Vec<String> {
+    let now = auto_cdn_now_secs();
+    CACHED_AUTO_CDNS
+        .read()
+        .map(|c| {
+            c.iter()
+                .filter(|e| e.updated_at == 0 || now.saturating_sub(e.updated_at) <= AUTO_CDN_TTL_SECS)
+                .map(|e| e.cdn.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

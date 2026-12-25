@@ -503,7 +503,6 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
         onPointerMove={handlePointerMove}
         onPointerLeave={handlePointerLeave}
         onPointerOut={handlePointerLeave}
-        onMouseMove={(e) => handlePointerMove(e as any)}
         onMouseLeave={handlePointerLeave}
         onMouseOut={handlePointerLeave}
       >

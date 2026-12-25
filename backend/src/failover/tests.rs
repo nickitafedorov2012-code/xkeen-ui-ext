@@ -56,8 +56,10 @@ fn test_whitelist_traffic_not_double_counted() {
 
 #[test]
 fn regression_bug_5_gaming_enable_blocked_by_bs() {
-    let mut cfg = crate::config::AppConfig::default();
-    cfg.whitelist_providers = vec!["bs-sub".into()];
+    let mut cfg = crate::config::AppConfig {
+        whitelist_providers: vec!["bs-sub".into()],
+        ..Default::default()
+    };
     let srv = |name: &str, prov: Option<&str>| crate::mihomo::Server {
         id: name.into(), name: name.into(), protocol: "vless".into(), host: "h".into(), port: 443,
         is_active: true, is_pool_selected: false, is_priority: false, ping_ms: 0, provider: prov.map(String::from),
@@ -265,7 +267,7 @@ async fn test_failover_log_push_and_snapshot() {
 
 #[test]
 fn test_chain_first_alive_selection() {
-    let chain = vec!["DE".to_string(), "NL".to_string(), "US".to_string(), "FI".to_string()];
+    let chain = ["DE".to_string(), "NL".to_string(), "US".to_string(), "FI".to_string()];
     let threshold = 300i64;
 
     // Симуляция: DE мёртв (-1), NL высокий пинг (350), US живой (120), FI живой (80)
@@ -284,7 +286,7 @@ fn test_chain_first_alive_selection() {
 
 #[test]
 fn test_best_of_rest_selection_when_chain_fails() {
-    let servers = vec!["S1".to_string(), "S2".to_string(), "S3".to_string()];
+    let servers = ["S1".to_string(), "S2".to_string(), "S3".to_string()];
     let threshold = 300i64;
 
     let mut pings = std::collections::BTreeMap::new();
@@ -807,7 +809,7 @@ async fn test_quarantine_lifecycle_and_escalation() {
     assert_eq!(d1, 900, "1-й сбой должен давать 15 минут карантина");
     assert!(is_quarantined("srv_germany").await);
     let rem1 = get_quarantine_remaining("srv_germany").await.expect("Must have remaining time");
-    assert!(rem1 <= 900 && rem1 >= 895);
+    assert!((895..=900).contains(&rem1));
 
     let list = quarantine_status().await;
     assert_eq!(list.len(), 1);
@@ -844,8 +846,10 @@ async fn test_record_manual_switch_clears_quarantine() {
 
 #[test]
 fn test_is_whitelist_server_tag_detection() {
-    let mut cfg = crate::config::AppConfig::default();
-    cfg.whitelist_servers = vec!["wl_exact_id".into(), "special_srv".into()];
+    let cfg = crate::config::AppConfig {
+        whitelist_servers: vec!["wl_exact_id".into(), "special_srv".into()],
+        ..Default::default()
+    };
 
     // 1. Cyrillic tags
     assert!(is_whitelist_server("Сервер [БС] Москва", "node1", &cfg));
@@ -886,7 +890,7 @@ fn test_failover_whitelist_follow_logic() {
     let should_follow_disabled = cfg.whitelist.enabled && (
         cfg.whitelist.follow_failover
         || cfg.whitelist.target_server.as_deref() == Some("follow_failover")
-        || cfg.whitelist.target_server.as_deref().map_or(true, |s| s.trim().is_empty())
+        || cfg.whitelist.target_server.as_deref().is_none_or(|s| s.trim().is_empty())
     );
     assert!(!should_follow_disabled);
 
@@ -897,7 +901,7 @@ fn test_failover_whitelist_follow_logic() {
     let should_follow_enabled = cfg.whitelist.enabled && (
         cfg.whitelist.follow_failover
         || cfg.whitelist.target_server.as_deref() == Some("follow_failover")
-        || cfg.whitelist.target_server.as_deref().map_or(true, |s| s.trim().is_empty())
+        || cfg.whitelist.target_server.as_deref().is_none_or(|s| s.trim().is_empty())
     );
     assert!(should_follow_enabled);
 
@@ -907,7 +911,7 @@ fn test_failover_whitelist_follow_logic() {
     let should_follow_explicit = cfg.whitelist.enabled && (
         cfg.whitelist.follow_failover
         || cfg.whitelist.target_server.as_deref() == Some("follow_failover")
-        || cfg.whitelist.target_server.as_deref().map_or(true, |s| s.trim().is_empty())
+        || cfg.whitelist.target_server.as_deref().is_none_or(|s| s.trim().is_empty())
     );
     assert!(should_follow_explicit);
 
@@ -917,7 +921,7 @@ fn test_failover_whitelist_follow_logic() {
     let should_follow_pinned = cfg.whitelist.enabled && (
         cfg.whitelist.follow_failover
         || cfg.whitelist.target_server.as_deref() == Some("follow_failover")
-        || cfg.whitelist.target_server.as_deref().map_or(true, |s| s.trim().is_empty())
+        || cfg.whitelist.target_server.as_deref().is_none_or(|s| s.trim().is_empty())
     );
     assert!(!should_follow_pinned);
 }
@@ -941,8 +945,10 @@ fn test_whitelist_group_switching_payload_and_urlencoding() {
 
 #[test]
 fn test_is_whitelist_server_provider_matching() {
-    let mut cfg = crate::config::AppConfig::default();
-    cfg.whitelist_providers = vec!["sub_whitelist_special".into()];
+    let cfg = crate::config::AppConfig {
+        whitelist_providers: vec!["sub_whitelist_special".into()],
+        ..Default::default()
+    };
 
     // 1. Matched by provider
     assert!(is_whitelist_server_full("Generic Server 01", "node_x", Some("sub_whitelist_special"), &cfg));
@@ -1259,13 +1265,13 @@ async fn test_current_live_status_reporting() {
     cfg.failover.enabled = true;
     cfg.failover.priority_chain = vec!["node_active".into()];
 
-    let status_str = current_live_status(&active.id, &active.name, active.ping_ms as i64, &cfg).await;
+    let status_str = current_live_status(&active.id, &active.name, active.ping_ms, &cfg).await;
     assert!(status_str.contains("Active Node"));
     assert!(status_str.contains("45 мс"));
 
     // Проверяем, что даже при наличии узлов в карантине, статус активного узла не захламляется строкой "В карантине"
     add_quarantine("srv_dead", "Dead Node", "L7 failure").await;
-    let status_with_q = current_live_status(&active.id, &active.name, active.ping_ms as i64, &cfg).await;
+    let status_with_q = current_live_status(&active.id, &active.name, active.ping_ms, &cfg).await;
     assert!(!status_with_q.contains("В карантине"), "current_live_status не должен содержать строку карантина");
     assert!(status_with_q.contains("Active Node"));
 
@@ -1904,7 +1910,7 @@ async fn test_stress_5s_post_switch_recheck_and_quarantine_triggering() {
     assert!(is_quarantined(dead_srv).await, "Dead server must now be quarantined");
 
     // 4. Failover candidate selection triggers to pick the next candidate
-    let chain = vec![dead_srv.to_string(), next_srv.to_string()];
+    let chain = [dead_srv.to_string(), next_srv.to_string()];
     let mut pings = std::collections::HashMap::new();
     pings.insert(dead_srv.to_string(), -1);
     pings.insert(next_srv.to_string(), 75);
@@ -2164,15 +2170,18 @@ async fn test_smart_failover_tier_subordination_prefers_vps_over_whitelist() {
 
     // 1. Умный фейловер ВКЛЮЧЕН: несмотря на пинг БС 35мс, система обязана выбрать VPS (120мс), сохраняя трафик БС!
     let target_smart = select_failover_target_tiered(
-        false,
-        &[],
-        &servers,
-        "active_dead",
+        &FailoverTargetParams {
+            has_chain: false,
+            chain_candidate_ids: &[],
+            all_servers: &servers,
+            active_id: "active_dead",
+            smart_failover_enabled: true,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
         |_| false,
         is_bs_fn,
-        true, // smart_failover_enabled
-        &pings,
-        threshold,
     ).expect("Must select target in smart failover mode");
 
     assert_eq!(target_smart.id, "vps_fast", "Smart failover must prioritize Tier 1 VPS over Tier 2 Whitelist");
@@ -2183,15 +2192,18 @@ async fn test_smart_failover_tier_subordination_prefers_vps_over_whitelist() {
     pings.insert("vps_slow".to_string(), -1);
 
     let target_fallback_bs = select_failover_target_tiered(
-        false,
-        &[],
-        &servers,
-        "active_dead",
+        &FailoverTargetParams {
+            has_chain: false,
+            chain_candidate_ids: &[],
+            all_servers: &servers,
+            active_id: "active_dead",
+            smart_failover_enabled: true,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
         |_| false,
         is_bs_fn,
-        true,
-        &pings,
-        threshold,
     ).expect("Must fallback to Whitelist when all VPS nodes fail");
 
     assert_eq!(target_fallback_bs.id, "wl_node", "Must fallback to Whitelist when all Tier 1 nodes are dead");
@@ -2200,15 +2212,18 @@ async fn test_smart_failover_tier_subordination_prefers_vps_over_whitelist() {
     // 3. Умный фейловер ВЫКЛЮЧЕН: выбирается узел с наименьшим пингом (wl_node: 35мс)
     pings.insert("vps_fast".to_string(), 120);
     let target_legacy = select_failover_target_tiered(
-        false,
-        &[],
-        &servers,
-        "active_dead",
+        &FailoverTargetParams {
+            has_chain: false,
+            chain_candidate_ids: &[],
+            all_servers: &servers,
+            active_id: "active_dead",
+            smart_failover_enabled: false,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
         |_| false,
         is_bs_fn,
-        false, // smart_failover_disabled
-        &pings,
-        threshold,
     ).expect("Must select lowest latency target when smart failover is disabled");
 
     assert_eq!(target_legacy.id, "wl_node", "When smart failover is disabled, raw lowest ping wins");
@@ -2278,7 +2293,18 @@ async fn test_smart_failover_pure_subordination_fast_bs_ignored() {
 
     // With smart failover enabled: must pick Tier 1 VPS (85ms) over Tier 2 (18ms)
     let target_smart = select_failover_target_tiered(
-        false, &[], &servers, "active_dead", |_| false, is_bs_fn, true, &pings, threshold,
+        &FailoverTargetParams {
+            has_chain: false,
+            chain_candidate_ids: &[],
+            all_servers: &servers,
+            active_id: "active_dead",
+            smart_failover_enabled: true,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
+        |_| false,
+        is_bs_fn,
     ).expect("Must select target");
     assert_eq!(target_smart.id, "vps_de", "Tier 1 VPS must be chosen despite higher latency");
     assert_eq!(target_smart.ping_ms, 85);
@@ -2329,7 +2355,18 @@ async fn test_smart_failover_alive_slow_tier1_over_fast_tier2() {
     let threshold = 300i64;
 
     let target = select_failover_target_tiered(
-        false, &[], &servers, "active_dead", |_| false, is_bs_fn, true, &pings, threshold,
+        &FailoverTargetParams {
+            has_chain: false,
+            chain_candidate_ids: &[],
+            all_servers: &servers,
+            active_id: "active_dead",
+            smart_failover_enabled: true,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
+        |_| false,
+        is_bs_fn,
     ).expect("Must select target");
 
     // Anchor Cutoff: Tier 1 only has slow server (420ms > 300ms), Tier 2 has fast healthy server (20ms <= 300ms)
@@ -2386,7 +2423,18 @@ async fn test_smart_failover_quarantined_tier1_over_fast_tier2() {
     let is_q_fn = |id: &str| id == "vps_q";
 
     let target = select_failover_target_tiered(
-        false, &[], &servers, "active_dead", is_q_fn, is_bs_fn, true, &pings, threshold,
+        &FailoverTargetParams {
+            has_chain: false,
+            chain_candidate_ids: &[],
+            all_servers: &servers,
+            active_id: "active_dead",
+            smart_failover_enabled: true,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
+        is_q_fn,
+        is_bs_fn,
     ).expect("Must select target");
 
     // Anchor Cutoff: Tier 1 only has quarantined server, Tier 2 has fast healthy server (15ms <= 300ms)
@@ -2457,7 +2505,18 @@ async fn test_smart_failover_total_tier1_failure_fallback_to_tier2() {
     let threshold = 300i64;
 
     let target = select_failover_target_tiered(
-        false, &[], &servers, "active_dead", |_| false, is_bs_fn, true, &pings, threshold,
+        &FailoverTargetParams {
+            has_chain: false,
+            chain_candidate_ids: &[],
+            all_servers: &servers,
+            active_id: "active_dead",
+            smart_failover_enabled: true,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
+        |_| false,
+        is_bs_fn,
     ).expect("Must fallback to Whitelist when all Tier 1 are dead");
 
     assert_eq!(target.id, "bs_backup");
@@ -2530,22 +2589,46 @@ async fn test_smart_failover_priority_chain_tier_subordination() {
 
     // Smart failover ON: must skip bs_in_chain and select vps_backup
     let target_smart = select_failover_target_tiered(
-        true, &chain_ids, &servers, "vps_main", |_| false, is_bs_fn, true, &pings, threshold,
+        &FailoverTargetParams {
+            has_chain: true,
+            chain_candidate_ids: &chain_ids,
+            all_servers: &servers,
+            active_id: "vps_main",
+            smart_failover_enabled: true,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
+        |_| false,
+        is_bs_fn,
     ).expect("Must select target");
     assert_eq!(target_smart.id, "vps_backup", "Chain subordination must prefer Tier 1 VPS in chain over Tier 2 Whitelist");
 
     // Smart failover OFF: follows strict chain order, selecting bs_in_chain
     let target_legacy = select_failover_target_tiered(
-        true, &chain_ids, &servers, "vps_main", |_| false, is_bs_fn, false, &pings, threshold,
+        &FailoverTargetParams {
+            has_chain: true,
+            chain_candidate_ids: &chain_ids,
+            all_servers: &servers,
+            active_id: "vps_main",
+            smart_failover_enabled: false,
+            provider_chain: &[],
+            pings: &pings,
+            threshold,
+        },
+        |_| false,
+        is_bs_fn,
     ).expect("Must select target");
     assert_eq!(target_legacy.id, "bs_in_chain", "When smart failover is OFF, chain order is strictly preserved");
 }
 
 #[test]
 fn test_is_whitelist_server_full_homoglyph_and_provider_matrix() {
-    let mut cfg = crate::config::AppConfig::default();
-    cfg.whitelist_servers = vec!["special_wl_id".into()];
-    cfg.whitelist_providers = vec!["domestic_sub".into()];
+    let cfg = crate::config::AppConfig {
+        whitelist_servers: vec!["special_wl_id".into()],
+        whitelist_providers: vec!["domestic_sub".into()],
+        ..Default::default()
+    };
 
     // Cyrillic & Latin tags
     assert!(is_whitelist_server_full("Node [БС] Moscow", "n1", None, &cfg)); // Cyrillic б + с
@@ -2717,75 +2800,71 @@ async fn test_stress_active_only_polling_zero_pool_pings_when_healthy() {
     let port = listener.local_addr().unwrap().port();
 
     let mock_server = tokio::spawn(async move {
-        loop {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let c_count = candidate_ping_count_c.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let c_count = candidate_ping_count_c.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
 
-                    if req.contains("GET /proxies/PROXY") {
-                        let body = r#"{"name":"PROXY","type":"Selector","now":"vps_act"}"#;
+                if req.contains("GET /proxies/PROXY") {
+                    let body = r#"{"name":"PROXY","type":"Selector","now":"vps_act"}"#;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if req.contains("GET /proxies ") || req.contains("GET /proxies?") {
+                    let mut proxies_obj = serde_json::Map::new();
+
+                    // Primary selector group PROXY
+                    let mut proxy_group = serde_json::Map::new();
+                    proxy_group.insert("name".into(), serde_json::Value::String("PROXY".into()));
+                    proxy_group.insert("type".into(), serde_json::Value::String("Selector".into()));
+                    proxy_group.insert("now".into(), serde_json::Value::String("vps_act".into()));
+                    proxies_obj.insert("PROXY".into(), serde_json::Value::Object(proxy_group));
+
+                    // Active node
+                    let mut act_map = serde_json::Map::new();
+                    act_map.insert("name".into(), serde_json::Value::String("Germany VPS 01".into()));
+                    act_map.insert("type".into(), serde_json::Value::String("vless".into()));
+                    proxies_obj.insert("vps_act".into(), serde_json::Value::Object(act_map));
+
+                    // 10 candidate nodes
+                    for i in 1..=10 {
+                        let mut cand_map = serde_json::Map::new();
+                        cand_map.insert("name".into(), serde_json::Value::String(format!("Reserve Candidate {i}")));
+                        cand_map.insert("type".into(), serde_json::Value::String("vless".into()));
+                        proxies_obj.insert(format!("cand_{i}"), serde_json::Value::Object(cand_map));
+                    }
+                    let full_json = serde_json::json!({ "proxies": proxies_obj });
+                    let body = serde_json::to_string(&full_json).unwrap();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if req.contains("/delay") {
+                    if req.contains("/DIRECT/delay") {
+                        // WAN direct link check
+                        let body = r#"{"delay": 12}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
                         let _ = socket.write_all(resp.as_bytes()).await;
-                    } else if req.contains("GET /proxies ") || req.contains("GET /proxies?") {
-                        let mut proxies_obj = serde_json::Map::new();
-
-                        // Primary selector group PROXY
-                        let mut proxy_group = serde_json::Map::new();
-                        proxy_group.insert("name".into(), serde_json::Value::String("PROXY".into()));
-                        proxy_group.insert("type".into(), serde_json::Value::String("Selector".into()));
-                        proxy_group.insert("now".into(), serde_json::Value::String("vps_act".into()));
-                        proxies_obj.insert("PROXY".into(), serde_json::Value::Object(proxy_group));
-
-                        // Active node
-                        let mut act_map = serde_json::Map::new();
-                        act_map.insert("name".into(), serde_json::Value::String("Germany VPS 01".into()));
-                        act_map.insert("type".into(), serde_json::Value::String("vless".into()));
-                        proxies_obj.insert("vps_act".into(), serde_json::Value::Object(act_map));
-
-                        // 10 candidate nodes
-                        for i in 1..=10 {
-                            let mut cand_map = serde_json::Map::new();
-                            cand_map.insert("name".into(), serde_json::Value::String(format!("Reserve Candidate {i}")));
-                            cand_map.insert("type".into(), serde_json::Value::String("vless".into()));
-                            proxies_obj.insert(format!("cand_{i}"), serde_json::Value::Object(cand_map));
-                        }
-                        let full_json = serde_json::json!({ "proxies": proxies_obj });
-                        let body = serde_json::to_string(&full_json).unwrap();
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                    } else if req.contains("/delay") {
-                        if req.contains("/DIRECT/delay") {
-                            // WAN direct link check
-                            let body = r#"{"delay": 12}"#;
-                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                        } else if req.contains("/vps_act/delay") {
-                            // Active server is healthy: 45ms ping
-                            let body = r#"{"delay": 45}"#;
-                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                        } else {
-                            // Candidate ping intercepted!
-                            c_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let body = r#"{"delay": 30}"#;
-                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                        }
-                    } else if req.contains("GET /connections") {
-                        let body = r#"{"downloadTotal":0,"uploadTotal":0,"connections":[]}"#;
+                    } else if req.contains("/vps_act/delay") {
+                        // Active server is healthy: 45ms ping
+                        let body = r#"{"delay": 45}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
                         let _ = socket.write_all(resp.as_bytes()).await;
                     } else {
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                        // Candidate ping intercepted!
+                        c_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let body = r#"{"delay": 30}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
                         let _ = socket.write_all(resp.as_bytes()).await;
                     }
-                });
-            } else {
-                break;
-            }
+                } else if req.contains("GET /connections") {
+                    let body = r#"{"downloadTotal":0,"uploadTotal":0,"connections":[]}"#;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
         }
     });
 
@@ -2841,28 +2920,24 @@ async fn test_stress_ping_servers_staggered_concurrency_and_stagger_with_12_mock
     let port = listener.local_addr().unwrap().port();
 
     let mock_server = tokio::spawn(async move {
-        loop {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let cur = current_inflight_c.clone();
-                let max = max_inflight_c.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let _ = socket.read(&mut buf).await.unwrap_or(0);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let cur = current_inflight_c.clone();
+            let max = max_inflight_c.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await.unwrap_or(0);
 
-                    let inflight = cur.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    max.fetch_max(inflight, std::sync::atomic::Ordering::SeqCst);
+                let inflight = cur.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max.fetch_max(inflight, std::sync::atomic::Ordering::SeqCst);
 
-                    tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+                tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
 
-                    cur.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                cur.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 
-                    let body = r#"{"delay": 42}"#;
-                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                });
-            } else {
-                break;
-            }
+                let body = r#"{"delay": 42}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}", body.len(), body);
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
         }
     });
 
@@ -3219,20 +3294,21 @@ fn test_device_failover_skips_when_active_download_traffic() {
 
     // Ping failed (-1), but download delta > 1KB (has_live_traffic = true)
     let decision = evaluate_device_failover(
-        "192.168.1.20",
-        "vps1",
-        &servers_chain,
-        -1,
-        150,
-        true,
-        true, // has_live_traffic
-        false, // is_blackhole
-        &all_servers,
-        &higher_pings,
-        &cand_pings,
+        &DeviceFailoverParams {
+            cur: "vps1",
+            servers_chain: &servers_chain,
+            cur_ping: -1,
+            threshold: 150,
+            auto_restore: true,
+            has_live_traffic: true,
+            is_blackhole: false,
+            all_servers: &all_servers,
+            higher_pings: &higher_pings,
+            candidate_pings: &cand_pings,
+            smart_failover_enabled: true,
+        },
         |_| false,
         |_| false,
-        true,
     );
 
     match decision {
@@ -3257,20 +3333,21 @@ fn test_device_failover_blackhole_forces_switch() {
 
     // Ping is seemingly good (30ms), but blackhole detected!
     let decision = evaluate_device_failover(
-        "192.168.1.20",
-        "vps1",
-        &servers_chain,
-        30,
-        150,
-        true,
-        false,
-        true, // is_blackhole!
-        &all_servers,
-        &higher_pings,
-        &cand_pings,
+        &DeviceFailoverParams {
+            cur: "vps1",
+            servers_chain: &servers_chain,
+            cur_ping: 30,
+            threshold: 150,
+            auto_restore: true,
+            has_live_traffic: false,
+            is_blackhole: true,
+            all_servers: &all_servers,
+            higher_pings: &higher_pings,
+            candidate_pings: &cand_pings,
+            smart_failover_enabled: true,
+        },
         |_| false,
         |_| false,
-        true,
     );
 
     match decision {
@@ -3300,20 +3377,21 @@ fn test_device_failover_smart_tier_subordination() {
 
     // With smart_failover_enabled = true: Tier 1 VPS must be chosen despite higher latency
     let decision_smart = evaluate_device_failover(
-        "192.168.1.30",
-        "vps_main",
-        &servers_chain,
-        -1, // failed
-        150,
-        true,
-        false,
-        false,
-        &all_servers,
-        &higher_pings,
-        &cand_pings,
+        &DeviceFailoverParams {
+            cur: "vps_main",
+            servers_chain: &servers_chain,
+            cur_ping: -1,
+            threshold: 150,
+            auto_restore: true,
+            has_live_traffic: false,
+            is_blackhole: false,
+            all_servers: &all_servers,
+            higher_pings: &higher_pings,
+            candidate_pings: &cand_pings,
+            smart_failover_enabled: true,
+        },
         |_| false,
         is_bs_fn,
-        true, // smart_failover_enabled
     );
 
     match decision_smart {
@@ -3325,20 +3403,21 @@ fn test_device_failover_smart_tier_subordination() {
 
     // With smart_failover_enabled = false: respects chain order (bs_fast is earlier in chain)
     let decision_legacy = evaluate_device_failover(
-        "192.168.1.30",
-        "vps_main",
-        &servers_chain,
-        -1,
-        150,
-        true,
-        false,
-        false,
-        &all_servers,
-        &higher_pings,
-        &cand_pings,
+        &DeviceFailoverParams {
+            cur: "vps_main",
+            servers_chain: &servers_chain,
+            cur_ping: -1,
+            threshold: 150,
+            auto_restore: true,
+            has_live_traffic: false,
+            is_blackhole: false,
+            all_servers: &all_servers,
+            higher_pings: &higher_pings,
+            candidate_pings: &cand_pings,
+            smart_failover_enabled: false,
+        },
         |_| false,
         is_bs_fn,
-        false, // smart_failover disabled
     );
 
     match decision_legacy {
@@ -3366,20 +3445,21 @@ fn test_device_failover_emergency_quarantine_bypass() {
     let is_q = |id: &str| id.starts_with("vps_q");
 
     let decision = evaluate_device_failover(
-        "192.168.1.40",
-        "vps1",
-        &servers_chain,
-        -1,
-        150,
-        true,
-        false,
-        false,
-        &all_servers,
-        &higher_pings,
-        &cand_pings,
+        &DeviceFailoverParams {
+            cur: "vps1",
+            servers_chain: &servers_chain,
+            cur_ping: -1,
+            threshold: 150,
+            auto_restore: true,
+            has_live_traffic: false,
+            is_blackhole: false,
+            all_servers: &all_servers,
+            higher_pings: &higher_pings,
+            candidate_pings: &cand_pings,
+            smart_failover_enabled: true,
+        },
         is_q,
         |_| false,
-        true,
     );
 
     match decision {
@@ -3406,20 +3486,21 @@ fn test_device_failover_auto_restore_quarantine_guard() {
     let is_q = |id: &str| id == "vps_primary";
 
     let decision = evaluate_device_failover(
-        "192.168.1.50",
-        "vps_backup",
-        &servers_chain,
-        60, // backup is healthy
-        150,
-        true, // auto_restore is on
-        false,
-        false,
-        &all_servers,
-        &higher_pings,
-        &cand_pings,
+        &DeviceFailoverParams {
+            cur: "vps_backup",
+            servers_chain: &servers_chain,
+            cur_ping: 60,
+            threshold: 150,
+            auto_restore: true,
+            has_live_traffic: false,
+            is_blackhole: false,
+            all_servers: &all_servers,
+            higher_pings: &higher_pings,
+            candidate_pings: &cand_pings,
+            smart_failover_enabled: true,
+        },
         is_q,
         |_| false,
-        true,
     );
 
     match decision {
@@ -3443,20 +3524,21 @@ fn test_device_failover_auto_restore_traffic_guard() {
 
     // Primary is healthy and NOT in quarantine, BUT client device is actively downloading!
     let decision = evaluate_device_failover(
-        "192.168.1.50",
-        "vps_backup",
-        &servers_chain,
-        50,
-        150,
-        true, // auto_restore is on
-        true, // has_live_traffic = true!
-        false,
-        &all_servers,
-        &higher_pings,
-        &cand_pings,
+        &DeviceFailoverParams {
+            cur: "vps_backup",
+            servers_chain: &servers_chain,
+            cur_ping: 50,
+            threshold: 150,
+            auto_restore: true,
+            has_live_traffic: true,
+            is_blackhole: false,
+            all_servers: &all_servers,
+            higher_pings: &higher_pings,
+            candidate_pings: &cand_pings,
+            smart_failover_enabled: true,
+        },
         |_| false,
         |_| false,
-        true,
     );
 
     match decision {
@@ -3611,21 +3693,47 @@ async fn test_adversarial_quarantine_12h_amnesty_boundary_oracle() {
     assert!(loaded.contains_key("srv_active"), "Active entry must be retained");
     assert!(loaded.contains_key("srv_future"), "Future entry must be retained without underflow");
 
-    // Load into state and verify quarantine status
+    // Load into state and verify quarantine status using deterministic margins
+    // (exact 43199/43200/43201 boundary is already verified above via load_quarantine_from_file_at(&tmp, now))
+    let now_disk = current_unix_timestamp();
+    let mut disk_map = std::collections::HashMap::new();
+    disk_map.insert("srv_active".into(), PersistentQuarantineEntry {
+        server_name: "Active Node".into(),
+        quarantined_at: now_disk - 60,
+        fail_count: 1,
+        duration_secs: 900,
+        reason: "Active".into(),
+    });
+    disk_map.insert("srv_expired_retained".into(), PersistentQuarantineEntry {
+        server_name: "Expired Retained".into(),
+        quarantined_at: now_disk - 3600,
+        fail_count: 2,
+        duration_secs: 900,
+        reason: "Expired but inside 12h amnesty window".into(),
+    });
+    disk_map.insert("srv_purged_old".into(), PersistentQuarantineEntry {
+        server_name: "Purged Old".into(),
+        quarantined_at: now_disk - 50000,
+        fail_count: 3,
+        duration_secs: 900,
+        reason: "Outside 12h amnesty window".into(),
+    });
+    save_quarantine_to_file(&tmp, &disk_map).await.unwrap();
+
     set_quarantine_path_override(Some(tmp.clone()));
     init_quarantine_from_disk().await.unwrap();
 
     // srv_active is actively banned
     assert!(is_quarantined("srv_active").await);
-    // srv_boundary_exact ban has expired (duration 900s), but fail_count retained for escalation
-    assert!(!is_quarantined("srv_boundary_exact").await);
+    // srv_expired_retained ban has expired (duration 900s), but fail_count retained for escalation
+    assert!(!is_quarantined("srv_expired_retained").await);
 
-    // Strike on srv_boundary_inside (prev fail_count was 2) -> must escalate to strike 3 (3600s)
-    let d = add_quarantine("srv_boundary_inside", "Boundary Inside", "re-failed").await;
+    // Strike on srv_expired_retained (prev fail_count was 2) -> must escalate to strike 3 (3600s)
+    let d = add_quarantine("srv_expired_retained", "Expired Retained", "re-failed").await;
     assert_eq!(d, 3600, "Strike 3 must be 3600s");
 
-    // Strike on srv_boundary_outside (which was purged) -> fresh strike 1 (900s)
-    let d_fresh = add_quarantine("srv_boundary_outside", "Boundary Outside", "new fail").await;
+    // Strike on srv_purged_old (which was purged) -> fresh strike 1 (900s)
+    let d_fresh = add_quarantine("srv_purged_old", "Purged Old", "new fail").await;
     assert_eq!(d_fresh, 900, "Purged node must restart at 900s strike 1");
 
     set_quarantine_path_override(None);
@@ -4071,8 +4179,10 @@ fn regression_bug_107b_failover_keeps_manual_whitelist() {
 
 #[test]
 fn regression_bug_99b_normal_servers_override_tag() {
-    let mut cfg = crate::config::AppConfig::default();
-    cfg.normal_servers = vec!["tag_override_id".into()];
+    let cfg = crate::config::AppConfig {
+        normal_servers: vec!["tag_override_id".into()],
+        ..Default::default()
+    };
     assert!(
         !is_whitelist_server_full("Node [БС] Moscow", "tag_override_id", None, &cfg),
         "normal_servers must override [БС] tag"
@@ -4085,9 +4195,11 @@ fn regression_bug_99b_normal_servers_override_tag() {
 
 #[test]
 fn regression_bug_42b_provider_with_normal_exceptions() {
-    let mut cfg = crate::config::AppConfig::default();
-    cfg.whitelist_providers = vec!["P".into()];
-    cfg.normal_servers = vec!["P:b".into()];
+    let cfg = crate::config::AppConfig {
+        whitelist_providers: vec!["P".into()],
+        normal_servers: vec!["P:b".into()],
+        ..Default::default()
+    };
     assert!(
         is_whitelist_server_full("Node A", "P:a", Some("P"), &cfg),
         "node in whitelist_providers and not in normal_servers must be BS"
@@ -4300,13 +4412,13 @@ async fn test_manual_vkturn_selection_suppresses_smart_and_chain_restore() {
     let is_active_vkturn = active_vk.id == crate::vkturn::PROXY_NAME || active_vk.name == crate::vkturn::PROXY_NAME;
     let is_manual_active = {
         let last_act = LAST_ACTIVATED_SERVER.lock().await;
-        last_act.as_ref().map_or(false, |(id, _, manual)| (id == &active_vk.id || (is_active_vkturn && id == crate::vkturn::PROXY_NAME)) && *manual)
+        last_act.as_ref().is_some_and(|(id, _, manual)| (id == &active_vk.id || (is_active_vkturn && id == crate::vkturn::PROXY_NAME)) && *manual)
     };
     let is_manual_vkturn = is_active_vkturn && is_manual_active;
     assert!(is_manual_vkturn, "VK Calls tunnel must be recognized as manually active");
 
     let is_active_bs = is_whitelist_server_full(&active_vk.name, &active_vk.id, active_vk.provider.as_deref(), &cfg);
-    let chain = vec![test_server("vps_1")];
+    let chain = [test_server("vps_1")];
     let should_restore_chain = !is_manual_vkturn && cfg.failover.auto_restore_priority && !chain.is_empty();
     let should_restore_smart = !is_manual_vkturn && cfg.failover.smart_failover_enabled && is_active_bs;
 
@@ -4317,7 +4429,7 @@ async fn test_manual_vkturn_selection_suppresses_smart_and_chain_restore() {
     *LAST_ACTIVATED_SERVER.lock().await = Some((crate::vkturn::PROXY_NAME.into(), Instant::now(), false));
     let is_manual_active_auto = {
         let last_act = LAST_ACTIVATED_SERVER.lock().await;
-        last_act.as_ref().map_or(false, |(id, _, manual)| (id == &active_vk.id || (is_active_vkturn && id == crate::vkturn::PROXY_NAME)) && *manual)
+        last_act.as_ref().is_some_and(|(id, _, manual)| (id == &active_vk.id || (is_active_vkturn && id == crate::vkturn::PROXY_NAME)) && *manual)
     };
     let is_manual_vkturn_auto = is_active_vkturn && is_manual_active_auto;
     let should_restore_smart_auto = !is_manual_vkturn_auto && cfg.failover.smart_failover_enabled && is_active_bs;
@@ -4405,5 +4517,43 @@ async fn regression_mobile_detector_manual_cooldown_and_independent_scan() {
     assert!(
         eval_body.contains(".chain(bs_candidate_ids.iter())"),
         "BS fallback must include bs_candidate_ids when bs_priority_chain is empty"
+    );
+}
+
+#[test]
+fn regression_reopened_bug_5_whitelist_enabled_always_blocks_gaming() {
+    let mut cfg = crate::config::AppConfig::default();
+    cfg.whitelist.enabled = true;
+    cfg.whitelist.gaming_suspended = false;
+
+    let plain_node = crate::mihomo::Server {
+        id: "de-plain".into(),
+        name: "Germany Plain".into(),
+        protocol: "vless".into(),
+        host: "example.com".into(),
+        port: 443,
+        is_active: true,
+        is_pool_selected: false,
+        is_priority: false,
+        ping_ms: 25,
+        provider: None,
+        provider_name: None,
+        is_pool: false,
+        resolved_ip: None,
+    };
+
+    assert!(
+        gaming_enable_blocked_by_bs(&cfg, Some(&plain_node)),
+        "whitelist.enabled=true must block gaming even when active server has no BS tag"
+    );
+    assert!(
+        gaming_enable_blocked_by_bs(&cfg, None),
+        "whitelist.enabled=true must block gaming even when active server lookup fails (None)"
+    );
+
+    cfg.whitelist.enabled = false;
+    assert!(
+        !gaming_enable_blocked_by_bs(&cfg, Some(&plain_node)),
+        "whitelist.enabled=false on plain node must allow gaming"
     );
 }

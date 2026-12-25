@@ -112,17 +112,19 @@
         assert!(!api_prod.contains("iptables -t mangle -C PREROUTING -j xkeen"), "api.rs checks must use -w 2");
         assert!(!wd_prod.contains("iptables -t mangle -S 2>/dev/null"), "watchdog must use -w 2 for status checks");
 
-        let mut gaming_cfg = config::GamingConfig::default();
-        gaming_cfg.enabled = true;
-        gaming_cfg.mode = config::GamingMode::Compatibility;
-        gaming_cfg.devices.push(config::GamingDevice {
-            mac: "AA:BB:CC:DD:EE:01".into(),
-            ip: "192.168.1.50".into(),
-            ipv6: Vec::new(),
-            name: "PC".into(),
+        let gaming_cfg = config::GamingConfig {
             enabled: true,
-            server: None,
-        });
+            mode: config::GamingMode::Compatibility,
+            devices: vec![config::GamingDevice {
+                mac: "AA:BB:CC:DD:EE:01".into(),
+                ip: "192.168.1.50".into(),
+                ipv6: Vec::new(),
+                name: "PC".into(),
+                enabled: true,
+                server: None,
+            }],
+            ..Default::default()
+        };
 
         let (g_cleanup, g_setup, _) = build_gaming_full_tunnel_commands(&gaming_cfg, 5000, 5001, 1053);
         for cmd in g_cleanup.split(';') {
@@ -174,11 +176,13 @@
     fn regression_bug_133_adguard_config_patch_keeps_background_state() {
         // Баг 133: POST /api/adguard/config целиком заменял config.adguard снимком со страницы:
         // сохранение «хоста» откатывало найденный сторожем порт и включение.
-        let mut current = crate::config::AdGuardConfig::default();
-        current.enabled = true;
-        current.dns_port = 5354;
-        current.integration_choice_locked = true;
-        current.password = Some("secret".to_string());
+        let current = crate::config::AdGuardConfig {
+            enabled: true,
+            dns_port: 5354,
+            integration_choice_locked: true,
+            password: Some("secret".to_string()),
+            ..Default::default()
+        };
         let patch = serde_json::json!({ "host": "10.0.0.5", "enabled": false, "password": "******" });
         let merged = merge_adguard_config_patch(&current, &patch).unwrap();
         assert_eq!(merged.host, "10.0.0.5");
@@ -340,12 +344,9 @@
 
         // Применяем изменение к конфигу:
         cfg.whitelist.devices.push(dev1);
-        match change {
-            super::super::WhitelistModeChange::PerDeviceList => {
-                cfg.whitelist.enabled = true;
-                cfg.whitelist.enabled_by = config::WhitelistEnabledBy::Devices;
-            }
-            _ => {}
+        if change == super::super::WhitelistModeChange::PerDeviceList {
+            cfg.whitelist.enabled = true;
+            cfg.whitelist.enabled_by = config::WhitelistEnabledBy::Devices;
         }
 
         // Проверяем iptables: для PerDeviceList генерируются правила только для 192.168.1.100,
@@ -1624,19 +1625,21 @@ mod core_tests {
 
     #[test]
     fn test_sync_gaming_full_tunnel_creates_tproxy_policy_routing_and_cleanup() {
-        let mut cfg = config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = config::GamingMode::Compatibility;
-        cfg.devices = vec![
-            config::GamingDevice {
-                name: "Big PC".into(),
-                ip: "192.168.1.118".into(),
-                mac: "fc:22:1c:37:48:55".into(),
-                ipv6: vec!["2001:db8::1".into(), "fe80::1234".into()],
-                enabled: true,
-                server: Some("PROXY".into()),
-            }
-        ];
+        let mut cfg = config::GamingConfig {
+            enabled: true,
+            mode: config::GamingMode::Compatibility,
+            devices: vec![
+                config::GamingDevice {
+                    name: "Big PC".into(),
+                    ip: "192.168.1.118".into(),
+                    mac: "fc:22:1c:37:48:55".into(),
+                    ipv6: vec!["2001:db8::1".into(), "fe80::1234".into()],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                }
+            ],
+            ..Default::default()
+        };
 
         // 1. Проверяем генерацию правил в режиме совместимости
         let (cleanup_cmd, setup_cmds, conntrack_cmds) = build_gaming_full_tunnel_commands(&cfg, 5000, 5001, 1053);
@@ -1740,19 +1743,21 @@ mod core_tests {
 
     #[tokio::test]
     async fn test_sync_gaming_full_tunnel_tcp_and_udp_rules_generation() {
-        let mut cfg = config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = config::GamingMode::Compatibility;
-        cfg.devices = vec![
-            config::GamingDevice {
-                name: "Big PC".into(),
-                ip: "192.168.1.118".into(),
-                mac: "fc:22:1c:37:48:55".into(),
-                ipv6: vec![],
-                enabled: true,
-                server: Some("PROXY".into()),
-            }
-        ];
+        let mut cfg = config::GamingConfig {
+            enabled: true,
+            mode: config::GamingMode::Compatibility,
+            devices: vec![
+                config::GamingDevice {
+                    name: "Big PC".into(),
+                    ip: "192.168.1.118".into(),
+                    mac: "fc:22:1c:37:48:55".into(),
+                    ipv6: vec![],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                }
+            ],
+            ..Default::default()
+        };
 
         let res = sync_gaming_full_tunnel(&cfg, 5000, 5001, 1053).await;
         assert!(res.is_ok(), "sync_gaming_full_tunnel must succeed without errors");
@@ -1764,19 +1769,21 @@ mod core_tests {
 
     #[test]
     fn test_gaming_dns_redirect_respects_adguard_port() {
-        let mut cfg = config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = config::GamingMode::Compatibility;
-        cfg.devices = vec![
-            config::GamingDevice {
-                name: "Gaming Rig".into(),
-                ip: "192.168.2.63".into(),
-                mac: "aa:bb:cc:dd:ee:ff".into(),
-                ipv6: vec![],
-                enabled: true,
-                server: Some("PROXY".into()),
-            }
-        ];
+        let cfg = config::GamingConfig {
+            enabled: true,
+            mode: config::GamingMode::Compatibility,
+            devices: vec![
+                config::GamingDevice {
+                    name: "Gaming Rig".into(),
+                    ip: "192.168.2.63".into(),
+                    mac: "aa:bb:cc:dd:ee:ff".into(),
+                    ipv6: vec![],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                }
+            ],
+            ..Default::default()
+        };
 
         // AdGuard enabled: redirect to 5354
         let (_, setup_adguard, _) = build_gaming_full_tunnel_commands(&cfg, 5000, 5001, 5354);
@@ -1795,27 +1802,29 @@ mod core_tests {
     #[test]
     fn test_gaming_full_tunnel_rfc1918_exclusions_and_ip_validation() {
         // SEC-09 & HC-06: Test RFC1918 exclusions and strict IP parsing
-        let mut cfg = config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = config::GamingMode::Compatibility;
-        cfg.devices = vec![
-            config::GamingDevice {
-                name: "Legit PC".into(),
-                ip: "192.168.1.100".into(),
-                mac: "aa:bb:cc:dd:ee:ff".into(),
-                ipv6: vec![],
-                enabled: true,
-                server: Some("PROXY".into()),
-            },
-            config::GamingDevice {
-                name: "Injected Device".into(),
-                ip: "192.168.1.100; rm -rf /".into(),
-                mac: "11:22:33:44:55:66".into(),
-                ipv6: vec![],
-                enabled: true,
-                server: Some("PROXY".into()),
-            },
-        ];
+        let cfg = config::GamingConfig {
+            enabled: true,
+            mode: config::GamingMode::Compatibility,
+            devices: vec![
+                config::GamingDevice {
+                    name: "Legit PC".into(),
+                    ip: "192.168.1.100".into(),
+                    mac: "aa:bb:cc:dd:ee:ff".into(),
+                    ipv6: vec![],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                },
+                config::GamingDevice {
+                    name: "Injected Device".into(),
+                    ip: "192.168.1.100; rm -rf /".into(),
+                    mac: "11:22:33:44:55:66".into(),
+                    ipv6: vec![],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                },
+            ],
+            ..Default::default()
+        };
 
         let (_, setup_cmds, conntrack_cmds) = build_gaming_full_tunnel_commands(&cfg, 5000, 5001, 1053);
         let all_cmds = setup_cmds.join("\n");
@@ -1838,19 +1847,21 @@ mod core_tests {
     #[test]
     fn test_gaming_ndm_hook_and_regression_safety() {
         // Anti-regression: NDM hook header must support nat, mangle and filter (IPv6), and conntrack must never be in hook
-        let mut cfg = config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = config::GamingMode::Compatibility;
-        cfg.devices = vec![
-            config::GamingDevice {
-                name: "Console".into(),
-                ip: "192.168.1.150".into(),
-                mac: "aa:bb:cc:dd:ee:ff".into(),
-                ipv6: vec!["2001:db8::2".into()],
-                enabled: true,
-                server: Some("PROXY".into()),
-            }
-        ];
+        let cfg = config::GamingConfig {
+            enabled: true,
+            mode: config::GamingMode::Compatibility,
+            devices: vec![
+                config::GamingDevice {
+                    name: "Console".into(),
+                    ip: "192.168.1.150".into(),
+                    mac: "aa:bb:cc:dd:ee:ff".into(),
+                    ipv6: vec!["2001:db8::2".into()],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                }
+            ],
+            ..Default::default()
+        };
 
         let (cleanup_cmd, setup_cmds, conntrack_cmds) = build_gaming_full_tunnel_commands(&cfg, 5000, 5001, 1053);
 
@@ -1883,35 +1894,37 @@ mod core_tests {
     #[test]
     fn test_gaming_full_tunnel_cidr_ip_and_deduplication() {
         // Anti-regression: Test CIDR notation in dev.ip, duplicate IP deduplication, and MAC validation
-        let mut cfg = config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = config::GamingMode::Compatibility;
-        cfg.devices = vec![
-            config::GamingDevice {
-                name: "Device With CIDR".into(),
-                ip: "192.168.1.118/32".into(),
-                mac: "fc:22:1c:37:48:55".into(),
-                ipv6: vec!["2001:db8::1/64".into()],
-                enabled: true,
-                server: Some("PROXY".into()),
-            },
-            config::GamingDevice {
-                name: "Duplicate IP Device".into(),
-                ip: "192.168.1.118".into(),
-                mac: "aa:bb:cc:dd:ee:ff".into(),
-                ipv6: vec![],
-                enabled: true,
-                server: Some("PROXY".into()),
-            },
-            config::GamingDevice {
-                name: "Device With Zero MAC".into(),
-                ip: "192.168.1.119".into(),
-                mac: "00:00:00:00:00:00".into(),
-                ipv6: vec![],
-                enabled: true,
-                server: Some("PROXY".into()),
-            },
-        ];
+        let cfg = config::GamingConfig {
+            enabled: true,
+            mode: config::GamingMode::Compatibility,
+            devices: vec![
+                config::GamingDevice {
+                    name: "Device With CIDR".into(),
+                    ip: "192.168.1.118/32".into(),
+                    mac: "fc:22:1c:37:48:55".into(),
+                    ipv6: vec!["2001:db8::1/64".into()],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                },
+                config::GamingDevice {
+                    name: "Duplicate IP Device".into(),
+                    ip: "192.168.1.118".into(),
+                    mac: "aa:bb:cc:dd:ee:ff".into(),
+                    ipv6: vec![],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                },
+                config::GamingDevice {
+                    name: "Device With Zero MAC".into(),
+                    ip: "192.168.1.119".into(),
+                    mac: "00:00:00:00:00:00".into(),
+                    ipv6: vec![],
+                    enabled: true,
+                    server: Some("PROXY".into()),
+                },
+            ],
+            ..Default::default()
+        };
 
         let (cleanup_cmd, setup_cmds, conntrack_cmds) = build_gaming_full_tunnel_commands(&cfg, 5000, 5001, 1053);
         let all_cmds = setup_cmds.join("\n");
@@ -1962,7 +1975,7 @@ mod core_tests {
             assert!(["PROXY", "GLOBAL", "Fastest", "Fallback", "DIRECT", "REJECT"].contains(&name));
         }
 
-        let servers = vec![
+        let servers = [
             crate::mihomo::Server {
                 id: "PROXY".into(),
                 name: "🌐 PROXY".into(),
@@ -2249,7 +2262,7 @@ mod core_tests {
                     }
                     // Берём команду до `;`, `|`, `&&`, `||`, `"`, `'`
                     let cmd_end = after_space
-                        .find(|c| c == ';' || c == '|' || c == '"' || c == '\'')
+                        .find([';', '|', '"', '\''])
                         .unwrap_or(after_space.len());
                     let cmd_args = &after_space[..cmd_end];
                     // Если -w уже в начале (`-w ` или `-w2`) или в аргументах (` -w ` или ` -w` в конце)
@@ -2274,21 +2287,23 @@ mod core_tests {
 
     #[test]
     fn regression_bug_29b_set_features_keeps_devices_and_enabled() {
-        let mut cur = crate::config::ZapretConfig::default();
-        cur.enabled = true;
-        cur.excluded_devices = vec!["192.168.1.50".to_string(), "aa:bb:cc:dd:ee:ff".to_string()];
-        cur.custom_entries = vec![crate::config::ZapretCustomEntry {
-            domain: "example.com".into(),
+        let cur = crate::config::ZapretConfig {
             enabled: true,
-            cdns: vec!["cdn.example.com".into()],
-        }];
-        cur.engine = "v1".to_string();
-        cur.period_saved_bytes = 12345;
-        cur.last_update_check = Some("2026-11-12".to_string());
-        cur.update_available = true;
-        cur.latest_version = Some("2.4.0".to_string());
-        cur.hybrid_youtube = true;
-        cur.hybrid_discord = true;
+            excluded_devices: vec!["192.168.1.50".to_string(), "aa:bb:cc:dd:ee:ff".to_string()],
+            custom_entries: vec![crate::config::ZapretCustomEntry {
+                domain: "example.com".into(),
+                enabled: true,
+                cdns: vec!["cdn.example.com".into()],
+            }],
+            engine: "v1".to_string(),
+            period_saved_bytes: 12345,
+            last_update_check: Some("2026-11-12".to_string()),
+            update_available: true,
+            latest_version: Some("2.4.0".to_string()),
+            hybrid_youtube: true,
+            hybrid_discord: true,
+            ..Default::default()
+        };
 
         let req = ZapretFeatures {
             enabled: Some(false),
@@ -2320,27 +2335,29 @@ mod core_tests {
         assert_eq!(merged.last_update_check, cur.last_update_check);
         assert_eq!(merged.update_available, cur.update_available);
         assert_eq!(merged.latest_version, cur.latest_version);
-        assert_eq!(merged.enabled, false);
-        assert_eq!(merged.hybrid_youtube, false);
-        assert_eq!(merged.aggressive_dpi, true);
-        assert_eq!(merged.smart_tv_mode, true);
+        assert!(!merged.enabled);
+        assert!(!merged.hybrid_youtube);
+        assert!(merged.aggressive_dpi);
+        assert!(merged.smart_tv_mode);
         assert_eq!(merged.custom_args, Some("--custom-test".into()));
 
         let reset = reset_zapret_features(&cur);
-        assert_eq!(reset.enabled, true);
+        assert!(reset.enabled);
         assert_eq!(reset.excluded_devices, cur.excluded_devices);
         assert_eq!(reset.custom_entries, cur.custom_entries);
         assert_eq!(reset.engine, "v1");
         assert_eq!(reset.period_saved_bytes, 12345);
-        assert_eq!(reset.aggressive_dpi, false);
+        assert!(!reset.aggressive_dpi);
         assert_eq!(reset.custom_args, None);
     }
 
     #[test]
     fn regression_bug_26b_community_hostlist_not_duplicated() {
         let base_with_community = "# Manual user hosts\nuser-site.org\nanother-user.com\n\n# --- START COMMUNITY HOSTLIST ---\ncomm1.org\ncomm2.org\n# --- END COMMUNITY HOSTLIST ---\n";
-        let mut cfg = crate::config::ZapretConfig::default();
-        cfg.community_hostlist_enabled = false;
+        let cfg = crate::config::ZapretConfig {
+            community_hostlist_enabled: false,
+            ..Default::default()
+        };
 
         // When community_hostlist_enabled is false, community block should be stripped
         let synced = sync_zapret_hosts_content(base_with_community, &cfg);
@@ -2408,8 +2425,8 @@ mod core_tests {
 
         let final_cfg = state.config.read().await;
         assert_eq!(final_cfg.zapret.engine, "v2");
-        assert_eq!(final_cfg.zapret.discord_voice_udp, true);
-        assert_eq!(final_cfg.zapret.smart_tv_mode, true);
+        assert!(final_cfg.zapret.discord_voice_udp);
+        assert!(final_cfg.zapret.smart_tv_mode);
 
         let final_yaml = tokio::fs::read_to_string(&yaml_path).await.unwrap();
         assert!(final_yaml.contains("rules:"), "YAML must be rebuilt and saved");
@@ -2417,8 +2434,10 @@ mod core_tests {
 
     #[test]
     fn regression_bug_5b_manual_gaming_blocked_by_bs() {
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.whitelist_providers = vec!["bs-sub".into()];
+        let cfg = crate::config::AppConfig {
+            whitelist_providers: vec!["bs-sub".into()],
+            ..Default::default()
+        };
         let srv = |name: &str, prov: Option<&str>| crate::mihomo::Server {
             id: name.into(), name: name.into(), protocol: "vless".into(), host: "h".into(), port: 443,
             is_active: true, is_pool_selected: false, is_priority: false, ping_ms: 0, provider: prov.map(String::from),
@@ -3041,13 +3060,15 @@ mod core_tests {
 
     #[test]
     fn regression_bug_111b_preset_keeps_unrelated_flags() {
-        let mut zcfg = crate::config::ZapretConfig::default();
-        zcfg.bypass_torrents = true;
-        zcfg.bypass_github = true;
-        zcfg.bypass_adult = true;
-        zcfg.hybrid_discord = true;
-        zcfg.discord_voice_udp = true;
-        zcfg.smart_tv_mode = true;
+        let mut zcfg = crate::config::ZapretConfig {
+            bypass_torrents: true,
+            bypass_github: true,
+            bypass_adult: true,
+            hybrid_discord: true,
+            discord_voice_udp: true,
+            smart_tv_mode: true,
+            ..Default::default()
+        };
 
         apply_zapret_preset(&mut zcfg, "youtube", None).unwrap();
         assert!(zcfg.youtube_turbo);
@@ -3059,12 +3080,14 @@ mod core_tests {
         assert!(zcfg.discord_voice_udp, "youtube preset must keep discord_voice_udp");
         assert!(zcfg.smart_tv_mode, "youtube preset must keep smart_tv_mode");
 
-        let mut zcfg_dc = crate::config::ZapretConfig::default();
-        zcfg_dc.bypass_torrents = true;
-        zcfg_dc.bypass_github = true;
-        zcfg_dc.bypass_adult = true;
-        zcfg_dc.youtube_turbo = true;
-        zcfg_dc.hybrid_youtube = true;
+        let mut zcfg_dc = crate::config::ZapretConfig {
+            bypass_torrents: true,
+            bypass_github: true,
+            bypass_adult: true,
+            youtube_turbo: true,
+            hybrid_youtube: true,
+            ..Default::default()
+        };
 
         apply_zapret_preset(&mut zcfg_dc, "discord", None).unwrap();
         assert!(zcfg_dc.hybrid_discord);
@@ -3114,11 +3137,13 @@ mod core_tests {
 
     #[test]
     fn regression_bug_66b_whitelist_patch_applies_only_given_fields() {
-        let mut wl = crate::config::WhitelistConfig::default();
-        wl.enabled = true;
-        wl.auto_by_failover = true;
-        wl.follow_failover = true;
-        wl.custom_domains = vec!["my-bank.ru".into()];
+        let mut wl = crate::config::WhitelistConfig {
+            enabled: true,
+            auto_by_failover: true,
+            follow_failover: true,
+            custom_domains: vec!["my-bank.ru".into()],
+            ..Default::default()
+        };
 
         let patch: crate::api::routing::WhitelistUpdateReq = serde_json::from_value(serde_json::json!({
             "auto_by_failover": false
@@ -3387,11 +3412,16 @@ mod core_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn regression_toggle_gaming_returns_effective_enabled_and_scan_cdn_avoids_routing_lock() {
+    #[test]
+    fn regression_toggle_gaming_returns_effective_enabled_and_scan_cdn_avoids_routing_lock() {
         let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
         crate::mihomo::clear_proxies_cache_for_test();
         let dir = std::env::temp_dir().join(format!(
             "xkeen-reg-gaming-{}-{}",
@@ -3506,6 +3536,7 @@ mod core_tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[tokio::test]
@@ -3531,9 +3562,11 @@ mod core_tests {
         assert_eq!(parsed_empty["ok"], false, "пустой stdout при проверке ссылок не должен считаться валидным");
 
         // 2. build_probe_args включает -vk, -salt, -n 5 и --exact-workers
-        let mut cfg = config::VkTurnConfig::default();
-        cfg.peer = "1.2.3.4:46000".into();
-        cfg.password = "pw".into();
+        let cfg = config::VkTurnConfig {
+            peer: "1.2.3.4:46000".into(),
+            password: "pw".into(),
+            ..Default::default()
+        };
         let probe_args = crate::api::vkturn::build_probe_args(&cfg, &["probeHash123".into()], "probe_uds", "salt123");
         assert!(probe_args.windows(2).any(|w| w == ["-vk", "probeHash123"]));
         assert!(probe_args.windows(2).any(|w| w == ["-salt", "salt123"]));
@@ -3653,7 +3686,8 @@ mod core_tests {
         use axum::{extract::State as AxumState, http::HeaderMap, routing::{get, post}, Json as AxumJson, Router};
         use std::sync::{Arc, Mutex};
 
-        let recorded_hosts: Arc<Mutex<Vec<(String, String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        type RecordedHost = (String, String, Option<String>);
+        let recorded_hosts: Arc<Mutex<Vec<RecordedHost>>> = Arc::new(Mutex::new(Vec::new()));
         let save_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
 
         let mock_rci = Router::new()
@@ -3819,8 +3853,16 @@ mod core_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn regression_add_provider_wires_groups_and_switch_self_heals_unwired_provider() {
+    #[test]
+    fn regression_add_provider_wires_groups_and_switch_self_heals_unwired_provider() {
+        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
         use axum::{
             extract::{Path as AxumPath, State as AxumState},
             http::StatusCode,
@@ -3829,9 +3871,6 @@ mod core_tests {
         };
         use std::sync::{Arc, Mutex};
 
-        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         crate::mihomo::clear_proxies_cache_for_test();
 
         let dir = std::env::temp_dir().join(format!("xkeen_prov_wiring_{}", crate::auth::random_hex(6)));
@@ -3995,6 +4034,7 @@ rules:
         mihomo_srv.abort();
         crate::mihomo::clear_proxies_cache_for_test();
         let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]

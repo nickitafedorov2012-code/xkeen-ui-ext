@@ -188,7 +188,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         let is_active_vkturn = act_id == crate::vkturn::PROXY_NAME || act_name == crate::vkturn::PROXY_NAME;
         let is_manual_active = {
             let last_act = LAST_ACTIVATED_SERVER.lock().await;
-            last_act.as_ref().map_or(false, |(id, _, manual)| (id == act_id || (is_active_vkturn && id == crate::vkturn::PROXY_NAME)) && *manual)
+            last_act.as_ref().is_some_and(|(id, _, manual)| (id == act_id || (is_active_vkturn && id == crate::vkturn::PROXY_NAME)) && *manual)
         };
         let is_manual_vkturn = is_active_vkturn && is_manual_active;
         let vkturn_tunnel_ready = if is_active_vkturn {
@@ -293,7 +293,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         // Активный сервер сбоит (пинг <= 0 или пинг > threshold). Отбираем живых кандидатов по 4-уровневой иерархии.
         let mut q_ids = std::collections::HashSet::new();
         if cfg.failover.quarantine_enabled {
-            for (id, _) in &pings {
+            for id in pings.keys() {
                 if is_quarantined(id).await {
                     q_ids.insert(id.clone());
                 }
@@ -309,14 +309,14 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
             let tier1_cands: Vec<String> = candidates.iter()
                 .filter(|id| {
                     servers.iter().find(|s| &s.id == *id)
-                        .map_or(true, |s| !is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg))
+                        .is_none_or(|s| !is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg))
                 })
                 .cloned()
                 .collect();
             let tier2_cands: Vec<String> = candidates.iter()
                 .filter(|id| {
                     servers.iter().find(|s| &s.id == *id)
-                        .map_or(false, |s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg))
+                        .is_some_and(|s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg))
                 })
                 .cloned()
                 .collect();
@@ -454,7 +454,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
     let is_active_vkturn = active.id == crate::vkturn::PROXY_NAME || active.name == crate::vkturn::PROXY_NAME;
     let is_manual_active = {
         let last_act = LAST_ACTIVATED_SERVER.lock().await;
-        last_act.as_ref().map_or(false, |(id, _, manual)| (id == &active.id || (is_active_vkturn && id == crate::vkturn::PROXY_NAME)) && *manual)
+        last_act.as_ref().is_some_and(|(id, _, manual)| (id == &active.id || (is_active_vkturn && id == crate::vkturn::PROXY_NAME)) && *manual)
     };
     let is_manual_vkturn = is_active_vkturn && is_manual_active;
     let vkturn_tunnel_ready = if is_active_vkturn {
@@ -583,15 +583,18 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                     }
                 }
                 select_failover_target_tiered(
-                    true,
-                    &chain_candidates,
-                    &cand_servers,
-                    &active.id,
+                    &FailoverTargetParams {
+                        has_chain: true,
+                        chain_candidate_ids: &chain_candidates,
+                        all_servers: &cand_servers,
+                        active_id: &active.id,
+                        smart_failover_enabled: cfg.failover.smart_failover_enabled,
+                        provider_chain: &[],
+                        pings: &pings,
+                        threshold,
+                    },
                     |id| q_ids.contains(id),
                     |s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg),
-                    cfg.failover.smart_failover_enabled,
-                    &pings,
-                    threshold,
                 )
             }
         } else {
@@ -613,17 +616,19 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                         }
                     }
                 }
-                select_failover_target_tiered_with_provider_chain(
-                    false,
-                    &[],
-                    &cand_servers,
-                    &active.id,
+                select_failover_target_tiered(
+                    &FailoverTargetParams {
+                        has_chain: false,
+                        chain_candidate_ids: &[],
+                        all_servers: &cand_servers,
+                        active_id: &active.id,
+                        smart_failover_enabled: cfg.failover.smart_failover_enabled,
+                        provider_chain: &effective_providers,
+                        pings: &pings,
+                        threshold,
+                    },
                     |id| q_ids.contains(id),
                     |s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg),
-                    cfg.failover.smart_failover_enabled,
-                    &effective_providers,
-                    &pings,
-                    threshold,
                 )
             }
         };
@@ -711,7 +716,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         // Если активный сервер уже совпадает с целевым сервером Canary, сбрасываем стадию
         {
             let mut canary_guard = CANARY_STAGE.lock().await;
-            if canary_guard.as_ref().map_or(false, |c| c.target_id == active.id) {
+            if canary_guard.as_ref().is_some_and(|c| c.target_id == active.id) {
                 *canary_guard = None;
             }
         }
@@ -793,7 +798,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
             for s in higher {
                 if cfg.failover.quarantine_enabled && is_quarantined(&s.id).await {
                     if let Some(rem) = get_quarantine_remaining(&s.id).await {
-                        let mins = (rem + 59) / 60;
+                        let mins = rem.div_ceil(60);
                         checked_higher_notes.push(format!("'{}': в карантине (осталось {} мин)", s.name, mins));
                     }
                 } else {
@@ -816,7 +821,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                             let canary_guard = CANARY_STAGE.lock().await;
                             canary_guard
                                 .as_ref()
-                                .map_or(false, |c| c.target_id == pri.id && c.from_id == active.id)
+                                .is_some_and(|c| c.target_id == pri.id && c.from_id == active.id)
                         };
 
                         if !is_same_target {
@@ -898,7 +903,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                         let mut canary_guard = CANARY_STAGE.lock().await;
 
                         // Проверяем, что за время сетевого запроса состояние не сбросилось
-                        if !canary_guard.as_ref().map_or(false, |c| c.target_id == pri.id) {
+                        if !canary_guard.as_ref().is_some_and(|c| c.target_id == pri.id) {
                             return Ok("Canary: тест кандидата прерван или заменён".to_string());
                         }
 
@@ -1196,20 +1201,21 @@ pub async fn run_device_check(state: &AppState) -> Result<String, String> {
         let is_bs_fn = |s: &Server| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg);
 
         let decision = evaluate_device_failover(
-            ip,
-            cur,
-            &dr.servers,
-            cur_ping,
-            threshold,
-            dr.auto_restore,
-            has_live_traffic,
-            is_blackhole,
-            &all_servers,
-            &higher_pings,
-            &candidate_pings,
+            &DeviceFailoverParams {
+                cur,
+                servers_chain: &dr.servers,
+                cur_ping,
+                threshold,
+                auto_restore: dr.auto_restore,
+                has_live_traffic,
+                is_blackhole,
+                all_servers: &all_servers,
+                higher_pings: &higher_pings,
+                candidate_pings: &candidate_pings,
+                smart_failover_enabled: cfg.failover.smart_failover_enabled,
+            },
             |id| q_ids.contains(id),
             is_bs_fn,
-            cfg.failover.smart_failover_enabled,
         );
 
         match decision {

@@ -150,11 +150,9 @@ async fn run_bot_loop(state: AppState) {
         };
 
         // Однократная регистрация списка команд в Telegram (кнопка «Меню»)
-        if !commands_registered {
-            if register_commands(&http, &token).await.is_ok() {
-                commands_registered = true;
-                log_i!("[BOT] Расширенное меню команд успешно зарегистрировано в Telegram Bot API");
-            }
+        if !commands_registered && register_commands(&http, &token).await.is_ok() {
+            commands_registered = true;
+            log_i!("[BOT] Расширенное меню команд успешно зарегистрировано в Telegram Bot API");
         }
 
         // Запрос обновлений методом Long Polling (getUpdates)
@@ -1425,52 +1423,21 @@ async fn bot_toggle_adblock(state: &AppState) -> Result<bool, String> {
 }
 
 async fn bot_add_force_domain(state: &AppState, domain: &str) -> Result<(), String> {
-    let mut tx = crate::transaction::ConfigTx::begin(state).await?;
-    tx.config_mut().direct_domains.retain(|d| !d.eq_ignore_ascii_case(domain));
-    if !tx.config().force_domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
-        tx.config_mut().force_domains.push(domain.to_string());
-    }
-    let raw_yaml = tx.read_yaml().await?;
-    let (new_yaml, _) = crate::routing::apply_routing(&raw_yaml, tx.config())
-        .map_err(|e| format!("Ошибка роутинга: {e}"))?;
-    tx.set_yaml(new_yaml)?;
-    tx.commit_and_reload().await?;
-    let cfg_snap = tx.config().clone();
-    drop(tx);
-    let _ = crate::override_sync::sync_from_config(&cfg_snap, &[]).await;
-    Ok(())
+    crate::api::mutate_global_domain_rule(state, domain, crate::api::DomainRuleAction::AddForce)
+        .await
+        .map(|_| ())
 }
 
 async fn bot_add_direct_domain(state: &AppState, domain: &str) -> Result<(), String> {
-    let mut tx = crate::transaction::ConfigTx::begin(state).await?;
-    tx.config_mut().force_domains.retain(|d| !d.eq_ignore_ascii_case(domain));
-    if !tx.config().direct_domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
-        tx.config_mut().direct_domains.push(domain.to_string());
-    }
-    let raw_yaml = tx.read_yaml().await?;
-    let (new_yaml, _) = crate::routing::apply_routing(&raw_yaml, tx.config())
-        .map_err(|e| format!("Ошибка роутинга: {e}"))?;
-    tx.set_yaml(new_yaml)?;
-    tx.commit_and_reload().await?;
-    let cfg_snap = tx.config().clone();
-    drop(tx);
-    let _ = crate::override_sync::sync_from_config(&cfg_snap, &[]).await;
-    Ok(())
+    crate::api::mutate_global_domain_rule(state, domain, crate::api::DomainRuleAction::AddDirect)
+        .await
+        .map(|_| ())
 }
 
 async fn bot_remove_domain_rules(state: &AppState, domain: &str) -> Result<(), String> {
-    let mut tx = crate::transaction::ConfigTx::begin(state).await?;
-    tx.config_mut().force_domains.retain(|d| !d.eq_ignore_ascii_case(domain));
-    tx.config_mut().direct_domains.retain(|d| !d.eq_ignore_ascii_case(domain));
-    let raw_yaml = tx.read_yaml().await?;
-    let (new_yaml, _) = crate::routing::apply_routing(&raw_yaml, tx.config())
-        .map_err(|e| format!("Ошибка роутинга: {e}"))?;
-    tx.set_yaml(new_yaml)?;
-    tx.commit_and_reload().await?;
-    let cfg_snap = tx.config().clone();
-    drop(tx);
-    let _ = crate::override_sync::sync_from_config(&cfg_snap, &[]).await;
-    Ok(())
+    crate::api::mutate_global_domain_rule(state, domain, crate::api::DomainRuleAction::Remove)
+        .await
+        .map(|_| ())
 }
 
 // ----------------- Базовые вызовы Telegram Bot API -----------------
@@ -1925,5 +1892,29 @@ mod tests {
         let key = server_callback_key(long_id);
         assert!(key.starts_with("srv:"));
         assert!(key.len() <= 64, "Telegram callback_data must be <= 64 bytes, got {}", key.len());
+    }
+
+    #[test]
+    fn regression_medium_13_bot_delegates_domain_mutations_to_api_domains() {
+        let src = include_str!("bot.rs");
+        for fn_name in [
+            "async fn bot_add_force_domain(",
+            "async fn bot_add_direct_domain(",
+            "async fn bot_remove_domain_rules(",
+        ] {
+            let body = src
+                .split(fn_name)
+                .nth(1)
+                .and_then(|s| s.split("\n}\n").next().or_else(|| s.split("\r\n}\r\n").next()))
+                .expect("bot domain helper must exist");
+            assert!(
+                body.contains("crate::api::mutate_global_domain_rule("),
+                "{fn_name} must delegate to crate::api::mutate_global_domain_rule"
+            );
+            assert!(
+                !body.contains("override_sync::sync_from_config"),
+                "{fn_name} must not block on inline override_sync::sync_from_config"
+            );
+        }
     }
 }

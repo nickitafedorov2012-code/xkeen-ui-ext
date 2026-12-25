@@ -278,7 +278,7 @@
             server: Some("srv".into()),
         };
         let out = apply_assignments(yaml, &[a], &[], &[]).unwrap();
-        assert!(out.contains("\nproxy-groups:# --- AUTO-DEVICE-GROUPS-BEGIN ---") == false);
+        assert!(!out.contains("\nproxy-groups:# --- AUTO-DEVICE-GROUPS-BEGIN ---"));
         assert!(out.contains("proxy-groups:\n# --- AUTO-DEVICE-GROUPS-BEGIN ---"));
         assert!(out.contains("rules:\n# --- AUTO-DEVICE-RULES-BEGIN ---"));
         // YAML остаётся валидным по структуре: маркеры на отдельных строках
@@ -471,15 +471,20 @@
     #[test]
     fn test_zapret_hybrid_precedence_over_force_domains() {
         let yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\nrules:\n  - MATCH,PROXY\n";
-        let mut app_cfg = crate::config::AppConfig::default();
-        app_cfg.force_domains = vec![
-            "github.com".to_string(),
-            "data.shirogames.com".to_string(),
-            "pornhub.com".to_string(),
-        ];
-        app_cfg.zapret.enabled = true;
-        app_cfg.zapret.bypass_github = true;
-        app_cfg.zapret.bypass_adult = true;
+        let app_cfg = crate::config::AppConfig {
+            force_domains: vec![
+                "github.com".to_string(),
+                "data.shirogames.com".to_string(),
+                "pornhub.com".to_string(),
+            ],
+            zapret: crate::config::ZapretConfig {
+                enabled: true,
+                bypass_github: true,
+                bypass_adult: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         let (applied, _) = apply_routing(yaml, &app_cfg).expect("apply_routing should succeed");
 
@@ -504,11 +509,16 @@
     #[test]
     fn test_user_force_domains_preserved_with_zapret_enabled() {
         let yaml = "port: 7890\nproxy-groups:\n  - name: PROXY\n    type: select\nrules:\n  - MATCH,PROXY\n";
-        let mut app_cfg = crate::config::AppConfig::default();
-        app_cfg.force_domains = vec!["youtube.com".to_string(), "discord.com".to_string()];
-        app_cfg.zapret.enabled = true;
-        app_cfg.zapret.hybrid_youtube = true;
-        app_cfg.zapret.hybrid_discord = true;
+        let app_cfg = crate::config::AppConfig {
+            force_domains: vec!["youtube.com".to_string(), "discord.com".to_string()],
+            zapret: crate::config::ZapretConfig {
+                enabled: true,
+                hybrid_youtube: true,
+                hybrid_discord: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         let (applied, _) = apply_routing(yaml, &app_cfg).expect("apply_routing should succeed");
 
@@ -527,13 +537,15 @@
 
     #[test]
     fn test_is_zapret_direct_domain_exact_matching() {
-        let mut zapret_cfg = crate::config::ZapretConfig::default();
-        zapret_cfg.enabled = true;
-        zapret_cfg.hybrid_youtube = true;
-        zapret_cfg.hybrid_discord = true;
-        zapret_cfg.bypass_github = true;
-        zapret_cfg.bypass_torrents = true;
-        zapret_cfg.bypass_adult = true;
+        let zapret_cfg = crate::config::ZapretConfig {
+            enabled: true,
+            hybrid_youtube: true,
+            hybrid_discord: true,
+            bypass_github: true,
+            bypass_torrents: true,
+            bypass_adult: true,
+            ..Default::default()
+        };
 
         // Exact matches and subdomains
         assert!(is_zapret_direct_domain("github.com", &zapret_cfg));
@@ -664,14 +676,19 @@ rules:
   - GEOIP,RU,DIRECT
   - MATCH,PROXY
 "#;
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.target_server = "LowPingNode".into();
-        cfg.platforms.discord = true;
-        cfg.platforms.steam = true;
-        cfg.platforms.xbox = true;
-        cfg.platforms.supercell = true;
-        cfg.custom_domains = vec!["customgame.com".into()];
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            target_server: "LowPingNode".into(),
+            platforms: crate::config::GamingPlatforms {
+                discord: true,
+                steam: true,
+                xbox: true,
+                supercell: true,
+                ..Default::default()
+            },
+            custom_domains: vec!["customgame.com".into()],
+            ..Default::default()
+        };
 
         let providers = vec!["sub1".to_string()];
         let applied = apply_gaming_rules(yaml, &cfg, &providers).expect("Must apply gaming rules");
@@ -711,10 +728,12 @@ rules:
   - GEOIP,RU,DIRECT
   - MATCH,PROXY
 "#;
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::Compatibility;
-        cfg.target_server = "GameVPS".into();
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::Compatibility,
+            target_server: "GameVPS".into(),
+            ..Default::default()
+        };
         cfg.devices.push(crate::config::GamingDevice {
             mac: "00:11:22:33:44:55".into(),
             ip: "192.168.2.115".into(),
@@ -746,12 +765,17 @@ rules:
   - GEOIP,RU,DIRECT
   - MATCH,PROXY
 "#;
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::KnownServices;
-        cfg.target_server = "Fastest".into();
-        cfg.platforms.category_games = true;
-        cfg.platforms.steam = true;
+        let cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::KnownServices,
+            target_server: "Fastest".into(),
+            platforms: crate::config::GamingPlatforms {
+                category_games: true,
+                steam: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         let providers = vec![];
         let applied = apply_gaming_rules(yaml, &cfg, &providers).expect("Must apply known services mode");
@@ -765,10 +789,12 @@ rules:
     #[test]
     fn test_apply_gaming_filters_link_local_ipv6() {
         let yaml = "port: 7890\nproxy-groups:\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::Compatibility;
-        cfg.target_server = "Fastest".into();
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::Compatibility,
+            target_server: "Fastest".into(),
+            ..Default::default()
+        };
         cfg.devices.push(crate::config::GamingDevice {
             mac: "11:22:33:44:55:66".into(),
             ip: "192.168.2.50".into(),
@@ -827,9 +853,11 @@ rules:
         // 1. Игровые правила не должны стоять выше AdBlock, DIRECT и персональных доменных правил (DEV_DOMAINS).
         // 2. В режиме Compatibility custom_domains не должны применяться ко всем устройствам сети без привязки к игровым IP.
         let yaml = "port: 7890\nproxy-groups:\nrules:\n  - MATCH,DIRECT\n";
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.adblock_enabled = true;
-        cfg.direct_domains = vec!["direct-test.com".into()];
+        let mut cfg = crate::config::AppConfig {
+            adblock_enabled: true,
+            direct_domains: vec!["direct-test.com".into()],
+            ..Default::default()
+        };
         cfg.device_domain_rules.insert(
             "192.168.2.100".into(),
             vec![crate::config::DeviceDomainRule {
@@ -911,9 +939,11 @@ rules:
     fn regression_bug_17_single_disabled_gaming_device_must_stay_inactive() {
         // Баг 17: Единственное выключенное игровое устройство считалось активным из-за
         // запасного правила `len == 1`.
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::Compatibility;
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::Compatibility,
+            ..Default::default()
+        };
         cfg.devices.push(crate::config::GamingDevice {
             mac: "11:22:33:44:55:66".into(),
             ip: "192.168.2.50".into(),
@@ -936,10 +966,12 @@ rules:
     #[test]
     fn test_apply_gaming_target_server_order_in_proxies() {
         let yaml = "port: 7890\nproxy-groups:\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::Compatibility;
-        cfg.target_server = "Fastest".into();
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::Compatibility,
+            target_server: "Fastest".into(),
+            ..Default::default()
+        };
         cfg.devices.push(crate::config::GamingDevice {
             mac: "11:22:33:44:55:66".into(),
             ip: "192.168.2.50".into(),
@@ -961,10 +993,12 @@ rules:
     #[test]
     fn test_apply_gaming_excludes_disabled_devices_when_multiple() {
         let yaml = "port: 7890\nproxy-groups:\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::Compatibility;
-        cfg.target_server = "Fastest".into();
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::Compatibility,
+            target_server: "Fastest".into(),
+            ..Default::default()
+        };
         cfg.devices.push(crate::config::GamingDevice {
             mac: "11:11:11:11:11:11".into(),
             ip: "192.168.2.10".into(),
@@ -1012,10 +1046,12 @@ rules:
     #[test]
     fn test_apply_gaming_multiple_devices_with_custom_servers() {
         let yaml = "port: 7890\nproxy-groups:\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::Compatibility;
-        cfg.target_server = "Fastest".into();
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::Compatibility,
+            target_server: "Fastest".into(),
+            ..Default::default()
+        };
         cfg.devices.push(crate::config::GamingDevice {
             mac: "11:11:11:11:11:11".into(),
             ip: "192.168.2.10".into(),
@@ -1052,10 +1088,12 @@ rules:
     #[test]
     fn test_apply_gaming_bypass_ru_preset() {
         let yaml = "port: 7890\nproxy-groups:\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::BypassRu;
-        cfg.target_server = "Fastest".into();
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::BypassRu,
+            target_server: "Fastest".into(),
+            ..Default::default()
+        };
         cfg.devices.push(crate::config::GamingDevice {
             mac: "11:11:11:11:11:11".into(),
             ip: "192.168.2.10".into(),
@@ -1076,10 +1114,12 @@ rules:
     #[test]
     fn test_apply_gaming_bypass_ru_with_ruleset() {
         let yaml = "port: 7890\nrule-providers:\n  category-ru@domain: {}\n  category-ru@ipcidr: {}\nproxy-groups:\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::BypassRu;
-        cfg.target_server = "Fastest".into();
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::BypassRu,
+            target_server: "Fastest".into(),
+            ..Default::default()
+        };
         cfg.devices.push(crate::config::GamingDevice {
             mac: "11:11:11:11:11:11".into(),
             ip: "192.168.2.10".into(),
@@ -1164,11 +1204,16 @@ rules:
     fn test_bug18_rule_hierarchy_adblock_and_direct_precede_device_assignment() {
         // BUG-18: Rules hierarchy must be FIFO: AdBlock, Direct, Zapret hybrid must precede device rules
         let yaml = "port: 7890\nproxy-groups:\nrules:\n  - MATCH,PROXY\n";
-        let mut app_cfg = crate::config::AppConfig::default();
-        app_cfg.adblock_enabled = true;
-        app_cfg.direct_domains = vec!["mysite.direct.ru".to_string()];
-        app_cfg.zapret.enabled = true;
-        app_cfg.zapret.hybrid_youtube = true;
+        let mut app_cfg = crate::config::AppConfig {
+            adblock_enabled: true,
+            direct_domains: vec!["mysite.direct.ru".to_string()],
+            zapret: crate::config::ZapretConfig {
+                enabled: true,
+                hybrid_youtube: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         app_cfg.device_routing.insert(
             "192.168.1.55".into(),
             crate::config::DeviceRouting {
@@ -1231,8 +1276,10 @@ rules:
     fn test_anti_regression_exclude_filter_completely_removed_from_providers_in_apply_routing() {
         // Anti-regression: Exclude-filter in proxy-providers must be stripped to preserve all 13 servers
         let yaml = "proxy-providers:\n  myprov:\n    type: http\n    url: \"https://a.b/c\"\n    exclude-filter: '(?i)DIRECT|Russia|RU'\nproxy-groups:\n  - name: Fastest\n    type: url-test\n    use:\n      - myprov\nrules:\n  - MATCH,DIRECT\n";
-        let mut app_cfg = crate::config::AppConfig::default();
-        app_cfg.ignore_servers = vec!["BadNode".to_string()];
+        let app_cfg = crate::config::AppConfig {
+            ignore_servers: vec!["BadNode".to_string()],
+            ..Default::default()
+        };
         let mut filters = std::collections::BTreeMap::new();
         filters.insert("myprov".to_string(), "(?i)DIRECT|Russia|RU".to_string());
         let (out, _) = apply_routing_with_filters(yaml, &app_cfg, &mut filters).expect("applied");
@@ -1570,9 +1617,11 @@ rules:
         let device_pos = applied.find("DOMAIN-SUFFIX,device-specific.example").unwrap();
         assert!(direct_pos < device_pos && force_pos < device_pos);
 
-        let mut zapret = crate::config::ZapretConfig::default();
-        zapret.enabled = true;
-        zapret.hybrid_youtube = true;
+        let zapret = crate::config::ZapretConfig {
+            enabled: true,
+            hybrid_youtube: true,
+            ..Default::default()
+        };
         let with_auto_rules = apply_zapret_hybrid_rules_with_force(&applied, &zapret, &force)
             .expect("automatic Zapret rules must be generated");
         assert!(
@@ -1930,11 +1979,13 @@ rules:
         // Баг 32: Исключение устройства из Zapret работало только для LAN-трафика напрямую.
         // Hybrid-трафик через Mihomo DIRECT выходил из роутера через OUTPUT с адресом роутера и попадал в Zapret.
         // Исключение по MAC переводилось в IP через ARP только при старте.
-        let mut zapret_cfg = crate::config::ZapretConfig::default();
-        zapret_cfg.enabled = true;
-        zapret_cfg.hybrid_youtube = true;
-        // Устройство исключено по IP и по MAC:
-        zapret_cfg.excluded_devices = vec!["192.168.1.50".into(), "00:11:22:33:44:55".into()];
+        let zapret_cfg = crate::config::ZapretConfig {
+            enabled: true,
+            hybrid_youtube: true,
+            // Устройство исключено по IP и по MAC:
+            excluded_devices: vec!["192.168.1.50".into(), "00:11:22:33:44:55".into()],
+            ..Default::default()
+        };
 
         let mock_arp = "IP address       HW type     Flags       HW address            Mask     Device\n\
                         192.168.1.60     0x1         0x2         00:11:22:33:44:55     *        br0\n";
@@ -2037,13 +2088,15 @@ rules:
 
     #[test]
     fn test_whitelist_custom_domains() {
-        let mut wl_cfg = crate::config::WhitelistConfig::default();
-        wl_cfg.custom_domains = vec![
-            "https://my-internal-portal.ru/index.html".into(),
-            "www.special-bank.ru".into(),
-            "invalid domain name with spaces".into(),
-            "192.168.1.1".into(),
-        ];
+        let wl_cfg = crate::config::WhitelistConfig {
+            custom_domains: vec![
+                "https://my-internal-portal.ru/index.html".into(),
+                "www.special-bank.ru".into(),
+                "invalid domain name with spaces".into(),
+                "192.168.1.1".into(),
+            ],
+            ..Default::default()
+        };
 
         let all = get_all_whitelist_domains(&wl_cfg);
         assert_eq!(all.len(), DOMESTIC_WHITELIST_DOMAINS.len() + 2, "Must add exactly 2 valid custom domains");
@@ -2600,8 +2653,10 @@ rules:
   - MATCH,DIRECT
 "#;
 
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.disabled_providers = vec!["disabled_sub".to_string()];
+        let mut cfg = crate::config::AppConfig {
+            disabled_providers: vec!["disabled_sub".to_string()],
+            ..Default::default()
+        };
         cfg.device_routing.insert("192.168.2.50".to_string(), crate::config::DeviceRouting {
             servers: vec!["Fastest".to_string()],
             ..Default::default()
@@ -2734,8 +2789,10 @@ rules:
     fn regression_bug_51_flow_server_node_does_not_break_config() {
         // Баг 51: без группы «Google AI» правила Flow указывали на сырое имя ноды — каждое сохранение ломало конфиг.
         let base = "mode: rule\nproxies:\n  - name: Static-1\n    type: ss\n    server: 1.1.1.1\n    port: 1\nproxy-providers:\n  sub1:\n    type: http\n    url: http://x\n    path: ./providers/sub1.yaml\nproxy-groups:\n  - name: PROXY\n    type: select\n    use: [sub1]\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.flow_server = Some("US AI Node".to_string());
+        let cfg = crate::config::AppConfig {
+            flow_server: Some("US AI Node".to_string()),
+            ..Default::default()
+        };
         let (yaml, _) = apply_routing(base, &cfg).unwrap();
         assert!(!yaml.lines().any(|l| l.trim_start().starts_with("- ") && l.ends_with(",US AI Node")), "правила Flow не ссылаются на ноду подписки:\n{yaml}");
     }
@@ -2895,8 +2952,10 @@ rules:
         assert!(section_end_offset(dup_yaml, "rules:").is_err());
         assert!(section_end_offset(yaml, "proxy-groups:").is_err());
 
-        let mut zcfg = crate::config::ZapretConfig::default();
-        zcfg.excluded_devices = vec!["192.168.1.50".to_string()];
+        let zcfg = crate::config::ZapretConfig {
+            excluded_devices: vec!["192.168.1.50".to_string()],
+            ..Default::default()
+        };
         let ips = resolve_excluded_zapret_ips(&zcfg);
         assert!(ips.contains(&"192.168.1.50".to_string()));
 
@@ -2906,17 +2965,19 @@ rules:
     #[test]
     fn regression_bug_12b_gaming_device_server_gets_own_group() {
         let yaml = "proxy-providers:\n  sub1:\n    type: http\n    url: https://example.com\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - Fastest\n  - name: Fastest\n    type: url-test\n    use:\n      - sub1\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.mode = crate::config::GamingMode::Compatibility;
-        cfg.devices = vec![crate::config::GamingDevice {
-            mac: "AA:BB:CC:DD:EE:10".into(),
-            ip: "192.168.1.50".into(),
-            ipv6: Vec::new(),
-            name: "PS5".into(),
+        let cfg = crate::config::GamingConfig {
             enabled: true,
-            server: Some("Node-A".into()),
-        }];
+            mode: crate::config::GamingMode::Compatibility,
+            devices: vec![crate::config::GamingDevice {
+                mac: "AA:BB:CC:DD:EE:10".into(),
+                ip: "192.168.1.50".into(),
+                ipv6: Vec::new(),
+                name: "PS5".into(),
+                enabled: true,
+                server: Some("Node-A".into()),
+            }],
+            ..Default::default()
+        };
 
         // 12.1: с провайдером создаётся отдельная select-группа, и правило ведёт в неё (а не в сырое имя Node-A)
         let out = apply_gaming_rules_with_zapret(yaml, &cfg, &["sub1".to_string()], false).unwrap();
@@ -2952,10 +3013,15 @@ rules:
     fn regression_bug_16b_fake_ip_filter_for_game_domains() {
         let base_yaml = "port: 7890\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter:\n    - '*.lan'\n    - 'localhost.ptlogin2.qq.com'\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,PROXY\n";
 
-        let mut cfg = crate::config::GamingConfig::default();
-        cfg.enabled = true;
-        cfg.exclude_fake_ip_for_game_domains = true;
-        cfg.platforms.steam = true;
+        let mut cfg = crate::config::GamingConfig {
+            enabled: true,
+            exclude_fake_ip_for_game_domains: true,
+            platforms: crate::config::GamingPlatforms {
+                steam: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         // С флагом true игровые домены добавляются в fake-ip-filter, а пользовательские записи сохраняются
         let with_filter = apply_gaming_fake_ip_filter(base_yaml, &cfg, false);
@@ -2978,11 +3044,13 @@ rules:
 
         // 2. Порядок AdBlock -> DIRECT/FORCE -> Flow (без БС)
         let base_yaml = "proxy-groups:\n  - name: PROXY\n    type: select\n  - name: 🎯 Google Flow\n    type: select\nrules:\n  - MATCH,PROXY\n";
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.adblock_enabled = true;
-        cfg.direct_domains = vec!["gemini.google.com".into()];
-        cfg.force_domains = vec!["my-force.example".into()];
-        cfg.flow_server = Some("US-Flow".into());
+        let cfg = crate::config::AppConfig {
+            adblock_enabled: true,
+            direct_domains: vec!["gemini.google.com".into()],
+            force_domains: vec!["my-force.example".into()],
+            flow_server: Some("US-Flow".into()),
+            ..Default::default()
+        };
 
         let (applied, _) = apply_routing(base_yaml, &cfg).expect("apply_routing must succeed");
         let ab_pos = applied.find(ADBLOCK_BEGIN).expect("ADBLOCK_BEGIN");
@@ -2995,9 +3063,11 @@ rules:
         assert!(frc_pos < ai_pos, "user FORCE must come before Flow:\n{applied}");
 
         // 3. Zapret safeguard должен использовать flow_server/Flow-группу вместо PROXY
-        let mut zcfg = crate::config::ZapretConfig::default();
-        zcfg.enabled = true;
-        zcfg.hybrid_youtube = true;
+        let zcfg = crate::config::ZapretConfig {
+            enabled: true,
+            hybrid_youtube: true,
+            ..Default::default()
+        };
         let with_zapret = apply_zapret_hybrid_rules_with_force(base_yaml, &zcfg, &[]).unwrap();
         assert!(
             with_zapret.contains("DOMAIN-SUFFIX,gemini.google.com,🎯 Google Flow"),
@@ -3626,8 +3696,10 @@ proxy-groups:
 rules:
   - MATCH,PROXY
 ";
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.disabled_providers = vec!["disabled_sub".to_string()];
+        let cfg = crate::config::AppConfig {
+            disabled_providers: vec!["disabled_sub".to_string()],
+            ..Default::default()
+        };
 
         let (applied, _) = apply_routing(stale_yaml, &cfg).expect("apply_routing must succeed");
         assert!(

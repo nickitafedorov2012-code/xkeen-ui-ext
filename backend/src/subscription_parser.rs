@@ -1320,10 +1320,13 @@ pub fn convert_subscription_to_mihomo_yaml(raw_content: &str) -> Result<(String,
 
 pub const MAX_SUBSCRIPTION_PROXIES: usize = 512;
 
+/// Результат преобразования подписки: `(mihomo_yaml, count, rejected_nodes)`.
+pub type SubscriptionYamlReport = (String, usize, Vec<(String, String)>);
+
 /// Преобразование подписки в YAML с возвратом списка отклонённых узлов `(строка/имя, причина)` (баг 79 / H-13).
 pub fn convert_subscription_to_mihomo_yaml_with_report(
     raw_content: &str,
-) -> Result<(String, usize, Vec<(String, String)>), String> {
+) -> Result<SubscriptionYamlReport, String> {
     let (proxies, rejected) = parse_subscription_nodes_bounded(raw_content, MAX_SUBSCRIPTION_PROXIES);
     if proxies.is_empty() {
         return Err("Не удалось распарсить ни одного сервера из подписки V2Ray/Base64/JSON".into());

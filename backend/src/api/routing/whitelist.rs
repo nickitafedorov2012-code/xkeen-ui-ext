@@ -422,7 +422,7 @@ pub async fn save_whitelist(
         };
         let mut known_providers: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Ok(provs) = mihomo::get_provider_proxies(&state.http, tx.config()).await {
-            for (name, _) in provs.iter() {
+            for name in provs.keys() {
                 known_providers.insert(name.clone());
             }
         }
@@ -448,7 +448,7 @@ pub async fn save_whitelist(
             };
             let mut known_providers: std::collections::HashSet<String> = std::collections::HashSet::new();
             if let Ok(provs) = mihomo::get_provider_proxies(&state.http, tx.config()).await {
-                for (name, _) in provs.iter() {
+                for name in provs.keys() {
                     known_providers.insert(name.clone());
                 }
             }

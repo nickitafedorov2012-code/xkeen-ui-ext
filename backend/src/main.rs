@@ -1113,22 +1113,67 @@ async fn main() {
             log_w!("⚠️ ВНИМАНИЕ: Авторизация отключена! Панель слушает {} без пароля. Рекомендуется настроить пароль в интерфейсе.", bound_list.join(", "));
         }
     }
+    const HTTP_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
     let mut serve_set = tokio::task::JoinSet::new();
     for listener in listeners {
         let svc = app.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
         serve_set.spawn(async move {
             axum::serve(listener, svc)
-                .with_graceful_shutdown(shutdown_signal())
+                .with_graceful_shutdown(async {
+                    shutdown::global().cancelled().await;
+                })
                 .await
         });
     }
-    while let Some(res) = serve_set.join_next().await {
-        if let Ok(Err(e)) = res {
-            log_e!("Ошибка работы HTTP сервера: {}", e);
+
+    // Порядок остановки (§1.7): ждём первый сигнал (SIGTERM/SIGINT) или завершение всех
+    // слушателей БЕЗ запуска таймера drain.
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = async {
+            while let Some(res) = serve_set.join_next().await {
+                if let Ok(Err(e)) = res {
+                    log_e!("Ошибка работы HTTP сервера: {}", e);
+                }
+            }
+        } => {
+            log_w!("[SHUTDOWN] Все HTTP-слушатели завершились до сигнала остановки");
         }
     }
-    log_i!("Остановка: новые соединения закрыты, завершаю фоновые задачи…");
+
+    log_i!(
+        "Остановка: уведомляю HTTP-слушатели и фоновые задачи (drain до {} с)…",
+        HTTP_DRAIN_DEADLINE.as_secs()
+    );
     shutdown::global().cancel();
+
+    // Drain активных HTTP/WS соединений с дедлайном; повторный сигнал -> exit(70).
+    if !serve_set.is_empty() {
+        let drain_fut = async {
+            while let Some(res) = serve_set.join_next().await {
+                if let Ok(Err(e)) = res {
+                    log_e!("Ошибка работы HTTP сервера при остановке: {}", e);
+                }
+            }
+        };
+        tokio::select! {
+            _ = drain_fut => {
+                log_i!("[SHUTDOWN] Все HTTP-соединения корректно завершены");
+            }
+            _ = tokio::time::sleep(HTTP_DRAIN_DEADLINE) => {
+                log_w!(
+                    "[SHUTDOWN] Превышен дедлайн drain ({} с) — принудительно прерываю оставшиеся соединения",
+                    HTTP_DRAIN_DEADLINE.as_secs()
+                );
+                serve_set.abort_all();
+            }
+            _ = shutdown_signal() => {
+                log_w!("[SHUTDOWN] Получен повторный сигнал во время drain — экстренный выход (код 70)");
+                std::process::exit(70);
+            }
+        }
+    }
+
     state.multiwan.shutdown().await;
     state.vkturn.stop().await;
     antigravity::shutdown();
@@ -1339,8 +1384,10 @@ mod tests {
 
     #[test]
     fn regression_bug_a07_weekly_cdn_scan_releases_config_lock() {
-        let mut cfg = config::AppConfig::default();
-        cfg.force_domains = vec!["youtube.com".to_string(), "discord.com".to_string()];
+        let cfg = config::AppConfig {
+            force_domains: vec!["youtube.com".to_string(), "discord.com".to_string()],
+            ..Default::default()
+        };
         let inputs = weekly_scan_inputs(&cfg);
         assert_eq!(inputs, vec!["youtube.com".to_string(), "discord.com".to_string()]);
     }

@@ -66,9 +66,23 @@ export default function AdGuard({ notify }: AdGuardProps) {
   })
   const formDirtyRef = useRef(false)
 
-  // Загрузка первичных данных
-  const loadData = useCallback(async () => {
-    setLoading(true)
+  const loadInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // Загрузка первичных данных (без вспышки loading на фоновом поллинге)
+  const loadData = useCallback(async (isBackground = false) => {
+    if (isBackground && document.hidden) return
+    if (loadInFlightRef.current) return
+    loadInFlightRef.current = true
+    if (!isBackground) {
+      setLoading(true)
+    }
     try {
       const [st, hl, ov, cfg, diag] = await Promise.all([
         apiGet<AghStatus>('/adguard/status').catch(() => null),
@@ -78,6 +92,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
         apiGet<AghDiagnostics>('/adguard/diagnostics').catch(() => null),
       ])
 
+      if (!mountedRef.current) return
       if (st) setStatus(st)
       if (hl) setHealth(hl)
       if (ov) setOverview(ov)
@@ -88,24 +103,34 @@ export default function AdGuard({ notify }: AdGuardProps) {
         }
       }
       if (diag) setDiagnostics(diag)
-    } catch (e: any) {
-      notify(`Ошибка загрузки данных AdGuard Home: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      if (mountedRef.current && !isBackground) {
+        const msg = e instanceof Error ? e.message : String(e)
+        notify(`Ошибка загрузки данных AdGuard Home: ${msg}`, true)
+      }
     } finally {
-      setLoading(false)
+      loadInFlightRef.current = false
+      if (mountedRef.current && !isBackground) {
+        setLoading(false)
+      }
     }
   }, [notify])
 
   useEffect(() => {
-    loadData()
-    apiGet<AghInstallStatus>('/adguard/install/status')
+    void loadData(false)
+    const controller = new AbortController()
+    apiGet<AghInstallStatus>('/adguard/install/status', controller.signal)
       .then((inst) => {
-        if (inst && typeof inst.stage === 'string' && inst.stage !== 'idle') {
+        if (mountedRef.current && inst && typeof inst.stage === 'string' && inst.stage !== 'idle') {
           setInstallStatus(inst)
         }
       })
       .catch(() => {})
-    const timer = setInterval(loadData, 10000)
-    return () => clearInterval(timer)
+    const timer = setInterval(() => void loadData(true), 10000)
+    return () => {
+      controller.abort()
+      clearInterval(timer)
+    }
   }, [loadData])
 
   useEffect(() => {
@@ -1501,7 +1526,11 @@ export default function AdGuard({ notify }: AdGuardProps) {
               </label>
               <select
                 value={settingsForm.integration_mode}
-                onChange={(e) => { formDirtyRef.current = true; setSettingsForm({ ...settingsForm, integration_mode: e.target.value as any }) }}
+                onChange={(e) => {
+                  formDirtyRef.current = true
+                  const mode = e.target.value === 'external' ? 'external' : 'managed'
+                  setSettingsForm({ ...settingsForm, integration_mode: mode })
+                }}
                 className="select"
                 style={{ width: '100%' }}
               >

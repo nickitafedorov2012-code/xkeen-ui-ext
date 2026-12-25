@@ -1579,14 +1579,19 @@ mod tests {
         assert_eq!(stabilize_post_switch_ping(None, 0, Some(0)), None);
     }
 
-    #[tokio::test]
-    async fn regression_ping_servers_skips_ignored_canary_and_pools_network() {
+    #[test]
+    fn regression_ping_servers_skips_ignored_canary_and_pools_network() {
+        let _guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
         use std::collections::BTreeMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -1686,6 +1691,7 @@ mod tests {
         assert_eq!(canary_hits.load(Ordering::SeqCst), 0, "must make 0 network requests for Canary Probe");
         assert_eq!(group_delay_hits.load(Ordering::SeqCst), 0, "must make 0 /group/.../delay requests for pools");
         assert_eq!(ok_hits.load(Ordering::SeqCst), 1, "leaf node-ok must be pinged once");
+        });
     }
 
     #[tokio::test]

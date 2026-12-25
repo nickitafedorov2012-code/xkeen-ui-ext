@@ -332,7 +332,7 @@ pub fn is_flow_group_name(name: &str) -> bool {
         .collect();
 
     // 1) Слово "flow" целиком
-    if tokens.iter().any(|&t| t == "flow") {
+    if tokens.contains(&"flow") {
         return true;
     }
 
@@ -745,10 +745,10 @@ pub fn ensure_dns_anti_poison(yaml: &str) -> String {
         let ind = l.len() - l.trim_start().len();
 
         if !t.is_empty() && !t.starts_with('#') && ind == child_indent && !t.starts_with("- ") && t != "-" {
-            if t.starts_with("nameserver:") {
+            if let Some(rest) = t.strip_prefix("nameserver:") {
                 in_nameserver = true;
                 nameserver_insert_pos = Some(dns_body.len());
-                let rest = t["nameserver:".len()..].trim();
+                let rest = rest.trim();
                 if rest.starts_with('[') && rest.ends_with(']') {
                     let inner = &rest[1..rest.len() - 1];
                     let items: Vec<&str> = inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();

@@ -2568,3 +2568,21 @@
   - `frontend/src/components/Servers.tsx`, `ShareNodeModal.tsx`, `OutboundGeneratorModal.tsx`, `Help.tsx`, `Whitelist.tsx`, `App.tsx`, `types.ts`, `styles.css`: сквозная интеграция VK-туннеля в список серверов, модальные окна, справку и поддержка светлой/тёмной тем.
 - GREEN: `docs/fix_logs/bug-vk-csqtt-25-frontend-green.log` (`640 backend`, `369 frontend`, `tsc` — 0 ошибок, `banned=ok`).
 - `=== GATE OK bug vk-csqtt-25-frontend | diff 28cc9defad35 | лог docs/fix_logs/bug-vk-csqtt-25-frontend-green.log ===`
+
+
+## Тотальный аудит, дебаг и чистый рефакторинг (2026-12-25 / 2026-12-26)
+
+- **Статус `REWORK_FIRST.md`:** перепроверены все шаги 0–1 (баги `37, 1, 13, 70, 91, 36, 114`), все 9 предупреждений компилятора и шаг 4 — подтверждены исправленными. Из 57 пунктов шага 2: `51 VERIFIED_CLEAN`, `5 REOPENED` (`5, 6, 32, 33, 111`), `1 PARTIAL` (`116`). `8` продуктовых развилок (`11, 16, 31, 38, 42, 45, 69, 115`) оставлены в `BLOCKED`.
+- **Закрытые `REOPENED`/`PARTIAL` и ключевые дефекты (с анти-регрессионными тестами):**
+  - **Баг 5** (`failover/switcher.rs`, `api/routing/gaming.rs`): `gaming_enable_blocked_by_bs` теперь безусловно блокирует игровой режим при `whitelist.enabled == true`.
+  - **Баг 6** (`api/routing/gaming.rs`, `Gaming.tsx`): `merge_gaming_patch` защищает `current.gaming.enabled` и обновлённые по DHCP IP устройств; UI не шлёт `enabled`.
+  - **Баг 32** (`watchdog.rs`): `spawn_dhcp_device_monitor` отслеживает MAC из `zapret.excluded_devices`, синхронизирует файлы и планирует `S51zapret reload-fw`.
+  - **Баг 33** (`api/routing/gaming.rs`, `watchdog.rs`): переключение/сохранение/умный режим Gaming синхронизируют `S51zapret` для UDP `50000:65535 RETURN`.
+  - **Баг 111** (`api/zapret/presets.rs`): пресеты `gamer`/`media`/`aggressive`/`general`/`all` не перезаписывают пользовательские `bypass_github`/`bypass_torrents`/`bypass_adult`; `commit_zapret_config_with_routing` откатывает `zapret.conf` при ошибке reload.
+  - **Баг 116** (`watchdog.rs`): `apply_adguard_auto_integration` не включает `adblock_enabled` при автоинтеграции AdGuard.
+  - **Critical Zapret deadlock / I3** (`zapret.rs`, `api/zapret/diagnostics.rs`, `api/zapret/presets.rs`): освобождение fs `lock.d` перед `S51zapret`, соблюдение порядка `config_lock -> routing_lock -> zapret_lock`, вынос сетевого I/O из-под лока, backoff + cap на stale lockdir, декомпозиция `zapret_action`.
+  - **Critical Graceful Shutdown** (`main.rs`, `api/status.rs`): 2-фазный shutdown без преждевременного drain-таймера; `/api/logs/ws` закрывается по `shutdown::global().cancelled()`.
+  - **High Backend** (`safe_http.rs`, `transaction.rs`, `api/system_ssh.rs`, `frontend.rs`, `vkturn/health.rs`, `system.rs`, `fleet/ota.rs`): ручной цикл редиректов с DNS-пинингом на каждом хопе; `record_own_yaml_write` в `perform_commit_rollback`; `.kill_on_drop(true)` для подпроцессов; приоритет встроенных `Assets` + `spawn_blocking`; `.await` на потерянном future в `vkturn/health.rs`; `.truncate(true)` в `system.rs`.
+  - **Medium Backend** (`logger.rs`, `adguard/yaml.rs`, `auth.rs`, `api/mod.rs`, `api/domains.rs`, `bot.rs`): расширена редакция секретов в логах; параметризация `mihomo_config_path`; `spawn_blocking` для `fsync`; единый core `mutate_global_domain_rule`.
+  - **Frontend** (`Header.tsx`, `Dashboard.tsx`, `LogsViewer.tsx`, `Devices.tsx`, `AdGuard.tsx`, `VkTurn.tsx`, `Antigravity.tsx`, `ConnectionsViewer.tsx`, `TaskManager.tsx`, `MultiWanCard.tsx`, `Settings.tsx`, `Zapret.tsx`, `Servers.tsx`, `Whitelist.tsx`, `ActiveServerBanner.tsx`, `WhitelistClassifierModal.tsx`, `api.ts`, `App.tsx`, `TrafficGraph.tsx`, `styles.css`, `base-header.css`, `telemetry-viewers.css`): проверка обновлений Mihomo в Lite без Zapret; честная история `PingSparkline`; гарды всех поллеров; пауза и точный фильтр ошибок `LogsViewer`; порядок CSS светлой темы + контрастные правки по скриншотам; abort-изоляция `inflightPosts`; дедупликация модалки БС; удалён мёртвый `tabCache.ts`; 0 не-test `as any`.
+  - **Quality Gate (2026-12-26 на `hermes-pc` `192.168.2.118`):** `cargo clippy --offline --all-targets -- -D warnings` — **0 предупреждений** (`EXIT=0`), `cargo test` Full — **1075/1075 passed**, Lite — **1075/1075 passed**, `#[allow(...)]` — **0**; фронтенд `tsc --noEmit` — **0 ошибок**, `vitest` — **58/58 файлов, 444/444 тестов**, `npm run build` — **OK**.

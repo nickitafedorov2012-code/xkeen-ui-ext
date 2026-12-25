@@ -1196,8 +1196,10 @@ mod tests {
 
     #[test]
     fn test_adguard_capabilities_managed_mode() {
-        let mut cfg = AdGuardConfig::default();
-        cfg.integration_mode = "managed".to_string();
+        let mut cfg = AdGuardConfig {
+            integration_mode: "managed".to_string(),
+            ..AdGuardConfig::default()
+        };
         let cap = get_capabilities(&cfg);
         assert!(cap.managed_service);
         assert!(cap.protection_control);
@@ -1249,11 +1251,11 @@ mod tests {
         let cfg = AdGuardConfig::default();
         let off_res = set_protection(&http, &cfg, false).await;
         assert!(off_res.is_ok());
-        assert_eq!(off_res.unwrap(), false);
+        assert!(!off_res.unwrap());
 
         let on_res = set_protection(&http, &cfg, true).await;
         assert!(on_res.is_ok());
-        assert_eq!(on_res.unwrap(), true);
+        assert!(on_res.unwrap());
     }
 
     #[test]
@@ -1530,10 +1532,15 @@ http:
 
     #[test]
     fn regression_bug_116b_adblock_and_integration_are_synchronized() {
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.adblock_enabled = false;
-        cfg.adguard.enabled = false;
-        cfg.adguard.integration_choice_locked = false;
+        let mut cfg = crate::config::AppConfig {
+            adblock_enabled: false,
+            adguard: crate::config::AdGuardConfig {
+                enabled: false,
+                integration_choice_locked: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         // 1. toggle AdBlock ON синхронно включает оба флага
         apply_adblock_toggle(&mut cfg, true);
@@ -1589,10 +1596,15 @@ http:
 
     #[test]
     fn regression_adblock_toggle_syncs_adguard_enabled_always() {
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.adblock_enabled = false;
-        cfg.adguard.enabled = false;
-        cfg.adguard.integration_choice_locked = true;
+        let mut cfg = crate::config::AppConfig {
+            adblock_enabled: false,
+            adguard: crate::config::AdGuardConfig {
+                enabled: false,
+                integration_choice_locked: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         // Повторное включение AdBlock с дашборда после предыдущего выключения синхронно включает и интеграцию
         apply_adblock_toggle(&mut cfg, true);

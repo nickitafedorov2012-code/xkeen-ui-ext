@@ -84,40 +84,66 @@ export default function VkTurn({ notify }: VkTurnProps) {
     }
   }, [])
 
-  const fetchStatus = useCallback(async () => {
+  const statusInFlightRef = useRef(false)
+  const logsInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const fetchStatus = useCallback(async (isBackground = false) => {
+    if (isBackground && document.hidden) return
+    if (statusInFlightRef.current) return
+    statusInFlightRef.current = true
     try {
       const s = await getVkTurnStatus()
+      if (!mountedRef.current) return
       setStatus(s)
       setStatusUnavailable(false)
       setLoading(false)
     } catch {
+      if (!mountedRef.current) return
       setStatusUnavailable(true)
       setLoading(false)
+    } finally {
+      statusInFlightRef.current = false
     }
   }, [])
 
-  const fetchLogs = useCallback(async () => {
-    setLoadingLogs(true)
+  const fetchLogs = useCallback(async (isBackground = false) => {
+    if (isBackground && document.hidden) return
+    if (logsInFlightRef.current) return
+    logsInFlightRef.current = true
+    if (!isBackground) {
+      setLoadingLogs(true)
+    }
     try {
       const res = await getVkTurnLogs()
+      if (!mountedRef.current) return
       setLogs(res.lines || [])
     } catch {
       // ignore transient log fetch errors
     } finally {
-      setLoadingLogs(false)
+      logsInFlightRef.current = false
+      if (mountedRef.current && !isBackground) {
+        setLoadingLogs(false)
+      }
     }
   }, [])
 
   useEffect(() => {
-    fetchStatus()
-    const timer = window.setInterval(fetchStatus, 3000)
+    void fetchStatus(false)
+    const timer = window.setInterval(() => void fetchStatus(true), 3000)
     return () => window.clearInterval(timer)
   }, [fetchStatus])
 
   useEffect(() => {
     if (activeTab !== 'logs') return
-    fetchLogs()
-    const timer = window.setInterval(fetchLogs, 4000)
+    void fetchLogs(false)
+    const timer = window.setInterval(() => void fetchLogs(true), 4000)
     return () => window.clearInterval(timer)
   }, [activeTab, fetchLogs])
 
@@ -256,7 +282,7 @@ export default function VkTurn({ notify }: VkTurnProps) {
     return (
       <div className="card" style={{ padding: 24, textAlign: 'center' }}>
         <p style={{ margin: '0 0 12px', color: '#fca5a5' }}>Не удалось получить статус VK-туннеля с роутера.</p>
-        <button type="button" className="btn btn-primary" onClick={fetchStatus}>
+        <button type="button" className="btn btn-primary" onClick={() => void fetchStatus()}>
           Повторить
         </button>
       </div>

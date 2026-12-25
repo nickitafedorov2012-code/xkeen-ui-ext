@@ -38,7 +38,7 @@ export function TrafficSummaryCard({
           className="btn-icon-subtle"
           title="Сбросить счетчики трафика всех направлений"
           onClick={() => handleResetTraffic('all', 'всего трафика')}
-          style={{ fontSize: 12, padding: '4px 10px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', borderRadius: 6, cursor: 'pointer', color: 'var(--text-muted)', whiteSpace: 'nowrap', flexShrink: 0 }}
+          style={{ fontSize: 12, padding: '4px 10px', background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 6, cursor: 'pointer', color: 'var(--text-muted)', whiteSpace: 'nowrap', flexShrink: 0 }}
         >
           🔄 Сбросить статистику
         </button>
@@ -51,7 +51,7 @@ export function TrafficSummaryCard({
       {/* 3 равных сбалансированных сегмента */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, marginBottom: 12 }}>
         {/* 1. Прямой трафик */}
-        <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+        <div style={{ background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#4ade80', fontSize: 13, fontWeight: 600 }}>
               <span>🟢</span>
@@ -63,7 +63,7 @@ export function TrafficSummaryCard({
               title="Сбросить счетчик прямого трафика"
               aria-label="Сбросить счетчик прямого трафика"
               onClick={() => handleResetTraffic('direct', 'прямого трафика')}
-              style={{ fontSize: 13, padding: '2px 6px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', borderRadius: 5, cursor: 'pointer', color: 'var(--text-muted)' }}
+              style={{ fontSize: 13, padding: '2px 6px', background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 5, cursor: 'pointer', color: 'var(--text-muted)' }}
             >
               ↺
             </button>
@@ -77,7 +77,7 @@ export function TrafficSummaryCard({
         </div>
 
         {/* 2. VPS трафик (Обычные серверы) */}
-        <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+        <div style={{ background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#38bdf8', fontSize: 13, fontWeight: 600 }}>
               <span>🔵</span>
@@ -89,7 +89,7 @@ export function TrafficSummaryCard({
               title="Сбросить счетчик VPS трафика"
               aria-label="Сбросить счетчик VPS трафика"
               onClick={() => handleResetTraffic('vps', 'VPS трафика')}
-              style={{ fontSize: 13, padding: '2px 6px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', borderRadius: 5, cursor: 'pointer', color: 'var(--text-muted)' }}
+              style={{ fontSize: 13, padding: '2px 6px', background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 5, cursor: 'pointer', color: 'var(--text-muted)' }}
             >
               ↺
             </button>
@@ -103,7 +103,7 @@ export function TrafficSummaryCard({
         </div>
 
         {/* 3. Туннель белых списков */}
-        <div style={{ background: trafficSummary.whitelist_active ? 'rgba(168, 85, 247, 0.08)' : 'rgba(255,255,255,0.02)', border: trafficSummary.whitelist_active ? '1px solid rgba(168, 85, 247, 0.4)' : '1px solid var(--border)', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+        <div style={{ background: trafficSummary.whitelist_active ? 'rgba(168, 85, 247, 0.08)' : 'var(--bg-grouped)', border: trafficSummary.whitelist_active ? '1px solid rgba(168, 85, 247, 0.4)' : '1px solid var(--border)', borderRadius: 10, padding: 12, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#c084fc', fontSize: 13, fontWeight: 600 }}>
               <span>🟣</span>
@@ -115,7 +115,7 @@ export function TrafficSummaryCard({
               title="Сбросить счетчик трафика белых списков"
               aria-label="Сбросить счетчик трафика белых списков"
               onClick={() => handleResetTraffic('whitelist', 'трафика белых списков')}
-              style={{ fontSize: 13, padding: '2px 6px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border)', borderRadius: 5, cursor: 'pointer', color: 'var(--text-muted)' }}
+              style={{ fontSize: 13, padding: '2px 6px', background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 5, cursor: 'pointer', color: 'var(--text-muted)' }}
             >
               ↺
             </button>
@@ -142,7 +142,7 @@ export function TrafficSummaryCard({
           : null
 
         return (
-          <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)', borderRadius: 10, padding: '10px 14px', fontSize: 11.5 }}>
+          <div style={{ background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 10, padding: '10px 14px', fontSize: 11.5 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, flexWrap: 'wrap', gap: 6 }}>
               <span style={{ color: '#c084fc', fontWeight: 600 }}>
                 📊 Квота подписки ({activeWlProv.name || activeWlProv.id}): {formatQuotaBytes(used)} / {formatQuotaBytes(total)} ({percent}%)
@@ -151,7 +151,7 @@ export function TrafficSummaryCard({
                 Осталось: {formatQuotaBytes(remaining)}
               </span>
             </div>
-            <div style={{ width: '100%', height: 6, background: 'rgba(255,255,255,0.08)', borderRadius: 3, overflow: 'hidden' }}>
+            <div style={{ width: '100%', height: 6, background: 'var(--separator)', borderRadius: 3, overflow: 'hidden' }}>
               <div
                 style={{
                   width: `${percent}%`,

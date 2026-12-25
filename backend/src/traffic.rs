@@ -243,7 +243,9 @@ pub fn load_stats_from_disk(path: &std::path::Path) {
     }
 }
 
-static LAST_SAVED_TRAFFIC: std::sync::OnceLock<std::sync::Mutex<Option<(u64, u64, u64, std::collections::HashMap<String, u64>)>>> =
+type SavedTrafficSnapshot = (u64, u64, u64, std::collections::HashMap<String, u64>);
+
+static LAST_SAVED_TRAFFIC: std::sync::OnceLock<std::sync::Mutex<Option<SavedTrafficSnapshot>>> =
     std::sync::OnceLock::new();
 
 static STATS_SAVE_MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -493,13 +495,13 @@ fn scale_up_by_non_direct(v: u64) -> u64 {
 pub fn update_non_direct_permille(d: &ConnectionsTrafficDeltas) {
     let non_direct_down = d.proxy_down_bytes + d.whitelist_down_bytes;
     let total_down = non_direct_down + d.direct_down_bytes;
-    if total_down > 0 {
-        NON_DIRECT_DOWN_PERMILLE.store(non_direct_down * 1000 / total_down, Ordering::Relaxed);
+    if let Some(permille) = (non_direct_down * 1000).checked_div(total_down) {
+        NON_DIRECT_DOWN_PERMILLE.store(permille, Ordering::Relaxed);
     }
     let non_direct_up = d.proxy_up_bytes + d.whitelist_up_bytes;
     let total_up = non_direct_up + d.direct_up_bytes;
-    if total_up > 0 {
-        NON_DIRECT_UP_PERMILLE.store(non_direct_up * 1000 / total_up, Ordering::Relaxed);
+    if let Some(permille) = (non_direct_up * 1000).checked_div(total_up) {
+        NON_DIRECT_UP_PERMILLE.store(permille, Ordering::Relaxed);
     }
 }
 
@@ -609,7 +611,7 @@ async fn run_connections_accounting(state: AppState) {
             break;
         }
         let cfg = (**state.config.read().await).clone();
-        if last_map_refresh.map_or(true, |t| t.elapsed() >= Duration::from_secs(30)) {
+        if last_map_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             if let Ok(proxies) = crate::mihomo::get_provider_proxies(&state.http, &cfg).await {
                 node_to_provider = proxies
                     .iter()

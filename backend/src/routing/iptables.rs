@@ -764,6 +764,7 @@ pub fn apply_default_routing_rules_force(yaml: &str) -> Result<String, String> {
 /// Блок 2: Строит команды iptables (таблица mangle, цепочка XKEEN_P2P_BYPASS)
 /// для раннего обхода BitTorrent/DHT/uTP UDP трафика мимо TPROXY Mihomo.
 /// Сохраняет работу DNS (53/5353/5354), QUIC (443), VK-TURN и устройств в Gaming Full-Tunnel.
+#[cfg(any(target_os = "linux", test))]
 pub fn build_tproxy_p2p_udp_bypass_commands(cfg: &crate::config::AppConfig) -> Vec<String> {
     let mut cmds = vec![
         "iptables -w -t mangle -N XKEEN_P2P_BYPASS 2>/dev/null || true".to_string(),

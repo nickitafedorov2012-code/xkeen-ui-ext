@@ -78,12 +78,6 @@ pub fn init_revoked_tokens_storage(path: &Path) {
     *guard = Some(loaded_map);
 }
 
-#[cfg(test)]
-pub fn reset_in_memory_revoked_tokens_for_test() {
-    let mut guard = REVOKED_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
-}
-
 pub fn persist_revoked_tokens_to(
     path: &std::path::Path,
     map: &std::collections::HashMap<String, u64>,
@@ -113,15 +107,7 @@ pub fn persist_revoked_tokens_to(
     std::fs::rename(&tmp_path, path)
 }
 
-fn persist_revoked_tokens(map: &std::collections::HashMap<String, u64>) {
-    let p_guard = REVOKED_TOKENS_PATH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ref path) = *p_guard {
-        let _ = persist_revoked_tokens_to(path, map);
-    }
-}
-
-/// Инвалидация токена сессии на стороне сервера при выходе (logout).
-pub fn revoke_token(token: &str) {
+fn revoke_token_in_memory(token: &str) -> Option<(std::path::PathBuf, std::collections::HashMap<String, u64>)> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -143,7 +129,19 @@ pub fn revoke_token(token: &str) {
     }
     let exp = now + SESSION_TTL_SECS;
     map.insert(token.to_string(), exp);
-    persist_revoked_tokens(map);
+
+    let p_guard = REVOKED_TOKENS_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    p_guard.as_ref().map(|path| (path.clone(), map.clone()))
+}
+
+/// Асинхронная инвалидация токена с выносом блокирующего fsync на `spawn_blocking`.
+pub async fn revoke_token_async(token: String) {
+    if let Some((path, snapshot)) = revoke_token_in_memory(&token) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = persist_revoked_tokens_to(&path, &snapshot);
+        })
+        .await;
+    }
 }
 
 /// Проверка, был ли токен сессии отозван на сервере.
@@ -189,25 +187,6 @@ pub fn check_and_reserve_rate_limit(ip: IpAddr) -> bool {
     true
 }
 
-#[cfg(test)]
-fn check_rate_limit(ip: IpAddr) -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut guard = FAILED_LOGIN_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-
-    // Очищаем устаревшие IP из памяти (SEC-11)
-    map.retain(|_, attempts| {
-        attempts.retain(|&ts| now.saturating_sub(ts) < 60);
-        !attempts.is_empty()
-    });
-
-    let list = map.entry(ip).or_default();
-    list.len() < 5
-}
-
 /// Асинхронная верификация пароля через spawn_blocking во избежание блокировки потока tokio (баг 92)
 pub async fn verify_password_async(password: String, salt: String, expected_hash: String) -> bool {
     tokio::task::spawn_blocking(move || {
@@ -224,18 +203,6 @@ pub async fn hash_password_async(password: String, salt: String) -> String {
     })
     .await
     .unwrap_or_default()
-}
-
-#[cfg(test)]
-fn record_failed_attempt(ip: IpAddr) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut guard = FAILED_LOGIN_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let list = map.entry(ip).or_default();
-    list.push(now);
 }
 
 fn clear_rate_limit(ip: IpAddr) {
@@ -394,9 +361,17 @@ pub fn verify_session_token(token: &str, secret: &str) -> bool {
     false
 }
 
-#[allow(deprecated)]
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    ring::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Извлечение токена из Cookie или Authorization Bearer заголовка.
@@ -550,7 +525,7 @@ pub async fn logout(State(state): State<AppState>, req: Request) -> Response {
         };
         // Отзываем токен только если он криптографически валиден (защита от спама инвалидацией)
         if verify_session_token(&token, &secret) {
-            revoke_token(&token);
+            revoke_token_async(token).await;
         }
     }
     let cookie_val = build_session_cookie("", 0, secure);
@@ -1059,6 +1034,46 @@ mod tests {
     use super::*;
     /// Общее состояние REVOKED_TOKENS: тесты отзыва не должны идти параллельно (сброс в тесте бага 93).
     static REVOKED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn revoke_token(token: &str) {
+        if let Some((path, snapshot)) = revoke_token_in_memory(token) {
+            let _ = persist_revoked_tokens_to(&path, &snapshot);
+        }
+    }
+
+    fn reset_in_memory_revoked_tokens_for_test() {
+        let mut guard = REVOKED_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    fn check_rate_limit(ip: IpAddr) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut guard = FAILED_LOGIN_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+
+        // Очищаем устаревшие IP из памяти (SEC-11)
+        map.retain(|_, attempts| {
+            attempts.retain(|&ts| now.saturating_sub(ts) < 60);
+            !attempts.is_empty()
+        });
+
+        let list = map.entry(ip).or_default();
+        list.len() < 5
+    }
+
+    fn record_failed_attempt(ip: IpAddr) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut guard = FAILED_LOGIN_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        let list = map.entry(ip).or_default();
+        list.push(now);
+    }
 
     #[test]
     fn password_hash_verify() {

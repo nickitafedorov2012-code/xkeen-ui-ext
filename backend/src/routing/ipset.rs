@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 pub fn get_all_whitelist_domains(whitelist_cfg: &crate::config::WhitelistConfig) -> Vec<String> {
     let mut out: Vec<String> = DOMESTIC_WHITELIST_DOMAINS.iter().map(|&s| s.to_string()).collect();
     for d in &whitelist_cfg.custom_domains {
@@ -603,12 +604,7 @@ pub fn remove_whitelist_dns(yaml: &str) -> String {
     out.join("\n")
 }
 
-/// Применение правил режима белых списков:
-/// 1. Вставка селектор-группы '🛡️ Whitelist' в proxy-groups:
-/// 2. Вставка блока # --- AUTO-WHITELIST-BEGIN --- в rules:
-///    - В StrictXKeen весь внешний трафик LAN по умолчанию -> 🛡️ Whitelist
-///    - DIRECT остаётся только для явных пользовательских исключений и исключённых устройств
-/// Поиск IP адреса по MAC в содержимом ARP таблицы (/proc/net/arp)
+/// Поиск IP адреса по MAC в содержимом ARP таблицы (`/proc/net/arp`).
 pub fn find_ip_for_mac_in_arp(mac: &str, arp_data: &str) -> Option<String> {
     let clean_mac = mac.trim().to_ascii_lowercase();
     if clean_mac.is_empty() {
@@ -768,12 +764,14 @@ pub fn resolve_excluded_zapret_ips_internal(
 
 /// Применение правил режима белых списков:
 /// 1. Вставка селектор-группы '🛡️ Whitelist' в proxy-groups:
-/// 2. Вставка блока # --- AUTO-WHITELIST-BEGIN --- в rules:
+/// 2. Вставка блока `# --- AUTO-WHITELIST-BEGIN ---` в `rules:`:
 ///    - StrictXKeen: только явно добавленные пользователем домены -> DIRECT;
 ///      прочий трафик клиентов локальных подсетей по умолчанию -> 🛡️ Whitelist.
 ///    - Standard: встроенный российский каталог и пользовательские домены -> DIRECT;
 ///      полного перехвата локальных подсетей нет.
+///
 /// Явные назначения устройств размещаются перед IPv4 catch-all.
+#[cfg(test)]
 pub fn apply_whitelist_rules(
     content: &str,
     cfg: &crate::config::AppConfig,
@@ -1332,16 +1330,22 @@ pub fn apply_canary_rules_with_providers(yaml: &str, providers: &[String]) -> St
 }
 
 
-/// Баг 32: Разрешение IP-адресов устройств, исключённых из Zapret (по IP или MAC).
 #[cfg(test)]
-pub fn resolve_excluded_zapret_ips(zapret_cfg: &crate::config::ZapretConfig) -> Vec<String> {
-    resolve_excluded_zapret_ips_internal(zapret_cfg, None)
-}
+pub use ipset_test_helpers::{apply_canary_rules, resolve_excluded_zapret_ips};
 
-/// Вставка селектор-группы '🛡️ Canary Probe' и локального слушателя 127.0.0.1:7894 в config.yaml.
-/// Включает все статические прокси и подписки (use:), а также DIRECT и REJECT.
 #[cfg(test)]
-pub fn apply_canary_rules(yaml: &str) -> String {
-    let providers = parse_user_provider_names(yaml);
-    apply_canary_rules_with_providers(yaml, &providers)
+mod ipset_test_helpers {
+    use super::*;
+
+    /// Баг 32: Разрешение IP-адресов устройств, исключённых из Zapret (по IP или MAC).
+    pub fn resolve_excluded_zapret_ips(zapret_cfg: &crate::config::ZapretConfig) -> Vec<String> {
+        resolve_excluded_zapret_ips_internal(zapret_cfg, None)
+    }
+
+    /// Вставка селектор-группы '🛡️ Canary Probe' и локального слушателя 127.0.0.1:7894 в config.yaml.
+    /// Включает все статические прокси и подписки (use:), а также DIRECT и REJECT.
+    pub fn apply_canary_rules(yaml: &str) -> String {
+        let providers = parse_user_provider_names(yaml);
+        apply_canary_rules_with_providers(yaml, &providers)
+    }
 }

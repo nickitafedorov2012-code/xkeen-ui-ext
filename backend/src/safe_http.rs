@@ -86,35 +86,79 @@ pub fn validate_public_url(url: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-/// Построить безопасный `reqwest::Client` с таймаутом, политикой редиректов (до 5 хопов)
+const MAX_REDIRECT_HOPS: usize = 5;
+
+/// Проверяет список резолвленных адресов на отсутствие внутренних/запрещённых/Fake-IP.
+fn validate_resolved_addrs(
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    let mut resolved_addrs = Vec::new();
+    for addr in addrs {
+        if is_disallowed_ip(addr.ip()) {
+            return Err(format!("DNS вернул запрещённый IP-адрес: {}", addr.ip()));
+        }
+        resolved_addrs.push(addr);
+    }
+    if resolved_addrs.is_empty() {
+        return Err("DNS не вернул ни одного IP-адреса".to_string());
+    }
+    Ok(resolved_addrs)
+}
+
+/// Валидация URL и DNS-резолв одного хопа с защитой от SSRF и DNS-rebinding.
+async fn validate_and_resolve_hop(
+    url: &str,
+    timeout_secs: u64,
+    allow_private: bool,
+    use_proxy: bool,
+) -> Result<(reqwest::Url, Option<(String, Vec<std::net::SocketAddr>)>), String> {
+    if allow_private {
+        let u = reqwest::Url::parse(url.trim())
+            .map_err(|e| format!("Некорректный URL: {e}"))?;
+        if !matches!(u.scheme(), "http" | "https") {
+            return Err(format!("Запрещённая схема URL: {}", u.scheme()));
+        }
+        return Ok((u, None));
+    }
+
+    let u = validate_public_url(url)?;
+    if use_proxy {
+        return Ok((u, None));
+    }
+
+    let host = u
+        .host_str()
+        .ok_or_else(|| "В URL отсутствует хост".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = u.port_or_known_default().unwrap_or(80);
+    if host.parse::<IpAddr>().is_err() {
+        let dns_res = tokio::time::timeout(
+            Duration::from_secs(timeout_secs.clamp(1, 5)),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| "Таймаут DNS-резолва".to_string())?;
+        let addrs = dns_res.map_err(|e| format!("Ошибка DNS-резолва: {e}"))?;
+        let resolved_addrs = validate_resolved_addrs(addrs)?;
+        return Ok((u, Some((host, resolved_addrs))));
+    }
+
+    Ok((u, None))
+}
+
+/// Построить безопасный `reqwest::Client` с таймаутом, отключёнными авто-редиректами (`Policy::none()`)
 /// и опциональной DNS-привязкой IP (`pinned_resolve`) против TOCTOU DNS-rebinding (M-01).
 pub fn build_safe_client_with_resolve(
     timeout_secs: u64,
-    allow_private: bool,
+    _allow_private: bool,
     pinned_resolve: Option<(&str, &[std::net::SocketAddr])>,
 ) -> Result<reqwest::Client, String> {
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "Превышен лимит редиректов (максимум 5)",
-            ));
-        }
-        if !allow_private {
-            if let Err(msg) = validate_public_url(attempt.url().as_str()) {
-                return attempt.error(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    msg,
-                ));
-            }
-        }
-        attempt.follow()
-    });
-
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(timeout_secs.min(5).max(1)))
+        .connect_timeout(Duration::from_secs(timeout_secs.clamp(1, 5)))
         .timeout(Duration::from_secs(timeout_secs.max(1)))
-        .redirect(policy);
+        .redirect(reqwest::redirect::Policy::none());
     if let Some((host, addrs)) = pinned_resolve {
         if !addrs.is_empty() {
             builder = builder.resolve_to_addrs(host, addrs);
@@ -137,103 +181,90 @@ async fn send_safe_get_with_proxy(
     headers: &[(&str, &str)],
     proxy_url: Option<&str>,
 ) -> Result<reqwest::Response, String> {
-    let mut pinned_dns: Option<(String, Vec<std::net::SocketAddr>)> = None;
-    let parsed = if allow_private {
-        let u = reqwest::Url::parse(url.trim())
-            .map_err(|e| format!("Некорректный URL: {e}"))?;
-        if !matches!(u.scheme(), "http" | "https") {
-            return Err(format!("Запрещённая схема URL: {}", u.scheme()));
-        }
-        u
-    } else {
-        let u = validate_public_url(url)?;
-        if proxy_url.is_none() {
-            let host = u
-                .host_str()
-                .ok_or_else(|| "В URL отсутствует хост".to_string())?
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_string();
-            let port = u.port_or_known_default().unwrap_or(80);
-            if host.parse::<IpAddr>().is_err() {
-                let dns_res = tokio::time::timeout(
-                    Duration::from_secs(timeout_secs.min(5).max(1)),
-                    tokio::net::lookup_host((host.as_str(), port)),
-                )
-                .await
-                .map_err(|_| "Таймаут DNS-резолва".to_string())?;
-                let addrs = dns_res.map_err(|e| format!("Ошибка DNS-резолва: {e}"))?;
-                let mut resolved_addrs = Vec::new();
-                for addr in addrs {
-                    if is_disallowed_ip(addr.ip()) {
-                        return Err(format!("DNS вернул запрещённый IP-адрес: {}", addr.ip()));
-                    }
-                    resolved_addrs.push(addr);
-                }
-                if resolved_addrs.is_empty() {
-                    return Err("DNS не вернул ни одного IP-адреса".to_string());
-                }
-                pinned_dns = Some((host, resolved_addrs));
-            }
-        }
-        u
-    };
+    let mut current_url = url.trim().to_string();
+    let mut initial_origin: Option<String> = None;
 
-    let client = if let Some(px) = proxy_url {
-        let proxy = reqwest::Proxy::all(px).map_err(|e| format!("Некорректный URL прокси: {e}"))?;
-        let policy = reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 5 {
-                return attempt.error(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "Превышен лимит редиректов (максимум 5)",
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        let (parsed, pinned_dns) =
+            validate_and_resolve_hop(&current_url, timeout_secs, allow_private, proxy_url.is_some())
+                .await?;
+        let origin_now = parsed.origin().ascii_serialization();
+        let same_origin = match &initial_origin {
+            Some(orig) => orig == &origin_now,
+            None => {
+                initial_origin = Some(origin_now);
+                true
+            }
+        };
+
+        let client = if let Some(px) = proxy_url {
+            let proxy =
+                reqwest::Proxy::all(px).map_err(|e| format!("Некорректный URL прокси: {e}"))?;
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(timeout_secs.clamp(1, 8)))
+                .timeout(Duration::from_secs(timeout_secs.max(1)))
+                .redirect(reqwest::redirect::Policy::none())
+                .proxy(proxy)
+                .build()
+                .map_err(|e| format!("Ошибка инициализации HTTP-клиента с прокси: {e}"))?
+        } else {
+            let pinned_ref = pinned_dns
+                .as_ref()
+                .map(|(h, a)| (h.as_str(), a.as_slice()));
+            build_safe_client_with_resolve(timeout_secs, allow_private, pinned_ref)?
+        };
+
+        let mut req = client.get(parsed.clone());
+        for (k, v) in headers {
+            if !same_origin
+                && (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
+            {
+                continue;
+            }
+            req = req.header(*k, *v);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка HTTP-запроса: {}", e.without_url()))?;
+
+        if resp.status().is_redirection() {
+            if hop == MAX_REDIRECT_HOPS {
+                return Err(format!(
+                    "Превышен лимит редиректов (максимум {MAX_REDIRECT_HOPS})"
                 ));
             }
-            if !allow_private {
-                if let Err(msg) = validate_public_url(attempt.url().as_str()) {
-                    return attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        msg,
-                    ));
-                }
-            }
-            attempt.follow()
-        });
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(timeout_secs.min(8).max(1)))
-            .timeout(Duration::from_secs(timeout_secs.max(1)))
-            .redirect(policy)
-            .proxy(proxy)
-            .build()
-            .map_err(|e| format!("Ошибка инициализации HTTP-клиента с прокси: {e}"))?
-    } else {
-        let pinned_ref = pinned_dns
-            .as_ref()
-            .map(|(h, a)| (h.as_str(), a.as_slice()));
-        build_safe_client_with_resolve(timeout_secs, allow_private, pinned_ref)?
-    };
-    let mut req = client.get(parsed);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка HTTP-запроса: {}", e.without_url()))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP статус {}", resp.status()));
-    }
-
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
-            return Err(format!(
-                "Размер ответа ({len} байт) превышает лимит {max_bytes} байт"
-            ));
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("Редирект {} без заголовка Location", resp.status()))?;
+            let next_url = parsed
+                .join(loc.trim())
+                .map_err(|e| format!("Некорректный URL редиректа: {e}"))?;
+            current_url = next_url.to_string();
+            continue;
         }
+
+        if !resp.status().is_success() {
+            return Err(format!("HTTP статус {}", resp.status()));
+        }
+
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(format!(
+                    "Размер ответа ({len} байт) превышает лимит {max_bytes} байт"
+                ));
+            }
+        }
+
+        return Ok(resp);
     }
 
-    Ok(resp)
+    Err(format!(
+        "Превышен лимит редиректов (максимум {MAX_REDIRECT_HOPS})"
+    ))
 }
 
 /// Скачать тело ответа в байтах со строгим ограничением `max_bytes` и санитизацией ошибок (`without_url`).
@@ -279,16 +310,20 @@ pub async fn fetch_bytes_bounded_with_proxy(
     Ok(buf)
 }
 
+/// Параметры потоковой загрузки файла на диск (`fetch_to_file_bounded_with_proxy`).
+pub struct FileFetchOptions<'a> {
+    pub max_bytes: usize,
+    pub timeout_secs: u64,
+    pub allow_private: bool,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub proxy_url: Option<&'a str>,
+}
+
 /// Потоково скачать ответ в файл на диске без удержания тела в ОЗУ, с подсчётом SHA-256 и коллбэком прогресса.
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_to_file_bounded_with_proxy<F>(
     url: &str,
     dest_path: &Path,
-    max_bytes: usize,
-    timeout_secs: u64,
-    allow_private: bool,
-    headers: &[(&str, &str)],
-    proxy_url: Option<&str>,
+    opts: FileFetchOptions<'_>,
     mut on_progress: F,
 ) -> Result<(u64, Option<u64>, String), String>
 where
@@ -296,11 +331,11 @@ where
 {
     let resp = send_safe_get_with_proxy(
         url,
-        max_bytes,
-        timeout_secs,
-        allow_private,
-        headers,
-        proxy_url,
+        opts.max_bytes,
+        opts.timeout_secs,
+        opts.allow_private,
+        opts.headers,
+        opts.proxy_url,
     )
     .await?;
 
@@ -322,9 +357,9 @@ where
             break;
         };
         let chunk = chunk_res.map_err(|e| format!("Ошибка чтения HTTP-потока: {}", e.without_url()))?;
-        if downloaded.saturating_add(chunk.len() as u64) > max_bytes as u64 {
+        if downloaded.saturating_add(chunk.len() as u64) > opts.max_bytes as u64 {
             let _ = tokio::fs::remove_file(dest_path).await;
-            return Err(format!("Размер ответа превышает лимит {max_bytes} байт"));
+            return Err(format!("Размер ответа превышает лимит {} байт", opts.max_bytes));
         }
         hasher.update(&chunk);
         writer
@@ -381,18 +416,18 @@ pub fn is_allowed_probe_url(url: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let path = parsed.path();
 
-    match (host.as_str(), path) {
-        ("connectivitycheck.gstatic.com" | "www.gstatic.com", "/generate_204") => true,
-        ("cp.cloudflare.com", "/generate_204" | "/") => true,
-        ("1.1.1.1", "/cdn-cgi/trace" | "/generate_204") => true,
-        (
-            "www.google.com" | "clients3.google.com" | "connectivitycheck.android.com",
-            "/generate_204",
-        ) => true,
-        ("detectportal.firefox.com", "/success.txt" | "/canonical.html" | "/") => true,
-        ("yandex.ru" | "www.yandex.ru", "/generate_204") => true,
-        _ => false,
-    }
+    matches!(
+        (host.as_str(), path),
+        ("connectivitycheck.gstatic.com" | "www.gstatic.com", "/generate_204")
+            | ("cp.cloudflare.com", "/generate_204" | "/")
+            | ("1.1.1.1", "/cdn-cgi/trace" | "/generate_204")
+            | (
+                "www.google.com" | "clients3.google.com" | "connectivitycheck.android.com",
+                "/generate_204",
+            )
+            | ("detectportal.firefox.com", "/success.txt" | "/canonical.html" | "/")
+            | ("yandex.ru" | "www.yandex.ru", "/generate_204")
+    )
 }
 
 #[cfg(test)]
@@ -454,5 +489,80 @@ mod tests {
         assert!(fetch_bounded("http://127.0.0.1:8080/secret", 1024, 5).await.is_err());
         assert!(fetch_bounded("http://192.168.1.1/rci", 1024, 5).await.is_err());
         assert!(fetch_bounded("file:///etc/passwd", 1024, 5).await.is_err());
+    }
+
+    #[test]
+    fn validate_resolved_addrs_rejects_dns_rebinding_and_fake_ip() {
+        use std::net::SocketAddr;
+        assert!(validate_resolved_addrs([SocketAddr::from(([127, 0, 0, 1], 80))]).is_err());
+        assert!(validate_resolved_addrs([SocketAddr::from(([192, 168, 1, 1], 80))]).is_err());
+        assert!(validate_resolved_addrs([SocketAddr::from(([198, 18, 0, 1], 443))]).is_err());
+        assert!(validate_resolved_addrs([
+            SocketAddr::from(([1, 1, 1, 1], 443)),
+            SocketAddr::from(([10, 0, 0, 1], 443)),
+        ])
+        .is_err());
+        assert!(validate_resolved_addrs(std::iter::empty()).is_err());
+
+        let ok = validate_resolved_addrs([SocketAddr::from(([1, 1, 1, 1], 443))]).unwrap();
+        assert_eq!(ok.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_redirect_loop_follows_valid_hops_and_enforces_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let resp = if first_line.starts_with("GET /start ") {
+                        "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if first_line.starts_with("GET /final ") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nhop-ok!"
+                    } else if first_line.starts_with("GET /loop ") {
+                        "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let body = fetch_bytes_bounded(&format!("http://{addr}/start"), 1024, 5, true, &[])
+            .await
+            .unwrap();
+        assert_eq!(body, b"hop-ok!");
+
+        let err = fetch_bytes_bounded(&format!("http://{addr}/loop"), 1024, 5, true, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("лимит редиректов"),
+            "expected redirect limit error, got: {err}"
+        );
+
+        // Проверяем, что валидация хопа редиректа в публичном режиме отклоняет private/Fake-IP/localhost
+        assert!(validate_and_resolve_hop("http://127.0.0.1/admin", 2, false, false)
+            .await
+            .is_err());
+        assert!(validate_and_resolve_hop("http://198.18.0.5/fake", 2, false, false)
+            .await
+            .is_err());
+        assert!(validate_and_resolve_hop("http://localhost/secret", 2, false, false)
+            .await
+            .is_err());
+
+        server.abort();
     }
 }

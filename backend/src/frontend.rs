@@ -20,6 +20,10 @@ pub fn cache_control_for(path: &str) -> &'static str {
 
 /// Раздача встроенного SPA с fallback на index.html (роутинг на стороне клиента).
 pub async fn serve(uri: Uri) -> Response {
+    serve_with_disk_dir(uri, Path::new("/opt/share/xkeen-route/dist")).await
+}
+
+async fn serve_with_disk_dir(uri: Uri, disk_dist: &Path) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
 
@@ -46,28 +50,7 @@ pub async fn serve(uri: Uri) -> Response {
             .into_response();
     }
 
-    // 2. Fallback на /opt/share/xkeen-route/dist (только если файла нет в бинарнике)
-    let disk_dist = Path::new("/opt/share/xkeen-route/dist");
-    if disk_dist.is_dir() {
-        let candidate = disk_dist.join(path);
-        if let (Ok(canon_candidate), Ok(canon_dist)) = (candidate.canonicalize(), disk_dist.canonicalize()) {
-            if canon_candidate.starts_with(&canon_dist) && canon_candidate.is_file() {
-                if let Ok(data) = tokio::fs::read(&canon_candidate).await {
-                    let mime = mime_guess::from_path(&canon_candidate).first_or_octet_stream();
-                    return (
-                        [
-                            (header::CONTENT_TYPE, mime.as_ref()),
-                            (header::CACHE_CONTROL, cache_control_for(path)),
-                        ],
-                        data,
-                    )
-                        .into_response();
-                }
-            }
-        }
-    }
-
-    // 2. Если запрос был к /assets/..., но файл лежит в корне dist (или наоборот)
+    // 2. Если запрос был к /assets/..., но файл лежит в корне dist (или наоборот) — всё ещё до диска
     if let Some(rest) = path.strip_prefix("assets/") {
         if let Some(content) = Assets::get(rest) {
             let mime = mime_guess::from_path(rest).first_or_octet_stream();
@@ -95,24 +78,37 @@ pub async fn serve(uri: Uri) -> Response {
         }
     }
 
-    // 3. Fallback: проверяем наличие внешнего файла на диске (если файл не был упакован в Assets)
-    let disk_dist = Path::new("/opt/share/xkeen-route/dist");
-    if disk_dist.is_dir() {
-        let candidate = disk_dist.join(path);
-        if let (Ok(canon_candidate), Ok(canon_dist)) = (candidate.canonicalize(), disk_dist.canonicalize()) {
-            if canon_candidate.starts_with(&canon_dist) && canon_candidate.is_file() {
-                if let Ok(data) = tokio::fs::read(&canon_candidate).await {
-                    let mime = mime_guess::from_path(&canon_candidate).first_or_octet_stream();
-                    return (
-                        [
-                            (header::CONTENT_TYPE, mime.as_ref()),
-                            (header::CACHE_CONTROL, cache_control_for(path)),
-                        ],
-                        data,
-                    )
-                        .into_response();
-                }
-            }
+    // 3. Fallback на /opt/share/xkeen-route/dist (только если файла нет во встроенных Assets)
+    let disk_dist_owned = disk_dist.to_path_buf();
+    let rel_path_owned = path.to_string();
+    let resolved_disk_file = tokio::task::spawn_blocking(move || -> Option<std::path::PathBuf> {
+        if !disk_dist_owned.is_dir() {
+            return None;
+        }
+        let candidate = disk_dist_owned.join(&rel_path_owned);
+        let canon_candidate = candidate.canonicalize().ok()?;
+        let canon_dist = disk_dist_owned.canonicalize().ok()?;
+        if canon_candidate.starts_with(&canon_dist) && canon_candidate.is_file() {
+            Some(canon_candidate)
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(canon_candidate) = resolved_disk_file {
+        if let Ok(data) = tokio::fs::read(&canon_candidate).await {
+            let mime = mime_guess::from_path(&canon_candidate).first_or_octet_stream();
+            return (
+                [
+                    (header::CONTENT_TYPE, mime.as_ref()),
+                    (header::CACHE_CONTROL, cache_control_for(path)),
+                ],
+                data,
+            )
+                .into_response();
         }
     }
 
@@ -140,17 +136,15 @@ pub async fn serve(uri: Uri) -> Response {
             .into_response(),
         None => {
             let idx = disk_dist.join("index.html");
-            if idx.is_file() {
-                if let Ok(data) = tokio::fs::read(&idx).await {
-                    return (
-                        [
-                            (header::CONTENT_TYPE, "text/html"),
-                            (header::CACHE_CONTROL, CACHE_NO_CACHE),
-                        ],
-                        data,
-                    )
-                        .into_response();
-                }
+            if let Ok(data) = tokio::fs::read(&idx).await {
+                return (
+                    [
+                        (header::CONTENT_TYPE, "text/html"),
+                        (header::CACHE_CONTROL, CACHE_NO_CACHE),
+                    ],
+                    data,
+                )
+                    .into_response();
             }
             (
                 StatusCode::NOT_FOUND,
@@ -231,5 +225,46 @@ mod tests {
                 Some(CACHE_IMMUTABLE)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn embedded_assets_take_priority_over_stale_disk_files() {
+        use axum::body::to_bytes;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xr-fe-priority-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Подкладываем устаревший файл на диск с тем же именем, что и встроенный assets/<name>
+        if let Some(first_asset) = Assets::iter().find(|p| p.starts_with("assets/")) {
+            let bare_name = first_asset.strip_prefix("assets/").unwrap();
+            let stale_path = dir.join(bare_name);
+            std::fs::write(&stale_path, b"STALE_DISK_FILE").unwrap();
+
+            let uri = format!("/{bare_name}").parse::<Uri>().unwrap();
+            let res = serve_with_disk_dir(uri, &dir).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), 4 * 1024 * 1024).await.unwrap();
+            assert_ne!(
+                body.as_ref(),
+                b"STALE_DISK_FILE",
+                "embedded Assets::get(\"assets/<path>\") must take priority over disk fallback"
+            );
+        }
+
+        // Файл, которого нет в Assets, должен отдаваться с диска как fallback
+        std::fs::write(dir.join("disk-only-extra.txt"), b"DISK_FALLBACK_OK").unwrap();
+        let disk_res = serve_with_disk_dir("/disk-only-extra.txt".parse::<Uri>().unwrap(), &dir).await;
+        assert_eq!(disk_res.status(), StatusCode::OK);
+        let disk_body = to_bytes(disk_res.into_body(), 1024).await.unwrap();
+        assert_eq!(disk_body.as_ref(), b"DISK_FALLBACK_OK");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

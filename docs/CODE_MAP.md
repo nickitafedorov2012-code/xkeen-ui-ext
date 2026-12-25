@@ -50,7 +50,7 @@
 - `components/{Header,Dashboard,Servers,Whitelist,Devices,Gaming,Zapret,AdGuard,VkTurn,Antigravity,Diagnostics,Settings,Help}.tsx` — экраны вкладок и шапка.
 - `components/servers/{ServerList,ActiveServerBanner,FreeSubCard,FreeSubPoolSubmenu,SubscriptionsModal,IgnoreListModal,serversHelpers}.tsx` — карточки серверов, пулы `free_sub`, подписки.
 - `components/{TrafficGraph,ConnectionsViewer,RulesViewer,PoliciesMap,LogsViewer,TaskManager,SelfDiagnosticsCard,XboxDns}.tsx` — графики, соединения, правила, логи и диагностика.
-- `components/{ConfigEditor,DeviceRoutingModal,DeviceScheduleModal,FlowRepairModal,MihomoCoreModal,ZapretCoreModal,OutboundGeneratorModal,PresetCatalogModal,ShareNodeModal,UpdateModal,LoginModal}.tsx` — модальные окна.
+- `components/{ConfigEditor,DeviceRoutingModal,DeviceScheduleModal,FlowRepairModal,MihomoCoreModal,ZapretCoreModal,OutboundGeneratorModal,PresetCatalogModal,ShareNodeModal,UpdateModal,LoginModal,WhitelistClassifierModal}.tsx` — модальные окна.
 - `components/settings/*`, `components/gaming/*`, `components/zapret/*`, `components/vkturn/*` — секции настроек, игрового режима, Zapret и VK-туннеля.
 - `utils/*`, `hooks/useUpdateCheck.ts`, `constants/presets.ts`, `styles/*` — утилиты, хук обновлений, пресеты и CSS-темы.
 

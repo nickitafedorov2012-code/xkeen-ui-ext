@@ -7,6 +7,8 @@ import { formatQuotaBytes } from './Servers'
 import TrafficGraph from './TrafficGraph'
 import { MultiWanWidget } from './MultiWanWidget'
 import { isLiteEdition } from '../utils/edition'
+import { loadDashPingHistory, saveDashPingHistory, type DashPingPoint } from '../utils/jitter'
+import { WhitelistClassifierModal } from './WhitelistClassifierModal'
 import { HelpTip } from './ui/HelpTip'
 import { ToggleSwitch } from './ui/ToggleSwitch'
 import {
@@ -190,15 +192,11 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
       clearInterval(interval)
     }
   }, [])
-  // История пинга активного сервера (для sparkline): сохраняем в localStorage, чтобы не терялась между вкладками и перезагрузками
-  const [pingHistory, setPingHistory] = useState<{ ms: number; ok: boolean }[]>(() => {
+  // История пинга активного сервера (для sparkline): сохраняем только реальные замеры (Zero Fake Metrics)
+  const [pingHistory, setPingHistory] = useState<DashPingPoint[]>(() => {
     const initId = status?.active_server?.id || status?.active_server?.name
     if (!initId) return []
-    try {
-      const raw = localStorage.getItem(`xr_dash_pings_${initId}`)
-      if (raw) return JSON.parse(raw)
-    } catch {}
-    return []
+    return loadDashPingHistory(initId)
   })
   const lastActiveServerIdRef = useRef<string | undefined>(undefined)
 
@@ -214,36 +212,22 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
 
     if (lastActiveServerIdRef.current !== sId) {
       lastActiveServerIdRef.current = sId
-      let stored: { ms: number; ok: boolean }[] = []
-      try {
-        const raw = localStorage.getItem(`xr_dash_pings_${sId}`) || sessionStorage.getItem(`xr_dash_pings_${sId}`)
-        if (raw) stored = JSON.parse(raw)
-      } catch {}
+      let stored = loadDashPingHistory(sId)
 
       if (isValidPing) {
-        if (stored.length === 0) {
-          stored = Array(12).fill({ ms: ping, ok: true })
-        } else if (stored[stored.length - 1].ms !== ping) {
+        if (stored.length === 0 || stored[stored.length - 1].ms !== ping) {
           stored = [...stored, { ms: ping, ok: true }].slice(-40)
         }
-        try {
-          localStorage.setItem(`xr_dash_pings_${sId}`, JSON.stringify(stored))
-        } catch {}
+        saveDashPingHistory(sId, stored)
       }
       setPingHistory(stored)
     } else if (isValidPing) {
       setPingHistory((prev) => {
-        let currentList = prev
-        if (currentList.length === 0) {
-          currentList = Array(12).fill({ ms: ping, ok: true })
+        if (prev.length > 0 && prev[prev.length - 1].ms === ping) {
+          return prev
         }
-        if (currentList[currentList.length - 1].ms === ping) {
-          return currentList
-        }
-        const next = [...currentList, { ms: ping, ok: true }].slice(-40)
-        try {
-          localStorage.setItem(`xr_dash_pings_${sId}`, JSON.stringify(next))
-        } catch {}
+        const next = [...prev, { ms: ping, ok: true }].slice(-40)
+        saveDashPingHistory(sId, next)
         return next
       })
     }
@@ -418,7 +402,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     const loadDevices = (force = false) => {
       if ((!force && document.hidden) || inFlight) return
       inFlight = true
-      apiGet<{ devices: any[]; policy_summary?: PolicySummary | null }>('devices')
+      apiGet<{ devices: Array<{ online?: boolean; is_current_device?: boolean }>; policy_summary?: PolicySummary | null }>('devices')
         .then((d) => {
           if (active && d?.devices) {
             const online = d.devices.filter((dev) => dev.online || dev.is_current_device).length
@@ -531,7 +515,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
               className="dash-info-badge"
               title="Быстрое включение/отключение защиты AdGuard Home (синхронизировано с вкладкой AdGuard)"
               style={{
-                background: isAghActive ? 'rgba(16, 185, 129, 0.12)' : 'rgba(255, 255, 255, 0.04)',
+                background: isAghActive ? 'rgba(16, 185, 129, 0.12)' : 'var(--bg-grouped)',
                 border: isAghActive ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid var(--border)',
                 gap: 8,
               }}
@@ -1310,7 +1294,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             {/* Честные карточки метрик */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12, marginTop: 4 }}>
               {/* Карточка 1: Статус ТСПУ / Туннеля */}
-              <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-tspu-tunnel-status">
+              <div style={{ background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-tspu-tunnel-status">
                 <div className="muted small" style={{ fontSize: 11, marginBottom: 4, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   Статус ТСПУ / Туннеля
                   <HelpTip
@@ -1328,7 +1312,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
               </div>
 
               {/* Карточка 2: Здоровье зарубежных серверов */}
-              <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-foreign-servers-health">
+              <div style={{ background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px', minWidth: 0 }} data-testid="card-foreign-servers-health">
                 <div className="muted small" style={{ fontSize: 11, marginBottom: 4, whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                   Здоровье зарубежных узлов
                   <HelpTip
@@ -1336,7 +1320,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     label="О здоровье зарубежных узлов"
                   />
                 </div>
-                <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 600, color: totalNodes > 0 ? (offlinePct >= triggerPct ? '#ef4444' : '#4ade80') : 'var(--muted)', whiteSpace: 'nowrap' }}>
+                <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 600, color: totalNodes > 0 ? (offlinePct >= triggerPct ? '#ef4444' : '#4ade80') : 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>
                   {totalNodes > 0
                     ? (detStatus?.monitored_total_nodes && detStatus.monitored_total_nodes > totalNodes
                         ? `${onlineNodes} из ${totalNodes} онлайн (срез из ${detStatus.monitored_total_nodes} узлов, ${offlinePct}% оффлайн)`
@@ -1344,13 +1328,13 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                       )
                     : 'Ожидание первой проверки'}
                 </div>
-                <div className="muted small tabular-nums" style={{ fontSize: 10, marginTop: 2, whiteSpace: 'nowrap' }}>
+                <div className="muted small tabular-nums" style={{ fontSize: 10, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>
                   Порог срабатывания: <b style={{ color: '#f87171' }}>≥{triggerPct}%</b> {detStatus?.last_checked ? `• ${detStatus.last_checked}` : ''}
                 </div>
               </div>
 
               {/* Карточка 3: Интервал проверки в минутах */}
-              <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-detector-interval">
+              <div style={{ background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-detector-interval">
                 <div className="muted small" style={{ fontSize: 11, marginBottom: 4 }}>Интервал сканирования</div>
                 <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-bright)' }}>
                   каждые {checkIntervalMins} мин
@@ -1361,7 +1345,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
               </div>
 
               {/* Карточка 4: Остаток трафика подписки БС */}
-              <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-bs-quota-remaining">
+              <div style={{ background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px' }} data-testid="card-bs-quota-remaining">
                 <div className="muted small" style={{ fontSize: 11, marginBottom: 4 }}>Остаток трафика подписки БС</div>
                 <div className="tabular-nums" style={{ fontSize: 13, fontWeight: 600, color: total > 0 ? (remaining === 0 ? '#ef4444' : '#38bdf8') : 'var(--muted)' }}>
                   {total > 0 ? `${formatQuotaBytes(remaining)} (из ${formatQuotaBytes(total)})` : 'Не лимитирован / без квоты'}
@@ -1373,124 +1357,20 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             </div>
 
             {/* Модальное окно классификатора БС */}
-            {detectorModalOpen && detectedClassifier && (
-              <div
-                className="modal-backdrop"
-                style={{
-                  position: 'fixed',
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  background: 'rgba(0, 0, 0, 0.7)',
-                  backdropFilter: 'blur(3px)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  zIndex: 9999,
-                  padding: 16,
-                }}
-                onClick={() => setDetectorModalOpen(false)}
-              >
-                <div
-                  className="modal-content card"
-                  style={{
-                    maxWidth: 580,
-                    width: '100%',
-                    background: 'var(--card-bg, #1e293b)',
-                    border: '1px solid var(--border, rgba(255, 255, 255, 0.1))',
-                    borderRadius: 12,
-                    padding: 20,
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  data-testid="detector-classifier-modal"
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                    <h3 style={{ margin: 0, fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <IconSparkles size={16} />
-                      Автоопределение серверов и подписок БС
-                    </h3>
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      onClick={() => setDetectorModalOpen(false)}
-                    >
-                      ✕
-                    </button>
-                  </div>
-
-                  <p className="muted small" style={{ margin: '0 0 14px' }}>
-                    Система сканирует конфигурацию на наличие тегов <code>[БС]</code>, <code>[WL]</code>, <code>whitelist</code> в названиях серверов и подписок.
-                  </p>
-
-                  {detectedClassifier.details.length === 0 ? (
-                    <div
-                      style={{
-                        padding: 16,
-                        borderRadius: 8,
-                        background: 'rgba(255, 255, 255, 0.02)',
-                        border: '1px solid var(--border)',
-                        textAlign: 'center',
-                        color: 'var(--muted)',
-                        fontSize: 13,
-                      }}
-                    >
-                      Теги белых списков не обнаружены среди доступных узлов и подписок.
-                    </div>
-                  ) : (
-                    <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 16 }}>
-                      {detectedClassifier.details.map((d) => (
-                        <div
-                          key={`${d.type}-${d.id}`}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 10,
-                            padding: '8px 12px',
-                            background: 'rgba(255, 255, 255, 0.03)',
-                            border: '1px solid rgba(255, 255, 255, 0.08)',
-                            borderRadius: 6,
-                            fontSize: 12,
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
-                            <span className="badge" style={{ background: d.type === 'provider' ? 'rgba(56, 189, 248, 0.2)' : 'rgba(168, 85, 247, 0.2)', color: d.type === 'provider' ? '#38bdf8' : '#c084fc', fontSize: 10 }}>
-                              {d.type === 'provider' ? 'Подписка' : 'Сервер' }
-                            </span>
-                            <b style={{ color: 'var(--text-bright)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {d.name || d.id}
-                            </b>
-                          </div>
-                          <span className="muted small" style={{ fontSize: 10.5, whiteSpace: 'nowrap' }}>
-                            {d.reason}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-                    <button
-                      type="button"
-                      className="btn ghost"
-                      onClick={() => setDetectorModalOpen(false)}
-                    >
-                      Отмена
-                    </button>
-                    <button
-                      type="button"
-                      className="btn primary"
-                      disabled={detectedClassifier.details.length === 0 || classifierApplying}
-                      onClick={handleApplyClassifier}
-                      data-testid="detector-apply-classifier-btn"
-                    >
-                      {classifierApplying ? 'Применение…' : `Применить в 1 клик (${detectedClassifier.details.length})`}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
+            <WhitelistClassifierModal
+              open={detectorModalOpen}
+              detected={detectedClassifier}
+              applying={classifierApplying}
+              onClose={() => setDetectorModalOpen(false)}
+              onApply={handleApplyClassifier}
+              description={
+                <>
+                  Система сканирует конфигурацию на наличие тегов <code>[БС]</code>, <code>[WL]</code>, <code>whitelist</code> в названиях серверов и подписок.
+                </>
+              }
+              modalTestId="detector-classifier-modal"
+              applyBtnTestId="detector-apply-classifier-btn"
+            />
           </section>
         )
       })()}
@@ -1563,7 +1443,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                       ? (liteMode ? 'Заблокирован правилом фильтрации' : 'Заблокирован AdGuard Home')
                       : (liteMode ? 'Домен доступен (не блокируется фильтрами)' : 'Домен доступен (не блокируется AdGuard)')}
                   </b>
-                  <span className="mono" style={{ fontSize: 13, background: 'rgba(255,255,255,0.06)', padding: '2px 6px', borderRadius: 4 }}>
+                  <span className="mono" style={{ fontSize: 13, background: 'var(--bg-grouped)', padding: '2px 6px', borderRadius: 4 }}>
                     {domainResult.domain}
                   </span>
                 </div>
@@ -1612,7 +1492,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
               Журнал событий Failover
             </h2>
             {groupedEvents.length > 0 && (
-              <span className="badge tabular-nums" style={{ fontSize: 11, background: 'rgba(255,255,255,0.06)' }}>
+              <span className="badge tabular-nums" style={{ fontSize: 11, background: 'var(--bg-grouped)' }}>
                 {groupedEvents.length} {groupedEvents.length === 1 ? 'запись' : 'записей'}
               </span>
             )}

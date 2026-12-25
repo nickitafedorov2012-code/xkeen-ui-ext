@@ -536,7 +536,7 @@ export function ActiveServerBanner({
           {onImportLinks && (
             <button
               type="button"
-              className="btn sm ghost"
+              className="btn sm"
               onClick={onImportLinks}
             >
               Импорт ссылки

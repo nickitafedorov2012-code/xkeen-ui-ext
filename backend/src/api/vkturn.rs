@@ -299,7 +299,7 @@ pub async fn save_vkturn_config(
             new_cfg.password = pw.to_string();
         }
     }
-    let had_links_in_req = body.links.as_ref().map_or(false, |l| !l.is_empty());
+    let had_links_in_req = body.links.as_ref().is_some_and(|l| !l.is_empty());
     if let Some(links) = body.links {
         let mut out: Vec<String> = Vec::new();
         for (idx, l) in links.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).enumerate() {
@@ -1079,6 +1079,7 @@ pub async fn check_vkturn_links(
     api_ok(parse_hash_check_stdout(&stdout, &stderr, invalid_syntax))
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn build_probe_args(
     cfg: &crate::config::VkTurnConfig,
     hashes: &[String],
@@ -1972,11 +1973,13 @@ mod tests {
 
     #[test]
     fn regression_task7_evaluate_vkturn_auto_connect_checks_core_and_auth() {
-        let mut cfg = crate::config::VkTurnConfig::default();
-        cfg.peer = "185.10.20.30:46000".into();
-        cfg.password = "secret123456".into();
-        cfg.auth_mode = "manual".into();
-        cfg.links = vec!["https://vk.com/call/join/ABCDEF123456".into()];
+        let mut cfg = crate::config::VkTurnConfig {
+            peer: "185.10.20.30:46000".into(),
+            password: "secret123456".into(),
+            auth_mode: "manual".into(),
+            links: vec!["https://vk.com/call/join/ABCDEF123456".into()],
+            ..Default::default()
+        };
 
         let (ok, hint) = evaluate_vkturn_auto_connect(&cfg, false);
         assert!(!ok);

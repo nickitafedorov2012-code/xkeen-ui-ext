@@ -856,36 +856,6 @@ pub fn should_retreat_ip_host_rules(state_status: &str) -> bool {
     matches!(state_status, "healing" | "error")
 }
 
-/// Вычисляет разницу между текущими и желаемыми `ip host` правилами Keenetic (Баг 21)
-pub fn diff_ip_host_rules(
-    current: &[(String, Ipv4Addr)],
-    desired: &[(String, Ipv4Addr)],
-) -> (Vec<(String, Ipv4Addr)>, Vec<String>) {
-    let mut to_remove = Vec::new();
-    for (host, cur_ip) in current {
-        match desired.iter().find(|(d_host, _)| d_host.eq_ignore_ascii_case(host)) {
-            Some((_, d_ip)) if d_ip == cur_ip => {}
-            _ => {
-                if !to_remove.iter().any(|h: &String| h.eq_ignore_ascii_case(host)) {
-                    to_remove.push(host.clone());
-                }
-            }
-        }
-    }
-
-    let mut to_add = Vec::new();
-    for (host, d_ip) in desired {
-        let already_same = current
-            .iter()
-            .any(|(c_host, c_ip)| c_host.eq_ignore_ascii_case(host) && c_ip == d_ip);
-        if !already_same {
-            to_add.push((host.clone(), *d_ip));
-        }
-    }
-
-    (to_add, to_remove)
-}
-
 /// Дефолтные домены Xbox Live для централизованной подмены на роутере Keenetic.
 pub const DEFAULT_XBOX_DNS_DOMAINS: &[&str] = &[
     "auth.xboxlive.com",
@@ -1071,12 +1041,6 @@ pub fn parse_proxy_spec(raw: &str) -> Result<ProxySpec, String> {
         addr: format!("{host}:{port}"),
         auth,
     })
-}
-
-#[allow(dead_code)]
-pub fn parse_proxy_host_port(raw: &str) -> Result<(String, Option<String>), String> {
-    let spec = parse_proxy_spec(raw)?;
-    Ok((spec.addr, spec.auth))
 }
 
 pub fn validate_own_proxy(raw: &str) -> Result<(), String> {
@@ -1457,6 +1421,36 @@ pub fn mask_proxy_credentials(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Вычисляет разницу между текущими и желаемыми `ip host` правилами Keenetic (Баг 21)
+    fn diff_ip_host_rules(
+        current: &[(String, Ipv4Addr)],
+        desired: &[(String, Ipv4Addr)],
+    ) -> (Vec<(String, Ipv4Addr)>, Vec<String>) {
+        let mut to_remove = Vec::new();
+        for (host, cur_ip) in current {
+            match desired.iter().find(|(d_host, _)| d_host.eq_ignore_ascii_case(host)) {
+                Some((_, d_ip)) if d_ip == cur_ip => {}
+                _ => {
+                    if !to_remove.iter().any(|h: &String| h.eq_ignore_ascii_case(host)) {
+                        to_remove.push(host.clone());
+                    }
+                }
+            }
+        }
+
+        let mut to_add = Vec::new();
+        for (host, d_ip) in desired {
+            let already_same = current
+                .iter()
+                .any(|(c_host, c_ip)| c_host.eq_ignore_ascii_case(host) && c_ip == d_ip);
+            if !already_same {
+                to_add.push((host.clone(), *d_ip));
+            }
+        }
+
+        (to_add, to_remove)
+    }
 
     #[tokio::test]
     async fn regression_bug_18_antigravity_proxy_binds_to_all_interfaces_for_lan_access() {

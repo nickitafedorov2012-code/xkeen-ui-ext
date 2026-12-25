@@ -3,6 +3,7 @@ import { apiGet, detectWhitelistServers, applyDetectedWhitelistServers, runWhite
 import type { AppSettings, ServerInfo, ProviderInfo, WhitelistDetectorStatus } from '../../types'
 import NumberInput from '../NumberInput'
 import { ToggleSwitch } from '../ui/ToggleSwitch'
+import { WhitelistClassifierModal } from '../WhitelistClassifierModal'
 import { HelpTip } from '../ui/HelpTip'
 
 interface WhitelistDetectorSectionProps {
@@ -592,7 +593,7 @@ export function WhitelistDetectorSection({
                   </div>
 
                   {/* Кнопка автоопределения БС узлов */}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6, flexWrap: 'wrap', gap: 8, padding: '8px 10px', background: 'rgba(255, 255, 255, 0.02)', borderRadius: 8, border: '1px solid var(--border)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6, flexWrap: 'wrap', gap: 8, padding: '8px 10px', background: 'var(--bg-grouped)', borderRadius: 8, border: '1px solid var(--border)' }}>
                     <button
                       type="button"
                       className="btn sm"
@@ -608,109 +609,21 @@ export function WhitelistDetectorSection({
                   </div>
 
                   {/* Модальное окно классификатора внутри настроек */}
-                  {settingsDetectorModalOpen && settingsDetectedClassifier && (
-                    <div
-                      className="modal-backdrop"
-                      style={{
-                        position: 'fixed',
-                        top: 0,
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        background: 'rgba(0, 0, 0, 0.7)',
-                        backdropFilter: 'blur(3px)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        zIndex: 9999,
-                        padding: 16,
-                      }}
-                      onClick={() => setSettingsDetectorModalOpen(false)}
-                    >
-                      <div
-                        className="modal-content card"
-                        style={{
-                          maxWidth: 580,
-                          width: '100%',
-                          background: 'var(--card-bg, #1e293b)',
-                          border: '1px solid var(--border, rgba(255, 255, 255, 0.1))',
-                          borderRadius: 12,
-                          padding: 20,
-                        }}
-                        onClick={(e) => e.stopPropagation()}
-                        data-testid="settings-detector-classifier-modal"
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                          <h3 style={{ margin: 0, fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <span>✨</span> Результаты классификации БС
-                          </h3>
-                          <button
-                            type="button"
-                            className="btn ghost sm"
-                            onClick={() => setSettingsDetectorModalOpen(false)}
-                          >
-                            ✕
-                          </button>
-                        </div>
-
-                        {settingsDetectedClassifier.details.length === 0 ? (
-                          <div style={{ padding: 16, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
-                            ℹ️ Теги белых списков не обнаружены среди доступных узлов и подписок.
-                          </div>
-                        ) : (
-                          <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 16 }}>
-                            {settingsDetectedClassifier.details.map((d) => (
-                              <div
-                                key={`${d.type}-${d.id}`}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  gap: 10,
-                                  padding: '8px 12px',
-                                  background: 'rgba(255, 255, 255, 0.03)',
-                                  border: '1px solid rgba(255, 255, 255, 0.08)',
-                                  borderRadius: 6,
-                                  fontSize: 12,
-                                }}
-                              >
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
-                                  <span className="badge" style={{ background: d.type === 'provider' ? 'rgba(56, 189, 248, 0.2)' : 'rgba(168, 85, 247, 0.2)', color: d.type === 'provider' ? '#38bdf8' : '#c084fc', fontSize: 10 }}>
-                                    {d.type === 'provider' ? 'Подписка' : 'Сервер'}
-                                  </span>
-                                  <b style={{ color: 'var(--text-bright)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                    {d.name || d.id}
-                                  </b>
-                                </div>
-                                <span className="muted small" style={{ fontSize: 10.5, whiteSpace: 'nowrap' }}>
-                                  {d.reason}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-                          <button
-                            type="button"
-                            className="btn ghost"
-                            onClick={() => setSettingsDetectorModalOpen(false)}
-                          >
-                            Отмена
-                          </button>
-                          <button
-                            type="button"
-                            className="btn primary"
-                            disabled={settingsDetectedClassifier.details.length === 0 || settingsClassifierApplying}
-                            onClick={handleApplySettingsClassifier}
-                            data-testid="settings-detector-apply-classifier-btn"
-                          >
-                            {settingsClassifierApplying ? 'Применение…' : `Применить в 1 клик (${settingsDetectedClassifier.details.length})`}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
+                  <WhitelistClassifierModal
+                    open={settingsDetectorModalOpen}
+                    detected={settingsDetectedClassifier}
+                    applying={settingsClassifierApplying}
+                    onClose={() => setSettingsDetectorModalOpen(false)}
+                    onApply={handleApplySettingsClassifier}
+                    title={
+                      <>
+                        <span>✨</span> Результаты классификации БС
+                      </>
+                    }
+                    emptyMessage="ℹ️ Теги белых списков не обнаружены среди доступных узлов и подписок."
+                    modalTestId="settings-detector-classifier-modal"
+                    applyBtnTestId="settings-detector-apply-classifier-btn"
+                  />
                 </div>
               )
 }

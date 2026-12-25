@@ -152,12 +152,14 @@ pub struct UpdateProviderReq {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderKind {
+    #[cfg(test)]
     Http,
     MobileFile,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderUpdateAction {
+    #[cfg(test)]
     KeepHttp,
     SaveConvertedFile,
     Reject(String),
@@ -178,6 +180,7 @@ pub fn provider_update_action(
                 "Мобильная подписка вернула YAML-файл вместо списка серверов".to_string(),
             )
         }
+        #[cfg(test)]
         (ProviderKind::Http, SubscriptionBodyKind::NativeYaml)
         | (ProviderKind::Http, SubscriptionBodyKind::Base64OrUri) => {
             ProviderUpdateAction::KeepHttp
@@ -210,6 +213,7 @@ pub async fn update_provider(State(state): State<AppState>, Json(req): Json<Upda
                     }
                 }
                 ProviderUpdateAction::Reject(reason) => return api_err(reason),
+                #[cfg(test)]
                 ProviderUpdateAction::KeepHttp => {}
             }
         }
@@ -233,7 +237,7 @@ pub fn split_curl_response(raw: &str) -> (Option<crate::mihomo::SubscriptionUser
 
     // Цикл пропускает все блоки HTTP-заголовков (включая HTTP/1.1 200 Connection established от прокси и редиректы)
     while !curr.is_empty() {
-        let trimmed_leading = curr.trim_start_matches(|c| c == '\r' || c == '\n');
+        let trimmed_leading = curr.trim_start_matches(['\r', '\n']);
         let lower = trimmed_leading.to_ascii_lowercase();
         if !lower.starts_with("http/") {
             break;
@@ -531,7 +535,7 @@ pub async fn sync_all_mobile_providers(state: &AppState) -> usize {
             .or_else(|| cfg.mobile_provider_hwids.get(pid).map(|s| s.as_str()));
         let candidate_urls =
             collect_provider_sync_urls(mobile_url, cfg.fleet.managed_provider_mirrors.get(pid));
-        match try_refresh_provider_urls(&candidate_urls, |url| async move {
+        if let Ok((_used_url, count)) = try_refresh_provider_urls(&candidate_urls, |url| async move {
             let res = refresh_mobile_sub(state, pid, &url, hwid).await;
             if let Err(ref e) = res {
                 log_w!("[MOBILE-SUB] Ошибка обновления '{pid}' по {url}: {e}");
@@ -540,12 +544,9 @@ pub async fn sync_all_mobile_providers(state: &AppState) -> usize {
         })
         .await
         {
-            Ok((_used_url, count)) => {
-                let _ = mihomo::force_update_provider(&state.http, &cfg, pid).await;
-                log_i!("[MOBILE-SUB] ✓ Мобильная подписка '{pid}' обновлена ({count} серверов)");
-                mobile_count += 1;
-            }
-            Err(_) => {}
+            let _ = mihomo::force_update_provider(&state.http, &cfg, pid).await;
+            log_i!("[MOBILE-SUB] ✓ Мобильная подписка '{pid}' обновлена ({count} серверов)");
+            mobile_count += 1;
         }
     }
     mobile_count
@@ -645,7 +646,7 @@ pub async fn add_provider(State(state): State<AppState>, Json(req): Json<AddProv
 
     // Проверяем, является ли подписка мобильной V2Ray/Base64: только по явному мобильному UA или по факту формата тела (баг 81)
     let mut mobile_yaml_opt: Option<(String, usize)> = None;
-    let is_explicit_mobile_ua = req.user_agent.as_deref().map_or(false, |u| {
+    let is_explicit_mobile_ua = req.user_agent.as_deref().is_some_and(|u| {
         let l = u.to_lowercase();
         l.contains("v2ray") || l.contains("happ") || l.contains("singbox") || l.contains("sing-box")
     });

@@ -672,10 +672,10 @@ pub async fn evaluate_and_apply_whitelist_detector(
 
     // Проверяем наличие предупреждений о провайдере
     let mut detector_warning = None;
-    if !det_cfg.monitored_provider.is_empty() {
-        if cfg.disabled_providers.iter().any(|dp| dp.eq_ignore_ascii_case(&det_cfg.monitored_provider)) {
-            detector_warning = Some(format!("Контролируемый провайдер '{}' отключён в настройках", det_cfg.monitored_provider));
-        }
+    if !det_cfg.monitored_provider.is_empty()
+        && cfg.disabled_providers.iter().any(|dp| dp.eq_ignore_ascii_case(&det_cfg.monitored_provider))
+    {
+        detector_warning = Some(format!("Контролируемый провайдер '{}' отключён в настройках", det_cfg.monitored_provider));
     }
 
     // Двухконтурный маяк: параллельно с опросом узлов (или перед переключением) проверяем РФ-маяки через DIRECT
@@ -748,7 +748,7 @@ pub async fn evaluate_and_apply_whitelist_detector(
 
     // Если действует пауза после ручного переключения сервера — обновляем метрики, но не переключаем
     if cooldown_remaining > 0 {
-        let mins = (cooldown_remaining + 59) / 60;
+        let mins = cooldown_remaining.div_ceil(60);
         let cd_warn = detector_warning.or_else(|| {
             Some(format!("Пауза после ручного переключения (осталось ~{} мин)", mins))
         });

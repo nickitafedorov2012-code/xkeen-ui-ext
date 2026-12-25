@@ -392,6 +392,7 @@ export interface DeviceInfo {
   speed_limit_kbps: number
   current_server: string
   zapret_enabled?: boolean
+  is_whitelist?: boolean
 }
 
 export interface RoutingAssignmentInfo {

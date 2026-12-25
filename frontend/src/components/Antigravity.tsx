@@ -32,9 +32,22 @@ export default function Antigravity({ notify }: Props) {
   const isSettingsDirtyRef = useRef(false)
   useDirtyGuard('antigravity', isSettingsDirty)
 
-  const load = useCallback(async () => {
+  const loadInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const load = useCallback(async (isBackground = false) => {
+    if (isBackground && document.hidden) return
+    if (loadInFlightRef.current) return
+    loadInFlightRef.current = true
     try {
       const data = await apiGet<AntigravityStatus>('antigravity/status')
+      if (!mountedRef.current) return
       setStatus(data)
       // UI-02: Dirty-защита от перезатирания полей ввода фоновым 5-секундным опросом
       if (!isSettingsDirtyRef.current) {
@@ -46,15 +59,18 @@ export default function Antigravity({ notify }: Props) {
         setOwnProxy(data.own_proxy || '')
       }
     } catch (e) {
-      notify(e instanceof Error ? e.message : 'Ошибка загрузки статуса Antigravity', true)
+      if (mountedRef.current && !isBackground) {
+        notify(e instanceof Error ? e.message : 'Ошибка загрузки статуса Antigravity', true)
+      }
     } finally {
-      setLoading(false)
+      loadInFlightRef.current = false
+      if (mountedRef.current) setLoading(false)
     }
   }, [notify])
 
   useEffect(() => {
-    load()
-    const t = setInterval(load, 5000)
+    void load(false)
+    const t = setInterval(() => void load(true), 5000)
     return () => clearInterval(t)
   }, [load])
 

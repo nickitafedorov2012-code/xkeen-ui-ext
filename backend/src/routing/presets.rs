@@ -484,8 +484,7 @@ pub fn optimize_provider_health_checks(yaml: &str) -> String {
 
     let mut lazy_insertions: Vec<(usize, String)> = Vec::new();
 
-    for i in 0..lines.len() {
-        let line = &lines[i];
+    for (i, line) in lines.iter_mut().enumerate() {
         let t = line.trim();
         let indent = line.len() - line.trim_start().len();
 
@@ -524,12 +523,12 @@ pub fn optimize_provider_health_checks(yaml: &str) -> String {
             if t.starts_with("lazy:") {
                 hc_has_lazy = true;
                 if t == "lazy: false" {
-                    lines[i] = format!("{}lazy: true", " ".repeat(indent));
+                    *line = format!("{}lazy: true", " ".repeat(indent));
                 }
             } else if let Some(rest) = t.strip_prefix("interval:") {
                 if let Ok(sec) = rest.trim().parse::<u32>() {
                     if sec > 0 && sec < 300 {
-                        lines[i] = format!("{}interval: 300", " ".repeat(indent));
+                        *line = format!("{}interval: 300", " ".repeat(indent));
                     }
                 }
             }

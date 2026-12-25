@@ -343,8 +343,31 @@ export default function App() {
     return () => window.removeEventListener('xr:refresh-status', handleRefreshStatus)
   }, [refresh])
 
+  // Ожидаемое действие для вкладки Servers (Ctrl+K / Ctrl+P) до монтирования lazy-компонента
+  const pendingServersActionRef = useRef<'xr:focus-search' | 'xr:ping-all' | null>(null)
+
+  useEffect(() => {
+    const handleServersReady = () => {
+      const action = pendingServersActionRef.current
+      if (action) {
+        pendingServersActionRef.current = null
+        window.dispatchEvent(new CustomEvent(action))
+      }
+    }
+    window.addEventListener('xr:servers-ready', handleServersReady)
+    return () => window.removeEventListener('xr:servers-ready', handleServersReady)
+  }, [])
+
   // Глобальные горячие клавиши (Ctrl+K, Ctrl+P, Alt+R)
   useEffect(() => {
+    const dispatchOrQueueServersAction = (eventName: 'xr:focus-search' | 'xr:ping-all') => {
+      const ev = new CustomEvent(eventName, { cancelable: true })
+      const wasHandled = !window.dispatchEvent(ev)
+      if (!wasHandled) {
+        pendingServersActionRef.current = eventName
+      }
+    }
+
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement
       const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
@@ -353,17 +376,13 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         switchTab('servers')
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('xr:focus-search'))
-        }, 50)
+        dispatchOrQueueServersAction('xr:focus-search')
       }
       // Ctrl+P (или Cmd+P): пинг всех серверов
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
         e.preventDefault()
         switchTab('servers')
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('xr:ping-all'))
-        }, 50)
+        dispatchOrQueueServersAction('xr:ping-all')
       }
       // Ctrl+, (или Cmd+,): быстрый переход в настройки
       else if ((e.ctrlKey || e.metaKey) && e.key === ',') {

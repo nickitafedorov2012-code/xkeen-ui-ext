@@ -1,6 +1,109 @@
 # HANDOFF STATE — XKeen Route
 
-## Последнее обновление: 2026-12-13 00:40 MSK
+## Последнее обновление: 2026-12-26 00:31 MSK
+
+## Статус: [DONE] — Тотальный аудит, исправления, чистый рефакторинг и Quality Gate (0 предупреждений) завершены
+
+### Итоговая верификация `[DONE]` (вычислительный ПК `192.168.2.118` `hermes-pc` + локальный фронтенд)
+- **Backend `cargo clippy --offline --all-targets -- -D warnings`:** **EXIT 0 — 0 предупреждений** в `bin` и `test` (было 148 bin + 291 test = 439).
+- **Backend `cargo test --offline --quiet` (Full):** **1075 passed, 0 failed, 0 ignored** (`55,84 с` на `.118`).
+- **Backend `cargo test --offline --no-default-features --features lite --quiet` (Lite):** **1075 passed, 0 failed, 0 ignored** (`55,85 с` на `.118`).
+- **Backend `#[allow(...)]`:** **0** вхождений во всём `backend/src/` (было 18).
+- **Frontend `npx tsc --noEmit`:** **EXIT 0 (0 ошибок)**.
+- **Frontend `npm test -- --run`:** **58/58 файлов, 444/444 тестов PASS**.
+- **Frontend `npm run build`:** **EXIT 0 (125 модулей, 2,85 с)**.
+- **Frontend `as any` / `@ts-ignore` в рабочем коде:** **0** (остались `25` старых `// @ts-ignore` только в `.test.*`).
+- **Визуальный аудит скриншотов (Read-Only preview на реальных данных `192.168.1.1:1001`):** проверены `dashboard_dark`, `dashboard_light`, `servers_dark`, `whitelist_light_fixed`, `servers_light_fixed`, `zapret_light`, `settings_light`. Пойманы и исправлены 2 дефекта контраста в светлой теме (`Whitelist.tsx` `#f1f5f9`/`#94a3b8` → CSS-токены; `ActiveServerBanner.tsx` кнопка `Импорт ссылки` `btn sm ghost` → `btn sm`).
+- **Документы обновлены:** `docs/CODE_MAP.md`, `docs/REWORK_FIRST.md`, `docs/FIX_LEDGER.md`, `docs/HANDOFF_STATE.md`.
+- **Роутеры:** рабочий `192.168.2.1` не тронут; на тестовом `192.168.1.1` выполнялось только Read-Only чтение (`v1.18.1-beta.6.0`, `full`). Коммиты/теги/пуш/деплой НЕ выполнялись.
+
+### Следующий шаг `[NEXT]`
+- Ожидание решения пользователя: (1) согласование версии для коммита/бета-тега (`1.Y.Z.W` / `-beta.N`); (2) при необходимости деплоя на тестовый `192.168.1.1` — подтвердить обновление изменённого SSH host key `192.168.1.1:222` и сборку `aarch64-unknown-linux-musl` (установить `zig` или собрать через CI); (3) при желании — сжать глобальный `C:\Users\internet\.gemini\config\GEMINI.md` (`22 369` байт) и закрепить правило про `hermes-pc`.
+
+---
+
+## Предыдущее обновление: 2026-12-26 00:06 MSK
+
+## Статус: [DONE] — Волны 1–2 завершены; Full/Lite тесты и `clippy --bin` 100% GREEN
+
+### Что сделано и проверено
+- **Backend `cargo test` (Full):** **1075 passed, 0 failed, 0 ignored** (71,28 с).
+- **Backend `cargo test --no-default-features --features lite` (Lite):** **1075 passed, 0 failed, 0 ignored** (71,27 с).
+- **Backend `cargo clippy --bin xkeen-route -- -D warnings`:** **PASS — 0 предупреждений** (было **148**).
+- **Backend `auth::tests` (после переноса `revoke_token` в `mod tests`):** **19 passed, 0 failed** (13,54 с).
+- **Backend `cargo clippy --all-targets`:** **0 bin-предупреждений**, **156 test-only предупреждений** (было **291**).
+- **Backend `#[allow(...)]`:** **0** во всём `backend/src/` (было **18**).
+- **Frontend:** `tsc --noEmit` (0 ошибок), `npm test -- --run` (**58/58 файлов, 444/444 тестов**), `npm run build` (OK). **0 `as any`**, **0 `@ts-ignore`** в рабочем коде (`25` `// @ts-ignore` только в `.test.*`).
+- **Бенчмарк ПК `.118` (`hermes-pc`, 16 ядер):** **1075 passed, 0 failed, 0 ignored** — прогретый прогон `56,05 с` (`56,39 с` wall) против `71,28 с` на ноутбуке (**−15,2 с / −21,4% / 1,27× быстрее**); холодная сборка всех зависимостей `48,92 с`, сборка бинарника `xkeen-route` + линковки `~82,9 с`. Изолированный `CARGO_HOME` в `C:\Users\Public\xkeen-cargo-home` (глобальный `~/.cargo/config.toml` с `rsproxy-sparse` не тронут), рабочий каталог `C:\Users\Public\xkeen-build`.
+- **Документы обновлены:** `docs/CODE_MAP.md` (`WhitelistClassifierModal.tsx`), `docs/REWORK_FIRST.md`.
+
+### Следующий шаг `[NEXT]`
+- При желании: перенести `~/.cargo/registry` на `.118` для ускорения будущих прогонов; добить оставшиеся `156` test-only clippy-предупреждений и `25` тестовых `// @ts-ignore`; выполнить локальный визуальный аудит скриншотов (тёмная/светлая темы); обновить `docs/FIX_LEDGER.md` и согласовать версию `1.Y.Z.W` перед коммитом.
+
+---
+
+## Предыдущее обновление: 2026-12-25 23:23 MSK
+
+## Статус: [IN_PROGRESS] — Волна 2: Фикс 3 оставшихся тестов бэкенда + 0 предупреждений Clippy + удаление всех 18 `#[allow(...)]` + чистый рефакторинг
+
+### Результат Волны 1 (`@gatekeeper-2` #55)
+- **Frontend:** 100% GREEN (`tsc --noEmit`: 0 ошибок, `vitest`: **57/57 файлов, 441/441 тестов**, `npm run build`: OK).
+- **Backend:** 1072/1075 passed (Full и Lite идентично); 3 точечных фейла в файлах `@be-core-fixer` (`regression_xkeen_service_fallback_starts_mihomo_and_verifies_process`, `tail_handles_multibyte_boundary`, `perform_commit_rollback_records_own_yaml_write_hash`); `cargo clippy --all-targets`: 0 ошибок (140 bin + 284 test warnings).
+
+### Текущий шаг `[IN_PROGRESS]` (Финальный срез Волны 2 — `@gatekeeper-2` на `gemini-4-hydrogen-high`)
+- **Все 5 воркеров Волны 2 `[DONE]`:**
+  - `@fe-fixer` (#61) — Frontend Wave 2 прошёл `@gatekeeper-2` (#65): `tsc --noEmit` 0 ошибок, `vitest` **58/58 файлов, 444/444 тестов**, `npm run build` OK.
+  - `@be-zapret-fixer` (#63) — 0 `#[allow(...)]`, `dead_code` под `#[cfg(test)]`, clippy-правки в `zapret.rs`, `api/zapret/*`, `subscriptions.rs`, `api/vkturn.rs`, `api/tests.rs`, `antigravity.rs`, `updater.rs`, `notifications.rs`, `cdn_discovery.rs`, `override_sync.rs`.
+  - `@be-core-fixer` (#64) — исправлены все 3 фейла тестов Волны 1 + 0 `#[allow(...)]` + clippy-правки в `main.rs`, `api/{status,mod,system_ssh}.rs`, `safe_http.rs`, `transaction.rs`, `frontend.rs`, `vkturn/*`, `system.rs`, `logger.rs`, `adguard/*`, `auth.rs`, `fleet/ota.rs`.
+  - `@be-routing-fixer` (#66) — 0 `#[allow(...)]`, перенос mid-file `#[cfg(test)]`, clippy-правки в `failover/*`, `routing/*`, `api/routing/*`, `watchdog.rs`, `bot.rs`, `api/domains.rs`.
+  - `@be-refactor-2` (#67) — 0 `#[allow(...)]`, перенос mid-file `#[cfg(test)]`, clippy-правки в `mihomo.rs`, `config.rs`, `traffic.rs`, `subscription_parser.rs`, `ru_cloud.rs`, `multiwan/*`, `free_sub/mod.rs`.
+- **Квота:** `gemini-4-neon-medium` исчерпал лимит (429), `@gatekeeper-2` переключён на `gemini-4-hydrogen-high` (100% квоты).
+- **Следующий шаг `[NEXT]`:** Проверить отчёт `@gatekeeper-2`, добить оставшиеся clippy-предупреждения до 0 (если есть), обновить `docs/REWORK_FIRST.md`, `docs/FIX_LEDGER.md`, `docs/CODE_MAP.md`, провести визуальный аудит скриншотов и выдать итоговый отчёт.
+
+---
+
+## Предыдущее обновление: 2026-12-25 22:48 MSK
+
+## Статус: [IN_PROGRESS] — Волна 1: Закрытие 5 REOPENED багов + Critical/High Backend + High/Medium Frontend
+
+### Текущий шаг `[IN_PROGRESS]`
+- **Согласованные решения по развилкам:**
+  1. 8 продуктовых развилок `BLOCKED` (`11, 16, 31, 38, 42, 45, 69, 115`) остаются в `BLOCKED`; по Багу 116 сохраняем RAM-сбережение и чиним `adblock_enabled` в `watchdog.rs`.
+  2. 46 тестовых `dead_code` переводим под `#[cfg(test)]` (в Волне 2), 2 полностью мёртвых символа (`is_usb_storage`, `FREE_SPACE_HEADROOM_BYTES`) удаляем, все 18 `#[allow(...)]` убираем без заглушек.
+- **Параллельный рой Волны 1 (изолированное владение файлами, 0 пересечений):**
+  - `@be-zapret-fixer`: `api/zapret/diagnostics.rs`, `api/zapret/presets.rs`, `zapret.rs` (Critical самодедлок + I3 + сетевой I/O, Bug 111, stale lockdir backoff).
+  - `@be-core-fixer`: `main.rs`, `api/status.rs`, `safe_http.rs`, `transaction.rs`, `api/system_ssh.rs`, `frontend.rs`, `vkturn/health.rs`, `system.rs`, `logger.rs`, `adguard/yaml.rs`, `auth.rs`, `api/mod.rs`, `fleet/ota.rs` (Critical `/api/logs/ws` shutdown, unawaited future, truncate, SSRF redirects, rollback hash, `.kill_on_drop(true)`, asset priority, секреты в логах).
+  - `@be-routing-fixer`: `failover/switcher.rs`, `failover/tests.rs`, `api/routing/gaming.rs`, `watchdog.rs`, `bot.rs`, `api/domains.rs` (REOPENED Bugs 5, 6, 32, 33, 116, flaky amnesty test, единый core доменов).
+  - `@fe-fixer`: `frontend/src/**` (6 High + Medium багов, удаление `tabCache.ts` и 18 `any`, Vitest тесты).
+  - `@gatekeeper`: единый прогон сборок и тестов после Волны 1.
+- **Следующий шаг `[NEXT]`:** Прогон `@gatekeeper` после Волны 1 -> Волна 2 (0 предупреждений `cargo clippy --all-targets`, удаление 18 `#[allow(...)]`, рефакторинг дубля модалки БС и mid-file `#[cfg(test)]`) -> Финальный Quality Gate и визуальный аудит скриншотов.
+
+---
+
+## Предыдущее обновление: 2026-12-25 21:55 MSK
+
+## Статус: [DONE] — Фаза 0: Базовый срез, аудит `REWORK_FIRST.md`, бэкенда и фронтенда
+
+### Выполненный шаг `[DONE]`
+- **Базовый срез (`@gatekeeper`):**
+  - `git status`: незакоммиченные `backend/src/api/routing/gaming.rs`, `docs/HANDOFF_STATE.md`, `КОСЯКИ.md` (не трогать/не откатывать).
+  - `backend`: `cargo test --quiet` — **1057 passed, 0 failed** (2 `dead_code` предупреждения: `system.rs:131`, `fleet/ota.rs:11`).
+  - `backend`: `cargo clippy --all-targets` — exit 0, **148 предупреждений** в bin (`vkturn/health.rs:1621` `non-binding let on a future`, `system.rs:2524` `create` без `truncate`, 48 `dead_code`, 98 прочих) + **189 test-only предупреждений**.
+  - `frontend`: после `npm ci` — `tsc --noEmit` **PASS (0 errors)**, `npm test -- --run` — **56/56 files, 436/436 tests PASS**, `npm run build` — **PASS (0 warnings)**.
+- **Аудит `docs/REWORK_FIRST.md` (`@rework-auditor` + `step2-audit-1..3`):**
+  - Шаги 0–1 (баги `37, 1, 13, 70, 91, 36, 114`) и 9 предупреждений компилятора из `REWORK_FIRST.md` — **все уже исправлены в текущем коде** (файл устарел, нужно вычеркнуть).
+  - Шаг 4: `main.rs` CDN lock и токен в `bot.rs` исправлены; остаточный флаки-риск в `failover/tests.rs:3616` (`init_quarantine_from_disk()`).
+  - Шаг 2 (57 непроверенных `FIXED`): **51 VERIFIED_CLEAN**, **5 REOPENED** (`5, 6, 32, 33, 111`), **1 PARTIAL/SUSPECT** (`116`).
+  - Зафиксированы 8 `BLOCKED` пунктов в `FIX_LEDGER.md` (`11, 16, 31, 38, 42, 45, 69, 115`).
+- **Аудит Backend (`@be-auditor`):** 3 Critical (самодедлок `zapret_action` с `S51zapret`, инверсия локов I3 + сетевой I/O под `zapret_lock`, дедлок graceful shutdown при открытом `/api/logs/ws`), 4 High (SSRF DNS-rebinding на редиректах `safe_http.rs`, отсутствие `record_own_yaml_write` при commit-confirmed rollback, subprocess timeout без `.kill_on_drop(true)`, приоритет disk/embedded в `frontend.rs`), 6 Medium, 18 `#[allow(...)]`.
+- **Аудит Frontend (`@fe-auditor`):** 6 High (неработающая проверка обновлений Mihomo в Lite без Zapret, фейковые 12 точек `PingSparkline` на Dashboard, неконтролируемые штормы поллинга в 5 компонентах, сломанная пауза и ложный счётчик ошибок в `LogsViewer`, `nowrap`-переполнения, порядок импортов CSS ломает светлую тему), 8 Medium, мёртвый код (`tabCache.ts`, `jitter.ts`), 18 не-catch `any`.
+
+### Следующий шаг `[NEXT]`
+- Согласовать с пользователем архитектурные развилки и приступить к Фазе 1 (закрытие 5 REOPENED багов + Critical/High бэкенда и фронтенда по RED→GREEN), затем Фазе 2 (Medium + 0 предупреждений `clippy` + удаление `#[allow(...)]`), Фазе 3 (чистый рефакторинг) и Фазе 4–5 (Quality Gate + визуальный аудит скриншотов).
+
+---
+
+## Предыдущее обновление: 2026-12-13 00:40 MSK
 
 ## Статус: [DONE] — Реализация пакета P0/P1/P2 для `csqttr/` и `vkturn/`
 

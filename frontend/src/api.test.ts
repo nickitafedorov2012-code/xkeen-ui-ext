@@ -68,4 +68,43 @@ describe('api.ts hardening', () => {
     await vi.advanceTimersByTimeAsync(12000)
     await expectation
   })
+
+  it('does not deduplicate POST calls when AbortSignal is provided (abort isolation)', async () => {
+    const controllerA = new AbortController()
+    const controllerB = new AbortController()
+    let callCount = 0
+
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      callCount += 1
+      const currentCall = callCount
+      return new Promise<Response>((resolve, reject) => {
+        if (init?.signal) {
+          init.signal.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted', 'AbortError'))
+          })
+        }
+        if (currentCall === 2) {
+          setTimeout(() => {
+            resolve(
+              new Response(JSON.stringify({ success: true, data: { ok: true, id: 2 } }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              })
+            )
+          }, 10)
+        }
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const pA = apiPost<{ ok: boolean; id: number }>('servers/ping', { id: 's1' }, controllerA.signal)
+    const pB = apiPost<{ ok: boolean; id: number }>('servers/ping', { id: 's1' }, controllerB.signal)
+
+    // Отмена первого вызывающего не должна отменять второй независимый запрос
+    controllerA.abort()
+
+    await expect(pA).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(pB).resolves.toEqual({ ok: true, id: 2 })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
 })

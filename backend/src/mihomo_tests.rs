@@ -155,7 +155,7 @@ fn mojibake_normal_cyrillic_untouched() {
 
 #[test]
 fn clean_name_strips_flags_and_emoji() {
-    assert_eq!(clean_display_name("🇫🇮 Финляндия [⚡ Стабильный ]").starts_with("Финляндия"), true);
+    assert!(clean_display_name("🇫🇮 Финляндия [⚡ Стабильный ]").starts_with("Финляндия"));
     assert_eq!(clean_display_name("⚡ Fastest"), "Fastest");
     assert_eq!(clean_display_name("plain"), "plain");
 }
@@ -266,8 +266,10 @@ fn regression_bug_123b_auto_heal_never_sends_bs_group_to_vps() {
 
 #[test]
 fn test_disabled_providers_filtering_logic() {
-    let mut cfg = AppConfig::default();
-    cfg.disabled_providers = vec!["sub1".to_string(), "old_provider".to_string()];
+    let cfg = AppConfig {
+        disabled_providers: vec!["sub1".to_string(), "old_provider".to_string()],
+        ..Default::default()
+    };
 
     // Проверяем проверку принадлежности к отключенной подписке
     assert!(cfg.disabled_providers.iter().any(|dp| dp.eq_ignore_ascii_case("sub1")));
@@ -478,36 +480,32 @@ fn test_v1_9_30_failover_pool_delay_fallback_to_leaf_node() {
     assert_eq!(effective_delay, 42, "Lazy pool delay must resolve to active leaf node delay");
 }
 
-#[tokio::test]
-async fn test_ping_server_l7_split_primary_timeout_secondary_fast() {
+#[test]
+fn test_ping_server_l7_split_primary_timeout_secondary_fast() {
+    with_proxies_cache_lock(async {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
 
     tokio::spawn(async move {
-        loop {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.contains("cloudflare") {
-                        // Primary endpoint times out / hangs
-                        tokio::time::sleep(tokio::time::Duration::from_millis(2000)).await;
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nContent-Type: application/json\r\n\r\n{\"delay\": -1}";
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                    } else {
-                        // Secondary endpoint responds fast
-                        tokio::time::sleep(tokio::time::Duration::from_millis(30)).await;
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Type: application/json\r\n\r\n{\"delay\": 75}";
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                    }
-                });
-            } else {
-                break;
-            }
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("cloudflare") {
+                    // Primary endpoint times out / hangs
+                    tokio::time::sleep(tokio::time::Duration::from_millis(2000)).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nContent-Type: application/json\r\n\r\n{\"delay\": -1}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    // Secondary endpoint responds fast
+                    tokio::time::sleep(tokio::time::Duration::from_millis(30)).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Type: application/json\r\n\r\n{\"delay\": 75}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
         }
     });
 
@@ -522,38 +520,35 @@ async fn test_ping_server_l7_split_primary_timeout_secondary_fast() {
 
     assert_eq!(ping, 75, "Expected secondary response 75ms");
     assert!(elapsed < tokio::time::Duration::from_millis(600), "Must return fast secondary response without waiting for primary timeout, elapsed: {:?}", elapsed);
+    });
 }
 
-#[tokio::test]
-async fn test_ping_server_l7_split_secondary_fails_fast_primary_succeeds() {
+#[test]
+fn test_ping_server_l7_split_secondary_fails_fast_primary_succeeds() {
+    with_proxies_cache_lock(async {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
 
     tokio::spawn(async move {
-        loop {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.contains("cloudflare") {
-                        // Primary succeeds in 60ms
-                        tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Type: application/json\r\n\r\n{\"delay\": 85}";
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                    } else {
-                        // Secondary fails fast in 10ms
-                        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                    }
-                });
-            } else {
-                break;
-            }
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("cloudflare") {
+                    // Primary succeeds in 60ms
+                    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Type: application/json\r\n\r\n{\"delay\": 85}";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    // Secondary fails fast in 10ms
+                    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+                    let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
         }
     });
 
@@ -564,11 +559,12 @@ async fn test_ping_server_l7_split_secondary_fails_fast_primary_succeeds() {
 
     let ping = ping_server_l7_split(&client, &cfg, "test_server", 1000).await;
     assert_eq!(ping, 85, "Expected primary response 85ms when secondary failed fast");
+    });
 }
 
-#[tokio::test]
-async fn test_vk_call_server_catalog_includes_file_provider_node() {
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+#[test]
+fn test_vk_call_server_catalog_includes_file_provider_node() {
+    with_proxies_cache_lock(async {
     let mut cfg = AppConfig::default();
     cfg.vkturn.enabled = true;
     let name = crate::vkturn::PROXY_NAME;
@@ -597,11 +593,12 @@ async fn test_vk_call_server_catalog_includes_file_provider_node() {
     assert!(vk[0].is_priority);
     assert!(!vk[0].is_pool);
     assert!(!servers.iter().any(|s| s.id == "DIRECT" || s.id == "other-direct"));
+    });
 }
 
-#[tokio::test]
-async fn test_vk_call_server_catalog_deduplicates_and_hides_disabled_tunnel() {
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+#[test]
+fn test_vk_call_server_catalog_deduplicates_and_hides_disabled_tunnel() {
+    with_proxies_cache_lock(async {
     let name = crate::vkturn::PROXY_NAME;
     let proxy = json!({ "name": name, "type": "Direct", "history": [] });
     for enabled in [true, false] {
@@ -618,12 +615,13 @@ async fn test_vk_call_server_catalog_deduplicates_and_hides_disabled_tunnel() {
             assert!(!servers[0].is_active);
         }
     }
+    });
 }
 
-#[tokio::test]
-async fn regression_vk_call_delay_uses_active_selector_for_file_provider() {
+#[test]
+fn regression_vk_call_delay_uses_active_selector_for_file_provider() {
+    with_proxies_cache_lock(async {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -656,6 +654,7 @@ async fn regression_vk_call_delay_uses_active_selector_for_file_provider() {
     let delay = ping_server_url_expected_range(&reqwest::Client::new(), &cfg, node, 5000, Some("http://example.test/204"), None).await;
     clear_proxies_cache_for_test();
     assert_eq!(delay, 108, "active file-provider proxy must be tested through its selector group");
+    });
 }
 
 fn sample_proxies() -> BTreeMap<String, Value> {
@@ -865,11 +864,11 @@ fn regression_bug_54b_flow_switch_does_not_reset_lan() {
     assert!(!autoselect_body.contains("close_all_connections"), "auto_select_flow_server не должен вызывать close_all_connections");
 }
 
-#[tokio::test]
-async fn regression_vkturn_25_providers_filter_unified_node_and_targeted_ping() {
+#[test]
+fn regression_vkturn_25_providers_filter_unified_node_and_targeted_ping() {
+    with_proxies_cache_lock(async {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let group_delay_hits = std::sync::Arc::new(AtomicUsize::new(0));
     let healthcheck_hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -888,47 +887,46 @@ async fn regression_vkturn_25_providers_filter_unified_node_and_targeted_ping() 
                 let n = socket.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
-                let body;
-                let status;
-                if first_line.contains("/providers/proxies/vkturn/healthcheck") {
+                let (status, body) = if first_line.contains("/providers/proxies/vkturn/healthcheck") {
                     hc_hits.fetch_add(1, Ordering::SeqCst);
-                    status = "204 No Content";
-                    body = String::new();
+                    ("204 No Content", String::new())
                 } else if first_line.contains("/providers/proxies/vkturn") {
-                    status = "200 OK";
-                    body = json!({
-                        "name": "vkturn",
-                        "vehicleType": "File",
-                        "proxies": [{
-                            "name": crate::vkturn::PROXY_NAME,
-                            "type": "Direct",
-                            "history": [{ "delay": 95 }]
-                        }]
-                    }).to_string();
+                    (
+                        "200 OK",
+                        json!({
+                            "name": "vkturn",
+                            "vehicleType": "File",
+                            "proxies": [{
+                                "name": crate::vkturn::PROXY_NAME,
+                                "type": "Direct",
+                                "history": [{ "delay": 95 }]
+                            }]
+                        }).to_string(),
+                    )
                 } else if first_line.starts_with("GET /providers/proxies ") {
-                    status = "200 OK";
-                    body = json!({
-                        "providers": {
-                            "vkturn": {
-                                "name": "vkturn",
-                                "vehicleType": "File",
-                                "proxies": [{ "name": crate::vkturn::PROXY_NAME }]
-                            },
-                            "sub_main": {
-                                "name": "sub_main",
-                                "vehicleType": "HTTP",
-                                "proxies": [{ "name": "DE-01" }]
+                    (
+                        "200 OK",
+                        json!({
+                            "providers": {
+                                "vkturn": {
+                                    "name": "vkturn",
+                                    "vehicleType": "File",
+                                    "proxies": [{ "name": crate::vkturn::PROXY_NAME }]
+                                },
+                                "sub_main": {
+                                    "name": "sub_main",
+                                    "vehicleType": "HTTP",
+                                    "proxies": [{ "name": "DE-01" }]
+                                }
                             }
-                        }
-                    }).to_string();
+                        }).to_string(),
+                    )
                 } else if first_line.contains("/group/PROXY/delay") {
                     gd_hits.fetch_add(1, Ordering::SeqCst);
-                    status = "200 OK";
-                    body = "{\"📞 VK-туннель [БС]\":108}".to_string();
+                    ("200 OK", "{\"📞 VK-туннель [БС]\":108}".to_string())
                 } else {
-                    status = "404 Not Found";
-                    body = String::new();
-                }
+                    ("404 Not Found", String::new())
+                };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
@@ -978,6 +976,7 @@ async fn regression_vkturn_25_providers_filter_unified_node_and_targeted_ping() 
     assert_eq!(delay, 95);
     assert!(healthcheck_hits.load(Ordering::SeqCst) >= 1, "targeted vkturn provider healthcheck must be used");
     assert_eq!(group_delay_hits.load(Ordering::SeqCst), 0, "must not ping entire PROXY selector when provider healthcheck succeeds");
+    });
 }
 
 #[test]
@@ -1021,13 +1020,13 @@ fn regression_bug_55b_country_by_not_english_word_and_bs_candidates() {
     );
 }
 
-#[tokio::test]
-async fn regression_v1_16_15_desired_tunnel_server_and_reload_selector_restore() {
+#[test]
+fn regression_v1_16_15_desired_tunnel_server_and_reload_selector_restore() {
+    with_proxies_cache_lock(async {
     use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    let _cache_guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
 
     let mut cfg = AppConfig::default();
@@ -1077,7 +1076,8 @@ async fn regression_v1_16_15_desired_tunnel_server_and_reload_selector_restore()
 
     let reloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reloaded_srv = reloaded.clone();
-    let calls: Arc<Mutex<Vec<(axum::http::Method, String, Option<String>)>>> =
+    type RecordedCall = (axum::http::Method, String, Option<String>);
+    let calls: Arc<Mutex<Vec<RecordedCall>>> =
         Arc::new(Mutex::new(Vec::new()));
     let calls_srv = calls.clone();
 
@@ -1141,15 +1141,16 @@ async fn regression_v1_16_15_desired_tunnel_server_and_reload_selector_restore()
         }),
         "🛡️ Whitelist selector must be restored to active tunnel server too: {recorded:?}"
     );
+    });
 }
 
-#[tokio::test]
-async fn regression_provider_node_ping_uses_provider_healthcheck_without_group_delay_storm() {
+#[test]
+fn regression_provider_node_ping_uses_provider_healthcheck_without_group_delay_storm() {
+    with_proxies_cache_lock(async {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
 
@@ -1254,15 +1255,16 @@ async fn regression_provider_node_ping_uses_provider_healthcheck_without_group_d
     assert_eq!(provider_node_hc_hits.load(Ordering::SeqCst), 2, "must call per-node provider healthcheck twice");
     assert_eq!(group_delay_hits.load(Ordering::SeqCst), 0, "must NEVER trigger /group/PROXY/delay when PROXY.now != server_id");
     assert_eq!(direct_proxy_delay_hits.load(Ordering::SeqCst), 0, "must not hit 404 /proxies/{{id}}/delay for known provider nodes");
+    });
 }
 
-#[tokio::test]
-async fn regression_get_provider_proxies_singleflight_and_invalidation() {
+#[test]
+fn regression_get_provider_proxies_singleflight_and_invalidation() {
+    with_proxies_cache_lock(async {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1313,15 +1315,16 @@ async fn regression_get_provider_proxies_singleflight_and_invalidation() {
     assert!(map2.contains_key("DE-01"));
     assert_eq!(hits.load(Ordering::SeqCst), 2, "invalidated cache must trigger a fresh fetch");
     clear_proxies_cache_for_test();
+    });
 }
 
-#[tokio::test]
-async fn regression_auto_ping_skips_when_manual_ping_active_or_recent() {
+#[test]
+fn regression_auto_ping_skips_when_manual_ping_active_or_recent() {
+    with_proxies_cache_lock(async {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
     reset_manual_ping_state_for_test();
 
@@ -1383,13 +1386,14 @@ async fn regression_auto_ping_skips_when_manual_ping_active_or_recent() {
 
     clear_proxies_cache_for_test();
     reset_manual_ping_state_for_test();
+    });
 }
 
-#[tokio::test]
-async fn regression_switch_server_uses_whitelist_group_even_when_cfg_whitelist_disabled() {
+#[test]
+fn regression_switch_server_uses_whitelist_group_even_when_cfg_whitelist_disabled() {
+    with_proxies_cache_lock(async {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
 
     let wl_put_hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1447,13 +1451,14 @@ async fn regression_switch_server_uses_whitelist_group_even_when_cfg_whitelist_d
     assert!(res.is_ok(), "switch_server must succeed via Whitelist group even if cfg.whitelist.enabled=false: {res:?}");
     assert_eq!(wl_put_hits.load(Ordering::SeqCst), 1, "must switch 🛡️ Whitelist group");
     clear_proxies_cache_for_test();
+    });
 }
 
-#[tokio::test]
-async fn regression_switch_server_preserves_whitelist_isolation_for_vps() {
+#[test]
+fn regression_switch_server_preserves_whitelist_isolation_for_vps() {
+    with_proxies_cache_lock(async {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
 
     let wl_put_hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1518,15 +1523,16 @@ async fn regression_switch_server_preserves_whitelist_isolation_for_vps() {
     assert_eq!(proxy_put_hits.load(Ordering::SeqCst), 1, "must switch PROXY group");
     assert_eq!(wl_put_hits.load(Ordering::SeqCst), 0, "AUDIT-004: must NOT touch 🛡️ Whitelist when cfg.whitelist.enabled=false for VPS");
     clear_proxies_cache_for_test();
+    });
 }
 
-#[tokio::test]
-async fn regression_ping_all_url_resolves_virtual_free_sub_pools_and_selectors() {
+#[test]
+fn regression_ping_all_url_resolves_virtual_free_sub_pools_and_selectors() {
+    with_proxies_cache_lock(async {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1610,6 +1616,7 @@ async fn regression_ping_all_url_resolves_virtual_free_sub_pools_and_selectors()
     assert_eq!(res.get("PROXY"), Some(&145));
     assert_eq!(res.get(crate::routing::WHITELIST_GROUP_NAME), Some(&145));
     clear_proxies_cache_for_test();
+    });
 }
 
 #[tokio::test]
@@ -1814,10 +1821,10 @@ async fn regression_l7_scored_keeps_working_nodes_when_cloudflare_speed_times_ou
     srv.abort();
 }
 
-#[tokio::test]
-async fn regression_switch_server_resolves_virtual_free_sub_pool_id_to_leaf_node() {
+#[test]
+fn regression_switch_server_resolves_virtual_free_sub_pool_id_to_leaf_node() {
+    with_proxies_cache_lock(async {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
     let put_targets = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
     let put_clone = put_targets.clone();
@@ -1892,6 +1899,7 @@ async fn regression_switch_server_resolves_virtual_free_sub_pool_id_to_leaf_node
     assert!(!targets.is_empty());
     assert!(targets.iter().all(|t| t == "🇷🇺 VK — #4"), "targets={targets:?}");
     clear_proxies_cache_for_test();
+    });
 }
 
 
@@ -1975,6 +1983,15 @@ async fn regression_l7_metrics_separates_rtt_from_score_and_falls_back_on_youtub
 #[cfg(test)]
 pub static PROXIES_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn with_proxies_cache_lock<F: std::future::Future<Output = ()>>(fut: F) {
+    let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio test runtime");
+    rt.block_on(fut);
+}
+
 /// Тестовый хелпер для очистки кэша между изолированными тестами.
 #[cfg(test)]
 pub fn clear_proxies_cache_for_test() {
@@ -2015,13 +2032,13 @@ pub fn reset_manual_ping_state_for_test() {
 }
 
 
-#[tokio::test]
-async fn regression_disconnect_direct_clears_last_selected_tunnel_server_and_blocks_resurrection() {
+#[test]
+fn regression_disconnect_direct_clears_last_selected_tunnel_server_and_blocks_resurrection() {
+    with_proxies_cache_lock(async {
     use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    let _cache_guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
     clear_selected_tunnel_server();
 
@@ -2105,6 +2122,7 @@ async fn regression_disconnect_direct_clears_last_selected_tunnel_server_and_blo
 
     clear_selected_tunnel_server();
     srv.abort();
+    });
 }
 
 #[test]
@@ -2157,13 +2175,13 @@ fn regression_select_groups_to_switch_prefers_custom_selector_over_global() {
     );
 }
 
-#[tokio::test]
-async fn regression_reload_config_preserves_fastest_and_fallback_selection_without_overwriting_whitelist() {
+#[test]
+fn regression_reload_config_preserves_fastest_and_fallback_selection_without_overwriting_whitelist() {
+    with_proxies_cache_lock(async {
     use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    let _cache_guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
 
     let mut cfg = AppConfig::default();
@@ -2178,7 +2196,8 @@ async fn regression_reload_config_preserves_fastest_and_fallback_selection_witho
 
     let reloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reloaded_srv = reloaded.clone();
-    let calls: Arc<Mutex<Vec<(axum::http::Method, String, Option<String>)>>> =
+    type RecordedCall = (axum::http::Method, String, Option<String>);
+    let calls: Arc<Mutex<Vec<RecordedCall>>> =
         Arc::new(Mutex::new(Vec::new()));
     let calls_srv = calls.clone();
 
@@ -2244,11 +2263,12 @@ async fn regression_reload_config_preserves_fastest_and_fallback_selection_witho
         }),
         "🛡️ Whitelist must keep its BS target server instead of Fastest: {recorded:?}"
     );
+    });
 }
 
-#[tokio::test]
-async fn regression_task4_and_task8_compatible_placeholder_and_single_is_active() {
-    let _lock = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+#[test]
+fn regression_task4_and_task8_compatible_placeholder_and_single_is_active() {
+    with_proxies_cache_lock(async {
     clear_proxies_cache_for_test();
 
     // Case 1: Fastest points to COMPATIBLE (0 servers) -> ping_ms = -1, host = "Нет доступных серверов"
@@ -2323,15 +2343,16 @@ async fn regression_task4_and_task8_compatible_placeholder_and_single_is_active(
     assert!(vk_card.is_pool_selected, "Leaf selected by Fastest must have is_pool_selected=true");
 
     clear_proxies_cache_for_test();
+    });
 }
 
-#[tokio::test]
-async fn regression_virtual_pool_ping_falls_back_to_cloudflare_without_false_minus_one() {
+#[test]
+fn regression_virtual_pool_ping_falls_back_to_cloudflare_without_false_minus_one() {
+    with_proxies_cache_lock(async {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _cache_guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
 
     let cf_hits = Arc::new(AtomicUsize::new(0));
@@ -2401,15 +2422,16 @@ async fn regression_virtual_pool_ping_falls_back_to_cloudflare_without_false_min
     assert_eq!(res.get("PROXY"), Some(&436));
     assert_eq!(res.get(crate::routing::WHITELIST_GROUP_NAME), Some(&436));
     clear_proxies_cache_for_test();
+    });
 }
 
-#[tokio::test]
-async fn regression_reload_config_retries_once_on_transient_transport_error() {
+#[test]
+fn regression_reload_config_retries_once_on_transient_transport_error() {
+    with_proxies_cache_lock(async {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _cache_guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_proxies_cache_for_test();
 
     let put_hits = Arc::new(AtomicUsize::new(0));
@@ -2454,4 +2476,5 @@ async fn regression_reload_config_retries_once_on_transient_transport_error() {
     assert!(res.is_ok(), "reload_config should recover after single retry: {res:?}");
     assert_eq!(put_hits.load(Ordering::SeqCst), 2);
     clear_proxies_cache_for_test();
+    });
 }

@@ -351,7 +351,7 @@ struct SupervisorRuntime {
     ecmp_ok: Option<bool>,
     committed_auto_weights: Vec<(String, u8)>,
     last_auto_weight_commit: Option<Instant>,
-    #[allow(dead_code)]
+    #[cfg(target_os = "linux")]
     prev_cpu: Option<(u64, u64)>,
 }
 
@@ -662,13 +662,7 @@ impl MultiWanManager {
                     vk_wan_streams
                         .get(&fwmark_hex)
                         .map(|&v| v.max(0) as u32)
-                        .or_else(|| {
-                            if comp.effective_weight > 0 {
-                                Some(0)
-                            } else {
-                                None
-                            }
-                        })
+                        .or((comp.effective_weight > 0).then_some(0))
                 } else {
                     None
                 };
@@ -949,11 +943,11 @@ pub fn extract_proxy_servers_from_yaml(yaml: &str) -> Vec<String> {
         if let Some(pos) = trimmed.find("server:") {
             let after = &trimmed[pos + "server:".len()..];
             let val = after
-                .split(|c| c == ',' || c == '}' || c == '#')
+                .split([',', '}', '#'])
                 .next()
                 .unwrap_or("")
                 .trim()
-                .trim_matches(|c| c == '"' || c == '\'');
+                .trim_matches(['"', '\'']);
             if is_usable_proxy_host(val) && !out.iter().any(|x| x == val) {
                 out.push(val.to_string());
             }

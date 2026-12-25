@@ -510,6 +510,7 @@ async fn remove_nat_jump_rule() {
 }
 
 /// Атомарная синхронизация ipset через временный набор + `ipset swap` (AUD-15).
+#[cfg(any(unix, test))]
 pub(crate) fn build_ipset_swap_commands(set_name: &str, ips: &[String]) -> Vec<Vec<String>> {
     if ips.is_empty() {
         return vec![vec!["destroy".into(), set_name.into()]];
@@ -553,6 +554,7 @@ async fn write_ndm_hooks(port: u16) {
     }
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn format_ndm_hook_script(port: u16) -> String {
     format!(
         "#!/bin/sh\n{}\n(curl -fsS --max-time 5 -X POST -H 'Origin: http://127.0.0.1:{port}' http://127.0.0.1:{port}/api/multiwan/reconcile >/dev/null 2>&1 || true) &\n",
@@ -842,6 +844,27 @@ impl RoutingIntegrity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IptablesIntegrityFlags {
+    pub out_jump_ok: bool,
+    pub pre_jump_ok: bool,
+    pub out_chain_ok: bool,
+    pub pre_chain_ok: bool,
+    pub nat_jump_ok: bool,
+    pub nat_chain_ok: bool,
+}
+
+impl IptablesIntegrityFlags {
+    pub const ALL_OK: Self = Self {
+        out_jump_ok: true,
+        pre_jump_ok: true,
+        out_chain_ok: true,
+        pre_chain_ok: true,
+        nat_jump_ok: true,
+        nat_chain_ok: true,
+    };
+}
+
 /// Чистая проверка целостности маршрутизации (обнаруживает сброс netfilter/ip-rule со стороны ndm).
 pub fn check_routing_integrity(
     plan: &RoutingPlan,
@@ -854,26 +877,22 @@ pub fn check_routing_integrity(
 ) -> RoutingIntegrity {
     check_routing_integrity_full(
         plan,
-        out_jump_ok,
-        pre_jump_ok,
-        out_chain_ok,
-        pre_chain_ok,
-        true,
-        true,
+        IptablesIntegrityFlags {
+            out_jump_ok,
+            pre_jump_ok,
+            out_chain_ok,
+            pre_chain_ok,
+            nat_jump_ok: true,
+            nat_chain_ok: true,
+        },
         ip_rule_out,
         ip_route_all_out,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn check_routing_integrity_full(
     plan: &RoutingPlan,
-    out_jump_ok: bool,
-    pre_jump_ok: bool,
-    out_chain_ok: bool,
-    pre_chain_ok: bool,
-    nat_jump_ok: bool,
-    nat_chain_ok: bool,
+    flags: IptablesIntegrityFlags,
     ip_rule_out: &str,
     ip_route_all_out: &str,
 ) -> RoutingIntegrity {
@@ -919,12 +938,12 @@ pub fn check_routing_integrity_full(
     };
 
     RoutingIntegrity {
-        out_jump_ok,
-        pre_jump_ok,
-        out_chain_ok,
-        pre_chain_ok,
-        nat_jump_ok,
-        nat_chain_ok,
+        out_jump_ok: flags.out_jump_ok,
+        pre_jump_ok: flags.pre_jump_ok,
+        out_chain_ok: flags.out_chain_ok,
+        pre_chain_ok: flags.pre_chain_ok,
+        nat_jump_ok: flags.nat_jump_ok,
+        nat_chain_ok: flags.nat_chain_ok,
         missing_wan_slots,
         missing_ecmp,
     }
@@ -943,7 +962,7 @@ async fn run_cmd_stdout_local(cmd: &str, args: &[&str]) -> String {
 #[cfg(unix)]
 pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
     if plan.active_wans.is_empty() {
-        return check_routing_integrity_full(plan, true, true, true, true, true, true, "", "");
+        return check_routing_integrity_full(plan, IptablesIntegrityFlags::ALL_OK, "", "");
     }
     let ipt_future = tokio::task::spawn_blocking(|| {
         (
@@ -964,12 +983,14 @@ pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
         ipt_res.unwrap_or((false, false, false, false, false, false));
     check_routing_integrity_full(
         plan,
-        out_jump_ok,
-        pre_jump_ok,
-        out_chain_ok,
-        pre_chain_ok,
-        nat_jump_ok,
-        nat_chain_ok,
+        IptablesIntegrityFlags {
+            out_jump_ok,
+            pre_jump_ok,
+            out_chain_ok,
+            pre_chain_ok,
+            nat_jump_ok,
+            nat_chain_ok,
+        },
         &ip_rule_out,
         &ip_route_all_out,
     )
@@ -977,7 +998,7 @@ pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
 
 #[cfg(not(unix))]
 pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
-    check_routing_integrity_full(plan, true, true, true, true, true, true, "", "")
+    check_routing_integrity_full(plan, IptablesIntegrityFlags::ALL_OK, "", "")
 }
 
 pub async fn is_routing_intact(plan: &RoutingPlan) -> bool {

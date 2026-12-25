@@ -40,7 +40,9 @@ export function saveServerPingHistory(serverId: string, history: number[]): void
 
 export function loadDashPingHistory(serverId: string): DashPingPoint[] {
   try {
-    const raw = sessionStorage.getItem(`xr_dash_pings_${serverId}`)
+    const raw =
+      localStorage.getItem(`xr_dash_pings_${serverId}`) ||
+      sessionStorage.getItem(`xr_dash_pings_${serverId}`)
     if (!raw) return []
     const parsed = JSON.parse(raw)
     return Array.isArray(parsed) ? parsed : []
@@ -51,7 +53,9 @@ export function loadDashPingHistory(serverId: string): DashPingPoint[] {
 
 export function saveDashPingHistory(serverId: string, history: DashPingPoint[]): void {
   try {
-    sessionStorage.setItem(`xr_dash_pings_${serverId}`, JSON.stringify(history))
+    const serialized = JSON.stringify(history)
+    localStorage.setItem(`xr_dash_pings_${serverId}`, serialized)
+    sessionStorage.setItem(`xr_dash_pings_${serverId}`, serialized)
   } catch {
     // ignore storage errors
   }

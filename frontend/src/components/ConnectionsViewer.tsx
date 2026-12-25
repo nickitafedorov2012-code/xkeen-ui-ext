@@ -371,8 +371,13 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
     loadAuxData()
   }, [loadAuxData])
 
-  // Загрузка активных соединений и расчёт истории закрытых
+  const inFlightRef = useRef(false)
+
+  // Загрузка активных соединений и расчёт истории закрытых (сериализация по inFlightRef защищает prevActiveMapRef)
   const loadData = useCallback(async (isManual = false) => {
+    if (!isManual && document.hidden) return
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     try {
       if (isManual) setLoading(true)
       const res = await apiGet<ConnectionsResponse>('connections')
@@ -412,21 +417,25 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
         nextMap.set(c.id, c)
       }
       prevActiveMapRef.current = nextMap
-    } catch (e: any) {
-      if (isManual) notify('Ошибка загрузки соединений: ' + e.message, true)
+    } catch (e: unknown) {
+      if (isManual) {
+        const msg = e instanceof Error ? e.message : String(e)
+        notify('Ошибка загрузки соединений: ' + msg, true)
+      }
     } finally {
+      inFlightRef.current = false
       if (isManual && activeRef.current) setLoading(false)
     }
   }, [notify])
 
   useEffect(() => {
     activeRef.current = true
-    loadData(true)
-    let interval: any = null
+    void loadData(true)
+    let interval: ReturnType<typeof setInterval> | null = null
     if (autoRefresh) {
       interval = setInterval(() => {
         if (document.hidden) return
-        loadData(false)
+        void loadData(false)
       }, 2500)
     }
     return () => {
@@ -803,7 +812,12 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
               <select
                 className="select editor-select"
                 value={sortBy}
-                onChange={(e: any) => setSortBy(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value
+                  if (val === 'traffic' || val === 'download' || val === 'upload' || val === 'time') {
+                    setSortBy(val)
+                  }
+                }}
               >
                 <option value="traffic">Сортировка: По объёму трафика (всего)</option>
                 <option value="download">Сортировка: По скачиванию</option>
@@ -1093,7 +1107,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
               </thead>
               <tbody>
                 {sorted.map((c) => {
-                  const meta = c.metadata ?? ({} as any)
+                  const meta: Partial<ConnectionItem['metadata']> = c.metadata ?? {}
                   const host = meta.host || meta.destinationIP || 'Неизвестно'
                   const client = meta.sourceIP || '—'
                   const clientName = deviceNames[client]

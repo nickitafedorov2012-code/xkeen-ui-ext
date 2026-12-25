@@ -136,6 +136,7 @@ pub async fn validate_config(
 }
 
 /// Единый перечень секретных полей конфигурации (баг 141)
+#[cfg(test)]
 pub const SECRET_FIELDS: &[&str] = &[
     "notifications.telegram_bot_token",
     "notifications.webhook_url",
@@ -158,7 +159,7 @@ pub fn is_secret_mask(val: &str, allow_empty: bool) -> bool {
     if allow_empty && t.is_empty() {
         return true;
     }
-    SECRET_MASKS.iter().any(|&m| t == m)
+    SECRET_MASKS.contains(&t)
 }
 
 /// Маскирование секретных полей конфигурации при отдаче в UI
@@ -647,9 +648,11 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
             echo "Все службы (XKeen, Mihomo, Zapret) остановлены. Трафик устройств переведен на прямой выход (DIRECT)."
             "#
         );
+        let mut stop_proc = tokio::process::Command::new("sh");
+        stop_proc.kill_on_drop(true).arg("-c").arg(&stop_cmd);
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            tokio::process::Command::new("sh").arg("-c").arg(&stop_cmd).output(),
+            stop_proc.output(),
         ).await;
         crate::watchdog::set_service_transition("stopping", 70, "Очистка правил iptables…");
         // Скрипт выше снимает только XKEEN_GAMING. Цепочки XKEEN_BS (режим БС StrictXKeen)
@@ -746,6 +749,7 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
 
     let out = if std::path::Path::new(init_script).exists() {
         let mut cmd = tokio::process::Command::new("sh");
+        cmd.kill_on_drop(true);
         cmd.env("fd_out", "true")
             .env("GOMEMLIMIT", &mem_limit_val)
             .env("GOGC", &gogc_val)
@@ -761,9 +765,11 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
         .await
     } else if is_start_action {
         // AUDIT-080 / AUDIT-122: fallback если S05xkeen отсутствует (как на стенде WBR3000UAX)
+        let mut fallback_proc = tokio::process::Command::new("sh");
+        fallback_proc.kill_on_drop(true).arg("-c").arg(&fallback_mihomo_cmd);
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            tokio::process::Command::new("sh").arg("-c").arg(&fallback_mihomo_cmd).output(),
+            fallback_proc.output(),
         )
         .await
     } else {
@@ -817,12 +823,14 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
                 crate::watchdog::set_service_transition("applying", 80, "Синхронизация модулей…");
                 if cfg.zapret.enabled && std::path::Path::new("/opt/etc/init.d/S51zapret").exists() {
                     let _ = sync_zapret_files(&cfg.zapret).await;
+                    let mut zapret_cmd = tokio::process::Command::new("sh");
+                    zapret_cmd
+                        .kill_on_drop(true)
+                        .arg("-c")
+                        .arg("exec /opt/etc/init.d/S51zapret restart </dev/null >/dev/null 2>&1");
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_secs(8),
-                        tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg("exec /opt/etc/init.d/S51zapret restart </dev/null >/dev/null 2>&1")
-                            .status(),
+                        zapret_cmd.status(),
                     )
                     .await;
                 }
@@ -889,9 +897,11 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
                 }
                 if !started {
                     log_w!("После '{}' процесс mihomo не обнаружен — пробуем прямой fallback-запуск", action);
+                    let mut fallback_proc = tokio::process::Command::new("sh");
+                    fallback_proc.kill_on_drop(true).arg("-c").arg(&fallback_mihomo_cmd);
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        tokio::process::Command::new("sh").arg("-c").arg(&fallback_mihomo_cmd).output(),
+                        fallback_proc.output(),
                     )
                     .await;
                     for _ in 0..10 {

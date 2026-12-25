@@ -35,7 +35,7 @@ pub const WAN_CHECK_URLS: &[&str] = &[
     "http://connectivitycheck.gstatic.com/generate_204",
 ];
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub const WAN_CHECK_URL: &str = WAN_CHECK_URLS[0];
 
 /// Проверка физической доступности провайдера (WAN) напрямую через DIRECT.
@@ -91,7 +91,7 @@ pub fn conn_chain_matches_server(chains: &[Value], active_lower: &str) -> bool {
 pub(crate) static CONN_SNAPSHOT: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn clear_conn_snapshot() {
     CONN_SNAPSHOT.lock().await.clear();
 }
@@ -99,31 +99,6 @@ pub async fn clear_conn_snapshot() {
 /// Снимок сокетов для per-device failover: { id -> (cumulative_upload, cumulative_download) }
 pub(crate) static DEV_CONN_SNAPSHOT: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
-
-#[allow(dead_code)]
-pub async fn clear_dev_conn_snapshot() {
-    DEV_CONN_SNAPSHOT.lock().await.clear();
-}
-
-/// Снятие снимка сокетов через единый запрос /connections к Mihomo API
-#[allow(dead_code)]
-pub async fn fetch_connections_snapshot(
-    http: &reqwest::Client,
-    cfg: &crate::config::AppConfig,
-) -> Result<std::collections::HashMap<String, (u64, u64)>, String> {
-    let val = mihomo::m_get(http, cfg, "/connections").await?;
-    let mut map = std::collections::HashMap::new();
-    if let Some(conns) = val.get("connections").and_then(|c| c.as_array()) {
-        for c in conns {
-            if let Some(id) = c.get("id").and_then(|i| i.as_str()) {
-                let up = c.get("upload").and_then(|u| u.as_u64()).unwrap_or(0);
-                let dl = c.get("download").and_then(|d| d.as_u64()).unwrap_or(0);
-                map.insert(id.to_string(), (up, dl));
-            }
-        }
-    }
-    Ok(map)
-}
 
 /// Вычисление дельт трафика (download_delta, upload_delta) между предыдущим и текущим снимками
 pub fn calc_traffic_deltas(prev: (u64, u64), current: (u64, u64)) -> (u64, u64) {
@@ -213,13 +188,13 @@ pub fn process_device_connections_delta(
         let chains = c.get("chains").and_then(|ch| ch.as_array());
 
         let matches_device = src_ip == device_ip
-            || (!group_lower.is_empty() && chains.map_or(false, |arr| {
+            || (!group_lower.is_empty() && chains.is_some_and(|arr| {
                 arr.iter().any(|item| {
-                    item.as_str().map_or(false, |s| s.to_lowercase() == group_lower)
+                    item.as_str().is_some_and(|s| s.to_lowercase() == group_lower)
                 })
             }));
 
-        let matches_server = chains.map_or(false, |arr| {
+        let matches_server = chains.is_some_and(|arr| {
             conn_chain_matches_server(arr, &active_lower)
         });
 
@@ -275,19 +250,6 @@ pub async fn check_active_traffic_and_blackhole(
         );
     }
     res
-}
-
-/// Проверка реального входящего клиентского трафика через активный узел в Mihomo по дельте.
-/// Возвращает (has_live_traffic, delta_download_bytes).
-/// Живой трафик — только при дельте download > 1 КБ (1024 байта) за интервал проверки.
-#[cfg(test)]
-pub async fn check_active_download_traffic(
-    http: &reqwest::Client,
-    cfg: &crate::config::AppConfig,
-    active_server_id: &str,
-) -> (bool, u64) {
-    let (has_live, dl_delta, _, _, _) = check_active_traffic_and_blackhole(http, cfg, active_server_id, None).await;
-    (has_live, dl_delta)
 }
 
 /// Определение исправности активного сервера:
@@ -680,47 +642,36 @@ pub fn priority_chain_candidates(chain_ids: &[String], servers: &[Server], activ
         .collect()
 }
 
+/// Параметры отбора резервного узла при аварийном переключении (Tiered Failover).
+pub struct FailoverTargetParams<'a, P: PingMap> {
+    pub has_chain: bool,
+    pub chain_candidate_ids: &'a [String],
+    pub all_servers: &'a [Server],
+    pub active_id: &'a str,
+    pub smart_failover_enabled: bool,
+    pub provider_chain: &'a [String],
+    pub pings: &'a P,
+    pub threshold: i64,
+}
+
 /// Логика отбора кандидата при аварийном переключении (Strict Chain Boundary vs Best-of-Rest)
 /// с поддержкой Умного фейловера (Tier 1: обычные VPS -> Tier 2: серверы белых списков),
 /// приоритетом цепочки провайдеров (provider_chain) и отсечкой медленных якорей (Anchor Cutoff).
-pub fn select_failover_target_tiered(
-    has_chain: bool,
-    chain_candidate_ids: &[String],
-    all_servers: &[Server],
-    active_id: &str,
+pub fn select_failover_target_tiered<P: PingMap>(
+    params: &FailoverTargetParams<'_, P>,
     is_quarantined_fn: impl Fn(&str) -> bool,
     is_whitelist_fn: impl Fn(&Server) -> bool,
-    smart_failover_enabled: bool,
-    pings: &impl PingMap,
-    threshold: i64,
 ) -> Result<SelectedTarget, String> {
-    select_failover_target_tiered_with_provider_chain(
+    let FailoverTargetParams {
         has_chain,
         chain_candidate_ids,
         all_servers,
         active_id,
-        is_quarantined_fn,
-        is_whitelist_fn,
         smart_failover_enabled,
-        &[],
+        provider_chain,
         pings,
         threshold,
-    )
-}
-
-/// Расширенная версия select_failover_target_tiered с поддержкой provider_chain.
-pub fn select_failover_target_tiered_with_provider_chain(
-    has_chain: bool,
-    chain_candidate_ids: &[String],
-    all_servers: &[Server],
-    active_id: &str,
-    is_quarantined_fn: impl Fn(&str) -> bool,
-    is_whitelist_fn: impl Fn(&Server) -> bool,
-    smart_failover_enabled: bool,
-    provider_chain: &[String],
-    pings: &impl PingMap,
-    threshold: i64,
-) -> Result<SelectedTarget, String> {
+    } = *params;
     if has_chain {
         if chain_candidate_ids.is_empty() {
             return Err("Все серверы цепочки приоритетов недоступны (в таймауте или карантине). Переключение заблокировано.".to_string());
@@ -729,14 +680,14 @@ pub fn select_failover_target_tiered_with_provider_chain(
             let tier1_chain: Vec<String> = chain_candidate_ids
                 .iter()
                 .filter(|id| {
-                    all_servers.iter().find(|s| &s.id == *id).map_or(true, |s| !is_whitelist_fn(s))
+                    all_servers.iter().find(|s| &s.id == *id).is_none_or(|s| !is_whitelist_fn(s))
                 })
                 .cloned()
                 .collect();
             let tier2_chain: Vec<String> = chain_candidate_ids
                 .iter()
                 .filter(|id| {
-                    all_servers.iter().find(|s| &s.id == *id).map_or(false, |s| is_whitelist_fn(s))
+                    all_servers.iter().find(|s| &s.id == *id).is_some_and(&is_whitelist_fn)
                 })
                 .cloned()
                 .collect();
@@ -829,7 +780,7 @@ pub fn select_failover_target_tiered_with_provider_chain(
                 for prov in provider_chain {
                     let group_ids: Vec<String> = tier1_servers
                         .iter()
-                        .filter(|s| s.provider.as_deref().map_or(false, |p| p.eq_ignore_ascii_case(prov)))
+                        .filter(|s| s.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(prov)))
                         .map(|s| s.id.clone())
                         .collect();
                     if !group_ids.is_empty() {
@@ -868,7 +819,7 @@ pub fn select_failover_target_tiered_with_provider_chain(
                 for prov in provider_chain {
                     let group_ids: Vec<String> = tier2_servers
                         .iter()
-                        .filter(|s| s.provider.as_deref().map_or(false, |p| p.eq_ignore_ascii_case(prov)))
+                        .filter(|s| s.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(prov)))
                         .map(|s| s.id.clone())
                         .collect();
                     if !group_ids.is_empty() {
@@ -920,29 +871,6 @@ pub fn select_failover_target_tiered_with_provider_chain(
     Err("Все резервные серверы недоступны".to_string())
 }
 
-#[cfg(test)]
-pub fn select_failover_target(
-    has_chain: bool,
-    chain_candidate_ids: &[String],
-    all_servers: &[Server],
-    active_id: &str,
-    is_quarantined_fn: impl Fn(&str) -> bool,
-    pings: &impl PingMap,
-    threshold: i64,
-) -> Result<SelectedTarget, String> {
-    select_failover_target_tiered(
-        has_chain,
-        chain_candidate_ids,
-        all_servers,
-        active_id,
-        is_quarantined_fn,
-        |_| false,
-        false,
-        pings,
-        threshold,
-    )
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceFailoverDecision {
     KeepCurrent {
@@ -963,25 +891,42 @@ pub enum DeviceFailoverDecision {
     },
 }
 
+/// Входные параметры чистой оценки per-device failover.
+pub struct DeviceFailoverParams<'a, HP: PingMap, CP: PingMap> {
+    pub cur: &'a str,
+    pub servers_chain: &'a [String],
+    pub cur_ping: i64,
+    pub threshold: i64,
+    pub auto_restore: bool,
+    pub has_live_traffic: bool,
+    pub is_blackhole: bool,
+    pub all_servers: &'a [Server],
+    pub higher_pings: &'a HP,
+    pub candidate_pings: &'a CP,
+    pub smart_failover_enabled: bool,
+}
+
 /// Чистая функция принятия решения для per-device failover.
 /// Учитывает наличие активного трафика загрузки (> 1 КБ), детекцию чёрной дыры,
 /// 4-уровневую иерархию и субординацию уровней (Smart Failover: Tier 1 VPS -> Tier 2 БС).
-pub fn evaluate_device_failover(
-    _device_ip: &str,
-    cur: &str,
-    servers_chain: &[String],
-    cur_ping: i64,
-    threshold: i64,
-    auto_restore: bool,
-    has_live_traffic: bool,
-    is_blackhole: bool,
-    all_servers: &[Server],
-    higher_pings: &impl PingMap,
-    candidate_pings: &impl PingMap,
+pub fn evaluate_device_failover<HP: PingMap, CP: PingMap>(
+    params: &DeviceFailoverParams<'_, HP, CP>,
     is_quarantined_fn: impl Fn(&str) -> bool,
     is_whitelist_fn: impl Fn(&Server) -> bool,
-    smart_failover_enabled: bool,
 ) -> DeviceFailoverDecision {
+    let DeviceFailoverParams {
+        cur,
+        servers_chain,
+        cur_ping,
+        threshold,
+        auto_restore,
+        has_live_traffic,
+        is_blackhole,
+        all_servers,
+        higher_pings,
+        candidate_pings,
+        smart_failover_enabled,
+    } = *params;
     let hyst = calc_hysteresis(threshold);
     let is_cur_healthy = is_active_server_healthy(cur_ping, threshold, has_live_traffic, is_blackhole);
 
@@ -1036,19 +981,66 @@ pub fn evaluate_device_failover(
     }
 
     let target_res = select_failover_target_tiered(
-        true, // has_chain = true (соблюдает порядок цепочки dr.servers)
-        &cands,
-        all_servers,
-        cur,
+        &FailoverTargetParams {
+            has_chain: true, // соблюдает порядок цепочки dr.servers
+            chain_candidate_ids: &cands,
+            all_servers,
+            active_id: cur,
+            smart_failover_enabled,
+            provider_chain: &[],
+            pings: candidate_pings,
+            threshold,
+        },
         &is_quarantined_fn,
         &is_whitelist_fn,
-        smart_failover_enabled,
-        candidate_pings,
-        threshold,
     );
 
     match target_res {
         Ok(target) => DeviceFailoverDecision::Switch { target, reason },
         Err(_) => DeviceFailoverDecision::NoBackupAvailable { reason },
+    }
+}
+
+#[cfg(test)]
+pub use scoring_test_helpers::{check_active_download_traffic, select_failover_target};
+
+#[cfg(test)]
+mod scoring_test_helpers {
+    use super::*;
+
+    /// Проверка реального входящего клиентского трафика через активный узел в Mihomo по дельте.
+    pub async fn check_active_download_traffic(
+        http: &reqwest::Client,
+        cfg: &crate::config::AppConfig,
+        active_server_id: &str,
+    ) -> (bool, u64) {
+        let (has_live, dl_delta, _, _, _) =
+            check_active_traffic_and_blackhole(http, cfg, active_server_id, None).await;
+        (has_live, dl_delta)
+    }
+
+    pub fn select_failover_target(
+        has_chain: bool,
+        chain_candidate_ids: &[String],
+        all_servers: &[Server],
+        active_id: &str,
+        is_quarantined_fn: impl Fn(&str) -> bool,
+        pings: &impl PingMap,
+        threshold: i64,
+    ) -> Result<SelectedTarget, String> {
+        select_failover_target_tiered(
+            &FailoverTargetParams {
+                has_chain,
+                chain_candidate_ids,
+                all_servers,
+                active_id,
+                smart_failover_enabled: false,
+                provider_chain: &[],
+                pings,
+                threshold,
+            },
+            is_quarantined_fn,
+            |_| false,
+        )
     }
 }

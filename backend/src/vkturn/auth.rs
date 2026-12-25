@@ -792,6 +792,12 @@ pub struct VkAutoCallsManager {
     pub last_error: Option<String>,
 }
 
+impl Default for VkAutoCallsManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VkAutoCallsManager {
     pub const SMALL_DELAY_MS: u64 = 80;
     pub const LARGE_DELAY_MS: u64 = 202;
@@ -1042,10 +1048,12 @@ mod tests {
 
     #[test]
     fn regression_oauth_mode_requires_vk_token_even_if_manual_links_exist() {
-        let mut cfg = VkTurnConfig::default();
-        cfg.auth_mode = "oauth".to_string();
-        cfg.vk_token = None;
-        cfg.links = vec!["https://vk.com/call/join/abc12345".to_string()];
+        let mut cfg = VkTurnConfig {
+            auth_mode: "oauth".to_string(),
+            vk_token: None,
+            links: vec!["https://vk.com/call/join/abc12345".to_string()],
+            ..VkTurnConfig::default()
+        };
 
         let err = validate_auth_source(&cfg).unwrap_err();
         assert!(err.to_lowercase().contains("аккаунт vk"), "unexpected err: {err}");

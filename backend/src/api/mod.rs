@@ -76,6 +76,7 @@ pub fn sync_parent_dir(path: &std::path::Path) {
     let _ = path;
 }
 
+#[cfg(unix)]
 fn is_secret_bearing_path(path: &std::path::Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     name == "config.json"
@@ -97,7 +98,7 @@ pub async fn atomic_write_file(path: impl AsRef<std::path::Path>, content: &str)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = format!("{}.{}.{}.tmp", p.display(), std::process::id(), nonce);
-    #[cfg_attr(not(unix), allow(unused_variables))]
+    #[cfg(unix)]
     let secret = is_secret_bearing_path(p);
     // Z-12: пишем через File с sync_all перед rename — на роутерах с внезапной потерей
     // питания rename без fsync оставлял пустой/битый файл (config.json, zapret.conf, config.yaml)
@@ -133,7 +134,8 @@ pub async fn atomic_write_file(path: impl AsRef<std::path::Path>, content: &str)
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!("Ошибка атомарного сохранения {}: {e}", p.display()));
     }
-    sync_parent_dir(p);
+    let p_owned = p.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || sync_parent_dir(&p_owned)).await;
     Ok(())
 }
 

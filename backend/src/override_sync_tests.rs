@@ -124,10 +124,15 @@ fn regression_bug_13_cached_cdns_and_zapret_direct_filtered() {
     // 1. Найденные сканированием CDN должны сохраняться в кэше и не стираться
     //    при последующем вызове sync_from_config(cfg, &[]).
     // 2. Домены, которые Zapret ведет в DIRECT, не должны попадать в geo_override.
-    let mut cfg = crate::config::AppConfig::default();
-    cfg.force_domains = vec!["instagram.com".into()];
-    cfg.zapret.enabled = true;
-    cfg.zapret.hybrid_youtube = true;
+    let mut cfg = crate::config::AppConfig {
+        force_domains: vec!["instagram.com".into()],
+        zapret: crate::config::ZapretConfig {
+            enabled: true,
+            hybrid_youtube: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
 
     // Эмулируем, что сканирование обнаружило CDN
     let scanned_cdn = vec!["cdn.instagram.com".into()];
@@ -422,10 +427,15 @@ fn regression_bug_13b_cdn_cache_survives_restart() {
     assert!(loaded.contains(&"cdn.example-video.net".to_string()));
 
     // 13.2 & 13.3: collect_override_domains(cfg, &[]) возвращает CDN из кэша, но фильтрует Zapret DIRECT (googlevideo.com)
-    let mut cfg = crate::config::AppConfig::default();
-    cfg.force_domains = vec!["example-video.net".to_string()];
-    cfg.zapret.enabled = true;
-    cfg.zapret.youtube_turbo = true;
+    let cfg = crate::config::AppConfig {
+        force_domains: vec!["example-video.net".to_string()],
+        zapret: crate::config::ZapretConfig {
+            enabled: true,
+            youtube_turbo: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let collected = collect_override_domains(&cfg, &[]);
     assert!(collected.contains(&"cdn.example-video.net".to_string()), "CDN из дискового кэша обязан сохраняться при sync_from_config(cfg, &[])");
     assert!(!collected.contains(&"googlevideo.com".to_string()), "домены Zapret DIRECT должны отфильтровываться");
@@ -440,14 +450,18 @@ fn regression_r53_removing_force_domain_drops_its_auto_cdns() {
     let _test_guard = AUTO_CDNS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_cached_auto_cdns_for_test();
 
-    let mut cfg_a = crate::config::AppConfig::default();
-    cfg_a.force_domains = vec!["alpha.example".to_string()];
+    let cfg_a = crate::config::AppConfig {
+        force_domains: vec!["alpha.example".to_string()],
+        ..Default::default()
+    };
     let domains_a = collect_override_domains(&cfg_a, &["fastly-alpha-cdn.net".to_string()]);
     assert!(domains_a.contains(&"fastly-alpha-cdn.net".to_string()));
 
     // Пользователь удалил alpha.example и оставил только beta.example
-    let mut cfg_b = crate::config::AppConfig::default();
-    cfg_b.force_domains = vec!["beta.example".to_string()];
+    let cfg_b = crate::config::AppConfig {
+        force_domains: vec!["beta.example".to_string()],
+        ..Default::default()
+    };
     let domains_b = collect_override_domains(&cfg_b, &["edge-beta-cdn.net".to_string()]);
     assert!(domains_b.contains(&"edge-beta-cdn.net".to_string()));
     assert!(
@@ -474,15 +488,19 @@ fn regression_r53_ab_to_b_drops_alpha_only_cdns() {
     );
     sync_cached_auto_cdns_by_source(&by_source);
 
-    let mut cfg_ab = crate::config::AppConfig::default();
-    cfg_ab.force_domains = vec!["alpha.example".to_string(), "beta.example".to_string()];
+    let cfg_ab = crate::config::AppConfig {
+        force_domains: vec!["alpha.example".to_string(), "beta.example".to_string()],
+        ..Default::default()
+    };
     let domains_ab = collect_override_domains(&cfg_ab, &[]);
     assert!(domains_ab.contains(&"cdn-alpha-only.net".to_string()));
     assert!(domains_ab.contains(&"cdn-beta-only.net".to_string()));
 
     // Пользователь удалил alpha.example, остался только beta.example
-    let mut cfg_b = crate::config::AppConfig::default();
-    cfg_b.force_domains = vec!["beta.example".to_string()];
+    let cfg_b = crate::config::AppConfig {
+        force_domains: vec!["beta.example".to_string()],
+        ..Default::default()
+    };
     let domains_b = collect_override_domains(&cfg_b, &[]);
     assert!(domains_b.contains(&"cdn-beta-only.net".to_string()));
     assert!(

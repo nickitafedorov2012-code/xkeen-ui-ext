@@ -136,9 +136,11 @@ export default function Zapret({ notify }: ZapretProps) {
             custom_entries: res.features!.custom_entries || [],
           }
           // Защищаем ключи, которые прямо сейчас меняются пользователем
+          const mergedRecord = merged as unknown as Record<string, unknown>
+          const prevRecord = prev as unknown as Record<string, unknown>
           for (const k of pendingKeysRef.current) {
             if (k in prev && k !== 'custom_entries') {
-              (merged as any)[k] = (prev as any)[k]
+              mergedRecord[k] = prevRecord[k]
             } else if (k.startsWith('custom:')) {
               const domain = k.slice(7)
               if (domain === 'all') {
@@ -179,22 +181,34 @@ export default function Zapret({ notify }: ZapretProps) {
     }
   }
 
-  const loadAnalytics = async () => {
-    if (document.hidden) return
+  const analyticsInFlightRef = useRef(false)
+  const zapretMountedRef = useRef(true)
+
+  const loadAnalytics = async (isBackground = false) => {
+    if (isBackground && document.hidden) return
+    if (analyticsInFlightRef.current) return
+    analyticsInFlightRef.current = true
     try {
       const res = await apiGet<ZapretAnalytics>('zapret/analytics')
-      if (res) setAnalytics(res)
+      if (zapretMountedRef.current && res) setAnalytics(res)
     } catch {
       /* non-critical */
+    } finally {
+      analyticsInFlightRef.current = false
     }
   }
 
   useEffect(() => {
-    loadStatus()
-    loadAnalytics()
-    const timer = setInterval(loadStatus, 10000)
-    const aTimer = setInterval(loadAnalytics, 3500)
+    zapretMountedRef.current = true
+    void loadStatus()
+    void loadAnalytics(false)
+    const timer = setInterval(() => {
+      if (document.hidden) return
+      void loadStatus()
+    }, 10000)
+    const aTimer = setInterval(() => void loadAnalytics(true), 3500)
     return () => {
+      zapretMountedRef.current = false
       clearInterval(timer)
       clearInterval(aTimer)
     }
@@ -666,9 +680,11 @@ export default function Zapret({ notify }: ZapretProps) {
             ...res.features!,
             custom_entries: res.features!.custom_entries || [],
           }
+          const mergedRecord = merged as unknown as Record<string, unknown>
+          const prevRecord = prev as unknown as Record<string, unknown>
           for (const k of pendingKeysRef.current) {
             if (k !== key && k in prev && k !== 'custom_entries') {
-              (merged as any)[k] = (prev as any)[k]
+              mergedRecord[k] = prevRecord[k]
             }
           }
           return merged

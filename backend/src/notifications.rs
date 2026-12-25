@@ -1,10 +1,6 @@
 use serde_json::json;
 use crate::{config::NotificationsConfig, log_i, log_w};
 
-/// Общедоступная фиктивная константа токена бота для тестов и фикстур (баг A-02).
-#[cfg(test)]
-pub const FAKE_BOT_TOKEN: &str = "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
 /// Валидация и нормализация токена Telegram бота.
 pub fn validate_telegram_bot_token(token: &str) -> Result<String, String> {
     let clean = token.trim().trim_matches(|c| c == '\'' || c == '"');
@@ -40,8 +36,8 @@ pub fn validate_telegram_chat_id(chat_id: &str, bot_token: Option<&str>) -> Resu
         }
     }
     // Проверка на допустимые символы для числового chat_id
-    if clean.starts_with('-') {
-        if !clean[1..].chars().all(|c| c.is_ascii_digit()) {
+    if let Some(rest) = clean.strip_prefix('-') {
+        if !rest.chars().all(|c| c.is_ascii_digit()) {
             return Err("Chat ID группы должен состоять только из знака минус и цифр (например, -1001234567890)".to_string());
         }
     } else if !clean.chars().all(|c| c.is_ascii_digit()) {
@@ -389,8 +385,14 @@ async fn deliver_failover_notification(
 }
 
 #[cfg(test)]
+pub use tests::FAKE_BOT_TOKEN;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Общедоступная фиктивная константа токена бота для тестов и фикстур (баг A-02).
+    pub const FAKE_BOT_TOKEN: &str = "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     #[test]
     fn test_escape_html_special_chars() {

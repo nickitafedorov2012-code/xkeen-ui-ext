@@ -78,9 +78,22 @@ export default function Settings({ notify, status, refresh }: Props) {
 
   useEffect(() => {
     let active = true
-    const loadTraffic = async () => {
+    let inFlight = false
+    const controller = new AbortController()
+    const loadTraffic = async (isBackground = false) => {
+      if (isBackground && document.hidden) return
+      if (inFlight) return
+      inFlight = true
       try {
-        const data = await apiGet<any>('traffic/poll')
+        const data = await apiGet<{
+          direct_bytes?: number
+          proxy_bytes?: number
+          whitelist_bytes?: number
+          whitelist_active?: boolean
+          direct?: { bytes?: number }
+          proxy?: { bytes?: number }
+          whitelist?: { bytes?: number; active?: boolean }
+        }>('traffic/poll', controller.signal)
         if (active && data) {
           setTrafficSummary({
             direct_bytes: data.direct_bytes ?? data.direct?.bytes ?? 0,
@@ -89,12 +102,17 @@ export default function Settings({ notify, status, refresh }: Props) {
             whitelist_active: Boolean(data.whitelist_active ?? data.whitelist?.active),
           })
         }
-      } catch {}
+      } catch {
+        /* transient poll failure */
+      } finally {
+        inFlight = false
+      }
     }
-    loadTraffic()
-    const timer = setInterval(loadTraffic, 5000)
+    void loadTraffic(false)
+    const timer = setInterval(() => void loadTraffic(true), 5000)
     return () => {
       active = false
+      controller.abort()
       clearInterval(timer)
     }
   }, [])
@@ -300,13 +318,24 @@ export default function Settings({ notify, status, refresh }: Props) {
     apiGet<{ servers: ServerInfo[] }>('servers')
       .then((d) => setServers(d.servers))
       .catch(() => {})
-    const fetchProviders = () => {
-      apiGet<{ providers: ProviderInfo[] }>('providers')
-        .then((d) => setProviders(d.providers || []))
+    let provActive = true
+    let provInFlight = false
+    const provController = new AbortController()
+    const fetchProviders = (isBackground = false) => {
+      if (isBackground && document.hidden) return
+      if (provInFlight) return
+      provInFlight = true
+      apiGet<{ providers: ProviderInfo[] }>('providers', provController.signal)
+        .then((d) => {
+          if (provActive) setProviders(d.providers || [])
+        })
         .catch(() => {})
+        .finally(() => {
+          provInFlight = false
+        })
     }
-    fetchProviders()
-    const provInterval = setInterval(fetchProviders, 15000)
+    fetchProviders(false)
+    const provInterval = setInterval(() => fetchProviders(true), 15000)
     apiGet<{ direct: string[]; force: string[]; auto_cdns?: string[]; revision?: string }>('domains')
       .then((d) => {
         const dStr = (Array.isArray(d?.direct) ? d.direct : []).join('\n')
@@ -322,7 +351,11 @@ export default function Settings({ notify, status, refresh }: Props) {
     apiGet<DnsMode>('dns/mode')
       .then((d) => setDnsMode(d.enhanced_mode))
       .catch((e) => notify(e instanceof Error ? e.message : 'Ошибка загрузки режима DNS', true))
-    return () => clearInterval(provInterval)
+    return () => {
+      provActive = false
+      provController.abort()
+      clearInterval(provInterval)
+    }
   }, [notify])
 
   // Синхронизация актуальных пингов серверов с глобальным статусом панели (Failover Priority Chain & Dashboard)

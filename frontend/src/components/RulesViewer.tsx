@@ -198,7 +198,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               padding: '14px 16px',
               background: 'rgba(0, 0, 0, 0.3)',
               borderRadius: 10,
-              border: '1px solid rgba(255, 255, 255, 0.08)',
+              border: '1px solid var(--separator)',
               display: 'flex',
               flexDirection: 'column',
               gap: 12,
@@ -237,8 +237,8 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               {/* Step 1: Client */}
               <div
                 style={{
-                  background: 'rgba(255, 255, 255, 0.03)',
-                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                  background: 'var(--bg-grouped)',
+                  border: '1px solid var(--separator)',
                   borderRadius: 8,
                   padding: '10px 12px',
                   display: 'flex',
@@ -258,8 +258,8 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               {/* Step 2: Matched Rule */}
               <div
                 style={{
-                  background: 'rgba(255, 255, 255, 0.03)',
-                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                  background: 'var(--bg-grouped)',
+                  border: '1px solid var(--separator)',
                   borderRadius: 8,
                   padding: '10px 12px',
                   display: 'flex',
@@ -289,8 +289,8 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               {/* Step 3: Target Group */}
               <div
                 style={{
-                  background: 'rgba(255, 255, 255, 0.03)',
-                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                  background: 'var(--bg-grouped)',
+                  border: '1px solid var(--separator)',
                   borderRadius: 8,
                   padding: '10px 12px',
                   display: 'flex',
@@ -331,8 +331,8 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               {/* Step 4: Resolved Server / Outbound */}
               <div
                 style={{
-                  background: 'rgba(255, 255, 255, 0.03)',
-                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                  background: 'var(--bg-grouped)',
+                  border: '1px solid var(--separator)',
                   borderRadius: 8,
                   padding: '10px 12px',
                   display: 'flex',

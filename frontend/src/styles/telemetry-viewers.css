@@ -95,6 +95,11 @@
   border-color: var(--accent-blue);
   color: #ffffff;
 }
+[data-theme="light"] .btn-subtle-proxy:hover {
+  background: rgba(37, 99, 235, 0.16);
+  border-color: var(--accent-blue);
+  color: #1d4ed8;
+}
 .btn-danger-soft {
   background: rgba(239, 68, 68, 0.12);
   color: var(--accent-red);
@@ -113,6 +118,11 @@
   background: rgba(239, 68, 68, 0.22);
   border-color: var(--accent-red);
   color: #fff;
+}
+[data-theme="light"] .btn-danger-soft:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.14);
+  border-color: var(--accent-red);
+  color: #b91c1c;
 }
 .btn-danger-soft:disabled {
   opacity: 0.45;

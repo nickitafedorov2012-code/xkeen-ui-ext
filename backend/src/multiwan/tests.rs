@@ -385,9 +385,11 @@ fn ndm_hook_script_includes_csrf_origin_header() {
 
 #[test]
 fn ip_rule_priorities_place_fwmark_and_ecmp_above_source_routing() {
-    use crate::multiwan::routing::{ECMP_RULE_PREF, FWMARK_RULE_PREF_BASE, SRC_RULE_PREF_BASE};
-    assert!(FWMARK_RULE_PREF_BASE + 7 < ECMP_RULE_PREF);
-    assert!(ECMP_RULE_PREF < SRC_RULE_PREF_BASE);
+    const _: () = {
+        use crate::multiwan::routing::{ECMP_RULE_PREF, FWMARK_RULE_PREF_BASE, SRC_RULE_PREF_BASE};
+        assert!(FWMARK_RULE_PREF_BASE + 7 < ECMP_RULE_PREF);
+        assert!(ECMP_RULE_PREF < SRC_RULE_PREF_BASE);
+    };
 }
 
 fn test_wan(rci_id: &str, linux_iface: &str, slot: u8) -> DiscoveredWan {
@@ -570,10 +572,12 @@ fn test_aud15_aud31_ipset_swap_flock_and_positive_lan_match() {
 
 #[test]
 fn test_aud25_clamp_auto_workers_respects_tcp_cap_and_workers_per_group() {
-    let mut vk = crate::config::VkTurnConfig::default();
-    vk.auth_mode = "manual".to_string();
-    vk.turn_transport = "udp".to_string();
-    vk.links = vec!["https://vk.com/call/join/abc".to_string()];
+    let mut vk = crate::config::VkTurnConfig {
+        auth_mode: "manual".to_string(),
+        turn_transport: "udp".to_string(),
+        links: vec!["https://vk.com/call/join/abc".to_string()],
+        ..Default::default()
+    };
     assert_eq!(crate::multiwan::clamp_auto_workers_for_vkturn(50, &vk), 10);
 
     vk.links = vec![
@@ -586,10 +590,12 @@ fn test_aud25_clamp_auto_workers_respects_tcp_cap_and_workers_per_group() {
     assert_eq!(crate::multiwan::clamp_auto_workers_for_vkturn(50, &vk), 10);
 
     // OAuth-режим без links: должен учитывать число созданных звонков (1 группа при streams=0 -> cap 10)
-    let mut oauth_vk = crate::config::VkTurnConfig::default();
-    oauth_vk.auth_mode = "oauth".to_string();
-    oauth_vk.vk_token = Some("vk1.a.test".to_string());
-    oauth_vk.turn_transport = "auto".to_string();
+    let mut oauth_vk = crate::config::VkTurnConfig {
+        auth_mode: "oauth".to_string(),
+        vk_token: Some("vk1.a.test".to_string()),
+        turn_transport: "auto".to_string(),
+        ..Default::default()
+    };
     assert_eq!(
         crate::multiwan::clamp_auto_workers_for_vkturn_with_transport(50, &oauth_vk, "udp"),
         10
@@ -842,7 +848,8 @@ fn test_routing_source_pinning_skips_main_default_even_with_lower_weight() {
 #[test]
 fn test_routing_nat_chain_and_integrity_detect_missing_masquerade() {
     use crate::multiwan::routing::{
-        CHAIN_NAT, build_iptables_nat_commands, check_routing_integrity_full,
+        CHAIN_NAT, IptablesIntegrityFlags, build_iptables_nat_commands,
+        check_routing_integrity_full,
     };
 
     let mut w1 = test_wan("CdcEthernet0", "cdc_br0", 0);
@@ -874,13 +881,25 @@ fn test_routing_nat_chain_and_integrity_detect_missing_masquerade() {
     let ok_routes = "default via 192.168.8.1 dev cdc_br0 table 181\ndefault via 192.168.9.1 dev cdc_br1 table 182\ndefault table 189\n";
 
     let missing_nat_jump = check_routing_integrity_full(
-        &plan, true, true, true, true, false, true, ok_rules, ok_routes,
+        &plan,
+        IptablesIntegrityFlags {
+            nat_jump_ok: false,
+            ..IptablesIntegrityFlags::ALL_OK
+        },
+        ok_rules,
+        ok_routes,
     );
     assert!(!missing_nat_jump.is_intact(), "Missing nat POSTROUTING jump must mark integrity broken");
     assert!(!missing_nat_jump.nat_jump_ok);
 
     let missing_nat_chain = check_routing_integrity_full(
-        &plan, true, true, true, true, true, false, ok_rules, ok_routes,
+        &plan,
+        IptablesIntegrityFlags {
+            nat_chain_ok: false,
+            ..IptablesIntegrityFlags::ALL_OK
+        },
+        ok_rules,
+        ok_routes,
     );
     assert!(!missing_nat_chain.is_intact(), "Missing XKEEN_MULTIWAN_NAT chain must mark integrity broken");
     assert!(!missing_nat_chain.nat_chain_ok);

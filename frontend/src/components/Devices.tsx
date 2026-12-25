@@ -56,13 +56,16 @@ export default function Devices({ notify }: Props) {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
 
-  // Периодический опрос трафика (каждые 2 сек)
+  // Периодический опрос трафика (каждые 3 сек с защитой от наложения)
   useEffect(() => {
     let active = true
+    let inFlight = false
+    const controller = new AbortController()
     const pollTraffic = async () => {
-      if (document.hidden) return
+      if (document.hidden || inFlight) return
+      inFlight = true
       try {
-        const res = await apiGet<DeviceTrafficResponse>('devices/traffic')
+        const res = await apiGet<DeviceTrafficResponse>('devices/traffic', controller.signal)
         if (active && res) {
           setTrafficMap(res.devices || {})
           setTotalDownBytes(res.download_total || 0)
@@ -70,13 +73,16 @@ export default function Devices({ notify }: Props) {
         }
       } catch {
         /* опрос трафика не критичен */
+      } finally {
+        inFlight = false
       }
     }
 
-    pollTraffic()
-    const timer = setInterval(pollTraffic, 3000)
+    void pollTraffic()
+    const timer = setInterval(() => void pollTraffic(), 3000)
     return () => {
       active = false
+      controller.abort()
       clearInterval(timer)
     }
   }, [])
@@ -109,7 +115,19 @@ export default function Devices({ notify }: Props) {
   const [whitelistDeviceMacs, setWhitelistDeviceMacs] = useState<Set<string>>(new Set())
   const [whitelistProviders, setWhitelistProviders] = useState<string[]>([])
 
-  const load = useCallback(async () => {
+  const loadInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const load = useCallback(async (isBackground = false) => {
+    if (isBackground && document.hidden) return
+    if (loadInFlightRef.current) return
+    loadInFlightRef.current = true
     try {
       const [
         devicesRes,
@@ -144,11 +162,12 @@ export default function Devices({ notify }: Props) {
       const zDev = zapretDevRes.status === 'fulfilled' ? zapretDevRes.value : { excluded_devices: [] }
       const gamingData = gamingRes.status === 'fulfilled' ? gamingRes.value : null
       const whitelistData = whitelistRes.status === 'fulfilled' ? whitelistRes.value : null
+      if (!mountedRef.current) return
       setDevices(Array.isArray(d?.devices) ? d.devices : [])
       setPolicies(Array.isArray(p?.policies) ? p.policies : [])
       setPolicySummaryFromApi((d as { policy_summary?: PolicySummary | null })?.policy_summary ?? null)
       setServers(Array.isArray(s?.servers) ? s.servers : [])
-      setWhitelistProviders(Array.isArray((s as any)?.whitelist_providers) ? (s as any).whitelist_providers : [])
+      setWhitelistProviders(Array.isArray(s?.whitelist_providers) ? s.whitelist_providers : [])
       setRouting(Array.isArray(r?.assignments) ? r.assignments : [])
       setDrMap(dr?.routing && typeof dr.routing === 'object' ? dr.routing : {})
       setDevFailover(Boolean(dr?.device_failover_enabled))
@@ -174,22 +193,25 @@ export default function Devices({ notify }: Props) {
       }
       if (Array.isArray(d?.devices)) {
         for (const dev of d.devices) {
-          if ((dev as any)?.is_whitelist && dev.mac) wlMacs.add(dev.mac.toLowerCase())
+          if (dev.is_whitelist && dev.mac) wlMacs.add(dev.mac.toLowerCase())
         }
       }
       setWhitelistDeviceMacs(wlMacs)
     } catch (e) {
-      notify(e instanceof Error ? e.message : 'Ошибка загрузки устройств', true)
+      if (mountedRef.current && !isBackground) {
+        notify(e instanceof Error ? e.message : 'Ошибка загрузки устройств', true)
+      }
     } finally {
-      setLoading(false)
+      loadInFlightRef.current = false
+      if (mountedRef.current) setLoading(false)
     }
   }, [notify])
 
   useEffect(() => {
-    load()
-    const onSync = () => load()
+    void load(false)
+    const onSync = () => void load(false)
     window.addEventListener('xr:data-changed', onSync)
-    const devTimer = setInterval(load, 12000)
+    const devTimer = setInterval(() => void load(true), 12000)
     return () => {
       window.removeEventListener('xr:data-changed', onSync)
       clearInterval(devTimer)
@@ -738,7 +760,7 @@ export default function Devices({ notify }: Props) {
               <button
                 type="button"
                 className="devices-refresh-btn"
-                onClick={load}
+                onClick={() => void load()}
                 disabled={busy}
               >
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

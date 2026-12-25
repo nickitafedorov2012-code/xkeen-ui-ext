@@ -108,7 +108,7 @@ export function FailoverSection({
       </div>
 
       {/* Слоты пресетов Failover */}
-      <div style={{ background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border)', borderRadius: 10, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div style={{ background: 'var(--bg-grouped)', border: '1px solid var(--border)', borderRadius: 10, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
           <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             📁 Слоты пресетов цепочек
@@ -127,7 +127,7 @@ export function FailoverSection({
                   display: 'inline-flex',
                   alignItems: 'center',
                   borderRadius: 20,
-                  background: isSelected ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255, 255, 255, 0.05)',
+                  background: isSelected ? 'rgba(56, 189, 248, 0.2)' : 'var(--bg-grouped)',
                   border: isSelected ? '1px solid #38bdf8' : '1px solid var(--border)',
                   padding: '3px 8px 3px 10px',
                   gap: 6,
@@ -273,7 +273,7 @@ export function FailoverSection({
           {/* КАРТОЧКА 1: Активный сервер */}
           <div
             style={{
-              background: 'rgba(255, 255, 255, 0.02)',
+              background: 'var(--bg-grouped)',
               border: '1px solid var(--border)',
               borderLeft: '4px solid #22c55e',
               borderRadius: 8,
@@ -365,7 +365,7 @@ export function FailoverSection({
                     background:
                       status.failover.priority_server === status.active_server?.id || status.failover.priority_chain?.[0] === status.active_server?.id
                         ? 'rgba(56, 189, 248, 0.15)'
-                        : 'rgba(255, 255, 255, 0.06)',
+                        : 'var(--bg-grouped)',
                     color:
                       status.failover.priority_server === status.active_server?.id || status.failover.priority_chain?.[0] === status.active_server?.id
                         ? '#38bdf8'
@@ -396,7 +396,7 @@ export function FailoverSection({
             return (
               <div
                 style={{
-                  background: hasQuarantine ? 'rgba(239, 68, 68, 0.05)' : 'rgba(255, 255, 255, 0.02)',
+                  background: hasQuarantine ? 'rgba(239, 68, 68, 0.05)' : 'var(--bg-grouped)',
                   border: hasQuarantine ? '1px solid rgba(239, 68, 68, 0.35)' : '1px solid var(--border)',
                   borderLeft: hasQuarantine ? '4px solid #ef4444' : '4px solid #38bdf8',
                   borderRadius: 8,
@@ -564,7 +564,7 @@ export function FailoverSection({
                         fontWeight: 700,
                         padding: '2px 7px',
                         borderRadius: 5,
-                        background: i === 0 ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255, 255, 255, 0.07)',
+                        background: i === 0 ? 'rgba(56, 189, 248, 0.2)' : 'var(--bg-grouped)',
                         color: i === 0 ? '#38bdf8' : 'var(--muted)',
                         whiteSpace: 'nowrap',
                         flexShrink: 0,
@@ -640,7 +640,7 @@ export function FailoverSection({
                     justifyContent: 'space-between',
                     gap: 8,
                     paddingTop: 5,
-                    borderTop: '1px solid rgba(255, 255, 255, 0.04)',
+                    borderTop: '1px solid var(--separator)',
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0, flex: 1 }}>
@@ -714,7 +714,7 @@ export function FailoverSection({
                           fontWeight: 500,
                           padding: '1px 6px',
                           borderRadius: 4,
-                          background: 'rgba(255, 255, 255, 0.05)',
+                          background: 'var(--bg-grouped)',
                           color: 'var(--muted)',
                           whiteSpace: 'nowrap',
                         }}
@@ -938,7 +938,7 @@ export function FailoverSection({
       </div>
 
       {/* Приоритет провайдеров в Failover (Tier 1 vs Tier 2) */}
-      <div className="row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, background: 'rgba(255, 255, 255, 0.02)', padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border)' }}>
+      <div className="row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, background: 'var(--bg-grouped)', padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
           <div>
             <b style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 13 }}>
@@ -991,7 +991,7 @@ export function FailoverSection({
                       padding: '6px 10px',
                       background: inChain ? 'rgba(56, 189, 248, 0.04)' : 'rgba(255, 255, 255, 0.015)',
                       borderRadius: 6,
-                      border: `1px solid ${inChain ? 'rgba(56, 189, 248, 0.25)' : 'rgba(255, 255, 255, 0.06)'}`,
+                      border: `1px solid ${inChain ? 'rgba(56, 189, 248, 0.25)' : 'var(--separator)'}`,
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
@@ -1008,7 +1008,7 @@ export function FailoverSection({
                             fontWeight: 700,
                             padding: '1px 5px',
                             borderRadius: 4,
-                            background: chainIdx === 0 ? 'rgba(56, 189, 248, 0.25)' : 'rgba(255, 255, 255, 0.08)',
+                            background: chainIdx === 0 ? 'rgba(56, 189, 248, 0.25)' : 'var(--bg-grouped)',
                             color: chainIdx === 0 ? '#38bdf8' : 'var(--muted)',
                           }}
                         >

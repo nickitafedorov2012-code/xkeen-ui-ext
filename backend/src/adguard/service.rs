@@ -243,8 +243,6 @@ pub fn find_adguard_binary() -> Option<PathBuf> {
     None
 }
 
-/// Поиск конфигурационного файла AdGuardHome.yaml
-
 /// Генерация автономного скрипта инициализации /opt/etc/init.d/S99adguardhome
 pub fn generate_adguard_init_script_content(bin_path: &str, conf_path: &str, work_dir: &str) -> String {
     let total_mb = crate::system::detect_total_ram_mb();
@@ -413,9 +411,6 @@ pub fn detect_adguard_arch() -> &'static str {
 
     detect_adguard_arch_with_endian(crate::updater::current_arch(), cfg!(target_endian = "little"))
 }
-
-/// Генерация готовой стандартной конфигурации AdGuardHome.yaml
-/// Задает schema_version: 29 для полного пропуска мастера первичной настройки (setup wizard)
 
 /// Проверка наличия или автоматическое создание init-скрипта службы
 pub fn ensure_adguard_init_script() -> Result<PathBuf, String> {
@@ -723,11 +718,13 @@ async fn install_adguard_package_with_proxy(preferred_proxy: Option<&str>) -> Re
             let dl_res = crate::safe_http::fetch_to_file_bounded_with_proxy(
                 url,
                 &archive_path,
-                64 * 1024 * 1024,
-                timeout_secs,
-                false,
-                &[],
-                px_opt,
+                crate::safe_http::FileFetchOptions {
+                    max_bytes: 64 * 1024 * 1024,
+                    timeout_secs,
+                    allow_private: false,
+                    headers: &[],
+                    proxy_url: px_opt,
+                },
                 |dl, tot| {
                     if dl == 0 || Some(dl) == tot || last_ui_emit.elapsed() >= Duration::from_millis(250) {
                         last_ui_emit = std::time::Instant::now();

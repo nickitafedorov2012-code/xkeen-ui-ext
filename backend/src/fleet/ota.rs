@@ -8,6 +8,7 @@ use crate::fleet::{load_state, save_state_if_changed, AppliedBinary, FleetState}
 use crate::ru_cloud::{self, DirectWan};
 use crate::AppState;
 
+#[cfg(target_os = "linux")]
 const FREE_SPACE_HEADROOM_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BINARY_URLS_PER_ATTEMPT: usize = 4;
 

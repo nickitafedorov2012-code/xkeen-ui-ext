@@ -303,7 +303,7 @@ pub async fn discover_cdns_by_source(
         cdns.extend(scan_html_cdns(d, proxy_url).await);
         let clean = d.trim().to_lowercase();
         cdns.remove(&clean);
-        cdns.remove(&clean.trim_start_matches("www.").to_string());
+        cdns.remove(clean.trim_start_matches("www."));
         if !cdns.is_empty() {
             by_source.insert(d.clone(), cdns);
         }
@@ -332,7 +332,7 @@ pub async fn discover_all_cdns(domains: &[String], proxy_url: &str) -> BTreeSet<
     for d in domains {
         let clean = d.trim().to_lowercase();
         discovered.remove(&clean);
-        discovered.remove(&clean.trim_start_matches("www.").to_string());
+        discovered.remove(clean.trim_start_matches("www."));
     }
 
     discovered

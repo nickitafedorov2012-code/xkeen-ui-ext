@@ -534,8 +534,7 @@ fn build_direct_wan_client(
     host: &str,
     addrs: &[SocketAddr],
 ) -> Result<reqwest::Client, String> {
-    #[allow(unused_mut)]
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .no_proxy()
         .local_address(wan.src_ip)
         .resolve_to_addrs(host, addrs)
@@ -544,11 +543,11 @@ fn build_direct_wan_client(
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
 
     #[cfg(target_os = "linux")]
-    {
-        if !wan.iface.trim().is_empty() {
-            builder = builder.interface(&wan.iface);
-        }
-    }
+    let builder = if !wan.iface.trim().is_empty() {
+        builder.interface(&wan.iface)
+    } else {
+        builder
+    };
 
     builder
         .build()
@@ -847,39 +846,38 @@ async fn stream_response_to_file(
     Err("Превышен лимит чанков при потоковой загрузке файла".into())
 }
 
-/// Вспомогательная потоковая проверка буфера/потока на диск (используется и в юнит-тестах).
-#[cfg(test)]
-async fn write_and_verify_bytes_to_file(
-    bytes: &[u8],
-    dest: &Path,
-    max_bytes: u64,
-    expected_sha256: &str,
-    expected_size: u64,
-) -> Result<u64, String> {
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!("Размер файла превысил лимит {max_bytes} байт"));
-    }
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .map_err(|e| format!("create: {e}"))?;
-    file.write_all(bytes).await.map_err(|e| format!("write: {e}"))?;
-    file.sync_all().await.map_err(|e| format!("sync: {e}"))?;
-    drop(file);
-
-    let actual_size = bytes.len() as u64;
-    let actual_sha = hex::encode(Sha256::digest(bytes));
-    if (expected_size > 0 && actual_size != expected_size)
-        || !actual_sha.eq_ignore_ascii_case(expected_sha256)
-    {
-        let _ = tokio::fs::remove_file(dest).await;
-        return Err("Несовпадение размера или SHA-256".into());
-    }
-    Ok(actual_size)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Вспомогательная потоковая проверка буфера/потока на диск (используется в юнит-тестах).
+    async fn write_and_verify_bytes_to_file(
+        bytes: &[u8],
+        dest: &Path,
+        max_bytes: u64,
+        expected_sha256: &str,
+        expected_size: u64,
+    ) -> Result<u64, String> {
+        if bytes.len() as u64 > max_bytes {
+            return Err(format!("Размер файла превысил лимит {max_bytes} байт"));
+        }
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| format!("create: {e}"))?;
+        file.write_all(bytes).await.map_err(|e| format!("write: {e}"))?;
+        file.sync_all().await.map_err(|e| format!("sync: {e}"))?;
+        drop(file);
+
+        let actual_size = bytes.len() as u64;
+        let actual_sha = hex::encode(Sha256::digest(bytes));
+        if (expected_size > 0 && actual_size != expected_size)
+            || !actual_sha.eq_ignore_ascii_case(expected_sha256)
+        {
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err("Несовпадение размера или SHA-256".into());
+        }
+        Ok(actual_size)
+    }
 
     fn build_fake_dns_response(txid: u16, ips: &[Ipv4Addr]) -> Vec<u8> {
         let mut pkt = Vec::new();

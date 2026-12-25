@@ -293,7 +293,12 @@ export default function DeviceScheduleModal({
               <select
                 className="editor-select"
                 value={action}
-                onChange={(e: any) => setAction(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value
+                  if (val === 'block' || val === 'direct' || val === 'proxy') {
+                    setAction(val)
+                  }
+                }}
               >
                 <option value="block">Блокировать интернет (REJECT)</option>
                 <option value="direct">Прямое соединение (DIRECT)</option>

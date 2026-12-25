@@ -49,8 +49,11 @@ export default function DeviceRoutingModal({
   // Загрузка персональных правил для доменов устройства
   useEffect(() => {
     apiGet<{ rules?: Record<string, DeviceDomainRule[]> } | Record<string, DeviceDomainRule[]>>('devices/domain-rules')
-      .then((res: any) => {
-        const rulesMap = res?.rules ?? res ?? {}
+      .then((res) => {
+        const rulesMap: Record<string, DeviceDomainRule[]> =
+          res && 'rules' in res && res.rules && !Array.isArray(res.rules)
+            ? res.rules
+            : ((res as Record<string, DeviceDomainRule[]>) ?? {})
         setDomainRules(rulesMap[modal.ip] || [])
       })
       .catch((err) => console.warn('Не удалось загрузить персональные правила доменов:', err))

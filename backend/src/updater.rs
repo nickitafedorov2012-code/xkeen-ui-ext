@@ -266,9 +266,6 @@ pub fn handle_startup_update_guard(config_path: &Path) {
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct GhReleaseAsset {
     pub name: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub size: u64,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -682,48 +679,6 @@ pub async fn fetch_body(
     Ok(body)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransportChannel {
-    Direct,
-    Proxy,
-}
-
-/// Параллельно запускает `direct` и `proxy` запросы и возвращает первый успешный результат
-/// вместе с каналом-победителем. При провале одного канала немедленно дожидается второго.
-async fn race_direct_and_proxy<T, F, Fut>(
-    direct: &reqwest::Client,
-    proxied: Option<&reqwest::Client>,
-    op: F,
-) -> Result<(T, TransportChannel), String>
-where
-    F: Fn(reqwest::Client) -> Fut,
-    Fut: std::future::Future<Output = Result<T, String>>,
-{
-    let Some(proxy_client) = proxied else {
-        let res = op(direct.clone()).await?;
-        return Ok((res, TransportChannel::Direct));
-    };
-
-    let direct_fut = std::pin::pin!(op(direct.clone()));
-    let proxy_fut = std::pin::pin!(op(proxy_client.clone()));
-    match futures_util::future::select(direct_fut, proxy_fut).await {
-        futures_util::future::Either::Left((res, second_fut)) => match res {
-            Ok(v) => Ok((v, TransportChannel::Direct)),
-            Err(e1) => match second_fut.await {
-                Ok(v) => Ok((v, TransportChannel::Proxy)),
-                Err(e2) => Err(format!("{e1}; {e2}")),
-            },
-        },
-        futures_util::future::Either::Right((res, second_fut)) => match res {
-            Ok(v) => Ok((v, TransportChannel::Proxy)),
-            Err(e1) => match second_fut.await {
-                Ok(v) => Ok((v, TransportChannel::Direct)),
-                Err(e2) => Err(format!("{e1}; {e2}")),
-            },
-        },
-    }
-}
-
 struct StreamedFileResult {
     total_bytes: usize,
     header: [u8; 20],
@@ -1037,7 +992,6 @@ pub fn extract_notes_from_markdown(text: &str, tag: &str) -> String {
             }
             let heading_ver = t
                 .trim_start_matches('#')
-                .trim()
                 .split_whitespace()
                 .next()
                 .unwrap_or("");
@@ -3674,6 +3628,46 @@ pub fn mihomo_version_matches_target(live_version: &str, requested_tag: &str) ->
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TransportChannel {
+        Direct,
+        Proxy,
+    }
+
+    async fn race_direct_and_proxy<T, F, Fut>(
+        direct: &reqwest::Client,
+        proxied: Option<&reqwest::Client>,
+        op: F,
+    ) -> Result<(T, TransportChannel), String>
+    where
+        F: Fn(reqwest::Client) -> Fut,
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        let Some(proxy_client) = proxied else {
+            let res = op(direct.clone()).await?;
+            return Ok((res, TransportChannel::Direct));
+        };
+
+        let direct_fut = std::pin::pin!(op(direct.clone()));
+        let proxy_fut = std::pin::pin!(op(proxy_client.clone()));
+        match futures_util::future::select(direct_fut, proxy_fut).await {
+            futures_util::future::Either::Left((res, second_fut)) => match res {
+                Ok(v) => Ok((v, TransportChannel::Direct)),
+                Err(e1) => match second_fut.await {
+                    Ok(v) => Ok((v, TransportChannel::Proxy)),
+                    Err(e2) => Err(format!("{e1}; {e2}")),
+                },
+            },
+            futures_util::future::Either::Right((res, second_fut)) => match res {
+                Ok(v) => Ok((v, TransportChannel::Proxy)),
+                Err(e1) => match second_fut.await {
+                    Ok(v) => Ok((v, TransportChannel::Direct)),
+                    Err(e2) => Err(format!("{e1}; {e2}")),
+                },
+            },
+        }
+    }
+
     #[test]
     fn test_beta_version_comparison() {
         assert!(is_newer("v1.3.0-beta.2", "1.3.0-beta.1"));
@@ -4121,7 +4115,7 @@ mod tests {
         };
         let incomplete = GhRelease {
             tag_name: "v1.17.0-beta.1".into(),
-            assets: vec![GhReleaseAsset { name: bin_name.into(), size: 1000 }],
+            assets: vec![GhReleaseAsset { name: bin_name.into() }],
             ..Default::default()
         };
         assert!(!is_release_asset_ready(&incomplete, "aarch64"));
@@ -4129,8 +4123,8 @@ mod tests {
         let complete = GhRelease {
             tag_name: "v1.17.0-beta.1".into(),
             assets: vec![
-                GhReleaseAsset { name: bin_name.into(), size: 1000 },
-                GhReleaseAsset { name: format!("{bin_name}.sha256"), size: 64 },
+                GhReleaseAsset { name: bin_name.into() },
+                GhReleaseAsset { name: format!("{bin_name}.sha256") },
             ],
             ..Default::default()
         };
@@ -4185,10 +4179,12 @@ mod tests {
 
     #[test]
     fn regression_updater_singleflight_negative_cache_and_light_mihomo_releases() {
-        assert!(UPDATE_CHECK_TTL_SECS >= 600);
-        assert!(UPDATE_CHECK_NEG_TTL_SECS >= 120);
-        assert!(MIHOMO_RELEASES_TTL_SECS >= 900);
-        assert!(MIHOMO_RELEASES_NEG_TTL_SECS >= 180);
+        const _: () = {
+            assert!(UPDATE_CHECK_TTL_SECS >= 600);
+            assert!(UPDATE_CHECK_NEG_TTL_SECS >= 120);
+            assert!(MIHOMO_RELEASES_TTL_SECS >= 900);
+            assert!(MIHOMO_RELEASES_NEG_TTL_SECS >= 180);
+        };
         assert!(MIHOMO_REPO_RELEASES.contains("per_page=8"));
         let src = include_str!("updater.rs");
         assert!(src.contains("CHECK_STABLE_FETCH_LOCK") && src.contains("MIHOMO_RELEASES_FETCH_LOCK"));
@@ -4242,7 +4238,7 @@ mod tests {
             static CALL_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let idx = CALL_IDX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move {
-                let url = if idx % 2 == 0 { su } else { fu };
+                let url = if idx.is_multiple_of(2) { su } else { fu };
                 let txt = http
                     .get(&url)
                     .timeout(Duration::from_secs(3))

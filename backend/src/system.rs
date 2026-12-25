@@ -21,6 +21,7 @@ pub fn edition_name() -> &'static str {
 
 /// Разбирает содержимое `/proc/mounts` и определяет, находится ли `target_path`
 /// на внутренней NAND-памяти (`ubifs`, `jffs2`, `yaffs`, `yaffs2`).
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_mounts_is_internal_flash(mounts: &str, target_path: &str) -> bool {
     let norm_target = target_path.trim_end_matches('/');
     let norm_target = if norm_target.is_empty() { "/" } else { norm_target };
@@ -89,6 +90,7 @@ pub fn is_flash_safe_mode() -> bool {
 }
 
 /// Разбирает `/proc/mounts` и определяет, находится ли `target_path` на USB-накопителе (`ext4`/`vfat`/`exfat`/`ntfs` на `/dev/sd*` или `/tmp/mnt/*`).
+#[cfg(test)]
 pub fn parse_proc_mounts_is_usb_storage(mounts: &str, target_path: &str) -> bool {
     let norm_target = target_path.trim_end_matches('/');
     let norm_target = if norm_target.is_empty() { "/" } else { norm_target };
@@ -127,32 +129,6 @@ pub fn parse_proc_mounts_is_usb_storage(mounts: &str, target_path: &str) -> bool
     })
 }
 
-/// Определяет по `/proc/mounts`, смонтирован ли `/opt` на USB-накопителе (не изменяет `is_flash_safe_mode`).
-pub fn is_usb_storage() -> bool {
-    static USB_STORAGE: OnceLock<bool> = OnceLock::new();
-    *USB_STORAGE.get_or_init(|| {
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
-                if parse_proc_mounts_is_usb_storage(&mounts, "/opt") {
-                    return true;
-                }
-                if let Ok(canon) = std::fs::canonicalize("/opt") {
-                    let s = canon.to_string_lossy();
-                    if parse_proc_mounts_is_usb_storage(&mounts, &s) {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-    })
-}
-
 /// Каталог в RAM (`tmpfs`) для временных runtime-файлов в режиме `flash_safe_mode`.
 pub fn runtime_tmp_dir() -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
@@ -178,9 +154,11 @@ pub const FWMARK_XKEEN_LEGACY: u32 = 0x0000_0111;
 /// Актуальный fwmark TPROXY Mihomo.
 pub const FWMARK_TPROXY: u32 = 0x0000_0115;
 /// Таблица маршрутизации и fwmark для VK-туннеля (`vkturn` / `csq0`).
+#[cfg(test)]
 pub const VKTURN_TABLE: u32 = 222;
 
 /// Канонический реестр fwmark и таблиц маршрутизации (AUD-13).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FwmarkRegistry {
     pub multiwan_mark_mask: u32,
@@ -191,6 +169,7 @@ pub struct FwmarkRegistry {
     pub vkturn_table: u32,
 }
 
+#[cfg(test)]
 pub const FWMARK_REGISTRY: FwmarkRegistry = FwmarkRegistry {
     multiwan_mark_mask: FWMARK_MULTIWAN_MASK,
     keenetic_mark_mask: FWMARK_KEENETIC_MASK,
@@ -252,6 +231,7 @@ pub fn recommended_adguard_memory_profile(total_ram_mb: u64) -> (u32, u32) {
 /// Адаптивный профиль памяти Go GC для TorrServer `(gomemlimit_mb, gogc)` (Косяк #11).
 /// Исключает GC Thrashing (85-95% CPU на 2-ядерных ARM-роутерах) при `GOMEMLIMIT < LiveHeap`.
 /// Читает `BitTorr.CacheSize` и `BitTorr.UseDisk` из JSON `/opt/var/torrserver/settings.json`.
+#[cfg(any(target_os = "linux", test))]
 pub fn recommended_torrserver_memory_profile(
     total_ram_mb: u64,
     settings_json: Option<&str>,
@@ -288,6 +268,7 @@ pub fn recommended_torrserver_memory_profile(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_mib_value(val: &str) -> Option<u32> {
     let cleaned = val.trim().trim_matches('"').trim_matches('\'');
     let low = cleaned.to_ascii_lowercase();
@@ -307,6 +288,7 @@ fn parse_mib_value(val: &str) -> Option<u32> {
 /// Чистый идемпотентный патч `/opt/etc/init.d/S*torrserver`:
 /// обновляет опасный заниженный `GOMEMLIMIT` (`< mem_mb`) или агрессивный `GOGC` (`< 35`).
 /// Возвращает `None`, если скрипт уже имеет безопасные лимиты (или не содержит заниженных лимитов).
+#[cfg(any(target_os = "linux", test))]
 pub fn patch_torrserver_init_script_limits(
     content: &str,
     mem_mb: u32,
@@ -362,6 +344,7 @@ pub fn patch_torrserver_init_script_limits(
 
 /// Атомарно патчит один init-скрипт TorrServer без создания `S*.bak` внутри `init.d`
 /// (временный файл имеет ведущую точку `.xkeen-torrserver.tmp`, бэкап пишется только в `backup_dir`).
+#[cfg(any(target_os = "linux", test))]
 pub fn heal_torrserver_init_script_file(
     script_path: &std::path::Path,
     mem_mb: u32,
@@ -568,6 +551,7 @@ pub fn detect_total_ram_mb() -> u64 {
 /// Обновляет `xkeen.mihomo.gomemlimit_mb` и `xkeen.mihomo.gogc` в JSON-содержимом `xkeen.json`.
 /// Создаёт секцию `xkeen` при её отсутствии (дефолтный файл `{ "rci_token": "" }`).
 /// Возвращает `Some(updated_json)` только если значения реально изменились.
+#[cfg(any(target_os = "linux", test))]
 pub fn apply_mihomo_memory_profile_to_xkeen_json(raw: &str, mem_mb: u32, gogc: u32) -> Option<String> {
     let mut v: serde_json::Value = if raw.trim().is_empty() {
         serde_json::json!({})
@@ -710,7 +694,7 @@ pub async fn acquire_netfilter_lock() -> NetfilterLockGuard {
 
 /// Синхронный вариант захвата единого netfilter-лока (для sync-функций вроде `apply_adguard_iptables`).
 /// Безопасен при случайном вызове из многопоточного Tokio runtime (`block_in_place`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub fn acquire_netfilter_lock_blocking() -> NetfilterLockGuard {
     let mutex = NETFILTER_ASYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let async_guard = match tokio::runtime::Handle::try_current() {
@@ -2523,6 +2507,7 @@ pub fn check_opt_storage() -> StorageDiagnostics {
     let opt_rw = match std::fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(true)
         .open("/opt/.xkeen_write_test")
     {
         Ok(_) => {

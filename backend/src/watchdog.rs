@@ -58,10 +58,6 @@ pub fn load_service_stopped_flag(path: &std::path::Path) -> bool {
     path.exists()
 }
 
-pub fn read_service_stopped_flag(path: &std::path::Path) -> bool {
-    load_service_stopped_flag(path)
-}
-
 pub fn persist_service_stopped_flag(path: &std::path::Path, stopped: bool) {
     if stopped {
         let _ = std::fs::write(path, b"stopped\n");
@@ -381,17 +377,6 @@ pub fn spawn(state: AppState) {
             }
         }
     });
-}
-
-/// Проверка, попадает ли текущее время now_hm ("HH:MM") в интервал start..end.
-#[allow(dead_code)]
-pub fn is_time_in_range(now_hm: &str, start_hm: &str, end_hm: &str) -> bool {
-    if start_hm <= end_hm {
-        now_hm >= start_hm && now_hm < end_hm
-    } else {
-        // Переход через полночь (например, с 23:00 до 07:00)
-        now_hm >= start_hm || now_hm < end_hm
-    }
 }
 
 /// R34: Проверка активности расписания с учётом ночного хвоста на предыдущий день недели.
@@ -888,6 +873,98 @@ pub(crate) fn sync_mac_keyed_device_ips(
     changed
 }
 
+/// Проверяет, сменился ли IP у какого-либо устройства, чьё MAC-правило есть в `zapret.excluded_devices` (баг 32).
+pub(crate) fn zapret_excluded_mac_ip_changed(
+    excluded_devices: &[String],
+    prev_ip_by_mac: &std::collections::HashMap<String, String>,
+    current_pairs: &[(String, String)],
+) -> bool {
+    if excluded_devices.is_empty() {
+        return false;
+    }
+    let tracked_macs: std::collections::HashSet<String> = excluded_devices
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.contains(':') && s.len() >= 11)
+        .collect();
+    if tracked_macs.is_empty() {
+        return false;
+    }
+    current_pairs.iter().any(|(mac, ip)| {
+        let mac_l = mac.trim().to_lowercase();
+        let new_ip = ip.trim();
+        if !tracked_macs.contains(&mac_l) || !is_valid_dhcp_ipv4(new_ip) {
+            return false;
+        }
+        matches!(prev_ip_by_mac.get(&mac_l), Some(old_ip) if old_ip.trim() != new_ip)
+    })
+}
+
+/// Проверяет, затронула ли смена DHCP IP какое-либо устройство в `zapret.excluded_devices` (по IP или MAC) (баг 32).
+pub(crate) fn zapret_excluded_device_ip_changed(
+    excluded_devices: &[String],
+    ip_changes: &[(String, String)],
+    prev_ip_by_mac: &std::collections::HashMap<String, String>,
+    current_pairs: &[(String, String)],
+) -> bool {
+    if excluded_devices.is_empty() {
+        return false;
+    }
+    let ip_entry_changed = ip_changes.iter().any(|(old_ip, _)| {
+        excluded_devices.iter().any(|e| e.trim() == old_ip.trim())
+    });
+    ip_entry_changed || zapret_excluded_mac_ip_changed(excluded_devices, prev_ip_by_mac, current_pairs)
+}
+
+/// Планирует фоновый `S51zapret reload-fw` через общий debounced runner (баги 32 и 33).
+pub(crate) fn schedule_zapret_reload_fw_default() {
+    crate::api::zapret::diagnostics::schedule_zapret_reload_fw_with_runner(150, || async {
+        if let Err(e) = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
+            .arg("reload-fw")
+            .output()
+            .await
+        {
+            log_w!("[ZAPRET] Фоновый reload-fw не удался: {e}");
+        }
+    });
+}
+
+/// Синхронизирует файлы Zapret и планирует `S51zapret reload-fw` (баг 32).
+pub(crate) async fn sync_zapret_and_reload_fw(
+    cfg: &config::AppConfig,
+    config_path: &std::path::Path,
+) {
+    if let Err(e) = crate::api::sync_zapret_files_with_config_path(&cfg.zapret, config_path).await {
+        log_w!("[DHCP-WATCHDOG] Ошибка синхронизации файлов Zapret: {e}");
+        return;
+    }
+    if cfg.zapret.enabled {
+        schedule_zapret_reload_fw_default();
+    }
+}
+
+/// Нужно ли пересобрать `S51zapret` и выполнить `reload-fw` после изменения игрового режима (баг 33):
+/// при активном Zapret с `discord_voice_udp` правила RETURN для UDP 50000:65535 игровых устройств
+/// генерируются в `S51zapret` из `config.json`.
+pub fn should_sync_zapret_for_gaming(cfg: &config::AppConfig) -> bool {
+    cfg.zapret.enabled && cfg.zapret.discord_voice_udp
+}
+
+/// Синхронизирует файлы Zapret и планирует `S51zapret reload-fw`, если активен `discord_voice_udp` (баг 33).
+pub(crate) async fn sync_zapret_for_gaming_if_needed(
+    cfg: &config::AppConfig,
+    config_path: &std::path::Path,
+) {
+    if !should_sync_zapret_for_gaming(cfg) {
+        return;
+    }
+    if let Err(e) = crate::api::sync_zapret_files_with_config_path(&cfg.zapret, config_path).await {
+        log_w!("[ZAPRET] Ошибка синхронизации файлов Zapret после изменения игрового режима: {e}");
+        return;
+    }
+    schedule_zapret_reload_fw_default();
+}
+
 pub fn spawn_dhcp_device_monitor(state: AppState) {
     tokio::spawn(async move {
         for _ in 0..12 {
@@ -918,15 +995,23 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
                 current_devs.iter().map(|d| (d.mac.clone(), d.ip.clone())).collect();
             // Баг 118: общий перенос IP-привязанных настроек для ВСЕХ устройств, а не только гейминга
             let ip_changes = detect_dhcp_ip_changes(&last_ip_by_mac, &current_pairs);
+            // Баг 32: отслеживаем смену IP у устройств из zapret.excluded_devices (включая MAC-only)
+            let zapret_excl_changed = zapret_excluded_device_ip_changed(
+                &cfg.zapret.excluded_devices,
+                &ip_changes,
+                &last_ip_by_mac,
+                &current_pairs,
+            );
             let mut map_updated = false;
             for (mac, ip) in &current_pairs {
                 let mac_l = mac.trim().to_lowercase();
                 let ip_t = ip.trim();
-                if is_valid_dhcp_ipv4(ip_t) && !mac_l.is_empty() {
-                    if last_ip_by_mac.get(&mac_l).map(|s| s.as_str()) != Some(ip_t) {
-                        last_ip_by_mac.insert(mac_l, ip_t.to_string());
-                        map_updated = true;
-                    }
+                if is_valid_dhcp_ipv4(ip_t)
+                    && !mac_l.is_empty()
+                    && last_ip_by_mac.get(&mac_l).map(|s| s.as_str()) != Some(ip_t)
+                {
+                    last_ip_by_mac.insert(mac_l, ip_t.to_string());
+                    map_updated = true;
                 }
             }
             if map_updated {
@@ -935,11 +1020,13 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
                 }
             }
 
-            let has_mac_tracked = !cfg.whitelist.devices.is_empty() || !cfg.gaming.devices.is_empty();
+            let has_mac_tracked = !cfg.whitelist.devices.is_empty()
+                || !cfg.gaming.devices.is_empty()
+                || !cfg.zapret.excluded_devices.is_empty();
             let gaming_tracked = cfg.gaming.enabled
                 && (cfg.gaming.mode == config::GamingMode::Compatibility || cfg.gaming.mode == config::GamingMode::BypassRu)
                 && !cfg.gaming.devices.is_empty();
-            if ip_changes.is_empty() && !gaming_tracked && !has_mac_tracked {
+            if ip_changes.is_empty() && !gaming_tracked && !has_mac_tracked && !zapret_excl_changed {
                 continue;
             }
 
@@ -985,6 +1072,10 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
                 p_changed
             };
             if !probe_needs_tx {
+                if zapret_excl_changed {
+                    log_i!("[DHCP-WATCHDOG] 🔄 Изменение IP исключённого из Zapret устройства (MAC) — пересинхронизация Zapret и reload-fw");
+                    sync_zapret_and_reload_fw(&cfg, state.config_path.as_ref()).await;
+                }
                 continue;
             }
 
@@ -1040,6 +1131,10 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
             }
 
             if !changed {
+                drop(tx);
+                if zapret_excl_changed {
+                    sync_zapret_and_reload_fw(&cfg, state.config_path.as_ref()).await;
+                }
                 continue;
             }
             let Ok(raw_yaml) = tx.read_yaml().await else { continue };
@@ -1057,8 +1152,8 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
                     if let Err(e) = crate::api::sync_full_tunnel_modes(&cfg_now, redir_port, tproxy_port, dns_port).await {
                         log_w!("[DHCP-WATCHDOG] Ошибка синхронизации полного перехвата: {}", e);
                     }
-                    if !cfg_now.zapret.excluded_devices.is_empty() {
-                        let _ = crate::api::sync_zapret_files(&cfg_now.zapret).await;
+                    if zapret_excl_changed || !cfg_now.zapret.excluded_devices.is_empty() {
+                        sync_zapret_and_reload_fw(&cfg_now, state.config_path.as_ref()).await;
                     }
                 }
                 Err(e) => log_w!("[DHCP-WATCHDOG] Не удалось применить новые IP устройств: {e}"),
@@ -1462,10 +1557,7 @@ pub fn spawn_adguard_monitor(state: AppState) {
                 // Транзакция завершается reload Mihomo — при упавшем ядре она бессмысленна
                 if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&state).await {
                     // Автоподхват включает только интеграцию (один раз) и не трогает adblock_enabled (баг 116)
-                    crate::adguard::apply_integration_toggle(tx.config_mut(), true);
-                    if dns_port > 0 {
-                        tx.config_mut().adguard.dns_port = dns_port;
-                    }
+                    apply_adguard_auto_integration(tx.config_mut(), dns_port);
                     let _ = tx.commit_and_reload().await;
                     log_i!("[WATCHDOG] ✓ Автономная синхронизация: AdGuard Home активен, adguard.enabled=true зафиксирован в конфигурации");
                 }
@@ -1651,11 +1743,9 @@ pub fn spawn_adguard_monitor(state: AppState) {
             } else if (enabled || is_running_protected) && !iptables_active && !iptables_temporarily_suspended {
                 // Если служба запущена и отвечает, но правила слетели (например, сброс KeeneticOS iptables)
                 // Защита от каскадного сбоя: не восстанавливаем AdGuard iptables, если Mihomo упал!
-                if !mihomo_down {
-                    if can_restore_adguard_iptables(mihomo_down, listener_ok) {
-                        let _ = crate::adguard::apply_adguard_iptables_async(dns_port).await;
-                        log_i!("[WATCHDOG] ✓ Восстановлен системный редирект XKEEN_ADGUARD iptables (порт 53 -> {})", dns_port);
-                    }
+                if !mihomo_down && can_restore_adguard_iptables(mihomo_down, listener_ok) {
+                    let _ = crate::adguard::apply_adguard_iptables_async(dns_port).await;
+                    log_i!("[WATCHDOG] ✓ Восстановлен системный редирект XKEEN_ADGUARD iptables (порт 53 -> {})", dns_port);
                 }
             }
         }
@@ -1672,6 +1762,7 @@ pub fn spawn_adguard_monitor(state: AppState) {
 /// - Удаляет NDM-хуки (060-xkeen-gaming.sh, 061-xkeen-bs.sh).
 /// - Пытается перезапустить службу (/opt/etc/init.d/S05xkeen restart или /opt/sbin/xkeen -restart).
 /// - Устанавливает флаг MIHOMO_DOWN = true (блокируя также нежелательный подъем AdGuard).
+///
 /// При восстановлении Mihomo:
 /// - Переприменяет правила перехвата через sync_full_tunnel_modes.
 /// - Сбрасывает флаг MIHOMO_DOWN = false.
@@ -2190,7 +2281,20 @@ pub async fn apply_smart_gaming_toggle(state: &AppState, enable: bool) -> Result
     let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
     let dns_port = crate::api::resolve_active_dns_port(&new_cfg);
     let _ = crate::api::sync_full_tunnel_modes(&new_cfg, redir_port, tproxy_port, dns_port).await;
+    // Баг 33: при активном Zapret + Discord Voice UDP обновляем RETURN-правила UDP 50000:65535
+    sync_zapret_for_gaming_if_needed(&new_cfg, state.config_path.as_ref()).await;
     Ok(new_cfg)
+}
+
+/// Автоподхват активного AdGuard Home в стороже (баг 116):
+/// включает только `adguard.enabled = true`, фиксирует `integration_choice_locked = true`
+/// и обновляет `dns_port` (если > 0), НЕ изменяя `adblock_enabled`.
+pub fn apply_adguard_auto_integration(cfg: &mut config::AppConfig, dns_port: u16) {
+    cfg.adguard.enabled = true;
+    cfg.adguard.integration_choice_locked = true;
+    if dns_port > 0 {
+        cfg.adguard.dns_port = dns_port;
+    }
 }
 
 /// Можно ли сторожу самому включить интеграцию AdGuard (баг 116): только для работающего с защитой AGH,
@@ -2228,7 +2332,7 @@ pub fn should_switch_flow_server(
         if *ping <= 0 || id.trim().is_empty() {
             continue;
         }
-        if best.map_or(true, |(_, bp)| *ping < bp) {
+        if best.is_none_or(|(_, bp)| *ping < bp) {
             best = Some((id.as_str(), *ping));
         }
     }
@@ -2334,11 +2438,13 @@ mod tests {
     fn test_watchdog_effective_needs_checks_prevents_infinite_loop() {
         // BUG-16: When all force_domains are intercepted by Zapret Direct (e.g. youtube.com),
         // needs_force must be FALSE, preventing missing_force = true and 4-second reload loop.
-        let mut zapret_cfg = crate::config::ZapretConfig::default();
-        zapret_cfg.enabled = true;
-        zapret_cfg.hybrid_youtube = true;
+        let zapret_cfg = crate::config::ZapretConfig {
+            enabled: true,
+            hybrid_youtube: true,
+            ..Default::default()
+        };
 
-        let force_domains = vec!["youtube.com".to_string(), "googlevideo.com".to_string()];
+        let force_domains = ["youtube.com".to_string(), "googlevideo.com".to_string()];
         let direct_domains: Vec<String> = vec![];
 
         let needs_force = force_domains.iter().any(|d| {
@@ -2540,8 +2646,10 @@ mod tests {
     #[test]
     fn regression_bug_10_smart_watch_ips_cover_every_enabled_device() {
         let dev = |ip: &str, enabled: bool| config::GamingDevice { mac: format!("m{ip}"), ip: ip.into(), enabled, ..Default::default() };
-        let mut g = config::GamingConfig::default();
-        g.devices = vec![dev("192.168.1.50", true), dev("192.168.1.60", true), dev("192.168.1.70", false), dev("", true)];
+        let mut g = config::GamingConfig {
+            devices: vec![dev("192.168.1.50", true), dev("192.168.1.60", true), dev("192.168.1.70", false), dev("", true)],
+            ..Default::default()
+        };
         assert_eq!(smart_gaming_watch_ips(&g), vec!["192.168.1.50", "192.168.1.60"], "все включённые с IP");
         // Баг 17: Единственное выключенное игровое устройство НЕ считается активным
         g.devices = vec![dev("192.168.1.70", false)];
@@ -2727,11 +2835,11 @@ mod tests {
     fn regression_bug_59c_service_stopped_flag_survives_panel_restart() {
         // Баг 59: состояние «службы остановлены/паника» жило только в памяти и терялось при рестарте панели.
         let path = std::env::temp_dir().join(format!("xkeen-stopped-{}.flag", crate::auth::random_hex(8)));
-        assert!(!read_service_stopped_flag(&path));
+        assert!(!load_service_stopped_flag(&path));
         persist_service_stopped_flag(&path, true);
-        assert!(read_service_stopped_flag(&path), "флаг читается после «перезапуска»");
+        assert!(load_service_stopped_flag(&path), "флаг читается после «перезапуска»");
         persist_service_stopped_flag(&path, false);
-        assert!(!read_service_stopped_flag(&path));
+        assert!(!load_service_stopped_flag(&path));
         assert!(!path.exists());
     }
 
@@ -2809,10 +2917,14 @@ mod tests {
     fn regression_bug_118b_ip_swap_and_restart_baseline() {
         // Подпункт 118.1: обмен IP двух устройств (A->B, B->A)
         let mut cfg = crate::config::AppConfig::default();
-        let mut dev_a = crate::config::DeviceRouting::default();
-        dev_a.servers = vec!["NodeA".to_string()];
-        let mut dev_b = crate::config::DeviceRouting::default();
-        dev_b.servers = vec!["NodeB".to_string()];
+        let dev_a = crate::config::DeviceRouting {
+            servers: vec!["NodeA".to_string()],
+            ..Default::default()
+        };
+        let dev_b = crate::config::DeviceRouting {
+            servers: vec!["NodeB".to_string()],
+            ..Default::default()
+        };
         cfg.device_routing.insert("192.168.1.10".into(), dev_a);
         cfg.device_routing.insert("192.168.1.20".into(), dev_b);
 
@@ -2826,10 +2938,14 @@ mod tests {
 
         // Подпункт 118.2: коллизия - запись уже есть по новому IP
         let mut cfg2 = crate::config::AppConfig::default();
-        let mut dev_x = crate::config::DeviceRouting::default();
-        dev_x.servers = vec!["NodeX".into(), "BackupX".into()];
-        let mut dev_y = crate::config::DeviceRouting::default();
-        dev_y.servers = vec!["NodeY".into()];
+        let dev_x = crate::config::DeviceRouting {
+            servers: vec!["NodeX".into(), "BackupX".into()],
+            ..Default::default()
+        };
+        let dev_y = crate::config::DeviceRouting {
+            servers: vec!["NodeY".into()],
+            ..Default::default()
+        };
         cfg2.device_routing.insert("192.168.1.50".into(), dev_x);
         cfg2.device_routing.insert("192.168.1.60".into(), dev_y);
         cfg2.device_domain_rules.insert("192.168.1.50".into(), vec![
@@ -2865,7 +2981,10 @@ mod tests {
 mod structural_regression_tests {
     /// Тело функции в исходнике (до следующей функции верхнего уровня), без тестовых модулей.
     fn body(src: &'static str, sig: &str) -> &'static str {
-        let cut = src.find("#[cfg(test)]").unwrap_or(src.len());
+        let cut = src
+            .find("#[cfg(test)]\nmod ")
+            .or_else(|| src.find("#[cfg(test)]\r\nmod "))
+            .unwrap_or(src.len());
         let prod = &src[..cut];
         let start = prod.find(sig).unwrap_or_else(|| panic!("нет {sig}"));
         let rest = &prod[start..];
@@ -3136,8 +3255,8 @@ mod structural_regression_tests {
     fn regression_smart_gaming_watch_ips_and_p2p_udp_sources() {
         use super::{p2p_udp_sources, smart_gaming_watch_ips, P2P_UDP_PEER_THRESHOLD};
 
-        let mut gaming = crate::config::GamingConfig::default();
-        gaming.devices = vec![
+        let gaming = crate::config::GamingConfig {
+            devices: vec![
             crate::config::GamingDevice {
                 mac: "AA:BB:CC:DD:EE:01".into(),
                 ip: " 192.168.1.50 ".into(),
@@ -3162,7 +3281,9 @@ mod structural_regression_tests {
                 enabled: true,
                 ..Default::default()
             },
-        ];
+            ],
+            ..Default::default()
+        };
         assert_eq!(smart_gaming_watch_ips(&gaming), vec!["192.168.1.50".to_string()]);
 
         let mut conns = Vec::new();
@@ -3379,7 +3500,7 @@ mod structural_regression_tests {
         let src = include_str!("watchdog.rs");
         let spawn_start = src.find("pub fn spawn(state: AppState)").expect("spawn fn");
         let spawn_end = src[spawn_start..]
-            .find("pub fn is_time_in_range")
+            .find("pub fn is_schedule_active")
             .map(|o| spawn_start + o)
             .unwrap_or(src.len());
         let spawn_body = &src[spawn_start..spawn_end];
@@ -3600,5 +3721,71 @@ mod structural_regression_tests {
             flow_section.contains("commit_without_reload()"),
             "C-01: run_flow_auto_select_tick must persist flow_server via commit_without_reload()"
         );
+    }
+
+    #[test]
+    fn regression_reopened_bug_32_zapret_excluded_mac_ip_change_detection() {
+        let mut prev = std::collections::HashMap::new();
+        prev.insert("aa:bb:cc:dd:ee:01".to_string(), "192.168.1.50".to_string());
+        prev.insert("aa:bb:cc:dd:ee:02".to_string(), "192.168.1.60".to_string());
+
+        let excluded_mac_only = vec!["AA:BB:CC:DD:EE:01".to_string()];
+
+        // IP unchanged -> false
+        let same_pairs = vec![("aa:bb:cc:dd:ee:01".to_string(), "192.168.1.50".to_string())];
+        assert!(!super::zapret_excluded_mac_ip_changed(&excluded_mac_only, &prev, &same_pairs));
+        assert!(!super::zapret_excluded_device_ip_changed(&excluded_mac_only, &[], &prev, &same_pairs));
+
+        // Unrelated device changed IP -> false
+        let other_changed = vec![
+            ("aa:bb:cc:dd:ee:01".to_string(), "192.168.1.50".to_string()),
+            ("aa:bb:cc:dd:ee:02".to_string(), "192.168.1.61".to_string()),
+        ];
+        assert!(!super::zapret_excluded_mac_ip_changed(&excluded_mac_only, &prev, &other_changed));
+
+        // Excluded MAC changed IP -> true
+        let excl_changed = vec![("aa:bb:cc:dd:ee:01".to_string(), "192.168.1.99".to_string())];
+        assert!(super::zapret_excluded_mac_ip_changed(&excluded_mac_only, &prev, &excl_changed));
+        assert!(super::zapret_excluded_device_ip_changed(&excluded_mac_only, &[], &prev, &excl_changed));
+
+        // Excluded IP-only entry changed via ip_changes -> true
+        let excluded_ip_only = vec!["192.168.1.60".to_string()];
+        let changes = vec![("192.168.1.60".to_string(), "192.168.1.61".to_string())];
+        assert!(super::zapret_excluded_device_ip_changed(&excluded_ip_only, &changes, &prev, &other_changed));
+    }
+
+    #[test]
+    fn regression_reopened_bug_33_should_sync_zapret_for_gaming() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.zapret.enabled = false;
+        cfg.zapret.discord_voice_udp = false;
+        assert!(!super::should_sync_zapret_for_gaming(&cfg));
+
+        cfg.zapret.enabled = true;
+        cfg.zapret.discord_voice_udp = false;
+        assert!(!super::should_sync_zapret_for_gaming(&cfg));
+
+        cfg.zapret.enabled = false;
+        cfg.zapret.discord_voice_udp = true;
+        assert!(!super::should_sync_zapret_for_gaming(&cfg));
+
+        cfg.zapret.enabled = true;
+        cfg.zapret.discord_voice_udp = true;
+        assert!(super::should_sync_zapret_for_gaming(&cfg));
+    }
+
+    #[test]
+    fn regression_bug_116_auto_integration_preserves_adblock_enabled() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.adguard.enabled = false;
+        cfg.adblock_enabled = false;
+        cfg.adguard.integration_choice_locked = false;
+        cfg.adguard.dns_port = 53;
+
+        super::apply_adguard_auto_integration(&mut cfg, 5353);
+        assert!(cfg.adguard.enabled, "auto-integration must enable adguard.enabled");
+        assert!(cfg.adguard.integration_choice_locked, "auto-integration must lock choice to run once");
+        assert_eq!(cfg.adguard.dns_port, 5353, "auto-integration must update detected dns_port");
+        assert!(!cfg.adblock_enabled, "Bug 116: auto-integration must NOT silently set adblock_enabled = true");
     }
 }

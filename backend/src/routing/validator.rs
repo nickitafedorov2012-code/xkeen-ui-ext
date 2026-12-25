@@ -357,6 +357,7 @@ pub fn add_provider_to_yaml_full(
 }
 
 /// Добавить новую HTTP-подписку в блок proxy-providers в config.yaml
+#[cfg(test)]
 pub fn add_provider_to_yaml(
     yaml: &str,
     id: &str,
@@ -800,20 +801,6 @@ fn add_provider_to_proxy_groups_internal(yaml: &str, id: &str, include_auto_grou
     res
 }
 
-/// Гарантирует присутствие всех активных пользовательских подписок из `proxy-providers:`
-/// в переключаемых группах `proxy-groups` (кроме отключённых в `disabled_providers`).
-#[allow(dead_code)]
-pub fn ensure_active_providers_in_proxy_groups(yaml: &str, disabled_providers: &[String]) -> String {
-    let mut current = yaml.to_string();
-    for prov in parse_user_provider_names(yaml) {
-        if disabled_providers.iter().any(|dp| dp.eq_ignore_ascii_case(prov.trim())) {
-            continue;
-        }
-        current = add_provider_to_proxy_groups(&current, &prov);
-    }
-    current
-}
-
 fn is_bs_provider_for_auto_groups(prov: &str, cfg: &crate::config::AppConfig) -> bool {
     let p = prov.trim();
     p.eq_ignore_ascii_case("free_wl") || crate::failover::provider_matches_whitelist(p, cfg)
@@ -1177,6 +1164,7 @@ pub fn add_service_file_provider_to_yaml(yaml: &str, id: &str, file_path: &str) 
 /// Преобразовать существующий HTTP-провайдер в локальный file-провайдер (type: file).
 /// Используется для предотвращения запросов ядра Mihomo с User-Agent: ClashMeta к провайдерам,
 /// которые отдают урезанные/технические имена серверов ObsV-.
+#[cfg(test)]
 pub fn convert_http_provider_to_file_in_yaml(yaml: &str, id: &str, file_path: &str) -> Result<String, String> {
     let id_trimmed = id.trim();
     if id_trimmed.is_empty() {
@@ -1653,7 +1641,7 @@ pub fn sync_disabled_providers_in_yaml(yaml: &str, disabled_providers: &[String]
 fn replace_hwid_in_url_line(line: &str, new_hwid: &str) -> String {
     if let Some(pos) = line.find("hwid=") {
         let after = &line[pos + 5..];
-        let end_pos = after.find(|c: char| c == '&' || c == '"' || c == '\'' || c == ' ' || c == '\r' || c == '\n').unwrap_or(after.len());
+        let end_pos = after.find(['&', '"', '\'', ' ', '\r', '\n']).unwrap_or(after.len());
         format!("{}hwid={}{}", &line[..pos], new_hwid, &after[end_pos..])
     } else {
         line.to_string()
@@ -1668,7 +1656,7 @@ fn remove_hwid_from_url_line(line: &str) -> String {
             pos
         };
         let after = &line[pos + 5..];
-        let end_pos = after.find(|c: char| c == '&' || c == '"' || c == '\'' || c == ' ' || c == '\r' || c == '\n').unwrap_or(after.len());
+        let end_pos = after.find(['&', '"', '\'', ' ', '\r', '\n']).unwrap_or(after.len());
         let rest = &after[end_pos..];
         let was_question = pos > 0 && &line[pos - 1..pos] == "?";
         if was_question && rest.starts_with('&') {
@@ -1870,24 +1858,25 @@ pub fn sanitize_domains(list: &[String]) -> Vec<String> {
     out
 }
 
-
 #[cfg(test)]
-pub fn section_end_offset(yaml: &str, section: &str) -> Result<usize, String> {
-    let mut offset = 0;
-    let mut found = None;
-    for line in yaml.split_inclusive('\n') {
-        if line.trim_end() == section {
-            if found.is_some() { return Err(format!("Повторная секция {}", section)); }
-            found = Some(offset + section.len());
-        }
-        offset += line.len();
-    }
-    found.ok_or_else(|| format!("В конфиге нет секции {}", section))
-}
+pub use n13_n14_tests::section_end_offset;
 
 #[cfg(test)]
 mod n13_n14_tests {
     use super::*;
+
+    pub fn section_end_offset(yaml: &str, section: &str) -> Result<usize, String> {
+        let mut offset = 0;
+        let mut found = None;
+        for line in yaml.split_inclusive('\n') {
+            if line.trim_end() == section {
+                if found.is_some() { return Err(format!("Повторная секция {}", section)); }
+                found = Some(offset + section.len());
+            }
+            offset += line.len();
+        }
+        found.ok_or_else(|| format!("В конфиге нет секции {}", section))
+    }
 
     #[test]
     fn regression_n13_parse_provider_names_skips_comments() {

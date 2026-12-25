@@ -1215,7 +1215,7 @@ where
         && raw_items
             .first()
             .and_then(|v| v.as_object())
-            .map_or(false, |obj| !obj.contains_key("enabled"));
+            .is_some_and(|obj| !obj.contains_key("enabled"));
     let mut devices = Vec::with_capacity(raw_items.len());
     for v in raw_items {
         let mut dev: GamingDevice =
@@ -1411,38 +1411,28 @@ impl Default for WhitelistDevice {
 }
 
 /// Стратегия маршрутизации при активном сервере белых списков
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WhitelistStrategy {
     /// Специальный режим Белых списков XKeen Route: 100% трафик устройств в туннель, 376 отечественных сайтов DIRECT
+    #[default]
     #[serde(alias = "strict_xkeen")]
     StrictXKeen,
     /// Стандартная маршрутизация сервера (обычные правила и проксирование)
     Standard,
 }
 
-impl Default for WhitelistStrategy {
-    fn default() -> Self {
-        Self::StrictXKeen
-    }
-}
-
 /// Источник активации режима белых списков (баг 107, 38).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WhitelistEnabledBy {
     /// Включено пользователем вручную через UI / API / бот для всей сети
+    #[default]
     Manual,
     /// Включено автоматически модулем failover при переходе на узел [БС]
     Failover,
     /// Включено выборочно для списка устройств (баг 38)
     Devices,
-}
-
-impl Default for WhitelistEnabledBy {
-    fn default() -> Self {
-        Self::Manual
-    }
 }
 
 /// Настройки выделенного режима белых списков (Белые списки: 376 отечественных доменов напрямую, прокси-туннель).
@@ -2203,36 +2193,7 @@ pub fn load(path: &Path) -> AppConfig {
         }
         Err(e) => {
             eprintln!("[ERROR] Не удалось прочитать существующий конфиг {}: {e}", path.display());
-            load_backup(path).unwrap_or_else(AppConfig::default)
-        }
-    }
-}
-
-/// Асинхронная загрузка конфига (не блокирует воркеры Tokio в обработчиках API).
-#[cfg(test)]
-pub async fn load_async(path: &Path) -> AppConfig {
-    match tokio::fs::read_to_string(path).await {
-        Ok(content) => {
-            match parse_config_strict(&content) {
-                Ok(c) => c,
-                Err(err) => {
-                    eprintln!("[ERROR] Поврежденный файл конфигурации {}: {err}", path.display());
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let backup_path = path.with_extension(format!("corrupted.{ts}.bak"));
-                    let _ = tokio::fs::copy(path, &backup_path).await;
-                    parse_config_content(&content, &path.display().to_string())
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            AppConfig::default()
-        }
-        Err(e) => {
-            eprintln!("[ERROR] Не удалось прочитать существующий конфиг {}: {e}", path.display());
-            AppConfig::default()
+            load_backup(path).unwrap_or_default()
         }
     }
 }
@@ -2312,6 +2273,30 @@ pub async fn save(path: &Path, cfg: &AppConfig) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Асинхронная загрузка конфига (используется в юнит-тестах).
+    async fn load_async(path: &Path) -> AppConfig {
+        match tokio::fs::read_to_string(path).await {
+            Ok(content) => match parse_config_strict(&content) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("[ERROR] Поврежденный файл конфигурации {}: {err}", path.display());
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup_path = path.with_extension(format!("corrupted.{ts}.bak"));
+                    let _ = tokio::fs::copy(path, &backup_path).await;
+                    parse_config_content(&content, &path.display().to_string())
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+            Err(e) => {
+                eprintln!("[ERROR] Не удалось прочитать существующий конфиг {}: {e}", path.display());
+                AppConfig::default()
+            }
+        }
+    }
+
     #[test]
     fn deep_merge_overrides_only_given_fields() {
         let mut base = serde_json::json!({
@@ -2379,8 +2364,10 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = std::env::temp_dir().join(format!("xr-test-async-cfg-{}-{}.json", std::process::id(), nonce));
-        let mut cfg = AppConfig::default();
-        cfg.refresh_interval_sec = 42;
+        let cfg = AppConfig {
+            refresh_interval_sec: 42,
+            ..Default::default()
+        };
         save(&path, &cfg).await.unwrap();
         let loaded = load_async(&path).await;
         assert_eq!(loaded.refresh_interval_sec, 42);
@@ -2667,9 +2654,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xkeen-bug130-{}", crate::auth::random_hex(8)));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        let mut good = AppConfig::default();
-        good.refresh_interval_sec = 7;
-        good.force_domains = vec!["example.org".to_string()];
+        let good = AppConfig {
+            refresh_interval_sec: 7,
+            force_domains: vec!["example.org".to_string()],
+            ..Default::default()
+        };
         let good_json = serde_json::to_string_pretty(&good).unwrap();
         std::fs::write(dir.join("config.json.bak"), &good_json).unwrap();
         std::fs::write(&path, "").unwrap(); // потеря питания во время записи
@@ -2699,8 +2688,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xkeen-bug130b-{}", crate::auth::random_hex(8)));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        let mut good = AppConfig::default();
-        good.refresh_interval_sec = 9;
+        let good = AppConfig {
+            refresh_interval_sec: 9,
+            ..Default::default()
+        };
         std::fs::write(&path, serde_json::to_string_pretty(&good).unwrap()).unwrap();
         let loaded = load_and_refresh_backup(&path);
         assert_eq!(loaded.refresh_interval_sec, 9);
@@ -2778,21 +2769,23 @@ mod tests {
 
     #[test]
     fn regression_vkturn_migration_heals_streams_and_profile_power_desync() {
-        let mut vk = crate::config::VkTurnConfig::default();
-        vk.streams = 80;
-        vk.profiles.push(crate::config::VkTurnProfile {
-            id: "p1".to_string(),
-            name: "144.31.78.99:46000".to_string(),
-            peer: "144.31.78.99:46000".to_string(),
-            password: "secret".to_string(),
-            power: 20,
-            threads_limit: None,
-            token: None,
-            sub_uuid: None,
-            subscription_url: None,
-            cert_fingerprint: None,
-        });
-        vk.active_profile_id = Some("p1".to_string());
+        let mut vk = crate::config::VkTurnConfig {
+            streams: 80,
+            profiles: vec![crate::config::VkTurnProfile {
+                id: "p1".to_string(),
+                name: "144.31.78.99:46000".to_string(),
+                peer: "144.31.78.99:46000".to_string(),
+                password: "secret".to_string(),
+                power: 20,
+                threads_limit: None,
+                token: None,
+                sub_uuid: None,
+                subscription_url: None,
+                cert_fingerprint: None,
+            }],
+            active_profile_id: Some("p1".to_string()),
+            ..Default::default()
+        };
 
         crate::config::migrate_legacy_vkturn_config(&mut vk);
         assert_eq!(vk.streams, 80);
@@ -2846,12 +2839,16 @@ mod tests {
         let path = dir.join("config.json");
 
         // 130.1: save(A), затем save(B) -> config.json.bak содержит A
-        let mut cfg_a = AppConfig::default();
-        cfg_a.refresh_interval_sec = 11;
+        let cfg_a = AppConfig {
+            refresh_interval_sec: 11,
+            ..Default::default()
+        };
         save(&path, &cfg_a).await.unwrap();
 
-        let mut cfg_b = AppConfig::default();
-        cfg_b.refresh_interval_sec = 22;
+        let cfg_b = AppConfig {
+            refresh_interval_sec: 22,
+            ..Default::default()
+        };
         save(&path, &cfg_b).await.unwrap();
 
         let bak_content = std::fs::read_to_string(backup_path(&path)).expect("save() must rotate previous valid config to .bak");

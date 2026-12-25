@@ -219,6 +219,7 @@ pub fn build_policy_isolation_plan(
 }
 
 /// Генерирует идемпотентные команды `ipset` для синхронизации `xkeen_deny_mac` и `user_exclude`.
+#[cfg(any(target_os = "linux", test))]
 pub fn build_ipset_sync_commands(
     plan: &PolicyIsolationPlan,
     existing_sets: &[&str],

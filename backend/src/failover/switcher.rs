@@ -43,9 +43,14 @@ pub fn startup_gaming_restore_allowed(
 pub const GAMING_BLOCKED_BY_BS: &str =
     "Сейчас активен сервер белых списков (БС) — игровой режим работает только на обычном сервере";
 
-/// Баг 5: включение игрового режима запрещено, пока активен узел БС («строго два канала»).
-/// Известен активный узел — решаем по нему (с учётом подписок); неизвестен — по флагу приостановки.
+/// Баг 5: включение игрового режима запрещено, пока активен режим БС или узел БС («строго два канала»).
+/// Если включён режим БС (`cfg.whitelist.enabled`), блокируем безусловно (даже если активный узел
+/// не удалось получить или у него нет БС-тега). Иначе при известном узле решаем по нему (с учётом
+/// подписок), а при неизвестном — по флагу приостановки `gaming_suspended`.
 pub fn gaming_enable_blocked_by_bs(cfg: &crate::config::AppConfig, active: Option<&crate::mihomo::Server>) -> bool {
+    if cfg.whitelist.enabled {
+        return true;
+    }
     match active {
         Some(s) => is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), cfg),
         None => cfg.whitelist.gaming_suspended,
@@ -152,6 +157,7 @@ pub async fn sync_whitelist_on_switch(
 }
 
 /// Переход режима БС после отметки/снятия отметки подписки или сервера (Баг A-11).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhitelistTransition {
     Enable,
@@ -159,6 +165,7 @@ pub enum WhitelistTransition {
 }
 
 /// Чистая функция расчёта автоматического перехода БС после отметки активного узла/подписки (Баг A-11).
+#[cfg(test)]
 pub fn whitelist_transition_after_marking(
     cfg: &crate::config::AppConfig,
     active_server: Option<(&str, &str, Option<&str>)>,
