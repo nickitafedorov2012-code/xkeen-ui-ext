@@ -91,6 +91,9 @@ pub fn is_flash_safe_mode() -> bool {
 
 /// Определяет, размещён ли `/opt` на USB-накопителе (кэшируется один раз за жизнь процесса).
 pub fn is_usb_flash_storage() -> bool {
+    if cfg!(test) {
+        return false;
+    }
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
         #[cfg(target_os = "linux")]
@@ -126,7 +129,7 @@ pub fn parse_proc_mounts_is_usb_storage(mounts: &str, target_path: &str) -> bool
     let norm_target = target_path.trim_end_matches('/');
     let norm_target = if norm_target.is_empty() { "/" } else { norm_target };
     let mut best_len = 0usize;
-    let mut best_entry: Option<(&str, &str)> = None;
+    let mut best_entry: Option<(&str, &str, &str)> = None;
 
     for line in mounts.lines() {
         let mut parts = line.split_whitespace();
@@ -148,11 +151,14 @@ pub fn parse_proc_mounts_is_usb_storage(mounts: &str, target_path: &str) -> bool
 
         if matches && mp.len() >= best_len {
             best_len = mp.len();
-            best_entry = Some((dev, fs_type));
+            best_entry = Some((dev, mp, fs_type));
         }
     }
 
-    best_entry.is_some_and(|(dev, fs)| {
+    best_entry.is_some_and(|(dev, mp, fs)| {
+        if mp == "/" {
+            return false;
+        }
         let f = fs.to_ascii_lowercase();
         let usb_fs = matches!(f.as_str(), "ext4" | "ext3" | "ext2" | "vfat" | "exfat" | "ntfs" | "fuseblk");
         let usb_dev = dev.starts_with("/dev/sd") || dev.starts_with("/tmp/mnt/");

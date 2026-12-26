@@ -26,7 +26,7 @@ use tokio::sync::RwLock;
 use crate::config::VkTurnConfig;
 
 /// Тег релиза xkeen-ui-ext, в котором опубликованы бинарники ядра (см. scripts/build-csqtt-core.sh).
-pub const CORE_TAG: &str = "csqtt-core-roc-v1-3e43c8a";
+pub const CORE_TAG: &str = "csqtt-core-roc-v2-3e43c8a";
 /// Репозиторий и коммит, из которых собрано ядро.
 pub const CORE_UPSTREAM: &str = "nickitafedorov2012-code/csqttr";
 pub const CORE_UPSTREAM_COMMIT: &str = "3e43c8a498e0e3776b6128f0027f285c943eba5d";
