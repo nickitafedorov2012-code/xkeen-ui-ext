@@ -2383,7 +2383,7 @@ pub async fn start_or_restart_mihomo_core(
     let has_init = !init_script.is_empty()
         && crate::config::is_valid_init_script_path(init_script)
         && std::path::Path::new(init_script).exists();
-    let flash_safe = is_flash_safe_mode();
+    let flash_safe = is_flash_protected_storage();
     let (mem_mb, gogc) = sync_mihomo_memory_profile(cfg);
     let mem_limit_val = format!("{mem_mb}MiB");
     let gogc_val = gogc.to_string();

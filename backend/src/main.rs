@@ -203,7 +203,7 @@ impl AppState {
 }
 
 pub fn init_script_content(port: u16) -> String {
-    init_script_content_for(port, crate::system::is_flash_safe_mode())
+    init_script_content_for(port, crate::system::is_flash_protected_storage())
 }
 
 pub fn init_script_content_for(port: u16, flash_safe: bool) -> String {
@@ -615,7 +615,7 @@ async fn main() {
             return;
         }
         let cfg = mihomo_autostart_state.config.read().await.clone();
-        if crate::system::is_flash_safe_mode() {
+        if crate::system::is_flash_protected_storage() {
             let _ = tokio::fs::create_dir_all("/tmp/xkeen-route").await;
         }
         log_i!("[STARTUP] Mihomo не запущен и service_stopped=false — выполняем автозапуск ядра...");

@@ -1233,7 +1233,7 @@ pub fn probe_provider_runtime_path(cfg: &AppConfig, flash_safe: bool) -> PathBuf
 }
 
 async fn ensure_probe_symlink_or_file(cfg: &AppConfig, initial_yaml: &str) {
-    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    let flash_safe = !cfg!(test) && crate::system::is_flash_protected_storage();
     let probe_link = providers_dir(cfg).join(format!("{FREE_SUB_PROBE_PROVIDER_ID}.yaml"));
     if let Some(parent) = probe_link.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
@@ -1458,7 +1458,7 @@ async fn run_l7_batch_probe(
         Ok(y) => y,
         Err(_) => return Vec::new(),
     };
-    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    let flash_safe = !cfg!(test) && crate::system::is_flash_protected_storage();
     ensure_probe_symlink_or_file(&cfg, &yaml).await;
     let probe_path = probe_provider_runtime_path(&cfg, flash_safe);
     if crate::api::servers::subscriptions::write_mobile_provider_yaml_atomic(&probe_path, &yaml)

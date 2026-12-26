@@ -65,11 +65,11 @@ pub fn pid_file_for(flash_safe: bool) -> std::path::PathBuf {
 }
 
 pub fn work_dir() -> std::path::PathBuf {
-    work_dir_for(crate::system::is_flash_safe_mode())
+    work_dir_for(crate::system::is_flash_protected_storage())
 }
 
 pub fn pid_file() -> std::path::PathBuf {
-    pid_file_for(crate::system::is_flash_safe_mode())
+    pid_file_for(crate::system::is_flash_protected_storage())
 }
 pub const PROVIDER_ID: &str = "vkturn";
 pub const PROXY_NAME: &str = "📞 VK-туннель [БС]";

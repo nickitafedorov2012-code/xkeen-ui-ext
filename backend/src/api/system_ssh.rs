@@ -718,7 +718,7 @@ pub async fn xkeen_service(State(state): State<AppState>, Json(req): Json<Servic
     // Скрипт xkeen при запуске вызывает /opt/etc/init.d/S05xkeen и при его отсутствии
     // молча выходит с кодом 0, не запуская ядро. Поэтому при отсутствии init-скрипта
     // (или если он не поднял процесс) запускаем mihomo напрямую.
-    let flash_safe = crate::system::is_flash_safe_mode();
+    let flash_safe = crate::system::is_flash_protected_storage();
     let mihomo_log_path = if flash_safe {
         "/tmp/xkeen-route/mihomo.log"
     } else {

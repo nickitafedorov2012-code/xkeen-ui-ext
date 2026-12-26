@@ -175,7 +175,7 @@ pub fn active_calls_file_for(flash_safe: bool) -> std::path::PathBuf {
 }
 
 pub fn active_calls_file() -> std::path::PathBuf {
-    active_calls_file_for(crate::system::is_flash_safe_mode())
+    active_calls_file_for(crate::system::is_flash_protected_storage())
 }
 
 pub fn load_active_call_ids(path: &std::path::Path) -> Vec<String> {

@@ -242,7 +242,7 @@ pub fn reconfigure_syslog(remote_syslog: &str) {
 
 #[cfg(test)]
 pub fn init(config_path: &Path, remote_syslog: &str) {
-    let ram_logs = !cfg!(test) && crate::system::is_flash_safe_mode();
+    let ram_logs = !cfg!(test) && crate::system::is_flash_protected_storage();
     init_with_mode(config_path, remote_syslog, ram_logs);
 }
 

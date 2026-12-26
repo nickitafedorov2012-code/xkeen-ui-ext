@@ -202,6 +202,8 @@ pub async fn status(State(state): State<AppState>) -> Response {
         "version": VERSION,
         "edition": crate::system::edition_name(),
         "flash_safe_mode": crate::system::is_flash_safe_mode(),
+        "usb_flash_protected": crate::system::is_usb_flash_storage(),
+        "flash_protected": crate::system::is_flash_protected_storage(),
         "available": rci_available || mihomo_available,
         "rci_available": rci_available,
         "mihomo_available": mihomo_available,
@@ -351,7 +353,12 @@ pub async fn get_system_diagnostics(
         adguard_chain_active: agh_ipt_active,
         zapret_chain_active: zapret_running,
     };
-    let sys_resources = (mem_info.0 / 1024, (mem_info.0.saturating_sub(mem_info.1)) / 1024);
+    let sys_resources = compute_diagnostics_ram_mb(mem_info.0, mem_info.1);
+    let cpu_total_percent = with_probe_timeout(rci::get_system(&state.http, &cfg))
+        .await
+        .ok()
+        .map(|s| s.cpu_percent as f64)
+        .unwrap_or(0.0);
 
     let match_direct_without_zapret = tokio::fs::read_to_string(&cfg.mihomo.config_path)
         .await
@@ -426,7 +433,7 @@ pub async fn get_system_diagnostics(
         system_summary: crate::system::SystemSummaryDiagnostics {
             ram_total_mb: sys_resources.0,
             ram_used_mb: sys_resources.1,
-            cpu_total_percent: 0.0,
+            cpu_total_percent,
             uptime_seconds: uptime_sec,
         },
         match_direct_without_zapret,
@@ -607,6 +614,23 @@ pub async fn logs_clear() -> Response {
 
 // ==================== СТРИМИНГ ЛОГОВ ЯДРА MIHOMO =============
 
+/// Вычисляет `(ram_total_mb, ram_used_mb)` для `/api/system/diagnostics`.
+/// `read_meminfo()` уже возвращает значения в МБ — повторное деление на 1024 приводило к нулям.
+pub fn compute_diagnostics_ram_mb(mem_total_mb: u64, mem_free_mb: u64) -> (u64, u64) {
+    (mem_total_mb, mem_total_mb.saturating_sub(mem_free_mb))
+}
+
+/// Выбирает фактический путь к журналу Mihomo с учётом режима защиты флеш-памяти (RAM).
+pub fn effective_mihomo_log_path(configured_path: &str, flash_protected: bool) -> std::path::PathBuf {
+    if flash_protected {
+        let ram_path = std::path::PathBuf::from("/tmp/xkeen-route/mihomo.log");
+        if ram_path.exists() {
+            return ram_path;
+        }
+    }
+    std::path::PathBuf::from(configured_path)
+}
+
 /// GET /api/logs/mihomo — получение хвоста логов ядра Mihomo
 pub async fn mihomo_logs_tail(
     State(state): State<AppState>,
@@ -615,7 +639,11 @@ pub async fn mihomo_logs_tail(
     let cfg = state.config.read().await.clone();
     let lines_count = q.lines.unwrap_or(200);
 
-    let log_path = std::path::Path::new(&cfg.mihomo.log_path);
+    let log_path_buf = effective_mihomo_log_path(
+        &cfg.mihomo.log_path,
+        crate::system::is_flash_protected_storage(),
+    );
+    let log_path = log_path_buf.as_path();
     if log_path.exists() {
         if let Ok(mut f) = tokio::fs::File::open(log_path).await {
             if let Ok(meta) = f.metadata().await {
@@ -671,7 +699,11 @@ pub async fn mihomo_logs_tail(
 /// POST /api/logs/mihomo/clear — усечение файла журнала Mihomo
 pub async fn mihomo_logs_clear(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().await.clone();
-    let log_path = std::path::Path::new(&cfg.mihomo.log_path);
+    let log_path_buf = effective_mihomo_log_path(
+        &cfg.mihomo.log_path,
+        crate::system::is_flash_protected_storage(),
+    );
+    let log_path = log_path_buf.as_path();
     if log_path.exists() {
         if let Err(e) = tokio::fs::write(log_path, b"").await {
             return api_err(format!("Не удалось очистить лог Mihomo: {e}"));
@@ -929,5 +961,24 @@ mod tests {
             .await
             .expect("axum::serve must drain promptly after WS closes")
             .unwrap();
+    }
+
+    #[test]
+    fn test_anti_regression_diagnostics_ram_not_double_divided() {
+        // read_meminfo() уже возвращает значения в МБ (например, 512 МБ всего, 317 МБ свободно).
+        let (total, used) = compute_diagnostics_ram_mb(512, 317);
+        assert_eq!(total, 512);
+        assert_eq!(used, 195);
+
+        // Защита от underflow, если free > total.
+        let (total2, used2) = compute_diagnostics_ram_mb(256, 300);
+        assert_eq!(total2, 256);
+        assert_eq!(used2, 0);
+    }
+
+    #[test]
+    fn test_effective_mihomo_log_path_fallback() {
+        let p = effective_mihomo_log_path("/opt/var/log/mihomo.log", false);
+        assert_eq!(p, std::path::PathBuf::from("/opt/var/log/mihomo.log"));
     }
 }
