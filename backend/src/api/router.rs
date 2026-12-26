@@ -42,11 +42,6 @@ fn system_routes() -> Router<AppState> {
         .route("/api/fleet/status", get(api::get_fleet_status))
         .route("/api/fleet/check", post(api::post_fleet_check))
         .route("/api/fleet/settings", post(api::post_fleet_settings))
-        .route("/api/overclock/status", get(api::get_overclock_status))
-        .route("/api/overclock/apply", post(api::post_overclock_apply))
-        .route("/api/overclock/confirm", post(api::post_overclock_confirm))
-        .route("/api/overclock/reset", post(api::post_overclock_reset))
-        .route("/api/overclock/benchmark", post(api::post_overclock_benchmark))
 }
 
 fn servers_and_whitelist_routes() -> Router<AppState> {

@@ -11,7 +11,6 @@ export type TabId =
   | 'connections'
   | 'rules'
   | 'diagnostics'
-  | 'overclock'
   | 'settings'
   | 'adguard'
   | 'help'
@@ -30,7 +29,6 @@ const VALID_TABS: ReadonlySet<string> = new Set<TabId>([
   'connections',
   'rules',
   'diagnostics',
-  'overclock',
   'settings',
   'adguard',
   'help',

@@ -17,7 +17,6 @@ const Antigravity = lazy(() => import('./components/Antigravity'))
 const ConnectionsViewer = lazy(() => import('./components/ConnectionsViewer'))
 const RulesViewer = lazy(() => import('./components/RulesViewer'))
 const Diagnostics = lazy(() => import('./components/Diagnostics'))
-const Overclock = lazy(() => import('./components/Overclock'))
 const Settings = lazy(() => import('./components/Settings'))
 const AdGuard = lazy(() => import('./components/AdGuard'))
 const Help = lazy(() => import('./components/Help'))
@@ -70,7 +69,6 @@ const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: 'connections', label: 'Соединения', icon: <IconGlobe /> },
   { id: 'rules', label: 'Правила', icon: <IconSliders size={16} /> },
   { id: 'diagnostics', label: 'Диагностика', icon: <IconStethoscope size={16} /> },
-  { id: 'overclock', label: 'Разгон', icon: <IconZap size={16} /> },
 ]
 
 interface Toast {
@@ -515,7 +513,6 @@ export default function App() {
             {tab === 'connections' && <ConnectionsViewer notify={notify} />}
             {tab === 'rules' && <RulesViewer notify={notify} />}
             {tab === 'diagnostics' && <Diagnostics notify={notify} />}
-            {tab === 'overclock' && <Overclock notify={notify} />}
             {tab === 'settings' && <Settings notify={notify} status={status} refresh={refresh} />}
             {tab === 'adguard' && <AdGuard notify={notify} />}
             {tab === 'help' && <Help status={status} />}

@@ -617,30 +617,6 @@ pub struct AppConfig {
     /// Настройки централизованного управления парком роутеров (Zero-Visit Fleet Control Plane).
     #[serde(default)]
     pub fleet: FleetConfig,
-    /// Настройки мониторинга и разгона CPU роутера.
-    #[serde(default)]
-    pub overclock: OverclockConfig,
-}
-
-/// Конфигурация подсистемы разгона CPU.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(default)]
-pub struct OverclockConfig {
-    pub enabled: bool,
-    pub target_freq_mhz: u32,
-    pub thermal_limit_c: u32,
-    pub apply_on_boot: bool,
-}
-
-impl Default for OverclockConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            target_freq_mhz: 0,
-            thermal_limit_c: 85,
-            apply_on_boot: false,
-        }
-    }
 }
 
 /// Конфигурация подсистемы Zero-Visit Fleet Control Plane.
@@ -1933,7 +1909,6 @@ impl Default for AppConfig {
             server: ServerConfig::default(),
             routing_presets: RoutingPresetsConfig::default(),
             fleet: FleetConfig::default(),
-            overclock: OverclockConfig::default(),
         }
     }
 }
@@ -2450,6 +2425,21 @@ mod tests {
     fn test_strict_config_parsing_fails_on_corrupt_json() {
         assert!(parse_config_strict("not json at all").is_err());
         assert!(parse_config_strict(r#"{"failover": {"enabled": true}}"#).is_ok());
+    }
+
+    #[test]
+    fn test_legacy_overclock_field_in_config_json_ignored_cleanly() {
+        let json = r#"{
+            "overclock": {
+                "enabled": false,
+                "target_freq_mhz": 1600,
+                "thermal_limit_c": 85,
+                "apply_on_boot": false
+            },
+            "failover": {"enabled": true}
+        }"#;
+        let parsed = parse_config_strict(json).expect("legacy overclock key must not break config load");
+        assert!(parsed.failover.enabled);
     }
 
     #[test]

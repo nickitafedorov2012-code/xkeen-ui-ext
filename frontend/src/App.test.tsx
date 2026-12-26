@@ -742,7 +742,7 @@ describe('App Component — Top Header Navigation & Settings Tab Relocation', ()
       expect(scrollWrap).not.toBeNull()
 
       const tabButtons = Array.from(container!.querySelectorAll<HTMLButtonElement>('nav.tabs .tab'))
-      expect(tabButtons.length).toBe(12)
+      expect(tabButtons.length).toBe(11)
       tabButtons.forEach((btn) => {
         expect(btn.querySelector('svg.hig-icon')).not.toBeNull()
         expect(btn.textContent).not.toMatch(/[📊🛰📱🛡️⚡🎮🤖🌐📋🩺]/u)

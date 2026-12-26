@@ -34,7 +34,6 @@ pub mod subscription_parser;
 pub mod free_sub;
 pub mod ru_cloud;
 pub mod fleet;
-pub mod overclock;
 
 use axum::extract::Request;
 use axum::middleware::{self, Next};
