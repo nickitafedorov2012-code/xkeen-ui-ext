@@ -15,6 +15,8 @@ pub mod fleet;
 pub use fleet::*;
 pub mod multiwan;
 pub use multiwan::*;
+pub mod overclock;
+pub use overclock::*;
 pub mod router;
 pub mod routing;
 pub use routing::*;

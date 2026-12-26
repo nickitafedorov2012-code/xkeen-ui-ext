@@ -617,6 +617,30 @@ pub struct AppConfig {
     /// Настройки централизованного управления парком роутеров (Zero-Visit Fleet Control Plane).
     #[serde(default)]
     pub fleet: FleetConfig,
+    /// Настройки мониторинга и разгона CPU роутера.
+    #[serde(default)]
+    pub overclock: OverclockConfig,
+}
+
+/// Конфигурация подсистемы разгона CPU.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct OverclockConfig {
+    pub enabled: bool,
+    pub target_freq_mhz: u32,
+    pub thermal_limit_c: u32,
+    pub apply_on_boot: bool,
+}
+
+impl Default for OverclockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_freq_mhz: 0,
+            thermal_limit_c: 85,
+            apply_on_boot: false,
+        }
+    }
 }
 
 /// Конфигурация подсистемы Zero-Visit Fleet Control Plane.
@@ -1909,6 +1933,7 @@ impl Default for AppConfig {
             server: ServerConfig::default(),
             routing_presets: RoutingPresetsConfig::default(),
             fleet: FleetConfig::default(),
+            overclock: OverclockConfig::default(),
         }
     }
 }
