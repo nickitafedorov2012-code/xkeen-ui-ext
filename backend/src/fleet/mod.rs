@@ -82,13 +82,18 @@ pub fn load_state(config_path: &Path) -> FleetState {
     }
 }
 
-/// Атомарно сохраняет `fleet_state.json` (`tmp + sync_all + rename`) ТОЛЬКО если состояние изменилось.
+/// Атомарно сохраняет `fleet_state.json` (`tmp + sync_all + rename`) ТОЛЬКО если изменились
+/// значимые поля (игнорирует изменение одного лишь `last_checked_at`, чтобы не изнашивать флешку).
 pub fn save_state_if_changed(
     config_path: &Path,
     prev: &FleetState,
     next: &FleetState,
 ) -> Result<bool, String> {
-    if prev == next {
+    let mut prev_norm = prev.clone();
+    let mut next_norm = next.clone();
+    prev_norm.last_checked_at = 0;
+    next_norm.last_checked_at = 0;
+    if prev_norm == next_norm {
         return Ok(false);
     }
     let path = fleet_state_path(config_path);
@@ -370,6 +375,14 @@ mod tests {
 
         let cid = generate_client_id();
         assert_eq!(cid.len(), 32);
+
+        // Changing ONLY last_checked_at must NOT trigger a flash write
+        let mut s2_checked = s2.clone();
+        s2_checked.last_checked_at = 1_700_000_999;
+        assert!(
+            !save_state_if_changed(&cfg_path, &s2, &s2_checked).unwrap(),
+            "last_checked_at-only change must not rewrite fleet_state.json"
+        );
         assert!(cid.chars().all(|c| c.is_ascii_hexdigit()));
 
         let _ = std::fs::remove_dir_all(&dir);

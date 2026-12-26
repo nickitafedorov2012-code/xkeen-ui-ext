@@ -323,10 +323,16 @@ pub fn build_curl_stdin_config(url: &str, proxy_url: &str, ua: &str, hwid: Optio
 }
 
 /// Атомарная запись сконвертированного файла мобильного провайдера (tmp + rename).
+/// Пропускает запись на диск, если содержимое байт-в-байт не изменилось (бережет USB/NAND).
 pub async fn write_mobile_provider_yaml_atomic(
     prov_path: &std::path::Path,
     conv_yaml: &str,
 ) -> Result<(), String> {
+    if let Ok(existing) = tokio::fs::read_to_string(prov_path).await {
+        if existing == conv_yaml {
+            return Ok(());
+        }
+    }
     crate::api::atomic_write_file(prov_path, conv_yaml)
         .await
         .map_err(|e| format!("Запись {}: {e}", prov_path.display()))
@@ -1186,5 +1192,23 @@ mod tests {
         let args = super::build_curl_args();
         assert!(!args.iter().any(|a| a == "-L"), "curl must NOT follow unvalidated redirects");
         assert!(!args.iter().any(|a| a == "--max-redirs"), "curl must hand 3xx to safe_http");
+    }
+
+    #[tokio::test]
+    async fn test_write_mobile_provider_yaml_atomic_skips_unchanged_content() {
+        let dir = std::env::temp_dir().join(format!("xr-sub-nodiff-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("prov.yaml");
+        let yaml = "proxies:\n  - name: test\n";
+
+        super::write_mobile_provider_yaml_atomic(&path, yaml).await.unwrap();
+        let mtime1 = std::fs::metadata(&path).unwrap().modified().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Identical content must be skipped without rewriting the file
+        super::write_mobile_provider_yaml_atomic(&path, yaml).await.unwrap();
+        let mtime2 = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2, "Unchanged provider YAML must not rewrite file on flash");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

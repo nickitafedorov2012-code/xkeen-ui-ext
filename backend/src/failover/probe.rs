@@ -426,7 +426,7 @@ pub fn detector_state_path_for(flash_safe: bool) -> std::path::PathBuf {
 
 /// Путь к файлу состояния детектора БС (рядом с quarantine.json, Баг 105)
 pub fn detector_state_path() -> std::path::PathBuf {
-    detector_state_path_for(crate::system::is_flash_safe_mode())
+    detector_state_path_for(crate::system::is_flash_protected_storage())
 }
 
 /// Атомарное сохранение состояния детектора БС на диск (Баг 105)

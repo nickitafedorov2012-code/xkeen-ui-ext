@@ -980,7 +980,7 @@ pub fn resolve_stats_path(config_path: &std::path::Path, flash_safe: bool) -> st
 }
 
 pub fn spawn(state: AppState) {
-    let stats_path = resolve_stats_path(&state.config_path, crate::system::is_flash_safe_mode());
+    let stats_path = resolve_stats_path(&state.config_path, crate::system::is_flash_protected_storage());
     set_stats_file(stats_path);
 
     tokio::task::spawn_blocking(crate::direct_traffic::init_direct_iptables);

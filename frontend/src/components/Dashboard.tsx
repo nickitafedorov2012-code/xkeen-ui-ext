@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost, apiPut, runWhitelistDetectorCheck, detectWhitelistServers, applyDetectedWhitelistServers } from '../api'
-import { pingClass, type AuthStatus, type FailoverEventInfo, type PolicySummary, type StatusInfo, type AghStatus, type AghDiagnostics, type SwapStatus, type DomainCheckResult, type ProviderInfo, type ServerInfo } from '../types'
+import { pingClass, type AuthStatus, type FailoverEventInfo, type PolicySummary, type StatusInfo, type AghStatus, type AghDiagnostics, type DomainCheckResult, type ProviderInfo, type ServerInfo } from '../types'
 import PolicyRoutingWarningBanner from './PolicyRoutingWarningBanner'
 import type { TabId } from '../utils/tabHash'
 import { formatQuotaBytes } from './Servers'
@@ -31,56 +31,6 @@ interface Props {
   notify: (msg: string, error?: boolean) => void
   refresh?: () => void
   onSwitchTab?: (tab: TabId) => void
-}
-
-export function SwapRecommendationBanner({
-  status,
-  onSwitchTab,
-}: {
-  status: SwapStatus | null
-  onSwitchTab?: (tab: 'dashboard' | 'servers' | 'devices' | 'settings' | 'google-ai') => void
-}) {
-  if (!status?.recommend_swap || status?.swap_active) {
-    return null
-  }
-
-  return (
-    <div
-      className="notice-banner"
-      style={{
-        background: 'rgba(234, 179, 8, 0.1)',
-        border: '1px solid #eab308',
-        padding: 12,
-        borderRadius: 8,
-        marginBottom: 16,
-        display: 'flex',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        gap: 12,
-        flexWrap: 'wrap',
-      }}
-      data-testid="swap-recommendation-banner"
-    >
-      <div>
-        <b style={{ color: '#eab308', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <IconAlert size={15} />
-          Мало оперативной памяти ({status.ram_free_mb} МБ свободно)
-        </b>
-        <p style={{ margin: '4px 0 0', fontSize: 12 }} className="muted">
-          Для защиты служб Mihomo, Zapret и AdGuard Home от вылетов рекомендуется включить файл подкачки на USB.
-        </p>
-      </div>
-      <button
-        className="btn btn-warning"
-        onClick={() => onSwitchTab?.('settings')}
-        data-testid="swap-recommendation-btn"
-        style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-      >
-        <IconZap size={14} />
-        Включить Swap в 1 клик
-      </button>
-    </div>
-  )
 }
 
 interface GroupedEvent {
@@ -301,15 +251,6 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     window.addEventListener('xr:adguard-protection-changed', handleSync)
     return () => window.removeEventListener('xr:adguard-protection-changed', handleSync)
   }, [])
-
-  const [swapStatus, setSwapStatus] = useState<SwapStatus | null>(null)
-
-  useEffect(() => {
-    if (liteMode) return
-    apiGet<SwapStatus>('system/swap/status')
-      .then(setSwapStatus)
-      .catch((err) => console.warn('Не удалось получить статус Swap:', err))
-  }, [liteMode])
 
   useEffect(() => {
     if (status?.adblock_enabled !== undefined) {
@@ -538,7 +479,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
         )}
       </div>
 
-      {/* Умный баннер рекомендации Swap при нехватке ОЗУ */}
+      {/* Рекомендация задать пароль */}
       {authSetupRecommended && !authBannerDismissed && (
         <div
           className="notice-banner"
@@ -577,7 +518,6 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
           </div>
         </div>
       )}
-      {!liteMode && <SwapRecommendationBanner status={swapStatus} onSwitchTab={onSwitchTab} />}
       <PolicyRoutingWarningBanner
         policySummary={policySummary}
         matchDirectWithoutZapret={status?.match_direct_without_zapret}

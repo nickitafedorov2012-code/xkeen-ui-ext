@@ -219,7 +219,7 @@ pub fn apply_routing_with_filters_and_default_ips(
         current = ensure_geodata_memconservative(&current);
         current = ensure_udp_nat_timeout(&current);
         current = optimize_provider_health_checks(&current);
-        if crate::system::is_flash_safe_mode() {
+        if crate::system::is_flash_protected_storage() || cfg.fleet.managed_usb_profile {
             current = ensure_flash_safe_mihomo_profile(&current);
         }
         current = if cfg.routing_presets.block_quic {
@@ -405,7 +405,7 @@ pub fn apply_routing_with_filters_and_default_ips(
     current = ensure_geodata_memconservative(&current);
     current = ensure_udp_nat_timeout(&current);
     current = optimize_provider_health_checks(&current);
-    if crate::system::is_flash_safe_mode() {
+    if crate::system::is_flash_protected_storage() || cfg.fleet.managed_usb_profile {
         current = ensure_flash_safe_mihomo_profile(&current);
     }
 

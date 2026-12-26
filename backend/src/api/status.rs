@@ -269,48 +269,6 @@ pub async fn kill_process(
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-pub struct CreateSwapRequest {
-    #[serde(default = "default_swap_size_mb")]
-    pub size_mb: u64,
-}
-
-fn default_swap_size_mb() -> u64 {
-    512
-}
-
-/// GET /api/system/swap/status — получение текущего состояния Swap
-pub async fn get_swap_status() -> Response {
-    let status = tokio::task::spawn_blocking(crate::system::get_swap_status)
-        .await
-        .unwrap_or_else(|_| crate::system::get_swap_status());
-    api_ok(serde_json::to_value(status).unwrap_or_default()).into_response()
-}
-
-/// POST /api/system/swap/create — создание и активация файла подкачки на /opt
-pub async fn create_swap(Json(payload): Json<CreateSwapRequest>) -> Response {
-    let size_mb = payload.size_mb;
-    let res = crate::system::create_and_enable_swap(size_mb).await;
-
-    match res {
-        Ok(status) => api_ok(serde_json::to_value(status).unwrap_or_default()).into_response(),
-        Err(err_msg) => api_err(err_msg).into_response(),
-    }
-}
-
-/// POST /api/system/swap/remove — безопасное отключение и удаление Swap
-pub async fn remove_swap() -> Response {
-    let res = tokio::task::spawn_blocking(crate::system::disable_and_remove_swap)
-        .await
-        .map_err(|e| format!("Внутренняя ошибка задачи: {}", e))
-        .and_then(|r| r);
-
-    match res {
-        Ok(status) => api_ok(serde_json::to_value(status).unwrap_or_default()).into_response(),
-        Err(err_msg) => api_err(err_msg).into_response(),
-    }
-}
-
 
 
 

@@ -106,7 +106,7 @@ export default function Help({ status }: Props) {
       { key: 'dnsmode' as SectionKey, label: 'DNS и Fake-IP' },
       { key: 'diagnostics-smart' as SectionKey, label: 'Диагностика' },
       { key: 'rules-sim' as SectionKey, label: 'Правила' },
-      { key: 'taskmanager' as SectionKey, label: 'Процессы и Swap' },
+      { key: 'taskmanager' as SectionKey, label: 'Диспетчер задач' },
       { key: 'backups' as SectionKey, label: 'Бэкапы и Пресеты' },
       { key: 'lite' as SectionKey, label: 'Lite-режим' },
       { key: 'editor' as SectionKey, label: 'Редактор' },
@@ -357,17 +357,13 @@ export default function Help({ status }: Props) {
         </SectionCard>
       )}
 
-      {matches('taskmanager', 'диспетчер задач', 'процессы', 'swap', 'память', 'swappiness') && (
-        <SectionCard title="Раздел 13: Диспетчер задач и Swap" badge="Система" icon="🧰">
+      {matches('taskmanager', 'диспетчер задач', 'процессы', 'память') && (
+        <SectionCard title="Раздел 13: Диспетчер задач" badge="Система" icon="🧰">
           <FeatureList
             items={[
               {
                 name: 'Диспетчер задач',
                 desc: 'Показывает пользовательские процессы роутера (mihomo, xray, nfqws и др.). Системные потоки ядра скрыты по умолчанию для безопасности.',
-              },
-              {
-                name: 'Файл подкачки (Swap)',
-                desc: 'Создание Swap на USB-накопителе в 1 клик с щадящим режимом (swappiness=10) для предотвращения нехватки ОЗУ.',
               },
             ]}
           />

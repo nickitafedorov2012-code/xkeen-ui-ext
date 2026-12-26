@@ -270,14 +270,28 @@ pub fn init_with_mode(config_path: &Path, remote_syslog: &str, ram_logs: bool) {
         .spawn(move || {
             use std::io::Write;
             let mut count = 0u32;
-            while let Ok(line) = rx.recv() {
-                count = count.saturating_add(1);
-                if count % 16 == 1 {
+            let mut batch = String::with_capacity(4096);
+            while let Ok(first_line) = rx.recv() {
+                batch.clear();
+                batch.push_str(&first_line);
+                batch.push('\n');
+                let mut drained = 1usize;
+                while drained < 64 {
+                    match rx.try_recv() {
+                        Ok(more) => {
+                            batch.push_str(&more);
+                            batch.push('\n');
+                            drained += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                count = count.saturating_add(drained as u32);
+                if count % 16 <= drained as u32 {
                     rotate_if_needed(&log_path_clone, max_bytes);
                 }
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path_clone) {
-                    let _ = f.write_all(line.as_bytes());
-                    let _ = f.write_all(b"\n");
+                    let _ = f.write_all(batch.as_bytes());
                 }
             }
         });

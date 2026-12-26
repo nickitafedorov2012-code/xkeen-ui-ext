@@ -425,7 +425,7 @@ dns:
   port: {dns_port}
   statistics_interval: 1
   querylog_enabled: true
-  querylog_file_enabled: true
+  querylog_file_enabled: false
   querylog_interval: 24h
   querylog_size_memory: 1000
   anonymize_client_ip: false
@@ -896,4 +896,16 @@ pub fn ensure_default_adguard_config(dns_port: u16, http_port: u16) -> PathBuf {
         }
     }
     conf_path
+}
+
+#[cfg(test)]
+mod flash_safety_tests {
+    use super::*;
+
+    #[test]
+    fn test_default_adguard_config_disables_disk_querylog_file() {
+        let yaml = generate_default_adguard_yaml(5353, 8080);
+        assert!(yaml.contains("querylog_enabled: true"));
+        assert!(yaml.contains("querylog_file_enabled: false"));
+    }
 }

@@ -1030,32 +1030,6 @@ export interface XboxDnsCheckResponse {
 }
 
 // ============================================================================
-// Типы для функционала «Swap в 1 клик» (Keenetic / Entware)
-// ============================================================================
-
-export type SwapSizePresetMb = 256 | 512 | 1024
-
-export interface SwapStatus {
-  swap_supported: boolean
-  swap_active: boolean
-  swap_total_mb: number
-  swap_used_mb: number
-  swap_free_mb: number
-  swap_file_exists: boolean
-  swap_file_path: string
-  swappiness: number
-  opt_disk_free_mb: number
-  opt_disk_total_mb: number
-  ram_total_mb: number
-  ram_free_mb: number
-  recommend_swap: boolean
-}
-
-export interface CreateSwapRequest {
-  size_mb: SwapSizePresetMb
-}
-
-// ============================================================================
 // Глубокая системная диагностика (v1.9.13+)
 // ============================================================================
 

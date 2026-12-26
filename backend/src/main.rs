@@ -389,22 +389,45 @@ async fn no_cache(req: Request, next: Next) -> Response {
     res
 }
 
+/// Проверяет, нужно ли писать HTTP-запрос в лог: учитывает флаг `cfg.logs.log_requests`
+/// и отсекает высокочастотные поллинг-эндпоинты (`/api/traffic/poll`, `/api/status` и др.).
+pub(crate) fn should_log_http_request(path: &str, log_requests_enabled: bool) -> bool {
+    if !log_requests_enabled {
+        return false;
+    }
+    !matches!(
+        path,
+        "/api/status"
+            | "/api/system/metrics"
+            | "/api/system/processes"
+            | "/api/traffic/poll"
+            | "/api/logs/tail"
+            | "/api/ws"
+    )
+}
+
 /// Логирование HTTP-запросов: метод, путь (без query-параметров), статус, длительность.
-async fn log_requests(req: Request, next: Next) -> Response {
-    let method = req.method().clone();
+async fn log_requests(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let enabled = state.config.read().await.logs.log_requests;
     let path = req.uri().path().to_string();
+    if !should_log_http_request(&path, enabled) {
+        return next.run(req).await;
+    }
+    let method = req.method().clone();
     let start = std::time::Instant::now();
     let res = next.run(req).await;
-    // Не логируем частые опросы статуса — шум. Query-строку не логируем (AUD-26: утечка токенов).
-    if path != "/api/status" && path != "/api/system/metrics" && path != "/api/system/processes" {
-        log_i!(
-            "{} {} -> {} ({} мс)",
-            method,
-            path,
-            res.status().as_u16(),
-            start.elapsed().as_millis()
-        );
-    }
+    // Query-строку не логируем (AUD-26: утечка токенов).
+    log_i!(
+        "{} {} -> {} ({} мс)",
+        method,
+        path,
+        res.status().as_u16(),
+        start.elapsed().as_millis()
+    );
     res
 }
 
@@ -475,10 +498,10 @@ async fn main() {
     }
 
     let cfg = config::load_and_refresh_backup(&config_path);
-    let ram_logs = system::is_flash_safe_mode() || cfg.fleet.managed_usb_profile;
+    let ram_logs = system::is_flash_protected_storage() || cfg.fleet.managed_usb_profile;
     logger::init_with_mode(&config_path, &cfg.logs.remote_syslog, ram_logs);
     logger::set_level(&cfg.logs.level);
-    if system::is_flash_safe_mode() {
+    if system::is_flash_protected_storage() || cfg.fleet.managed_usb_profile {
         if let Some(mihomo_dir) = std::path::Path::new(&cfg.mihomo.config_path).parent() {
             let _ = std::fs::remove_file(mihomo_dir.join("cache.db"));
         }
@@ -1262,7 +1285,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(auth_state, auth::auth_middleware))
         .layer(middleware::from_fn(no_cache))
-        .layer(middleware::from_fn(log_requests))
+        .layer(middleware::from_fn_with_state(state.clone(), log_requests))
         .with_state(state)
 }
 
@@ -1748,5 +1771,16 @@ mod architecture_invariant_tests {
             "Обнаружены 64-битные std/core атомики (несовместимы с mipsel, используйте portable_atomic):\n{}",
             violations.join("\n")
         );
+    }
+
+    #[test]
+    fn test_should_log_http_request_respects_flag_and_skips_traffic_poll() {
+        assert!(!super::should_log_http_request("/api/settings", false));
+        assert!(!super::should_log_http_request("/api/traffic/poll", true));
+        assert!(!super::should_log_http_request("/api/status", true));
+        assert!(!super::should_log_http_request("/api/system/metrics", true));
+        assert!(!super::should_log_http_request("/api/logs/tail", true));
+        assert!(super::should_log_http_request("/api/settings", true));
+        assert!(super::should_log_http_request("/api/servers/switch", true));
     }
 }

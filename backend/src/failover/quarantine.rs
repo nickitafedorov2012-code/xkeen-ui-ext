@@ -63,7 +63,7 @@ pub fn quarantine_path_for(config_path: &std::path::Path, flash_safe: bool) -> s
 }
 
 pub fn quarantine_path(config_path: &std::path::Path) -> std::path::PathBuf {
-    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    let flash_safe = !cfg!(test) && crate::system::is_flash_protected_storage();
     quarantine_path_for(config_path, flash_safe)
 }
 

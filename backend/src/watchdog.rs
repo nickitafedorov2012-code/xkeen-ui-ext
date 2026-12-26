@@ -673,7 +673,7 @@ pub fn last_ip_by_mac_path_for(config_path: &Path, flash_safe: bool) -> std::pat
 
 /// Путь к файлу постоянного сохранения привязок MAC -> IP для DHCP-сторожа (баг 118)
 pub fn default_last_ip_by_mac_path(config_path: &Path) -> std::path::PathBuf {
-    last_ip_by_mac_path_for(config_path, crate::system::is_flash_safe_mode())
+    last_ip_by_mac_path_for(config_path, crate::system::is_flash_protected_storage())
 }
 
 /// Загрузка сохранённой карты MAC -> IP при старте панели (с очисткой невалидных IP вроде 0.0.0.0)

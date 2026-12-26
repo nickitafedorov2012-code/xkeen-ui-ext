@@ -10,7 +10,7 @@ import {
 import NumberInput from '../NumberInput'
 import { HelpTip } from '../ui/HelpTip'
 import { ToggleSwitch } from '../ui/ToggleSwitch'
-import { cleanServerDisplayName } from './SwapManager'
+import { cleanServerDisplayName } from './settingsHelpers'
 import { WhitelistDetectorSection } from './WhitelistDetectorSection'
 
 export interface FailoverSectionProps {

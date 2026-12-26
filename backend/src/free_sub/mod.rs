@@ -547,7 +547,7 @@ pub fn cache_file_path_for(config_path: &Path, flash_safe: bool) -> PathBuf {
 }
 
 pub fn cache_file_path(config_path: &Path) -> PathBuf {
-    let flash_safe = !cfg!(test) && crate::system::is_flash_safe_mode();
+    let flash_safe = !cfg!(test) && crate::system::is_flash_protected_storage();
     cache_file_path_for(config_path, flash_safe)
 }
 
@@ -560,6 +560,11 @@ pub async fn load_disk_cache(path: &Path) -> FreeSubCache {
 
 pub async fn save_disk_cache(path: &Path, cache: &FreeSubCache) -> Result<(), String> {
     let json_str = serde_json::to_string_pretty(cache).map_err(|e| format!("Serialize cache: {e}"))?;
+    if let Ok(existing) = tokio::fs::read_to_string(path).await {
+        if existing == json_str {
+            return Ok(());
+        }
+    }
     crate::api::atomic_write_file(path, &json_str).await
 }
 
