@@ -217,6 +217,11 @@ pub fn init_script_content_for(port: u16, flash_safe: bool) -> String {
     } else {
         ""
     };
+    let legacy_log_cleanup = if flash_safe {
+        "    rm -f /opt/etc/xkeen-route/xkeen-route.log /opt/etc/xkeen-route/xkeen-route.log.old 2>/dev/null || true\n"
+    } else {
+        ""
+    };
     format!(
         r#"#!/bin/sh
 # XKeen Route: автономный init-скрипт Entware.
@@ -289,8 +294,7 @@ ensure_xkeen() {{
 start() {{
     wait_for_opt || return 1
     mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
-    rm -f /opt/etc/xkeen-route/xkeen-route.log /opt/etc/xkeen-route/xkeen-route.log.old 2>/dev/null || true
-    if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 524288 ]; then
+{legacy_log_cleanup}    if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 524288 ]; then
         tail -c 262144 "$LOG_FILE" > "$LOG_FILE.tmp" 2>/dev/null && mv "$LOG_FILE.tmp" "$LOG_FILE" || true
     fi
 
@@ -1666,6 +1670,12 @@ mod architecture_invariant_tests {
         assert!(init.contains("MIHOMO_LOG=/tmp/xkeen-route/mihomo.log"));
         assert!(init.contains("SAFE_PATHS=/tmp/xkeen-route"));
         assert!(init.contains("rm -f /opt/etc/xkeen-route/xkeen-route.log"));
+
+        let init_no_safe = crate::init_script_content_for(1001, false);
+        assert!(
+            !init_no_safe.contains("rm -f /opt/etc/xkeen-route/xkeen-route.log"),
+            "when flash_safe=false, S99xkeen-route must NOT delete active xkeen-route.log"
+        );
     }
 
     #[test]

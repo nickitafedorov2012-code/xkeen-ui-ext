@@ -1072,19 +1072,23 @@ Write-Host "=======================================================" -Foreground
 Write-Host "   Antigravity & Cloud Code Login Patch (xkeen route)  " -ForegroundColor Cyan
 Write-Host "=======================================================" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "[1/3] Terminating Antigravity processes..." -ForegroundColor Yellow
-$procs = @("language_server", "language_server_windows_x64", "Antigravity", "Antigravity CLI")
+Write-Host "[1/3] Terminating Antigravity and CLI processes..." -ForegroundColor Yellow
+$procs = @("language_server", "language_server_windows_x64", "Antigravity", "Antigravity CLI", "agy")
 foreach ($p in $procs) {
     Get-Process -Name $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 Start-Sleep -Milliseconds 800
-Write-Host "[2/3] Searching for language_server.exe..." -ForegroundColor Yellow
+Write-Host "[2/3] Searching for language_server.exe and agy.exe..." -ForegroundColor Yellow
 $candidates = @(
     "$env:LOCALAPPDATA\Programs\antigravity\resources\bin\language_server.exe",
     "$env:LOCALAPPDATA\Programs\antigravity\resources\app\extensions\antigravity\bin\language_server.exe",
     "$env:LOCALAPPDATA\Programs\antigravity\resources\app\extensions\antigravity\bin\language_server_windows_x64.exe",
     "$env:LOCALAPPDATA\Programs\Antigravity IDE\resources\bin\language_server.exe",
     "$env:USERPROFILE\.antigravity\bin\language_server.exe"
+)
+$agyCandidates = @(
+    "$env:LOCALAPPDATA\agy\bin\agy.exe",
+    "$env:USERPROFILE\.local\bin\agy.exe"
 )
 $found = @()
 foreach ($c in $candidates) {
@@ -1096,9 +1100,12 @@ if ($found.Count -eq 0) {
         Get-ChildItem -Path $searchDir -Filter "*language_server*.exe" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $found += $_.FullName }
     }
 }
+foreach ($c in $agyCandidates) {
+    if (Test-Path $c) { $found += $c }
+}
 $found = $found | Select-Object -Unique
 if ($found.Count -eq 0) {
-    Write-Host "[!] language_server.exe files not found!" -ForegroundColor Red
+    Write-Host "[!] language_server.exe / agy.exe files not found!" -ForegroundColor Red
 } else {
     Write-Host "[3/3] Patching binary signature (ineligible -> inexigible)..." -ForegroundColor Yellow
     $enc = [System.Text.Encoding]::GetEncoding(28591)
@@ -1111,8 +1118,10 @@ if ($found.Count -eq 0) {
             if ($text.Contains('ineligible')) {
                 $bak = "$file.bak"
                 if (-not (Test-Path $bak)) { [System.IO.File]::Copy($file, $bak) }
+                $tmp = "$file.tmp"
                 $newText = $text.Replace('ineligible', 'inexigible')
-                [System.IO.File]::WriteAllBytes($file, $enc.GetBytes($newText))
+                [System.IO.File]::WriteAllBytes($tmp, $enc.GetBytes($newText))
+                Move-Item -Path $tmp -Destination $file -Force
                 Write-Host "     [OK] Successfully patched!" -ForegroundColor Green
                 $patchedCount++
             } elseif ($text.Contains('inexigible')) {
