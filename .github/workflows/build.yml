@@ -441,13 +441,24 @@ jobs:
           text = pathlib.Path("DEVELOPMENT.md").read_text(encoding="utf-8")
           pat = re.compile(r"^#{2,3}\s+v?" + re.escape(ver) + r"(?:\b|[^0-9A-Za-z.-]).*$", re.M)
           m = pat.search(text)
+          checksum_lines = []
+          for p in sorted(pathlib.Path("artifacts").glob("*.sha256")):
+              for line in p.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      checksum_lines.append(f"<!-- {parts[0]}  {parts[1]} -->")
           if m:
               rest = text[m.end():]
               nxt = re.search(r"^#{2,3}\s+", rest, re.M)
               body = rest[:nxt.start()].strip() if nxt else rest.strip()
-              pathlib.Path("release_notes.md").write_text(body + "\n", encoding="utf-8")
           else:
-              pathlib.Path("release_notes.md").write_text("", encoding="utf-8")
+              body = ""
+          out_parts = []
+          if checksum_lines:
+              out_parts.append("\n".join(checksum_lines))
+          if body:
+              out_parts.append(body)
+          pathlib.Path("release_notes.md").write_text("\n\n".join(out_parts) + ("\n" if out_parts else ""), encoding="utf-8")
           '
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:

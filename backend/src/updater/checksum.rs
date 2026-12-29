@@ -42,11 +42,8 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 /// Извлекает SHA-256 из поля `asset.digest` GitHub Releases API (формат `sha256:<64hex>`, регистронезависимо).
 pub fn extract_sha256_from_digest(digest: Option<&str>) -> Option<String> {
     let raw = digest?.trim();
-    if raw.len() < 7 {
-        return None;
-    }
-    let (prefix, rest) = raw.split_at(7);
-    if !prefix.eq_ignore_ascii_case("sha256:") {
+    let (prefix, rest) = raw.split_once(':')?;
+    if !prefix.eq_ignore_ascii_case("sha256") {
         return None;
     }
     let hex_part = rest.trim();

@@ -972,6 +972,41 @@ fn regression_12_extract_sha256_from_digest_and_markdown_checksum_variants() {
     assert_eq!(picked[0].name, "mihomo-linux-arm64-v1.gz.sha256");
 }
 
+#[test]
+fn regression_utf8_cyrillic_release_body_does_not_panic() {
+    // 1. Раньше raw.split_at(7) паниковал на байте 7 внутри кириллической 'о' (байты 6..8).
+    assert_eq!(extract_sha256_from_digest(Some("Мгновенное")), None);
+    assert_eq!(extract_sha256_from_digest(Some("🛡️Мгновенное:тест")), None);
+
+    // 2. Реальный русский текст релиза без хеша не должен вызывать панику.
+    let cyrillic_body = "- 🛡️ **Мгновенное восстановление после обрывов интернета:** при пропадании сети или переподключении модема панель работает стабильно.\n";
+    assert_eq!(
+        extract_hash_from_release_body(cyrillic_body, "xkeen-route-arm64-v8a"),
+        None
+    );
+    assert_eq!(
+        extract_hash_from_checksum_text(cyrillic_body, "xkeen-route-arm64-v8a"),
+        None
+    );
+
+    // 3. Скрытые HTML-комментарии с контрольными суммами в начале описания релиза:
+    //    парсятся обеими функциями до кириллицы и скрываются notes_lines в UI.
+    let expected = "44c34da735411df0be3d6c849168446c474f7e9365b6bc62204367003b61af70";
+    let body_with_comment = format!(
+        "<!-- {expected}  xkeen-route-arm64-v8a -->\n\n- 🛡️ **Мгновенное восстановление:** проверка.\n"
+    );
+    assert_eq!(
+        extract_hash_from_release_body(&body_with_comment, "xkeen-route-arm64-v8a").as_deref(),
+        Some(expected)
+    );
+    assert_eq!(
+        extract_hash_from_checksum_text(&body_with_comment, "xkeen-route-arm64-v8a").as_deref(),
+        Some(expected)
+    );
+    let ui_notes = notes_lines(&body_with_comment, 12);
+    assert_eq!(ui_notes, vec!["🛡️ **Мгновенное восстановление:** проверка.".to_string()]);
+}
+
 #[tokio::test]
 async fn regression_12_resolve_release_asset_sha256_priority_and_fail_closed() {
     let digest_hash = "1".repeat(64);
