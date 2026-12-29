@@ -12,6 +12,8 @@ use crate::config::AppConfig;
 static AUTHED: AtomicBool = AtomicBool::new(false);
 /// Файловый RCI-токен проверен и валиден (кэш, чтобы не дёргать /rci/show/version на каждый вызов).
 static TOKEN_OK: AtomicBool = AtomicBool::new(false);
+/// BUG-170: эпоха авторизации — защищает от каскадного сброса сессии при параллельных 401.
+static AUTH_EPOCH: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 /// Мьютекс для синхронизации одновременных попыток авторизации к RCI
 static AUTH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -121,6 +123,7 @@ async fn challenge_auth(
         .map_err(|e| e.to_string())?;
     if resp.status().is_success() {
         AUTHED.store(true, Ordering::Release);
+        AUTH_EPOCH.fetch_add(1, Ordering::AcqRel);
         return Ok(());
     }
 
@@ -135,6 +138,7 @@ async fn challenge_auth(
         .map_err(|e| e.to_string())?;
     if resp.status().is_success() {
         AUTHED.store(true, Ordering::Release);
+        AUTH_EPOCH.fetch_add(1, Ordering::AcqRel);
         return Ok(());
     }
 
@@ -164,6 +168,7 @@ async fn ensure_auth_locked(http: &reqwest::Client, cfg: &AppConfig) -> Result<S
             .unwrap_or(false);
         if ok {
             TOKEN_OK.store(true, Ordering::Release);
+            AUTH_EPOCH.fetch_add(1, Ordering::AcqRel);
             return Ok(token);
         }
         TOKEN_OK.store(false, Ordering::Release);
@@ -198,6 +203,7 @@ async fn ensure_auth_locked(http: &reqwest::Client, cfg: &AppConfig) -> Result<S
         .map_err(|e| format!("RCI недоступен: {e}"))?;
     if probe.status().is_success() {
         AUTHED.store(true, Ordering::Release);
+        AUTH_EPOCH.fetch_add(1, Ordering::AcqRel);
         return Ok(String::new());
     }
     Err("RCI требует авторизацию: задайте rci.token или rci.password в конфиге".into())
@@ -211,7 +217,8 @@ pub async fn ensure_auth(http: &reqwest::Client, cfg: &AppConfig) -> Result<Stri
     if !token.is_empty() && TOKEN_OK.load(Ordering::Acquire) {
         return Ok(token);
     }
-    if token.is_empty() && AUTHED.load(Ordering::Acquire) {
+    // BUG-170: если токен протух, но challenge-auth уже выполнен (AUTHED=true), используем cookie-сессию без AUTH_LOCK.
+    if AUTHED.load(Ordering::Acquire) {
         return Ok(String::new());
     }
 
@@ -222,8 +229,18 @@ pub async fn ensure_auth(http: &reqwest::Client, cfg: &AppConfig) -> Result<Stri
 
 /// Повторная авторизация после 401/403: сброс кэша токена, challenge-auth
 /// (если задан пароль) или повторный ensure_auth. Возвращает новый токен.
-async fn reauth(http: &reqwest::Client, cfg: &AppConfig, _had_token: bool) -> Result<String, String> {
+async fn reauth(http: &reqwest::Client, cfg: &AppConfig, seen_epoch: u64) -> Result<String, String> {
     let _guard = AUTH_LOCK.lock().await;
+    // BUG-170: если другой параллельный запрос уже обновил сессию — переиспользуем её без лишнего сброса.
+    if AUTH_EPOCH.load(Ordering::Acquire) != seen_epoch {
+        let token = token_from_files(cfg).await;
+        if !token.is_empty() && TOKEN_OK.load(Ordering::Acquire) {
+            return Ok(token);
+        }
+        if AUTHED.load(Ordering::Acquire) {
+            return Ok(String::new());
+        }
+    }
     TOKEN_OK.store(false, Ordering::Release);
     AUTHED.store(false, Ordering::Release);
     if !cfg.rci.password.is_empty()
@@ -237,9 +254,10 @@ async fn reauth(http: &reqwest::Client, cfg: &AppConfig, _had_token: bool) -> Re
 }
 
 async fn rci_get(http: &reqwest::Client, cfg: &AppConfig, token: &str, path: &str) -> Result<Value, String> {
+    let epoch = AUTH_EPOCH.load(Ordering::Acquire);
     match rci_get_once(http, cfg, token, path).await {
         Err(e) if e.starts_with("RCI-AUTH:") => {
-            let t2 = reauth(http, cfg, !token.is_empty()).await?;
+            let t2 = reauth(http, cfg, epoch).await?;
             rci_get_once(http, cfg, &t2, path).await
         }
         r => r,
@@ -283,9 +301,10 @@ async fn rci_post(
     path: &str,
     body: Value,
 ) -> Result<Value, String> {
+    let epoch = AUTH_EPOCH.load(Ordering::Acquire);
     match rci_post_once(http, cfg, token, path, body.clone()).await {
         Err(e) if e.starts_with("RCI-AUTH:") => {
-            let t2 = reauth(http, cfg, !token.is_empty()).await?;
+            let t2 = reauth(http, cfg, epoch).await?;
             rci_post_once(http, cfg, &t2, path, body).await
         }
         r => r,
@@ -486,6 +505,49 @@ pub fn calculate_normalized_cpu_pct(delta_ticks: f64, elapsed: f64, cores: usize
     (p * 10.0).round() / 10.0
 }
 
+/// Парсит сумму `utime + stime` из строки `/proc/[pid]/stat`, корректно обрабатывая пробелы
+/// и скобки в имени процесса `(comm)` через `rfind(')')` (BUG-222).
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_proc_stat_cpu_ticks(stat_line: &str) -> Option<u64> {
+    let rparen = stat_line.rfind(')')?;
+    let after = stat_line.get(rparen + 1..)?.trim();
+    let mut iter = after.split_whitespace();
+    // После `(comm)` (поле 2): индекс 0 = state (поле 3), индекс 11 = utime (поле 14), индекс 12 = stime (поле 15).
+    let utime: u64 = iter.nth(11)?.parse().ok()?;
+    let stime: u64 = iter.next()?.parse().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+/// Вычисляет CPU% процесса по двум замерам, обновляя `prev` только при `elapsed >= 0.2s`
+/// (или при первом замере), чтобы частые вызовы не сбрасывали базовую точку в ноль (BUG-222).
+#[cfg(any(target_os = "linux", test))]
+pub fn sample_proc_cpu_pct(
+    prev: &mut Option<(std::time::Instant, u64)>,
+    now: std::time::Instant,
+    current_ticks: u64,
+    cores: usize,
+) -> f64 {
+    match *prev {
+        None => {
+            *prev = Some((now, current_ticks));
+            0.0
+        }
+        Some((prev_time, prev_ticks)) => {
+            let elapsed = now.duration_since(prev_time).as_secs_f64();
+            if elapsed < 0.2 {
+                return 0.0;
+            }
+            *prev = Some((now, current_ticks));
+            if current_ticks >= prev_ticks {
+                let delta_ticks = (current_ticks - prev_ticks) as f64;
+                calculate_normalized_cpu_pct(delta_ticks, elapsed, cores)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
 /// Получение показателей потребления собственного процесса (память RSS в МБ и CPU%).
 pub fn get_proc_stats() -> (f64, f64) {
     #[cfg(target_os = "linux")]
@@ -509,23 +571,11 @@ pub fn get_proc_stats() -> (f64, f64) {
         let mut cpu_pct = 0.0;
 
         if let Ok(stat_line) = std::fs::read_to_string("/proc/self/stat") {
-            let tokens: Vec<&str> = stat_line.split_whitespace().collect();
-            if tokens.len() >= 15 {
-                let utime: u64 = tokens[13].parse().unwrap_or(0);
-                let stime: u64 = tokens[14].parse().unwrap_or(0);
-                let current_ticks = utime + stime;
+            if let Some(current_ticks) = parse_proc_stat_cpu_ticks(&stat_line) {
                 let now = std::time::Instant::now();
-
+                let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
                 if let Ok(mut guard) = LAST_CPU.lock() {
-                    if let Some((prev_time, prev_ticks)) = *guard {
-                        let elapsed = now.duration_since(prev_time).as_secs_f64();
-                        if elapsed >= 0.2 && current_ticks >= prev_ticks {
-                            let delta_ticks = (current_ticks - prev_ticks) as f64;
-                            let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-                            cpu_pct = calculate_normalized_cpu_pct(delta_ticks, elapsed, cores);
-                        }
-                    }
-                    *guard = Some((now, current_ticks));
+                    cpu_pct = sample_proc_cpu_pct(&mut guard, now, current_ticks, cores);
                 }
             }
         }
@@ -937,7 +987,7 @@ pub async fn auto_register_new_hosts_to_xkeen(
 
     let mut need_save = false;
     if !HOME_POLICY_SYNCED.load(Ordering::Acquire) {
-        if rci_post(
+        let policy_ok = rci_post(
             http,
             cfg,
             &token,
@@ -945,19 +995,23 @@ pub async fn auto_register_new_hosts_to_xkeen(
             json!({ "interface": "Home", "policy": xkeen_id }),
         )
         .await
-        .is_ok()
-        {
-            need_save = true;
-        }
-        let _ = rci_post(
+        .is_ok();
+        let autoreg_ok = rci_post(
             http,
             cfg,
             &token,
             "/rci/ip/hotspot",
             json!({ "auto-register": true }),
         )
-        .await;
-        HOME_POLICY_SYNCED.store(true, Ordering::Release);
+        .await
+        .is_ok();
+        if policy_ok {
+            need_save = true;
+        }
+        // BUG-170: помечаем HOME_POLICY_SYNCED только при успешной синхронизации, чтобы при временном 500 повторить позже.
+        if policy_ok && autoreg_ok {
+            HOME_POLICY_SYNCED.store(true, Ordering::Release);
+        }
     }
 
     let hotspot_cfg = rci_get(http, cfg, &token, "/rci/ip/hotspot").await.ok();
@@ -1276,6 +1330,26 @@ mod tests {
         assert_eq!(resolve_device_name(&all_empty), "Устройство");
     }
 
+    #[tokio::test]
+    async fn regression_bug_170_ensure_auth_fast_path_and_home_policy_retry() {
+        let _lock = AUTH_LOCK.lock().await;
+        let prev_authed = AUTHED.swap(true, Ordering::AcqRel);
+        let prev_tok = TOKEN_OK.swap(false, Ordering::AcqRel);
+        let mut cfg = AppConfig::default();
+        cfg.rci.token = "stale-token".into();
+        let http = reqwest::Client::new();
+        // Быстрый путь: при AUTHED=true и TOKEN_OK=false ensure_auth не должен лезть в AUTH_LOCK (дедлок не случится) и возвращает Ok("").
+        let res = ensure_auth(&http, &cfg).await;
+        assert_eq!(res.as_deref(), Ok(""));
+        AUTHED.store(prev_authed, Ordering::Release);
+        TOKEN_OK.store(prev_tok, Ordering::Release);
+        drop(_lock);
+
+        // Проверяем, что HOME_POLICY_SYNCED ставится только при policy_ok && autoreg_ok
+        let src = include_str!("rci.rs");
+        assert!(src.contains("if policy_ok && autoreg_ok"));
+    }
+
     #[test]
     fn regression_find_unregistered_hosts_for_xkeen_preserves_registered_choices() {
         let hotspot_cfg = json!({
@@ -1295,6 +1369,27 @@ mod tests {
         });
         let found = find_unregistered_hosts_for_xkeen(Some(&hotspot_cfg), &runtime);
         assert_eq!(found, vec!["aa:bb:cc:dd:ee:03".to_string(), "aa:bb:cc:dd:ee:05".to_string()]);
+    }
+
+    #[test]
+    fn regression_bug_222_proc_stat_comm_with_spaces_and_cpu_debounce() {
+        // comm содержит пробел и вложенные скобки; поля 14 (utime=120) и 15 (stime=30) должны распарситься как 150
+        let stat_line = "4242 (xkeen route (v2)) S 1 4242 4242 0 -1 4194304 100 0 0 0 120 30 0 0 20 0 4 0 12345";
+        assert_eq!(parse_proc_stat_cpu_ticks(stat_line), Some(150));
+        assert_eq!(parse_proc_stat_cpu_ticks("broken line without paren"), None);
+
+        let t0 = std::time::Instant::now();
+        let mut prev = None;
+        assert_eq!(sample_proc_cpu_pct(&mut prev, t0, 100, 1), 0.0);
+        // Частый вызов через 50ms не должен перезаписывать базовую точку prev
+        let t_fast = t0 + std::time::Duration::from_millis(50);
+        assert_eq!(sample_proc_cpu_pct(&mut prev, t_fast, 110, 1), 0.0);
+        assert_eq!(prev, Some((t0, 100)));
+        // Через 1.0s после t0 (delta=50 ticks на 1 ядре -> 50.0%) замер считается и обновляет prev
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let pct = sample_proc_cpu_pct(&mut prev, t1, 150, 1);
+        assert!((pct - 50.0).abs() < 0.2, "expected ~50%, got {pct}");
+        assert_eq!(prev, Some((t1, 150)));
     }
 }
 

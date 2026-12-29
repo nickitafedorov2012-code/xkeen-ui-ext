@@ -126,7 +126,7 @@ export function AnalyticsSection({
             <div style={{ fontSize: 20, fontWeight: 700, color: '#22c55e', fontFamily: 'var(--font-mono)' }} className="tabular-nums">
               {fmtBytes(analytics?.vps_saved_bytes || analytics?.bytes_intercepted || 0)}
             </div>
-            <div className="muted small" style={{ fontSize: 11, color: '#86efac' }}>
+            <div className="muted small tabular-nums" style={{ fontSize: 11, color: '#86efac' }}>
               {analytics?.packets_intercepted?.toLocaleString() || 0} пакетов · 100% прямой обход без расхода прокси
             </div>
           </div>
@@ -149,10 +149,10 @@ export function AnalyticsSection({
             </div>
             <div style={{ fontSize: 16, fontWeight: 600, color: '#f1f5f9', display: 'flex', gap: 12 }}>
               <span title="TCP пакеты (YouTube Web, HTTPS SNI)">
-                TCP: <b style={{ color: '#38bdf8', fontFamily: 'var(--font-mono)' }}>{analytics?.tcp_packets?.toLocaleString() || 0}</b>
+                TCP: <b className="tabular-nums" style={{ color: '#38bdf8', fontFamily: 'var(--font-mono)' }}>{analytics?.tcp_packets?.toLocaleString() || 0}</b>
               </span>
               <span title="UDP пакеты (Discord Voice, QUIC)">
-                UDP: <b style={{ color: '#a855f7', fontFamily: 'var(--font-mono)' }}>{analytics?.udp_packets?.toLocaleString() || 0}</b>
+                UDP: <b className="tabular-nums" style={{ color: '#a855f7', fontFamily: 'var(--font-mono)' }}>{analytics?.udp_packets?.toLocaleString() || 0}</b>
               </span>
             </div>
             <div className="muted small" style={{ fontSize: 11 }}>
@@ -177,8 +177,8 @@ export function AnalyticsSection({
               Процесс nfqws2
             </div>
             <div style={{ fontSize: 15, fontWeight: 600, color: '#f1f5f9', display: 'flex', gap: 10 }}>
-              <span>RAM: <b style={{ color: '#cbd5e1', fontFamily: 'var(--font-mono)' }}>{((analytics?.nfqws_mem_bytes || 0) / (1024 * 1024)).toFixed(1)} МБ</b></span>
-              <span>Uptime: <b style={{ color: '#cbd5e1', fontFamily: 'var(--font-mono)' }}>{fmtUptime(analytics?.uptime_seconds)}</b></span>
+              <span>RAM: <b className="tabular-nums" style={{ color: '#cbd5e1', fontFamily: 'var(--font-mono)' }}>{((analytics?.nfqws_mem_bytes || 0) / (1024 * 1024)).toFixed(1)} МБ</b></span>
+              <span>Uptime: <b className="tabular-nums" style={{ color: '#cbd5e1', fontFamily: 'var(--font-mono)' }}>{fmtUptime(analytics?.uptime_seconds)}</b></span>
             </div>
             <div className="muted small" style={{ fontSize: 11 }}>
               {isRunning ? '🟢 Демон активен' : !isInstalled ? '⚪ Не установлен' : '⚪ Демон остановлен'}

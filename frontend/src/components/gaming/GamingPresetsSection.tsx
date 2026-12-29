@@ -45,14 +45,14 @@ export function GamingPresetsSection({
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          transition: 'all 0.15s ease',
+          transition: 'background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease',
           minHeight: 180,
         }}
       >
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <input type="radio" checked={cfg.mode === 'bypass_ru'} onChange={() => {}} />
+              <input type="radio" name="gaming-routing-mode" checked={cfg.mode === 'bypass_ru'} onChange={() => {}} />
               <b style={{ fontSize: 13.5, color: '#e2e8f0' }}>Все в прокси кроме RU</b>
             </div>
             <span className="badge" style={{ background: 'rgba(34, 197, 94, 0.15)', color: '#4ade80', fontSize: 10 }}>
@@ -95,14 +95,14 @@ export function GamingPresetsSection({
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          transition: 'all 0.15s ease',
+          transition: 'background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease',
           minHeight: 180,
         }}
       >
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <input type="radio" checked={cfg.mode === 'known_services'} onChange={() => {}} />
+              <input type="radio" name="gaming-routing-mode" checked={cfg.mode === 'known_services'} onChange={() => {}} />
               <b style={{ fontSize: 13.5, color: '#e2e8f0' }}>Все напрямую кроме игр</b>
             </div>
             <span className="badge" style={{ background: 'rgba(168, 85, 247, 0.15)', color: '#c084fc', fontSize: 10 }}>
@@ -158,14 +158,14 @@ export function GamingPresetsSection({
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          transition: 'all 0.15s ease',
+          transition: 'background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease',
           minHeight: 180,
         }}
       >
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <input type="radio" checked={cfg.mode === 'compatibility'} onChange={() => {}} />
+              <input type="radio" name="gaming-routing-mode" checked={cfg.mode === 'compatibility'} onChange={() => {}} />
               <b style={{ fontSize: 13.5, color: '#e2e8f0' }}>100% Всё в прокси</b>
             </div>
             <span className="badge" style={{ background: 'rgba(245, 158, 11, 0.15)', color: '#fbbf24', fontSize: 10 }}>

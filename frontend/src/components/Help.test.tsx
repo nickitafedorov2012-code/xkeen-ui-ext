@@ -26,7 +26,8 @@ describe('Help component', () => {
     })
     const text = container.textContent || ''
     expect(text).not.toContain('v1.9.60')
-    expect(text).toContain('1.17.2')
+    expect(text).not.toContain('1.17.2')
+    expect(text).toContain('Установленная версия: —')
     expect(text).not.toContain('Германия')
     expect(text).not.toContain('Нидерланды')
     expect(text).not.toContain('Финляндия')

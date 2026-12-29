@@ -23,48 +23,18 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Декодирование Base64 (стандартного и URL-safe, с паддингом '=' или без)
+/// Декодирование Base64 (стандартного и URL-safe, с паддингом '=' или без).
+/// BUG-137: используем крейт `base64` — невалидные символы отклоняются, а не молча пропускаются.
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
     let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
     if clean.is_empty() {
         return Ok(Vec::new());
     }
-
-    let mut buf = Vec::with_capacity(clean.len());
-    for c in clean.chars() {
-        if c == '=' {
-            break;
-        }
-        let val = match c {
-            'A'..='Z' => c as u8 - b'A',
-            'a'..='z' => c as u8 - b'a' + 26,
-            '0'..='9' => c as u8 - b'0' + 52,
-            '+' | '-' => 62,
-            '/' | '_' => 63,
-            _ => continue,
-        };
-        buf.push(val);
-    }
-
-    let mut out = Vec::with_capacity(buf.len() * 3 / 4);
-    for chunk in buf.chunks(4) {
-        match chunk.len() {
-            4 => {
-                out.push((chunk[0] << 2) | (chunk[1] >> 4));
-                out.push((chunk[1] << 4) | (chunk[2] >> 2));
-                out.push((chunk[2] << 6) | chunk[3]);
-            }
-            3 => {
-                out.push((chunk[0] << 2) | (chunk[1] >> 4));
-                out.push((chunk[1] << 4) | (chunk[2] >> 2));
-            }
-            2 => {
-                out.push((chunk[0] << 2) | (chunk[1] >> 4));
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
+    let normalized = clean.trim_end_matches('=').replace('-', "+").replace('_', "/");
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(normalized.as_bytes())
+        .map_err(|e| format!("некорректный base64: {e}"))
 }
 
 /// Проверка, является ли контент V2Ray/Base64 подпиской (а не Clash YAML)
@@ -366,7 +336,7 @@ pub fn parse_hysteria2_uri(uri: &str) -> Option<Value> {
     if let Some(sni) = params.get("sni") {
         map.insert("sni".into(), Value::String(sni.clone()));
     }
-    if let Some(insecure) = params.get("insecure") {
+    if let Some(insecure) = params.get("insecure").or_else(|| params.get("allowinsecure")) {
         map.insert("skip-cert-verify".into(), Value::Bool(insecure == "1" || insecure == "true"));
     }
     if let Some(obfs) = params.get("obfs").filter(|v| !v.is_empty()) {
@@ -620,29 +590,35 @@ pub fn parse_vmess_uri(uri: &str) -> Option<Value> {
         }
     }
 
-    if net == "ws" {
-        map.insert("network".into(), Value::String("ws".into()));
-        let mut ws_opts = serde_json::Map::new();
-        if let Some(path) = json_val.get("path").and_then(|v| v.as_str()) {
-            if !path.is_empty() {
-                ws_opts.insert("path".into(), Value::String(path.to_string()));
+    match net.trim().to_ascii_lowercase().as_str() {
+        "" | "tcp" | "raw" => {}
+        "ws" => {
+            map.insert("network".into(), Value::String("ws".into()));
+            let mut ws_opts = serde_json::Map::new();
+            if let Some(path) = json_val.get("path").and_then(|v| v.as_str()) {
+                if !path.is_empty() {
+                    ws_opts.insert("path".into(), Value::String(path.to_string()));
+                }
+            }
+            if let Some(host) = json_val.get("host").and_then(|v| v.as_str()) {
+                if !host.is_empty() {
+                    let mut headers = serde_json::Map::new();
+                    headers.insert("Host".into(), Value::String(host.to_string()));
+                    ws_opts.insert("headers".into(), Value::Object(headers));
+                }
+            }
+            map.insert("ws-opts".into(), Value::Object(ws_opts));
+        }
+        "grpc" => {
+            map.insert("network".into(), Value::String("grpc".into()));
+            if let Some(path) = json_val.get("path").and_then(|v| v.as_str()) {
+                let mut grpc_opts = serde_json::Map::new();
+                grpc_opts.insert("grpc-service-name".into(), Value::String(path.to_string()));
+                map.insert("grpc-opts".into(), Value::Object(grpc_opts));
             }
         }
-        if let Some(host) = json_val.get("host").and_then(|v| v.as_str()) {
-            if !host.is_empty() {
-                let mut headers = serde_json::Map::new();
-                headers.insert("Host".into(), Value::String(host.to_string()));
-                ws_opts.insert("headers".into(), Value::Object(headers));
-            }
-        }
-        map.insert("ws-opts".into(), Value::Object(ws_opts));
-    } else if net == "grpc" {
-        map.insert("network".into(), Value::String("grpc".into()));
-        if let Some(path) = json_val.get("path").and_then(|v| v.as_str()) {
-            let mut grpc_opts = serde_json::Map::new();
-            grpc_opts.insert("grpc-service-name".into(), Value::String(path.to_string()));
-            map.insert("grpc-opts".into(), Value::Object(grpc_opts));
-        }
+        // BUG-137: неизвестный транспорт (kcp/quic/xhttp и т.д.) не превращаем молча в tcp
+        _ => return None,
     }
 
     Some(Value::Object(map))
@@ -709,9 +685,20 @@ pub fn parse_xray_json_profile(profile: &Value) -> Option<Value> {
                 map.insert("flow".into(), Value::String(flow.to_string()));
             }
 
-            let network = stream_settings.get("network").and_then(|n| n.as_str()).unwrap_or("tcp");
-            if network != "tcp" {
-                map.insert("network".into(), Value::String(network.to_string()));
+            let network = stream_settings
+                .get("network")
+                .and_then(|n| n.as_str())
+                .unwrap_or("tcp")
+                .trim()
+                .to_ascii_lowercase();
+            // BUG-137: валидируем network — неподдерживаемые транспорты Mihomo (kcp/quic) отклоняем,
+            // разрешаем поддерживаемые (включая xhttp/splithttp/httpupgrade)
+            match network.as_str() {
+                "" | "tcp" | "raw" => {}
+                "ws" | "grpc" | "h2" | "http" | "xhttp" | "splithttp" | "httpupgrade" => {
+                    map.insert("network".into(), Value::String(network.clone()));
+                }
+                _ => return None,
             }
 
             let security = stream_settings.get("security").and_then(|s| s.as_str()).unwrap_or("");
@@ -1224,8 +1211,10 @@ pub fn parse_subscription_nodes_bounded(
     let mut rejected: Vec<(String, String)> = Vec::new();
     let trimmed = decoded_text.trim();
 
+    let mut parsed_as_json_array = false;
     if trimmed.starts_with('[') {
         if let Ok(profiles) = serde_json::from_str::<Vec<Value>>(trimmed) {
+            parsed_as_json_array = true;
             for p in &profiles {
                 if proxies.len() >= max_nodes {
                     break;
@@ -1249,7 +1238,8 @@ pub fn parse_subscription_nodes_bounded(
         }
     }
 
-    if proxies.is_empty() {
+    // BUG-137: валидный JSON-массив с 0 подходящих профилей не должен проваливаться в URI-парсер и засорять rejected
+    if proxies.is_empty() && !parsed_as_json_array {
         for line in decoded_text.lines() {
             if proxies.len() >= max_nodes {
                 break;
@@ -1699,6 +1689,30 @@ mod tests {
         assert!(parse_vless_uri_checked("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:99999#BadPort").is_err());
         assert!(parse_vless_uri_checked("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:abc#BadPort").is_err());
         assert!(parse_vless_uri_checked("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:0#ZeroPort").is_err());
+    }
+
+    #[test]
+    fn regression_bug_137_base64_json_array_network_and_hy2_allowinsecure() {
+        assert!(base64_decode("!!!not-base64!!!").is_err(), "invalid base64 must fail");
+        assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
+
+        // JSON-массив с 0 валидных профилей не проваливается в URI-парсер
+        let (proxies, rejected) = parse_subscription_nodes_bounded(r#"[{"remarks":"bad","outbounds":[]}]"#, 100);
+        assert!(proxies.is_empty());
+        assert_eq!(rejected.len(), 1, "must not duplicate JSON lines as URI rejections: {:?}", rejected);
+
+        // Hysteria2 allowInsecure=1 -> skip-cert-verify: true
+        let hy2 = parse_hysteria2_uri("hy2://pw@1.2.3.4:443?allowInsecure=1#H").expect("hy2");
+        assert_eq!(hy2["skip-cert-verify"], true);
+
+        // VMess с неподдерживаемым net=kcp отклоняется
+        use base64::Engine as _;
+        let kcp_vmess = serde_json::json!({
+            "v": "2", "ps": "Kcp", "add": "1.2.3.4", "port": 443,
+            "id": "11111111-1111-1111-1111-111111111111", "net": "kcp"
+        }).to_string();
+        let uri = format!("vmess://{}", base64::engine::general_purpose::STANDARD.encode(kcp_vmess));
+        assert!(parse_vmess_uri(&uri).is_none(), "vmess with kcp must be rejected");
     }
 
     #[test]

@@ -278,7 +278,7 @@ impl AntigravityManager {
         }
     }
 
-    /// Остановка HTTP CONNECT прокси с ожиданием завершения фоновой задачи (M-15).
+    /// Остановка HTTP CONNECT прокси с ожиданием завершения фоновой задачи (M-15, BUG-079).
     pub async fn stop_proxy(&self) {
         let old_tx = {
             let mut cancel_guard = self.proxy_cancel_tx.lock().await;
@@ -301,7 +301,7 @@ impl AntigravityManager {
     /// Перезапуск HTTP CONNECT прокси на новом порту
     pub async fn restart_proxy(self: Arc<Self>, port: u16) {
         self.stop_proxy().await;
-        self.start_proxy(port);
+        self.start_proxy_async(port).await;
     }
 
     /// Получение эталонного DNS-сервера (из настроек AdGuard /etc/resolv.conf или 1.1.1.1:53)
@@ -430,6 +430,11 @@ impl AntigravityManager {
             return;
         }
 
+        // WAN-10: при падении физического WAN не трогаем Keenetic ip host / ipset и не тратим DNS-запросы
+        if !crate::failover::scoring::is_wan_online_cached() {
+            return;
+        }
+
         let main_target = targets.first().cloned().unwrap_or_else(|| "cloudcode-pa.googleapis.com".into());
 
         // 1. Получаем эталонные адреса Google через системный / настроенный DNS
@@ -518,11 +523,7 @@ impl AntigravityManager {
         let mut chosen_ip = None;
         let mut chosen_latency = None;
 
-        for (ip, _, provider_name) in valid_substituted_ips {
-            // Пропускаем локальные loopback адреса (127.x.x.x), выбираем только реальные внешние прокси-узлы
-            if ip.is_loopback() || ip.is_unspecified() {
-                continue;
-            }
+        for (ip, _, provider_name) in filter_valid_substituted_ips(valid_substituted_ips) {
             match self.probe_latency(ip).await {
                 Ok(lat) => {
                     chosen_ip = Some((ip, provider_name));
@@ -559,6 +560,11 @@ impl AntigravityManager {
                 self.apply_keenetic_rules(ip, &targets, prev_ip).await;
             }
         } else {
+            let wan_online = crate::failover::scoring::is_wan_online_cached();
+            if !wan_online {
+                drop(st);
+                return;
+            }
             st.consecutive_failures += 1;
             let fails = st.consecutive_failures;
             st.state_status = if fails >= 3 {
@@ -566,7 +572,7 @@ impl AntigravityManager {
             } else {
                 "healing".into()
             };
-            let prev_ip = if should_retreat_ip_host_rules(&st.state_status) {
+            let prev_ip = if should_retreat_ip_host_rules_for_wan(&st.state_status, wan_online) {
                 st.active_ip.take()
             } else {
                 None
@@ -663,91 +669,149 @@ impl AntigravityManager {
         }
     }
 
-    /// Запуск легковесного HTTP CONNECT прокси (привязка к 0.0.0.0 для доступности из LAN-клиентов)
+    /// Запуск легковесного HTTP CONNECT прокси (привязка к 0.0.0.0 для доступности из LAN-клиентов).
+    /// Сохраняет синхронную сигнатуру для совместимости с `main.rs`; создаёт канал отмены синхронно
+    /// и регистрирует `proxy_cancel_tx`/`proxy_task` до `bind`/`iptables` (BUG-079).
     pub fn start_proxy(self: Arc<Self>, port: u16) {
+        let addr = format!("0.0.0.0:{port}");
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let registered_sync = match self.proxy_cancel_tx.try_lock() {
+            Ok(mut guard) => {
+                if let Some(old) = guard.take() {
+                    let _ = old.send(true);
+                }
+                *guard = Some(cancel_tx.clone());
+                true
+            }
+            Err(_) => false,
+        };
         let mgr_for_task = self.clone();
         let handle = tokio::spawn(async move {
-            let addr = format!("0.0.0.0:{port}");
-            let listener = match TcpListener::bind(&addr).await {
-                Ok(l) => {
-                    let mut st = mgr_for_task.state.write().await;
-                    st.proxy_running = true;
-                    st.log(format!("HTTP CONNECT прокси запущен на {addr}"), "info");
-                    l
-                }
-                Err(e) => {
-                    mgr_for_task.state.write().await.log(format!("Не удалось запустить прокси на {port}: {e}"), "error");
-                    return;
-                }
-            };
-
-            let (input_setup, input_cleanup) = build_antigravity_input_rules(port);
-            if cfg!(target_os = "linux") {
-                for cmd in &input_setup {
-                    let _ = run_cmd("sh", &["-c", cmd]).await;
-                }
-            }
-
-            let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-            {
+            if !registered_sync {
                 let mut guard = mgr_for_task.proxy_cancel_tx.lock().await;
                 if let Some(old) = guard.take() {
                     let _ = old.send(true);
                 }
                 *guard = Some(cancel_tx);
             }
-
-            let sem = Arc::new(tokio::sync::Semaphore::new(64));
-
-            loop {
-                if SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) || *cancel_rx.borrow() {
-                    break;
-                }
-
-                tokio::select! {
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
-                            break;
-                        }
-                    }
-                    res = listener.accept() => {
-                        let (stream, _) = match res {
-                            Ok(r) => r,
-                            Err(_) => continue,
-                        };
-
-                        let permit = match sem.clone().try_acquire_owned() {
-                            Ok(p) => p,
-                            Err(_) => {
-                                crate::log_w!("[ANTIGRAVITY] Превышен лимит параллельных подключений к прокси (64)");
-                                continue;
-                            }
-                        };
-
-                        let mgr = mgr_for_task.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(60),
-                                handle_proxy_conn(stream, mgr)
-                            ).await;
-                        });
-                    }
-                }
+            if SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) || *cancel_rx.borrow() {
+                return;
             }
-
-            if cfg!(target_os = "linux") {
-                for cmd in &input_cleanup {
-                    let _ = run_cmd("sh", &["-c", cmd]).await;
-                }
-            }
-
-            let mut st = mgr_for_task.state.write().await;
-            st.proxy_running = false;
+            mgr_for_task.run_proxy_loop(addr, port, cancel_rx).await;
         });
         if let Ok(mut guard) = self.proxy_task.try_lock() {
             *guard = Some(handle);
+        } else {
+            let task_arc = self.proxy_task.clone();
+            tokio::spawn(async move {
+                let mut guard = task_arc.lock().await;
+                *guard = Some(handle);
+            });
         }
+    }
+
+    /// Асинхронный запуск HTTP CONNECT прокси с гарантированной регистрацией `proxy_cancel_tx` и `proxy_task`
+    /// до возврата управления (BUG-079).
+    pub async fn start_proxy_async(self: Arc<Self>, port: u16) {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut guard = self.proxy_cancel_tx.lock().await;
+            if let Some(old) = guard.take() {
+                let _ = old.send(true);
+            }
+            *guard = Some(cancel_tx);
+        }
+        let mgr_for_task = self.clone();
+        let handle = tokio::spawn(async move {
+            let addr = format!("0.0.0.0:{port}");
+            if SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) || *cancel_rx.borrow() {
+                return;
+            }
+            mgr_for_task.run_proxy_loop(addr, port, cancel_rx).await;
+        });
+        let mut task_guard = self.proxy_task.lock().await;
+        *task_guard = Some(handle);
+    }
+
+    async fn run_proxy_loop(
+        self: Arc<Self>,
+        addr: String,
+        port: u16,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let listener = match TcpListener::bind(&addr).await {
+            Ok(l) => {
+                if SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) || *cancel_rx.borrow() {
+                    return;
+                }
+                let mut st = self.state.write().await;
+                st.proxy_running = true;
+                st.log(format!("HTTP CONNECT прокси запущен на {addr}"), "info");
+                l
+            }
+            Err(e) => {
+                self.state
+                    .write()
+                    .await
+                    .log(format!("Не удалось запустить прокси на {port}: {e}"), "error");
+                return;
+            }
+        };
+
+        let (input_setup, input_cleanup) = build_antigravity_input_rules(port);
+        if cfg!(target_os = "linux") {
+            for cmd in &input_setup {
+                let _ = run_cmd("sh", &["-c", cmd]).await;
+            }
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(64));
+
+        loop {
+            if SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) || *cancel_rx.borrow() {
+                break;
+            }
+
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                }
+                res = listener.accept() => {
+                    let (stream, _) = match res {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    };
+
+                    let permit = match sem.clone().try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            crate::log_w!("[ANTIGRAVITY] Превышен лимит параллельных подключений к прокси (64)");
+                            continue;
+                        }
+                    };
+
+                    let mgr = self.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        // BUG-037: НЕ оборачиваем copy_bidirectional в общий 60-секундный таймаут —
+                        // handshake/connect имеют собственные таймауты внутри handle_proxy_conn,
+                        // а активные HTTP/2/gRPC стримы должны жить без принудительного обрыва через 60 с.
+                        let _ = handle_proxy_conn(stream, mgr).await;
+                    });
+                }
+            }
+        }
+
+        if cfg!(target_os = "linux") {
+            for cmd in &input_cleanup {
+                let _ = run_cmd("sh", &["-c", cmd]).await;
+            }
+        }
+
+        let mut st = self.state.write().await;
+        st.proxy_running = false;
     }
 
     /// Запуск периодического warm-loop с поддержкой graceful shutdown
@@ -852,8 +916,15 @@ pub fn build_antigravity_input_rules(port: u16) -> (Vec<String>, Vec<String>) {
     (setup, cleanup)
 }
 
+/// WAN-10: отступление (сброс `ip host` / `ip rule` / `ipset`) выполняется только при
+/// подтверждённом `"error"` (3+ сбоя подряд), а не на единичном 5-сек провале (`"healing"`).
 pub fn should_retreat_ip_host_rules(state_status: &str) -> bool {
-    matches!(state_status, "healing" | "error")
+    state_status == "error"
+}
+
+/// WAN-10: отступление запрещено, если физический WAN недоступен.
+pub fn should_retreat_ip_host_rules_for_wan(state_status: &str, wan_online: bool) -> bool {
+    wan_online && should_retreat_ip_host_rules(state_status)
 }
 
 /// Дефолтные домены Xbox Live для централизованной подмены на роутере Keenetic.
@@ -1188,13 +1259,19 @@ async fn connect_via_socks5_proxy(
         0x04 => 16usize,
         0x03 => {
             let mut len_b = [0u8; 1];
-            stream.read_exact(&mut len_b).await.map_err(|e| format!("SOCKS5 domain len error: {e}"))?;
+            tokio::time::timeout(std::time::Duration::from_secs(10), stream.read_exact(&mut len_b))
+                .await
+                .map_err(|_| "Таймаут чтения длины домена SOCKS5".to_string())?
+                .map_err(|e| format!("SOCKS5 domain len error: {e}"))?;
             len_b[0] as usize
         }
         other => return Err(format!("Неизвестный ATYP SOCKS5: {other}")),
     };
     let mut skip = vec![0u8; addr_len + 2];
-    stream.read_exact(&mut skip).await.map_err(|e| format!("SOCKS5 bind addr read error: {e}"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), stream.read_exact(&mut skip))
+        .await
+        .map_err(|_| "Таймаут чтения bind-адреса SOCKS5".to_string())?
+        .map_err(|e| format!("SOCKS5 bind addr read error: {e}"))?;
     Ok((stream, Vec::new()))
 }
 
@@ -1240,24 +1317,48 @@ async fn connect_via_upstream_proxy(
     Ok((stream, trailing))
 }
 
+/// Фильтрует кандидатов подменных IP, отбрасывая любые SSRF/локальные/CGNAT/Fake-IP адреса (BUG-012).
+fn filter_valid_substituted_ips(
+    candidates: Vec<(Ipv4Addr, u64, String)>,
+) -> Vec<(Ipv4Addr, u64, String)> {
+    candidates
+        .into_iter()
+        .filter(|(ip, _, _)| !is_ssrf_ip(std::net::IpAddr::V4(*ip)))
+        .collect()
+}
+
+/// BUG-138: проверка допустимости клиентского IP (loopback/RFC1918/ULA/link-local),
+/// включая IPv4-mapped IPv6 (`::ffff:192.168.1.2` и `::ffff:8.8.8.8`).
+fn is_allowed_proxy_client_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ipv4) => ipv4.is_loopback() || ipv4.is_private() || ipv4.is_link_local(),
+        std::net::IpAddr::V6(ipv6) => {
+            if let Some(mapped) = ipv6.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private() || mapped.is_link_local();
+            }
+            ipv6.is_loopback()
+                || ((ipv6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((ipv6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
 /// Обработка клиентского HTTP CONNECT запроса (TCP splice без MITM)
 async fn handle_proxy_conn(mut client: TcpStream, mgr: Arc<AntigravityManager>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Безопасность: доступ разрешён только с loopback и локальной сети (RFC 1918 / ULA)
-    if let Ok(peer_addr) = client.peer_addr() {
-        let ip = peer_addr.ip();
-        let is_private = match ip {
-            std::net::IpAddr::V4(ipv4) => ipv4.is_loopback() || ipv4.is_private() || ipv4.is_link_local(),
-            std::net::IpAddr::V6(ipv6) => {
-                ipv6.is_loopback()
-                    || ((ipv6.segments()[0] & 0xfe00) == 0xfc00)
-                    || ((ipv6.segments()[0] & 0xffc0) == 0xfe80)
-            }
-        };
-        if !is_private {
-            crate::log_w!("[ANTIGRAVITY] Отклонён внешний запрос к прокси с WAN IP: {ip}");
+    // Безопасность (BUG-138): fail-closed при ошибке peer_addr() + поддержка to_ipv4_mapped()
+    let peer_addr = match client.peer_addr() {
+        Ok(addr) => addr,
+        Err(e) => {
+            crate::log_w!("[ANTIGRAVITY] Отклонён запрос к прокси: не удалось определить peer_addr ({e})");
             let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
             return Ok(());
         }
+    };
+    let ip = peer_addr.ip();
+    if !is_allowed_proxy_client_ip(ip) {
+        crate::log_w!("[ANTIGRAVITY] Отклонён внешний запрос к прокси с WAN IP: {ip}");
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+        return Ok(());
     }
 
     let (req_str, client_trailing) = match read_http_head(&mut client, 16 * 1024, std::time::Duration::from_secs(10)).await {
@@ -1295,18 +1396,20 @@ async fn handle_proxy_conn(mut client: TcpStream, mgr: Arc<AntigravityManager>) 
         let port = if c.mihomo.mixed_port > 0 { c.mihomo.mixed_port } else { 7890 };
         (c.antigravity.mode.clone(), c.antigravity.own_proxy.clone(), port)
     };
-    let destination = {
+    // Atomicity #8a: снимаем копию active_ip и сразу освобождаем RwLock ДО любых .await на client socket
+    let active_ip_snapshot = {
         let st = mgr.state.read().await;
-        if let Some(sub_ip) = st.active_ip {
-            if is_ssrf_ip(std::net::IpAddr::V4(sub_ip)) {
-                crate::log_w!("[ANTIGRAVITY] Заблокирована попытка соединения с SSRF active_ip: {sub_ip}");
-                client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await?;
-                return Ok(());
-            }
-            format!("{sub_ip}:443")
-        } else {
-            format!("{host}:443")
+        st.active_ip
+    };
+    let destination = if let Some(sub_ip) = active_ip_snapshot {
+        if is_ssrf_ip(std::net::IpAddr::V4(sub_ip)) {
+            crate::log_w!("[ANTIGRAVITY] Заблокирована попытка соединения с SSRF active_ip: {sub_ip}");
+            client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await?;
+            return Ok(());
         }
+        format!("{sub_ip}:443")
+    } else {
+        format!("{host}:443")
     };
 
     let (mut server, server_trailing) = match select_route(&mode, &own_proxy, &destination) {
@@ -1459,7 +1562,11 @@ mod tests {
         // Прокси должен слушать на 0.0.0.0 (или LAN-интерфейсе), чтобы быть доступным для устройств в сети роутера.
         let ag_src = include_str!("antigravity.rs");
         let start = ag_src.find("pub fn start_proxy(").expect("start_proxy exists");
-        let body = &ag_src[start..start + 500];
+        let end = ag_src[start..]
+            .find("async fn run_proxy_loop(")
+            .map(|o| start + o)
+            .unwrap_or(ag_src.len());
+        let body = &ag_src[start..end];
 
         assert!(
             !body.contains("127.0.0.1:{port}"),
@@ -1675,13 +1782,15 @@ mod tests {
         assert!(to_remove2.contains(&"old.example.com".to_string()));
         assert_eq!(to_add2, vec![("a.example.com".to_string(), ip2)]);
 
-        // Отступление (healing/error): desired пустой -> все текущие правила удаляются
+        // Отступление (только error при онлайн WAN — WAN-10): desired пустой -> все текущие правила удаляются
         let (to_add_empty, to_remove_all) = diff_ip_host_rules(&current, &[]);
         assert!(to_add_empty.is_empty());
         assert_eq!(to_remove_all.len(), 2);
-        assert!(should_retreat_ip_host_rules("healing"));
+        assert!(!should_retreat_ip_host_rules("healing"));
         assert!(should_retreat_ip_host_rules("error"));
         assert!(!should_retreat_ip_host_rules("working"));
+        assert!(!should_retreat_ip_host_rules_for_wan("error", false));
+        assert!(should_retreat_ip_host_rules_for_wan("error", true));
     }
 
     #[test]
@@ -1819,5 +1928,97 @@ mod tests {
         assert!(super::is_ssrf_ip("100.64.0.1".parse::<IpAddr>().unwrap()));
         assert!(super::is_ssrf_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
         assert!(!super::is_ssrf_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn regression_bug_012_filter_valid_substituted_ips_rejects_ssrf() {
+        let candidates = vec![
+            (Ipv4Addr::new(192, 168, 1, 1), 5, "lan".to_string()),
+            (Ipv4Addr::new(10, 0, 0, 1), 5, "rfc1918".to_string()),
+            (Ipv4Addr::new(100, 64, 0, 1), 5, "cgnat".to_string()),
+            (Ipv4Addr::new(198, 18, 0, 5), 5, "fakeip".to_string()),
+            (Ipv4Addr::new(127, 0, 0, 1), 5, "loopback".to_string()),
+            (Ipv4Addr::new(188, 68, 214, 130), 25, "public".to_string()),
+        ];
+        let filtered = filter_valid_substituted_ips(candidates);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, Ipv4Addr::new(188, 68, 214, 130));
+    }
+
+    #[test]
+    fn regression_bug_037_proxy_tunnel_not_wrapped_in_60s_total_timeout() {
+        let ag_src = include_str!("antigravity.rs");
+        let start = ag_src
+            .find("async fn run_proxy_loop(")
+            .expect("run_proxy_loop must exist");
+        let end = ag_src[start..]
+            .find("pub fn start_warm_loop(")
+            .map(|o| start + o)
+            .unwrap_or(ag_src.len());
+        let body = &ag_src[start..end];
+        assert!(
+            body.contains("handle_proxy_conn(stream, mgr).await"),
+            "run_proxy_loop must await handle_proxy_conn directly"
+        );
+        assert!(
+            !body.contains("from_secs(60)"),
+            "run_proxy_loop must NOT wrap handle_proxy_conn/copy_bidirectional in a 60s total timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_bug_079_immediate_stop_proxy_cancels_without_race() {
+        let cfg = Arc::new(tokio::sync::RwLock::new(Arc::new(
+            crate::config::AppConfig::default(),
+        )));
+        let mgr = Arc::new(AntigravityManager::new(cfg));
+
+        // Pick an ephemeral free port and release it right before start_proxy
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+
+        mgr.clone().start_proxy(port);
+        // Immediate stop_proxy with zero sleep must cancel cleanly and release port
+        mgr.stop_proxy().await;
+        assert!(!mgr.get_status().await.proxy_running);
+
+        // Port must be free again (no leaked accept loop)
+        let rebind = TcpListener::bind(format!("0.0.0.0:{port}")).await;
+        assert!(rebind.is_ok(), "port {port} must be released after immediate stop_proxy");
+    }
+
+    #[test]
+    fn regression_bug_138_antigravity_client_ip_ipv4_mapped_and_fail_closed() {
+        assert!(is_allowed_proxy_client_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_allowed_proxy_client_ip("192.168.1.5".parse().unwrap()));
+        assert!(is_allowed_proxy_client_ip("::ffff:192.168.1.5".parse().unwrap()));
+        assert!(!is_allowed_proxy_client_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_allowed_proxy_client_ip("::ffff:8.8.8.8".parse().unwrap()));
+        let src = include_str!("antigravity.rs");
+        assert!(src.contains("Таймаут чтения bind-адреса SOCKS5"));
+        assert!(src.contains("не удалось определить peer_addr"));
+    }
+
+    #[test]
+    fn regression_wan10_and_atomicity8a_antigravity_no_blip_retreat_and_no_rwlock_across_await() {
+        assert!(!should_retreat_ip_host_rules("healing"), "single blip (healing) must NOT retreat rules");
+        assert!(should_retreat_ip_host_rules("error"), "3+ failures (error) may retreat when WAN is online");
+        assert!(!should_retreat_ip_host_rules_for_wan("error", false), "WAN offline must never retreat rules");
+        assert!(should_retreat_ip_host_rules_for_wan("error", true));
+
+        let ag_src = include_str!("antigravity.rs");
+        let conn_body = ag_src
+            .split("async fn handle_proxy_conn(")
+            .nth(1)
+            .and_then(|s| s.split("pub const MAX_IP_RULE_DEL_ATTEMPTS").next())
+            .expect("handle_proxy_conn must exist");
+        let read_pos = conn_body.find("mgr.state.read().await").expect("state.read exists");
+        let close_pos = conn_body[read_pos..].find('}').expect("closing brace for read scope");
+        let read_scope = &conn_body[read_pos..read_pos + close_pos];
+        assert!(
+            !read_scope.contains("write_all"),
+            "RwLockReadGuard on mgr.state must be dropped BEFORE client.write_all(...).await"
+        );
     }
 }

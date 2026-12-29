@@ -24,6 +24,7 @@ interface Props {
   onClose: () => void
   onSave: () => void
   serverLabel: (id: string) => string
+  notify?: (msg: string, isError?: boolean) => void
 }
 
 /// Модалка «Сервер, резервы и персональные правила доменов»
@@ -37,8 +38,12 @@ export default function DeviceRoutingModal({
   onClose,
   onSave,
   serverLabel,
+  notify,
 }: Props) {
   const [domainRules, setDomainRules] = useState<DeviceDomainRule[]>([])
+  const [rulesLoading, setRulesLoading] = useState(true)
+  const [rulesError, setRulesError] = useState<string | null>(null)
+  const [rulesLoaded, setRulesLoaded] = useState(false)
   const [newDomain, setNewDomain] = useState('')
   const [newTarget, setNewTarget] = useState('DIRECT')
   const [savingRules, setSavingRules] = useState(false)
@@ -48,15 +53,35 @@ export default function DeviceRoutingModal({
 
   // Загрузка персональных правил для доменов устройства
   useEffect(() => {
-    apiGet<{ rules?: Record<string, DeviceDomainRule[]> } | Record<string, DeviceDomainRule[]>>('devices/domain-rules')
+    const controller = new AbortController()
+    setRulesLoading(true)
+    setRulesError(null)
+    setRulesLoaded(false)
+    apiGet<{ rules?: Record<string, DeviceDomainRule[]> } | Record<string, DeviceDomainRule[]>>(
+      'devices/domain-rules',
+      controller.signal,
+    )
       .then((res) => {
+        if (controller.signal.aborted) return
         const rulesMap: Record<string, DeviceDomainRule[]> =
           res && 'rules' in res && res.rules && !Array.isArray(res.rules)
             ? res.rules
             : ((res as Record<string, DeviceDomainRule[]>) ?? {})
         setDomainRules(rulesMap[modal.ip] || [])
+        setRulesLoaded(true)
       })
-      .catch((err) => console.warn('Не удалось загрузить персональные правила доменов:', err))
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return
+        const msg = err instanceof Error ? err.message : 'Не удалось загрузить персональные правила доменов'
+        setRulesError(msg)
+        setRulesLoaded(false)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setRulesLoading(false)
+        }
+      })
+    return () => controller.abort()
   }, [modal.ip])
 
   const drMove = (idx: number, dir: -1 | 1) => {
@@ -81,14 +106,20 @@ export default function DeviceRoutingModal({
   }
 
   const handleSaveAll = async () => {
+    if (rulesLoading || !rulesLoaded || rulesError) {
+      notify?.('Нельзя сохранить: персональные правила доменов не загружены', true)
+      return
+    }
     setSavingRules(true)
     try {
       await apiPost('devices/domain-rules', {
         ip: modal.ip,
         rules: domainRules,
       })
-    } catch (e: any) {
-      alert('Ошибка сохранения доменных правил: ' + e.message)
+    } catch (e: unknown) {
+      const msg = 'Ошибка сохранения доменных правил: ' + (e instanceof Error ? e.message : String(e))
+      setRulesError(msg)
+      notify?.(msg, true)
       setSavingRules(false)
       return
     }
@@ -211,9 +242,15 @@ export default function DeviceRoutingModal({
           </p>
 
           <div className="modal-list" style={{ maxHeight: 150, marginBottom: 8 }}>
-            {domainRules.length === 0 && (
+            {rulesLoading ? (
+              <p className="muted small" style={{ margin: '4px 0' }}>Загрузка персональных правил…</p>
+            ) : rulesError ? (
+              <p className="small" style={{ margin: '4px 0', color: 'var(--color-danger, #f87171)' }} role="alert">
+                Ошибка загрузки правил: {rulesError}
+              </p>
+            ) : domainRules.length === 0 ? (
               <p className="muted small" style={{ margin: '4px 0' }}>Нет персональных правил для доменов.</p>
-            )}
+            ) : null}
             {domainRules.map((r, i) => (
               <div key={i} className="check-row" style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 8px' }}>
                 <span style={{ fontFamily: 'Consolas, monospace', fontSize: 12.5, flex: 1, color: 'var(--accent)' }}>
@@ -259,7 +296,7 @@ export default function DeviceRoutingModal({
                   </option>
                 ))}
             </select>
-            <button type="submit" className="btn sm" disabled={!newDomain.trim()}>
+            <button type="submit" className="btn sm" disabled={rulesLoading || Boolean(rulesError) || !newDomain.trim()}>
               ＋ Добавить
             </button>
           </form>
@@ -278,7 +315,12 @@ export default function DeviceRoutingModal({
               Сбросить цепочку
             </button>
           )}
-          <button type="button" className="btn primary" disabled={busy || savingRules} onClick={handleSaveAll}>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy || savingRules || rulesLoading || Boolean(rulesError) || !rulesLoaded}
+            onClick={handleSaveAll}
+          >
             {busy || savingRules ? 'Сохранение…' : 'Сохранить всё'}
           </button>
         </div>

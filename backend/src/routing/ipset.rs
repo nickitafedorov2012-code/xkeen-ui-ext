@@ -160,24 +160,7 @@ pub fn restore_base_rules_from_whitelist_backup(yaml: &str) -> String {
 
 /// Удаление блока управляемого отклонения QUIC (UDP/443).
 pub fn remove_quic_reject_rules(yaml: &str) -> String {
-    let mut out = Vec::new();
-    let mut skipping = false;
-    for line in yaml.lines() {
-        let t = line.trim();
-        if t == QUIC_REJECT_BEGIN {
-            skipping = true;
-            continue;
-        }
-        if t == QUIC_REJECT_END {
-            skipping = false;
-            continue;
-        }
-        if skipping {
-            continue;
-        }
-        out.push(line);
-    }
-    out.join("\n")
+    strip_marker_block_safe(yaml, QUIC_REJECT_BEGIN, QUIC_REJECT_END)
 }
 
 /// QUIC-ORD-01: Генерация и вставка блока отклонения QUIC строго ДО # --- AUTO-WHITELIST-BEGIN ---
@@ -532,32 +515,8 @@ pub fn ensure_sniffer_enabled(yaml: &str) -> String {
 
 /// Удаление блока правил и селектор-группы режима белых списков из YAML.
 pub fn remove_whitelist_rules(yaml: &str) -> String {
-    let mut out = Vec::new();
-    let mut skip_rules = false;
-    let mut skip_group = false;
-    for line in yaml.lines() {
-        let t = line.trim();
-        if t == WHITELIST_BEGIN {
-            skip_rules = true;
-            continue;
-        }
-        if t == WHITELIST_END {
-            skip_rules = false;
-            continue;
-        }
-        if t == WHITELIST_GROUP_BEGIN {
-            skip_group = true;
-            continue;
-        }
-        if t == WHITELIST_GROUP_END {
-            skip_group = false;
-            continue;
-        }
-        if !skip_rules && !skip_group {
-            out.push(line);
-        }
-    }
-    out.join("\n")
+    let s = strip_marker_block_safe(yaml, WHITELIST_BEGIN, WHITELIST_END);
+    strip_marker_block_safe(&s, WHITELIST_GROUP_BEGIN, WHITELIST_GROUP_END)
 }
 
 const WHITELIST_DNS_UPSTREAM_BEGIN: &str = "# --- AUTO-WHITELIST-DNS-UPSTREAM-BEGIN ---";
@@ -569,39 +528,42 @@ pub fn remove_whitelist_dns(yaml: &str) -> String {
     if !yaml.contains(WHITELIST_DNS_BEGIN) && !yaml.contains(WHITELIST_DNS_UPSTREAM_BEGIN) {
         return yaml.to_string();
     }
-    let mut out = Vec::new();
-    let mut skipping_policy = false;
-    let mut in_upstream = false;
-    for line in yaml.lines() {
-        let t = line.trim();
-        if t == WHITELIST_DNS_BEGIN {
-            skipping_policy = true;
-            continue;
-        }
-        if t == WHITELIST_DNS_END {
-            skipping_policy = false;
-            continue;
-        }
+    let after_policy = strip_marker_block_safe(yaml, WHITELIST_DNS_BEGIN, WHITELIST_DNS_END);
+    if !after_policy.contains(WHITELIST_DNS_UPSTREAM_BEGIN) {
+        return after_policy;
+    }
+    let lines: Vec<&str> = after_policy.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
         if t == WHITELIST_DNS_UPSTREAM_BEGIN {
-            in_upstream = true;
-            continue;
+            if let Some(rel_end) = lines[i + 1..].iter().position(|l| l.trim() == WHITELIST_DNS_UPSTREAM_END) {
+                for inner in &lines[i + 1..i + 1 + rel_end] {
+                    if let Some(rest) = inner.trim().strip_prefix(WHITELIST_DNS_BAK_PREFIX) {
+                        out.push(rest);
+                    }
+                }
+                i = i + 1 + rel_end + 1;
+                continue;
+            } else {
+                // BUG-099: сиротский BEGIN без парного END — не усекаем хвост YAML
+                i += 1;
+                continue;
+            }
         }
         if t == WHITELIST_DNS_UPSTREAM_END {
-            in_upstream = false;
+            i += 1;
             continue;
         }
-        if skipping_policy {
-            continue;
-        }
-        if in_upstream {
-            if let Some(rest) = t.strip_prefix(WHITELIST_DNS_BAK_PREFIX) {
-                out.push(rest);
-            }
-            continue;
-        }
-        out.push(line);
+        out.push(lines[i]);
+        i += 1;
     }
-    out.join("\n")
+    let mut joined = out.join("\n");
+    if after_policy.ends_with('\n') && !joined.ends_with('\n') && !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
 }
 
 /// Поиск IP адреса по MAC в содержимом ARP таблицы (`/proc/net/arp`).
@@ -915,11 +877,8 @@ pub fn apply_whitelist_rules_with_default_ips(
         excluded_ips.sort();
         excluded_ips.dedup();
         for ex_ip in &excluded_ips {
-            let cidr = if ex_ip.contains('/') {
-                ex_ip.clone()
-            } else {
-                format!("{ex_ip}/32")
-            };
+            // BUG-139: IPv6 получает /128, IPv4 — /32 (а не /32 для IPv6)
+            let Some(cidr) = format_src_ip_cidr(ex_ip) else { continue };
             wl_rules.push(format!("  - SRC-IP-CIDR,{cidr},DIRECT"));
         }
 
@@ -932,11 +891,7 @@ pub fn apply_whitelist_rules_with_default_ips(
         for dev in &cfg.whitelist.devices {
             if dev.enabled && !dev.ip.trim().is_empty() && !excluded_ips.iter().any(|ex| ex == dev.ip.trim()) {
                 let ip_trim = dev.ip.trim();
-                let cidr = if ip_trim.contains('/') {
-                    ip_trim.to_string()
-                } else {
-                    format!("{ip_trim}/32")
-                };
+                let Some(cidr) = format_src_ip_cidr(ip_trim) else { continue };
                 let pinned = dev.server.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let target = match pinned {
                     Some(_) => group_name_for(ip_trim, dev.name.as_deref().unwrap_or("")),
@@ -1193,38 +1148,8 @@ pub fn apply_whitelist_dns(
 
 /// Удаление блоков Canary Probe (селектор-группы и слушателя listeners) из YAML.
 pub fn remove_canary_rules(yaml: &str) -> String {
-    let mut out = Vec::new();
-    let mut skip_group = false;
-    let mut skip_listeners = false;
-
-    for line in yaml.lines() {
-        let t = line.trim();
-        if t == CANARY_GROUP_BEGIN {
-            skip_group = true;
-            continue;
-        }
-        if t == CANARY_GROUP_END {
-            skip_group = false;
-            continue;
-        }
-        if t == CANARY_LISTENERS_BEGIN {
-            skip_listeners = true;
-            continue;
-        }
-        if t == CANARY_LISTENERS_END {
-            skip_listeners = false;
-            continue;
-        }
-        if !skip_group && !skip_listeners {
-            out.push(line);
-        }
-    }
-    let res = out.join("\n");
-    if yaml.ends_with('\n') && !res.is_empty() && !res.ends_with('\n') {
-        format!("{res}\n")
-    } else {
-        res
-    }
+    let s = strip_marker_block_safe(yaml, CANARY_GROUP_BEGIN, CANARY_GROUP_END);
+    strip_marker_block_safe(&s, CANARY_LISTENERS_BEGIN, CANARY_LISTENERS_END)
 }
 /// Вставка Canary Probe с явным списком провайдеров.
 pub fn apply_canary_rules_with_providers(yaml: &str, providers: &[String]) -> String {

@@ -3,6 +3,8 @@
 mod api;
 mod config;
 pub mod error;
+pub mod fs_atomic;
+pub mod shared_utils;
 pub mod shutdown;
 mod failover;
 mod frontend;
@@ -54,6 +56,13 @@ pub const APP_NAME: &str = if cfg!(feature = "lite") {
 } else {
     "XKeen Route"
 };
+
+static ACTIVE_PANEL_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1001);
+
+pub fn active_panel_port() -> u16 {
+    let p = ACTIVE_PANEL_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    if p == 0 { 1001 } else { p }
+}
 
 #[cfg(target_os = "linux")]
 pub const CONFIG_PATH: &str = "/opt/etc/xkeen-route/config.json";
@@ -131,14 +140,24 @@ pub struct AppState {
     pub multiwan: Arc<multiwan::MultiWanManager>,
 }
 
+/// Глобальная блокировка сериализации операций AdGuard Home (без изменения литерала AppState).
+pub static ADGUARD_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Координатор канонического порядка блокировок (`config_lock` -> `routing_lock`),
 /// исключающий взаимоблокировки между транзакциями, бэкапами и маршрутизацией.
+/// Поля объявлены в обратном порядке (LIFO): при drop сначала освобождается `_routing`, затем `_config`.
 pub struct ConfigRoutingGuard {
-    pub _config: tokio::sync::OwnedMutexGuard<()>,
     pub _routing: tokio::sync::OwnedMutexGuard<()>,
+    pub _config: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl AppState {
+    /// Ссылка на блокировку операций AdGuard Home.
+    pub fn adguard_lock(&self) -> &'static tokio::sync::Mutex<()> {
+        &ADGUARD_LOCK
+    }
+
     /// Мгновенный снимок текущего `AppConfig` без удержания `RwLockReadGuard` через `.await`.
     pub async fn cfg_snapshot(&self) -> Arc<config::AppConfig> {
         self.config.read().await.clone()
@@ -261,7 +280,7 @@ wait_for_opt() {{
     while [ "$attempt" -lt 120 ]; do
         [ -x "$BIN" ] && return 0
         attempt=$((attempt + 1))
-        sleep 0.5
+        sleep 0.5 2>/dev/null || sleep 1
     done
     echo "$NAME: $BIN is unavailable after waiting for /opt" >&2
     return 1
@@ -356,7 +375,8 @@ fn create_init(port: u16) -> std::io::Result<()> {
     if let Some(dir) = PathBuf::from(INIT_SCRIPT).parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    std::fs::write(INIT_SCRIPT, init_script_content(port))?;
+    let init_path = std::path::Path::new(INIT_SCRIPT);
+    crate::transaction::sync_atomic_write_or_remove(init_path, Some(&init_script_content(port)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -435,29 +455,294 @@ async fn log_requests(
     res
 }
 
+/// Ожидание с поддержкой немедленной отмены по `shutdown::CancellationToken` (BUG-167).
+async fn sleep_or_cancelled(stop: &shutdown::CancellationToken, dur: std::time::Duration) -> bool {
+    tokio::select! {
+        _ = stop.cancelled() => false,
+        _ = tokio::time::sleep(dur) => true,
+    }
+}
+
 /// Ожидание готовности RCI роутера при старте (после перезагрузки роутера).
-async fn wait_for_router_ready(state: &AppState) {
+async fn wait_for_router_ready(state: &AppState) -> bool {
+    let stop = shutdown::global();
     let max_attempts = 30; // 30 * 2 сек = 60 сек максимум
     for attempt in 1..=max_attempts {
+        if stop.is_cancelled() {
+            return false;
+        }
         let cfg = state.config.read().await.clone();
-        match rci::get_version(&state.http, &cfg).await {
+        let res = tokio::select! {
+            _ = stop.cancelled() => return false,
+            r = rci::get_version(&state.http, &cfg) => r,
+        };
+        match res {
             Ok(_) => {
                 log_i!("RCI роутера доступен (попытка {})", attempt);
-                return;
+                return true;
             }
             Err(_) => {
                 if attempt == 1 {
                     log_i!("Ожидание готовности RCI роутера после старта...");
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if !sleep_or_cancelled(stop, std::time::Duration::from_secs(2)).await {
+                    return false;
+                }
             }
         }
     }
     log_w!("RCI роутера не ответил за 60 сек, продолжаем в автономном режиме");
+    true
+}
+
+/// BUG-229: фоновый автостарт ядра Mihomo, если S05xkeen не поднял процесс.
+fn spawn_mihomo_autostart_task(state: AppState) {
+    tokio::spawn(async move {
+        let stop = shutdown::global();
+        if !sleep_or_cancelled(stop, std::time::Duration::from_secs(3)).await {
+            return;
+        }
+        if crate::watchdog::is_service_stopped() || crate::system::is_process_running("mihomo") {
+            return;
+        }
+        let cfg = state.config.read().await.clone();
+        if crate::system::is_flash_protected_storage() {
+            let _ = tokio::fs::create_dir_all("/tmp/xkeen-route").await;
+        }
+        log_i!("[STARTUP] Mihomo не запущен и service_stopped=false — выполняем автозапуск ядра...");
+        if let Err(e) = crate::system::start_or_restart_mihomo_core(&cfg, "start", "STARTUP").await {
+            log_w!("[STARTUP] Автозапуск ядра завершился с ошибкой: {e}");
+        }
+    });
+}
+
+/// BUG-229: стартовая синхронизация файлов и Keenetic ndm-хуков Zapret.
+fn spawn_zapret_startup_sync_task(state: AppState) {
+    tokio::spawn(async move {
+        let stop = shutdown::global();
+        if !sleep_or_cancelled(stop, std::time::Duration::from_secs(6)).await {
+            return;
+        }
+        let cfg = state.config.read().await.clone();
+        if cfg.zapret.enabled {
+            // Z-03: служба включена в конфигурации — маркер автозапуска должен отсутствовать
+            zapret::clear_zapret_disabled_marker();
+            if let Err(e) = api::sync_zapret_files(&cfg.zapret).await {
+                log_w!("[STARTUP] Предупреждение: не удалось синхронизировать файлы Zapret: {}", e);
+            }
+        }
+    });
+}
+
+/// BUG-229: фоновое автообновление пингов (30с) и watchdog бесплатных подписок (5с).
+fn spawn_ping_and_free_sub_tasks(state: AppState) {
+    let ping_auto_state = state.clone();
+    tokio::spawn(async move {
+        let stop = shutdown::global();
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+        }
+        loop {
+            if stop.is_cancelled() {
+                break;
+            }
+            let cfg = ping_auto_state.cfg_snapshot().await;
+            let _ = crate::mihomo::run_auto_ping_tick(&ping_auto_state.http, &cfg).await;
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let stop = shutdown::global();
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+            if stop.is_cancelled() {
+                break;
+            }
+            free_sub::check_free_sub_stall_watchdog(&state).await;
+        }
+    });
+}
+
+/// BUG-229: синхронизация мобильных подписок (1h + WAN-up retry).
+fn spawn_mobile_sub_sync_task(state: AppState) {
+    tokio::spawn(async move {
+        let stop = shutdown::global();
+        let mut wan_rx = failover::scoring::subscribe_wan_recovery();
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(12)) => {}
+        }
+        log_i!("[STARTUP] Запуск начальной проверки и синхронизации мобильных подписок...");
+        let has_mobile_subs = !state.cfg_snapshot().await.mobile_provider_urls.is_empty();
+        let migrated = api::sync_all_mobile_providers(&state).await;
+        let mut mobile_dirty = has_mobile_subs && migrated == 0;
+        if migrated > 0 {
+            log_i!("[STARTUP] ✓ Синхронизировано мобильных подписок: {migrated}");
+        } else if mobile_dirty {
+            log_w!("[STARTUP] Синхронизация мобильных подписок не выполнена (возможно WAN недоступен) — повторим при восстановлении WAN");
+        }
+
+        loop {
+            let triggered_by_wan = tokio::select! {
+                _ = stop.cancelled() => break,
+                res = wan_rx.recv(), if mobile_dirty => {
+                    matches!(res, Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => false,
+            };
+            if stop.is_cancelled() || failover::is_shutdown() {
+                break;
+            }
+            if triggered_by_wan {
+                log_i!("[QUOTA-SYNC] WAN восстановился — повторная синхронизация мобильных подписок...");
+            } else {
+                log_i!("[QUOTA-SYNC] Плановое обновление квот и подписок (1h)...");
+            }
+            let has_subs = !state.cfg_snapshot().await.mobile_provider_urls.is_empty();
+            let updated = api::sync_all_mobile_providers(&state).await;
+            if updated > 0 || !has_subs {
+                mobile_dirty = false;
+            } else {
+                mobile_dirty = true;
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = wan_rx.recv() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {}
+                }
+                if !stop.is_cancelled() && !failover::is_shutdown() {
+                    log_i!("[QUOTA-SYNC] Повторная попытка обновления квот...");
+                    if api::sync_all_mobile_providers(&state).await > 0 {
+                        mobile_dirty = false;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// BUG-229: стартовая быстрая синхронизация geo_override (+ WAN-up retry) и еженедельное сканирование CDN.
+fn spawn_geo_override_and_cdn_tasks(state: AppState) {
+    let sync_state = state.clone();
+    tokio::spawn(async move {
+        let stop = shutdown::global();
+        let mut wan_rx = failover::scoring::subscribe_wan_recovery();
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+        }
+        if !wait_for_router_ready(&sync_state).await {
+            return;
+        }
+
+        let cfg = sync_state.cfg_snapshot().await;
+        override_sync::load_cached_auto_cdns();
+        log_i!("[STARTUP] Быстрая синхронизация известных CDN бандлов и игровых доменов с geo_override...");
+        let mut override_dirty = match override_sync::sync_from_config(&cfg, &[]).await {
+            Ok(_) => {
+                log_i!("[STARTUP] ✓ Быстрая синхронизация geo_override завершена");
+                false
+            }
+            Err(e) => {
+                log_w!("[STARTUP] Ошибка быстрой синхронизации geo_override ({e}) — повторим при восстановлении WAN");
+                true
+            }
+        };
+
+        while override_dirty && !stop.is_cancelled() && !failover::is_shutdown() {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                res = wan_rx.recv() => {
+                    if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        break;
+                    }
+                }
+            }
+            if stop.is_cancelled() || failover::is_shutdown() {
+                break;
+            }
+            let latest_cfg = sync_state.cfg_snapshot().await;
+            match override_sync::sync_from_config(&latest_cfg, &[]).await {
+                Ok(_) => {
+                    log_i!("[STARTUP] ✓ Отложенная синхронизация geo_override завершена после восстановления WAN");
+                    override_dirty = false;
+                }
+                Err(e) => {
+                    log_w!("[STARTUP] Повторная синхронизация geo_override после WAN-up не удалась: {e}");
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        loop {
+            let wait_dur = duration_until_next_monday_5am();
+            let next_run = chrono::Local::now() + chrono::Duration::from_std(wait_dur).unwrap_or_default();
+            log_i!("[CDN-SCHEDULE] Следующее еженедельное сканирование CDN запланировано на {}", next_run.format("%Y-%m-%d %H:%M:%S"));
+
+            let stop = shutdown::global();
+            let mut elapsed = std::time::Duration::ZERO;
+            while elapsed < wait_dur {
+                if stop.is_cancelled() || failover::is_shutdown() {
+                    return;
+                }
+                let step = std::cmp::min(std::time::Duration::from_secs(10), wait_dur - elapsed);
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(step) => {}
+                }
+                elapsed += step;
+            }
+            if stop.is_cancelled() || failover::is_shutdown() {
+                return;
+            }
+
+            let (cfg_snapshot, domains, proxy_url) = {
+                let cfg = state.config.read().await;
+                let domains = weekly_scan_inputs(&cfg);
+                let proxy_url = cfg.mihomo_proxy_url();
+                ((**cfg).clone(), domains, proxy_url)
+            };
+            if !domains.is_empty() {
+                log_i!("[CDN-SCHEDULE] ⏰ Запуск планового еженедельного сканирования CDN (понедельник 05:00)...");
+                let by_source = cdn_discovery::discover_cdns_by_source(&domains, &proxy_url).await;
+                override_sync::sync_cached_auto_cdns_by_source(&by_source);
+                if let Err(e) = override_sync::sync_from_config(&cfg_snapshot, &[]).await {
+                    log_w!("[CDN-SCHEDULE] Ошибка плановой синхронизации geo_override: {}", e);
+                } else {
+                    log_i!("[CDN-SCHEDULE] ✓ Плановое еженедельное сканирование CDN успешно завершено");
+                }
+            }
+        }
+    });
+}
+
+fn register_core_api_hooks() {
+    shared_utils::register_core_api_hooks(shared_utils::CoreApiHooks {
+        sync_full_tunnel_modes: |cfg, redir, tproxy, dns| {
+            Box::pin(api::sync_full_tunnel_modes(cfg, redir, tproxy, dns))
+        },
+        emergency_cleanup_full_tunnel_rules: || Box::pin(api::emergency_cleanup_full_tunnel_rules()),
+        sync_zapret_files_with_config_path: |cfg, path| {
+            Box::pin(api::sync_zapret_files_with_config_path(cfg, path))
+        },
+        do_sync_community_hostlist: |state, custom_url| {
+            Box::pin(api::do_sync_community_hostlist(state, custom_url))
+        },
+        check_zapret_update_core: |state, force| Box::pin(api::check_zapret_update_core(state, force)),
+    });
 }
 
 #[tokio::main]
 async fn main() {
+    register_core_api_hooks();
     let cli = Cli::parse();
     let config_path = PathBuf::from(cli.config.clone().unwrap_or_else(|| CONFIG_PATH.to_string()));
 
@@ -517,6 +802,7 @@ async fn main() {
     }
 
     let port = cli.port;
+    ACTIVE_PANEL_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
     let config = Arc::new(RwLock::new(Arc::new(cfg)));
     let ag_mgr = Arc::new(antigravity::AntigravityManager::new(Arc::clone(&config)));
     let vkturn_mgr = vkturn::VkTurnManager::new();
@@ -584,16 +870,18 @@ async fn main() {
             None
         }
     };
-    if let Some(cfg) = startup_vkturn {
-        vkturn::ensure_embedded_core_installed(&state).await;
-        let synced = vkturn::commit_vkturn(&state, |_| Ok(())).await.unwrap_or(cfg);
-        state.vkturn.restart(synced, state.clone()).await;
-    } else {
-        let st_vk_init = state.clone();
-        tokio::spawn(async move {
+    // BR-05: не блокируем TcpListener::bind распаковкой/рестартом csqtt-client при старте панели
+    // (иначе flash_safe healthcheck /api/health может откатить здоровое обновление по 25с таймауту).
+    let st_vk_init = state.clone();
+    tokio::spawn(async move {
+        if let Some(cfg) = startup_vkturn {
             vkturn::ensure_embedded_core_installed(&st_vk_init).await;
-        });
-    }
+            let synced = vkturn::commit_vkturn(&st_vk_init, |_| Ok(())).await.unwrap_or(cfg);
+            st_vk_init.vkturn.restart(synced, st_vk_init.clone()).await;
+        } else {
+            vkturn::ensure_embedded_core_installed(&st_vk_init).await;
+        }
+    });
 
     failover::spawn(state.clone());
     // Синхронизируем адаптивный GOMEMLIMIT Mihomo в /opt/etc/xkeen/xkeen.json при старте панели,
@@ -611,216 +899,159 @@ async fn main() {
 
     // AUDIT-122: автостарт mihomo после перезагрузки роутера, если S05xkeen отсутствует или не поднял ядро
     multiwan::MultiWanManager::spawn_supervisor(state.clone());
+    spawn_mihomo_autostart_task(state.clone());
+    spawn_zapret_startup_sync_task(state.clone());
 
-    let mihomo_autostart_state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        if crate::watchdog::is_service_stopped() || crate::system::is_process_running("mihomo") {
-            return;
-        }
-        let cfg = mihomo_autostart_state.config.read().await.clone();
-        if crate::system::is_flash_protected_storage() {
-            let _ = tokio::fs::create_dir_all("/tmp/xkeen-route").await;
-        }
-        log_i!("[STARTUP] Mihomo не запущен и service_stopped=false — выполняем автозапуск ядра...");
-        if let Err(e) = crate::system::start_or_restart_mihomo_core(&cfg, "start", "STARTUP").await {
-            log_w!("[STARTUP] Автозапуск ядра завершился с ошибкой: {e}");
-        }
-    });
-
-    // Синхронизация файлов и Keenetic ndm хуков Zapret при старте панели
-    let zapret_sync_state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-        let cfg = zapret_sync_state.config.read().await.clone();
-        if cfg.zapret.enabled {
-            // Z-03: служба включена в конфигурации — маркер автозапуска должен отсутствовать
-            zapret::clear_zapret_disabled_marker();
-            if let Err(e) = api::sync_zapret_files(&cfg.zapret).await {
-                log_w!("[STARTUP] Предупреждение: не удалось синхронизировать файлы Zapret: {}", e);
-            }
-        }
-    });
-
-    // Синхронизация полного перехвата (iptables) при старте панели: игровой режим
-    // ИЛИ режим БС — sync_full_tunnel_modes сам расставит мьютекс
-    let gaming_sync_state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
-        let cfg = gaming_sync_state.config.read().await.clone();
-        let gaming_active = cfg.gaming.enabled && cfg.gaming.mode == config::GamingMode::Compatibility;
-        let bs_active = cfg.whitelist.enabled;
-        if gaming_active || bs_active {
-            if let Ok(yaml) = tokio::fs::read_to_string(&cfg.mihomo.config_path).await {
-                let ports = routing::redir_ports(&yaml);
-                let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
-                let dns_port = api::resolve_active_dns_port(&cfg);
-                let _ = api::sync_full_tunnel_modes(&cfg, redir_port, tproxy_port, dns_port).await;
-            }
-        }
-    });
-
-    // PING-AUTO: фоновое автообновление пингов серверов (каждые 30 секунд замеряет
-    // ограниченный набор: цепочка failover + основной узел + Fastest/Fallback/PROXY).
-    // Замер через mihomo delay-тест обновляет историю нод, поэтому GET /api/servers
-    // и 3-секундный опрос UI отдают живые пинги без действий пользователя в панели.
-    let ping_auto_state = state.clone();
+    // BUG-167: сериализуем стартовую синхронизацию AdGuard + Gaming + Whitelist (iptables/config.yaml)
+    // в одну последовательную задачу с проверкой `shutdown::global()` и захватом `state.routing_lock`
+    // при вызовах `sync_full_tunnel_modes`, исключая гонки XKEEN_GAMING / XKEEN_BS при старте.
+    let startup_tunnel_sync_state = state.clone();
     tokio::spawn(async move {
         let stop = shutdown::global();
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-        }
-        loop {
-            if stop.is_cancelled() {
-                break;
-            }
-            let cfg = ping_auto_state.cfg_snapshot().await;
-            let _ = crate::mihomo::run_auto_ping_tick(&ping_auto_state.http, &cfg).await;
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
-            }
-        }
-    });
 
-    // Фоновый автоподбор лучшего узла для Google AI / Flow (Баг 53)
-    watchdog::spawn_flow_auto_select_loop(state.clone());
-
-    // Smart Watchdog для бесплатных мульти-подписок (авто-перелистывание при зависании 0 Б/с)
-    let free_sub_wd_state = state.clone();
-    tokio::spawn(async move {
-        let stop = shutdown::global();
-        loop {
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-            }
-            if stop.is_cancelled() {
-                break;
-            }
-            free_sub::check_free_sub_stall_watchdog(&free_sub_wd_state).await;
-        }
-    });
-
-    // Синхронизация AdGuard Home DNS-редиректа при старте панели
-    let adguard_sync_state = state.clone();
-    tokio::spawn(async move {
-        if crate::system::is_flash_safe_mode() && !std::path::Path::new("/opt/bin/AdGuardHome").exists() {
+        // Шаг 1 (4 с): AdGuard Home DNS-редирект
+        if !sleep_or_cancelled(stop, std::time::Duration::from_secs(4)).await {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-        let cfg = adguard_sync_state.config.read().await.clone();
-        let agh_status = adguard::get_status(&adguard_sync_state.http, &cfg.adguard).await;
-        let is_running_protected = agh_status.running && agh_status.protection_enabled;
-        let is_enabled = cfg.adguard.enabled
-            || cfg.adblock_enabled
-            || (!cfg.adguard.integration_choice_locked && is_running_protected);
-        if agh_status.running {
-            let is_wl_bs = crate::failover::is_whitelist_mode_or_bs_server(&cfg);
-            let _ = adguard::heal_adguard_live_config_for_mode(
-                &adguard_sync_state.http,
-                &cfg.adguard,
-                Some(&cfg.rci.host),
-                is_wl_bs,
-            )
-            .await;
-        }
-        if is_enabled {
-            let active_port = adguard::detect_adguard_dns_port().unwrap_or(if agh_status.dns_port > 0 { agh_status.dns_port } else { cfg.adguard.dns_port });
-            let listener_ok = adguard::test_agh_dns_listener(&cfg.adguard.host, active_port).await;
-            if listener_ok {
-                let _ = adguard::apply_adguard_iptables_async(active_port).await;
-                log_i!("[STARTUP] ✓ AdGuard Home DNS redirection to port {} applied", active_port);
-                if cfg.gaming.enabled && cfg.gaming.mode == config::GamingMode::Compatibility
-                    || cfg.whitelist.enabled
-                {
-                    // Z-09: порты парсим из config.yaml, а не хардкодим 5000/5001 —
-                    // при кастомном конфиге Mihomo правила уходили не на те порты
-                    if let Ok(yaml) = tokio::fs::read_to_string(&cfg.mihomo.config_path).await {
-                        let ports = routing::redir_ports(&yaml);
-                        let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
-                        let _ = api::sync_full_tunnel_modes(&cfg, redir_port, tproxy_port, active_port).await;
-                    }
-                }
+        if !(crate::system::is_flash_safe_mode() && !std::path::Path::new("/opt/bin/AdGuardHome").exists()) {
+            let cfg = startup_tunnel_sync_state.config.read().await.clone();
+            let agh_status = adguard::get_status(&startup_tunnel_sync_state.http, &cfg.adguard).await;
+            if stop.is_cancelled() {
+                return;
             }
-
-            // Автоматическая синхронизация AdGuard DNS upstream в config.yaml и config.json
-            if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&adguard_sync_state).await {
-                let mut needs_save = false;
-                if is_running_protected
-                    && !tx.config().adguard.integration_choice_locked
-                    && (!tx.config().adguard.enabled || tx.config().adguard.dns_port != active_port)
-                {
-                    tx.config_mut().adguard.enabled = true;
-                    tx.config_mut().adguard.dns_port = active_port;
-                    needs_save = true;
-                }
-                if let Ok(raw_yaml) = tx.read_yaml().await {
-                    if !raw_yaml.contains("AUTO-ADGUARD-DNS-BEGIN") {
-                        if let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) {
-                            let _ = tx.set_yaml(new_yaml);
-                            needs_save = true;
+            let is_running_protected = agh_status.running && agh_status.protection_enabled;
+            let is_enabled = cfg.adguard.enabled
+                || cfg.adblock_enabled
+                || (!cfg.adguard.integration_choice_locked && is_running_protected);
+            if agh_status.running {
+                let is_wl_bs = crate::failover::is_whitelist_mode_or_bs_server(&cfg);
+                let _ = adguard::heal_adguard_live_config_for_mode(
+                    &startup_tunnel_sync_state.http,
+                    &cfg.adguard,
+                    Some(&cfg.rci.host),
+                    is_wl_bs,
+                )
+                .await;
+            }
+            if is_enabled {
+                let active_port = adguard::detect_adguard_dns_port().unwrap_or(if agh_status.dns_port > 0 { agh_status.dns_port } else { cfg.adguard.dns_port });
+                let listener_ok = adguard::test_agh_dns_listener(&cfg.adguard.host, active_port).await;
+                if listener_ok {
+                    let _ = adguard::apply_adguard_iptables_async(active_port).await;
+                    log_i!("[STARTUP] ✓ AdGuard Home DNS redirection to port {} applied", active_port);
+                    if cfg.gaming.enabled && cfg.gaming.mode == config::GamingMode::Compatibility
+                        || cfg.whitelist.enabled
+                    {
+                        let _rl = startup_tunnel_sync_state.routing_lock.lock().await;
+                        if let Ok(yaml) = tokio::fs::read_to_string(&cfg.mihomo.config_path).await {
+                            let ports = routing::redir_ports(&yaml);
+                            let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
+                            let _ = api::sync_full_tunnel_modes(&cfg, redir_port, tproxy_port, active_port).await;
                         }
                     }
                 }
-                if needs_save {
-                    let _ = tx.commit_and_reload().await;
-                    log_i!("[STARTUP] ✓ AdGuard Home DNS upstream synced into Mihomo config");
+
+                if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&startup_tunnel_sync_state).await {
+                    let mut needs_save = false;
+                    if is_running_protected
+                        && !tx.config().adguard.integration_choice_locked
+                        && (!tx.config().adguard.enabled || tx.config().adguard.dns_port != active_port)
+                    {
+                        tx.config_mut().adguard.enabled = true;
+                        tx.config_mut().adguard.dns_port = active_port;
+                        needs_save = true;
+                    }
+                    if let Ok(raw_yaml) = tx.read_yaml().await {
+                        if !raw_yaml.contains("AUTO-ADGUARD-DNS-BEGIN") {
+                            if let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) {
+                                let _ = tx.set_yaml(new_yaml);
+                                needs_save = true;
+                            }
+                        }
+                    }
+                    if needs_save {
+                        let _ = tx.commit_and_reload().await;
+                        log_i!("[STARTUP] ✓ AdGuard Home DNS upstream synced into Mihomo config");
+                    }
                 }
-            }
-        } else {
-            // AdGuard явно выключен в конфиге — гасим осиротевший процесс (например после бута Entware),
-            // снимаем редирект XKEEN_ADGUARD и убираем мёртвый AUTO-ADGUARD-DNS из config.yaml Mihomo.
-            let mihomo_restore_port =
-                adguard::resolve_adguard_restore_port(None, &cfg.mihomo.config_path);
-            let _ = adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
-            let proc_running = agh_status.running
-                || tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
-                    .await
-                    .unwrap_or(false);
-            if proc_running {
-                log_i!("[STARTUP] AdGuard Home выключен в конфиге, но процесс запущен — выгружаем из ОЗУ...");
-                let _ = adguard::service_action("stop").await;
-            }
-            if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&adguard_sync_state).await {
-                if let Ok(raw_yaml) = tx.read_yaml().await {
-                    if raw_yaml.contains("AUTO-ADGUARD-DNS-BEGIN") {
-                        if let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) {
-                            if tx.set_yaml(new_yaml).is_ok() {
-                                let _ = tx.commit_and_reload().await;
-                                log_i!("[STARTUP] ✓ Удалён осиротевший AUTO-ADGUARD-DNS из Mihomo config");
+            } else {
+                let mihomo_restore_port =
+                    adguard::resolve_adguard_restore_port(None, &cfg.mihomo.config_path);
+                let _ = adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
+                let proc_running = agh_status.running
+                    || tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
+                        .await
+                        .unwrap_or(false);
+                if proc_running {
+                    log_i!("[STARTUP] AdGuard Home выключен в конфиге, но процесс запущен — выгружаем из ОЗУ...");
+                    let _ = adguard::service_action("stop").await;
+                }
+                if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&startup_tunnel_sync_state).await {
+                    if let Ok(raw_yaml) = tx.read_yaml().await {
+                        if raw_yaml.contains("AUTO-ADGUARD-DNS-BEGIN") {
+                            if let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) {
+                                if tx.set_yaml(new_yaml).is_ok() {
+                                    let _ = tx.commit_and_reload().await;
+                                    log_i!("[STARTUP] ✓ Удалён осиротевший AUTO-ADGUARD-DNS из Mihomo config");
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    });
 
-    // Синхронизация режима обхода белых списков (100% full tunnel) при старте панели
-    let wl_sync_state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-        // Баг 4: ждём ответа Mihomo (до ~30 с дополнительно); «не ответил» ≠ «не БС»
+        // Шаг 2 (~7 с): синхронизация полного перехвата (Gaming / БС) под routing_lock
+        if !sleep_or_cancelled(stop, std::time::Duration::from_secs(3)).await {
+            return;
+        }
+        {
+            let _rl = startup_tunnel_sync_state.routing_lock.lock().await;
+            let cfg = startup_tunnel_sync_state.config.read().await.clone();
+            let gaming_active = cfg.gaming.enabled && cfg.gaming.mode == config::GamingMode::Compatibility;
+            let bs_active = cfg.whitelist.enabled;
+            if gaming_active || bs_active {
+                if let Ok(yaml) = tokio::fs::read_to_string(&cfg.mihomo.config_path).await {
+                    let ports = routing::redir_ports(&yaml);
+                    let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
+                    let dns_port = api::resolve_active_dns_port(&cfg);
+                    let _ = api::sync_full_tunnel_modes(&cfg, redir_port, tproxy_port, dns_port).await;
+                }
+            }
+        }
+
+        // Синхронизация режима обхода белых списков (100% full tunnel) при старте панели (~8 с)
+        if !sleep_or_cancelled(stop, std::time::Duration::from_secs(1)).await {
+            return;
+        }
         let mut mihomo_answered = false;
         let mut active_srv: Option<mihomo::Server> = None;
         for attempt in 0..7 {
-            let cfg = wl_sync_state.config.read().await.clone();
-            match mihomo::get_active_server(&wl_sync_state.http, &cfg).await {
+            if stop.is_cancelled() {
+                return;
+            }
+            let cfg = startup_tunnel_sync_state.config.read().await.clone();
+            match mihomo::get_active_server(&startup_tunnel_sync_state.http, &cfg).await {
                 Ok(s) => {
                     mihomo_answered = true;
                     active_srv = s;
                     break;
                 }
-                Err(_) if attempt < 6 => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+                Err(_) if attempt < 6 => {
+                    if !sleep_or_cancelled(stop, std::time::Duration::from_secs(5)).await {
+                        return;
+                    }
+                }
                 Err(e) => log_w!("[STARTUP] Mihomo не ответил, авто-восстановление игрового режима отложено: {}", e),
             }
+        }
+        if stop.is_cancelled() {
+            return;
         }
         if mihomo_answered {
             let mut reloaded_and_closed = false;
             {
-                if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&wl_sync_state).await {
+                if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&startup_tunnel_sync_state).await {
                     if let Ok(current_yaml) = tx.read_yaml().await {
                         let cfg_snapshot = tx.config().clone();
                         match reconcile_startup_yaml(&current_yaml, &cfg_snapshot) {
@@ -843,9 +1074,9 @@ async fn main() {
                 }
             }
             if reloaded_and_closed {
-                let cfg_snap = wl_sync_state.cfg_snapshot().await;
+                let cfg_snap = startup_tunnel_sync_state.cfg_snapshot().await;
                 let closed = mihomo::close_server_connections(
-                    &wl_sync_state.http,
+                    &startup_tunnel_sync_state.http,
                     &cfg_snap,
                     crate::routing::WHITELIST_GROUP_NAME,
                 )
@@ -858,8 +1089,8 @@ async fn main() {
                     );
                 }
             }
-            let cfg_after = wl_sync_state.cfg_snapshot().await;
-            let current_primary_now = mihomo::get_proxies(&wl_sync_state.http, &cfg_after)
+            let cfg_after = startup_tunnel_sync_state.cfg_snapshot().await;
+            let current_primary_now = mihomo::get_proxies(&startup_tunnel_sync_state.http, &cfg_after)
                 .await
                 .ok()
                 .and_then(|p| {
@@ -870,8 +1101,8 @@ async fn main() {
             let effective_startup_primary = current_primary_now
                 .as_deref()
                 .filter(|s| !(cfg_after.whitelist.enabled && s.trim().eq_ignore_ascii_case("DIRECT")));
-            mihomo::restore_active_selectors_after_reload(&wl_sync_state.http, &cfg_after, effective_startup_primary).await;
-            active_srv = match mihomo::get_active_server(&wl_sync_state.http, &cfg_after).await {
+            mihomo::restore_active_selectors_after_reload(&startup_tunnel_sync_state.http, &cfg_after, effective_startup_primary).await;
+            active_srv = match mihomo::get_active_server(&startup_tunnel_sync_state.http, &cfg_after).await {
                 Ok(s) => s,
                 Err(_) => active_srv,
             };
@@ -880,7 +1111,7 @@ async fn main() {
             }
         }
         let (active_id, is_bs, restore_gaming) = {
-            let cfg = wl_sync_state.config.read().await;
+            let cfg = startup_tunnel_sync_state.config.read().await;
             let active_id = active_srv.as_ref().map(|s| s.id.clone()).unwrap_or_default();
             let is_bs = active_srv
                 .as_ref()
@@ -890,14 +1121,12 @@ async fn main() {
             (active_id, is_bs, restore)
         };
         if !active_id.is_empty() {
-            let _ = api::sync_whitelist_mode_tunnel(&wl_sync_state, &active_id).await;
+            let _ = api::sync_whitelist_mode_tunnel(&startup_tunnel_sync_state, &active_id).await;
         }
 
-        // BS-FIX: страховочный повтор полного перехвата БС (8-я секунда) —
-        // гарантирует XKEEN_BS даже если 7-секундный общий синк отработал раньше,
-        // чем поднят firewall KeeneticOS (правила восстановит и NDM-хук)
         if is_bs {
-            let cfg = wl_sync_state.cfg_snapshot().await;
+            let _rl = startup_tunnel_sync_state.routing_lock.lock().await;
+            let cfg = startup_tunnel_sync_state.cfg_snapshot().await;
             if cfg.whitelist.enabled {
                 if let Ok(yaml) = tokio::fs::read_to_string(&cfg.mihomo.config_path).await {
                     let ports = routing::redir_ports(&yaml);
@@ -909,11 +1138,8 @@ async fn main() {
             }
         }
 
-        // Авто-восстановление игрового режима при перезагрузке роутера:
-        // только если Mihomo ответил и активный узел точно не БС (с учётом подписок)
         if restore_gaming {
-            // Атомарно: флаги и правила Mihomo применяются вместе, при ошибке reload — откат
-            match api::commit_config_with_routing(&wl_sync_state, |c| {
+            match api::commit_config_with_routing(&startup_tunnel_sync_state, |c| {
                 c.gaming.enabled = true;
                 c.whitelist.gaming_suspended = false;
             })
@@ -921,6 +1147,7 @@ async fn main() {
             {
                 Ok((current_cfg, new_yaml)) => {
                     log_i!("[STARTUP] ✓ Игровой режим автоматически восстановлен после перезагрузки (активный узел не является [БС])");
+                    let _rl = startup_tunnel_sync_state.routing_lock.lock().await;
                     let ports = crate::routing::redir_ports(&new_yaml);
                     let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
                     let dns_port = crate::api::resolve_active_dns_port(&current_cfg);
@@ -931,114 +1158,16 @@ async fn main() {
             }
         }
 
-        // Автозаполнение бесплатных пулов (`free_wl` / `free_vpn`) при чистом старте:
-        // если провайдер зарегистрирован в config.yaml, но его файл providers/<id>.yaml отсутствует
-        // или пуст (< 16 байт), засеиваем из встроенного офлайн-seed (без привязки к cfg.whitelist.enabled),
-        // перезагружаем провайдер в Mihomo и запускаем фоновый добор.
-        let _ = free_sub::bootstrap_empty_free_providers_from_seed(&wl_sync_state).await;
-    });
-
-    // Авто-миграция и плановое авто-обновление мобильных подписок (чистые имена серверов)
-    let mobile_sub_state = state.clone();
-    tokio::spawn(async move {
-        let stop = shutdown::global();
-        // Ожидание старта Mihomo
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(12)) => {}
-        }
-        log_i!("[STARTUP] Запуск начальной проверки и синхронизации мобильных подписок...");
-        let migrated = api::sync_all_mobile_providers(&mobile_sub_state).await;
-        if migrated > 0 {
-            log_i!("[STARTUP] ✓ Синхронизировано мобильных подписок: {migrated}");
-        }
-
-        // Периодическое обновление остатка квот и подписок каждый час (3600 сек)
-        // с быстрым повтором при ошибке/недоступности сети.
-        loop {
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {}
-            }
-            if stop.is_cancelled() || failover::is_shutdown() {
-                break;
-            }
-            log_i!("[QUOTA-SYNC] Плановое обновление квот и подписок (1h)...");
-            let updated = api::sync_all_mobile_providers(&mobile_sub_state).await;
-            if updated == 0 {
-                // Если ни одна подписка не обновилась (сеть лежала или переключался туннель), ретрай через 2 минуты
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {}
-                }
-                if !stop.is_cancelled() && !failover::is_shutdown() {
-                    log_i!("[QUOTA-SYNC] Повторная попытка обновления квот через 2 мин...");
-                    let _ = api::sync_all_mobile_providers(&mobile_sub_state).await;
-                }
-            }
+        if !stop.is_cancelled() {
+            let _ = free_sub::bootstrap_empty_free_providers_from_seed(&startup_tunnel_sync_state).await;
         }
     });
 
-    // Начальная быстрая синхронизация известных бандлов IP принудительно проксируемых доменов с geo_override
-    let sync_state = state.clone();
-    tokio::spawn(async move {
-        // Задержка и ожидание готовности роутера/DNS после перезагрузки
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        wait_for_router_ready(&sync_state).await;
-
-        let cfg = sync_state.cfg_snapshot().await;
-        override_sync::load_cached_auto_cdns();
-        log_i!("[STARTUP] Быстрая синхронизация известных CDN бандлов и игровых доменов с geo_override...");
-        if let Err(e) = override_sync::sync_from_config(&cfg, &[]).await {
-            log_w!("[STARTUP] Ошибка быстрой синхронизации geo_override: {}", e);
-        } else {
-            log_i!("[STARTUP] ✓ Быстрая синхронизация geo_override завершена");
-        }
-    });
-
-    // Еженедельное плановое сканирование CDN (каждый понедельник в 05:00 утра)
-    let weekly_state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            let wait_dur = duration_until_next_monday_5am();
-            let next_run = chrono::Local::now() + chrono::Duration::from_std(wait_dur).unwrap_or_default();
-            log_i!("[CDN-SCHEDULE] Следующее еженедельное сканирование CDN запланировано на {}", next_run.format("%Y-%m-%d %H:%M:%S"));
-
-            let stop = shutdown::global();
-            let mut elapsed = std::time::Duration::ZERO;
-            while elapsed < wait_dur {
-                if stop.is_cancelled() || failover::is_shutdown() {
-                    return;
-                }
-                let step = std::cmp::min(std::time::Duration::from_secs(10), wait_dur - elapsed);
-                tokio::select! {
-                    _ = stop.cancelled() => return,
-                    _ = tokio::time::sleep(step) => {}
-                }
-                elapsed += step;
-            }
-            if stop.is_cancelled() || failover::is_shutdown() {
-                return;
-            }
-
-            let (cfg_snapshot, domains, proxy_url) = {
-                let cfg = weekly_state.config.read().await;
-                let domains = weekly_scan_inputs(&cfg);
-                let proxy_url = cfg.mihomo_proxy_url();
-                ((**cfg).clone(), domains, proxy_url)
-            };
-            if !domains.is_empty() {
-                log_i!("[CDN-SCHEDULE] ⏰ Запуск планового еженедельного сканирования CDN (понедельник 05:00)...");
-                let by_source = cdn_discovery::discover_cdns_by_source(&domains, &proxy_url).await;
-                override_sync::sync_cached_auto_cdns_by_source(&by_source);
-                if let Err(e) = override_sync::sync_from_config(&cfg_snapshot, &[]).await {
-                    log_w!("[CDN-SCHEDULE] Ошибка плановой синхронизации geo_override: {}", e);
-                } else {
-                    log_i!("[CDN-SCHEDULE] ✓ Плановое еженедельное сканирование CDN успешно завершено");
-                }
-            }
-        }
-    });
+    // PING-AUTO: фоновые задачи пинга, Flow, free_sub, мобильных подписок и geo_override/CDN (BUG-229)
+    spawn_ping_and_free_sub_tasks(state.clone());
+    watchdog::spawn_flow_auto_select_loop(state.clone());
+    spawn_mobile_sub_sync_task(state.clone());
+    spawn_geo_override_and_cdn_tasks(state.clone());
 
     let app = build_app_router(state.clone());
 
@@ -1163,6 +1292,7 @@ async fn main() {
         }
     }
 
+    api::flush_zapret_saved_bytes(&state).await;
     state.multiwan.shutdown().await;
     state.vkturn.stop().await;
     antigravity::shutdown();
@@ -1263,6 +1393,7 @@ async fn ensure_wan_panel_drop(port: u16) {
     insert_jump.extend(jump_args.iter().skip(1).cloned());
 
     let _ = tokio::task::spawn_blocking(move || {
+        let _nf_lock = system::acquire_netfilter_lock_blocking();
         let apply_with = |run: fn(&[&str]) -> bool| {
             let _ = run(&["-N", "XKEEN_PANEL_GUARD"]);
             let _ = run(&["-F", "XKEEN_PANEL_GUARD"]);
@@ -1423,7 +1554,7 @@ mod regression_bug_4_tests {
     fn startup_wl_block() -> &'static str {
         let src = include_str!("main.rs");
         let start = src.find("// Синхронизация режима обхода белых списков (100% full tunnel)").expect("начало блока");
-        let end = start + src[start..].find("// Авто-миграция и плановое").expect("конец блока");
+        let end = start + src[start..].find("// PING-AUTO:").expect("конец блока");
         &src[start..end]
     }
 
@@ -1448,7 +1579,7 @@ mod init_script_tests {
         let script = init_script_content(1001);
         assert!(script.contains("wait_for_opt()"));
         assert!(script.contains("while [ \"$attempt\" -lt 120 ]; do"));
-        assert!(script.contains("sleep 0.5"));
+        assert!(script.contains("sleep 0.5 2>/dev/null || sleep 1"));
         assert!(script.contains("ensure_xkeen()"));
         assert!(script.contains("fd_out=true sh \"$XKEEN_INIT\" start on"));
         assert!(script.contains("Mihomo did not start in 60 seconds"));
@@ -1563,6 +1694,17 @@ mod architecture_invariant_tests {
             "Обнаружен прямой вызов {needle} вне transaction.rs и AppState::update_config*:\n{}",
             violations.join("\n")
         );
+
+        // BUG-230: core-модули (transaction.rs, watchdog.rs, zapret.rs) не должны зависеть от crate::api::
+        for core_rel in ["transaction.rs", "watchdog.rs", "zapret.rs"] {
+            let core_path = src_root.join(core_rel);
+            let core_content = std::fs::read_to_string(&core_path).unwrap();
+            let prod_part = core_content.split("#[cfg(test)]").next().unwrap_or(&core_content);
+            assert!(
+                !prod_part.contains("crate::api::"),
+                "{core_rel}: обнаружена запрещённая зависимость core -> api (BUG-230)"
+            );
+        }
 
         // Обходим ВСЕ .rs файлы в backend/src/ и проверяем:
         // 1) отсутствие #[cfg(test)] выше рабочей функции (для всех файлов без исключения),
@@ -1792,5 +1934,35 @@ mod architecture_invariant_tests {
         assert!(!super::should_log_http_request("/api/logs/tail", true));
         assert!(super::should_log_http_request("/api/settings", true));
         assert!(super::should_log_http_request("/api/servers/switch", true));
+    }
+
+    #[test]
+    fn regression_config_routing_guard_drops_routing_before_config() {
+        let src = include_str!("main.rs");
+        let start = src.find("pub struct ConfigRoutingGuard").expect("ConfigRoutingGuard");
+        let block: String = src
+            .get(start..)
+            .unwrap_or("")
+            .chars()
+            .take(260)
+            .collect();
+        let r_pos = block.find("pub _routing:").expect("_routing field");
+        let c_pos = block.find("pub _config:").expect("_config field");
+        assert!(r_pos < c_pos, "ConfigRoutingGuard must declare _routing before _config for LIFO drop order");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_167_startup_sleep_exits_immediately_on_shutdown() {
+        let token = crate::shutdown::CancellationToken::new();
+        let t_cancel = token.clone();
+        let t0 = std::time::Instant::now();
+        let task = tokio::spawn(async move {
+            super::sleep_or_cancelled(&token, std::time::Duration::from_secs(30)).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        t_cancel.cancel();
+        let completed = task.await.unwrap();
+        assert!(!completed, "sleep_or_cancelled must return false when cancelled");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
     }
 }

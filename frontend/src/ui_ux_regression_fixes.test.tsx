@@ -14,9 +14,14 @@ import ShareNodeModal from './components/ShareNodeModal'
 import Dashboard from './components/Dashboard'
 import Help from './components/Help'
 import Devices from './components/Devices'
-
-// @ts-ignore
-globalThis.IS_REACT_ACT_ENVIRONMENT = true
+import type { DpiTestResult, ProcessInfo } from './types'
+import {
+  makeProcessInfo,
+  makeServerInfo,
+  makeStatusInfo,
+  makeTaskManagerSnapshot,
+  makeZapretStatus,
+} from './test/fixtures'
 
 async function flushMicrotasks() {
   await act(async () => {
@@ -50,15 +55,15 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
   }
 
   it('PoliciesMap does not crash on incomplete API response', async () => {
-    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({} as any)
+    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({})
     const notify = vi.fn()
     await mount(<PoliciesMap notify={notify} />)
     expect(container.textContent).toContain('Визуальная карта маршрутизации Keenetic')
   })
 
   it('XboxDns does not crash on check DNS click when results are missing', async () => {
-    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({ servers: [] } as any)
-    vi.spyOn(api, 'apiPost').mockResolvedValueOnce({ timestamp: '12:00:00' } as any)
+    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({ servers: [] })
+    vi.spyOn(api, 'apiPost').mockResolvedValueOnce({ timestamp: '12:00:00' })
     const notify = vi.fn()
     await mount(<XboxDns notify={notify} />)
     const btn = container.querySelector('[data-testid="xbox-dns-check-btn"]') as HTMLButtonElement
@@ -71,8 +76,8 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
   })
 
   it('RulesViewer does not crash on YouTube chip click when matched_rule is missing', async () => {
-    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({ rules: [] } as any)
-    vi.spyOn(api, 'apiPost').mockResolvedValueOnce({ target_group: 'PROXY' } as any)
+    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({ rules: [] })
+    vi.spyOn(api, 'apiPost').mockResolvedValueOnce({ target_group: 'PROXY' })
     const notify = vi.fn()
     await mount(<RulesViewer notify={notify} />)
     const chip = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('YouTube'))!
@@ -85,8 +90,8 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
   })
 
   it('Diagnostics does not crash when dnsResult.resolved_ips is missing', async () => {
-    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({ status: 'ok', checks: [] } as any)
-    vi.spyOn(api, 'apiPost').mockResolvedValueOnce({ domain: 'example.com', is_poisoned: false, http_direct_ok: true } as any)
+    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({ status: 'ok', checks: [] })
+    vi.spyOn(api, 'apiPost').mockResolvedValueOnce({ domain: 'example.com', is_poisoned: false, http_direct_ok: true })
     const notify = vi.fn()
     await mount(<Diagnostics notify={notify} />)
     const btn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Проверить домен'))!
@@ -100,9 +105,10 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
 
   it('ZapretMainCard does not crash when testResult youtube/discord are missing and hides empty PID', async () => {
     const handleTestDpi = vi.fn()
+    const partialTestResult = {} as DpiTestResult
     await mount(
       <ZapretMainCard
-        status={{ installed: true, running: true, fw_active: false, engine: 'v2' } as any}
+        status={makeZapretStatus({ installed: true, running: true, iptables_active: false, engine: 'v2' })}
         isRunning={true}
         isInstalled={true}
         activeEngine="v2"
@@ -117,7 +123,7 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
         stepLog={null}
         setStepLog={vi.fn()}
         testingDpi={false}
-        testResult={{ youtube: undefined, discord: undefined } as any}
+        testResult={partialTestResult}
         showHostsEditor={false}
         setShowHostsEditor={vi.fn()}
         hostsDraft=""
@@ -150,14 +156,13 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
   })
 
   it('TaskManager renders — instead of undefined КБ when mem_rss_kb is missing', async () => {
-    vi.spyOn(api, 'apiGet').mockResolvedValueOnce({
-      total_count: 1,
-      cpu_percent: 10,
-      mem_total_kb: 102400,
-      mem_used_kb: 51200,
-      uptime_secs: 600,
-      processes: [{ pid: 42, ppid: 1, user: 'root', state: 'S', cpu_percent: 1.2, mem_percent: 0.5, threads: 1, name: 'mihomo', command: 'mihomo' }],
-    } as any)
+    const procWithoutRss: ProcessInfo = {
+      ...makeProcessInfo({ pid: 42, name: 'mihomo', cmdline: 'mihomo' }),
+      mem_rss_kb: undefined as unknown as number,
+    }
+    vi.spyOn(api, 'apiGet').mockResolvedValueOnce(
+      makeTaskManagerSnapshot({ processes: [procWithoutRss] })
+    )
     await mount(<TaskManager notify={vi.fn()} />)
     expect(container.textContent).toContain('mihomo')
     expect(container.textContent).not.toMatch(/undefined\s*КБ/i)
@@ -166,9 +171,9 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
   it('ConnectionsViewer does not crash on Активные filter click with incomplete connection data', async () => {
     vi.spyOn(api, 'apiGet').mockImplementation(async (url) => {
       if (url === 'connections') {
-        return { connections: [{ id: 'c1', download: 10, upload: 5, start: new Date().toISOString() }] } as any
+        return { connections: [{ id: 'c1', download: 10, upload: 5, start: new Date().toISOString() }] }
       }
-      return {} as any
+      return {}
     })
     await mount(<ConnectionsViewer notify={vi.fn()} />)
     const activeBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Активные'))!
@@ -195,7 +200,7 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
         isOpen={true}
         onClose={onClose}
         notify={vi.fn()}
-        server={{ id: 's1', name: 'DE Frankfurt', protocol: 'vless', host: '1.2.3.4', port: 443, ping_ms: 50, is_active: true } as any}
+        server={makeServerInfo({ id: 's1', name: 'NL Amsterdam', protocol: 'vless', host: '1.2.3.4', port: 443, ping_ms: 50, is_active: true })}
       />
     )
     await act(async () => {
@@ -205,17 +210,21 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
   })
 
   it('Dashboard formats ISO last_test.timestamp into readable local time', async () => {
-    vi.spyOn(api, 'apiGet').mockResolvedValue({ servers: [], traffic: {}, providers: [] } as any)
+    vi.spyOn(api, 'apiGet').mockResolvedValue({ servers: [], traffic: {}, providers: [] })
     await mount(
       <Dashboard
-        status={{
-          xkeen_running: true,
-          active_server: 's1',
+        status={makeStatusInfo({
+          service_running: true,
+          active_server: { id: 's1', name: 'NL-1', ping_ms: 40 },
           failover: {
             enabled: true,
-            last_test: { success: true, target_name: 'NL-1', timestamp: '2026-11-14T14:37:14.914Z' },
+            ping_threshold_ms: 300,
+            priority_server: 's1',
+            auto_restore_priority: true,
+            interval_secs: 15,
+            last_test: { success: true, target_name: 'NL-1', timestamp: '2026-11-14T14:37:14.914Z', elapsed_secs: 1 },
           },
-        } as any}
+        })}
         notify={vi.fn()}
         refresh={vi.fn()}
       />
@@ -231,7 +240,7 @@ describe('UI/UX & P0 Crash Anti-Regression Tests', () => {
   })
 
   it('Devices does not crash with TypeError when /api/routing or /api/devices return partial objects', async () => {
-    vi.spyOn(api, 'apiGet').mockImplementation(async () => ({}) as any)
+    vi.spyOn(api, 'apiGet').mockImplementation(async () => ({}))
     await mount(<Devices notify={vi.fn()} />)
     expect(container.textContent).toContain('Нет устройств в сети')
   })

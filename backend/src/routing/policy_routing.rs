@@ -363,10 +363,14 @@ pub fn apply_assignments(
         if ip.is_empty() || ip == "0.0.0.0" {
             continue;
         }
+        // BUG-139: невалидный IP/CIDR пропускаем до создания группы, чтобы не оставлять осиротевшую группу.
         let remove = match &a.server {
             None => true,
             Some(s) => s.trim().is_empty() || s.trim() == "default",
         };
+        if !remove && !crate::config::is_valid_ip_or_cidr(ip) {
+            continue;
+        }
         if remove {
             if pinned_ips.iter().any(|p| p == ip) {
                 // BS-PIN: группу сохраняем как есть (на неё ссылается whitelist-правило
@@ -401,13 +405,24 @@ pub fn apply_assignments(
 
     let mut content = remove_blocks(yaml);
 
+    // BUG-139: ищем верхнеуровневые секции построчно, чтобы не матчить `# proxy-groups:` / `# rules:` в комментариях.
+    let find_top_section_end = |text: &str, header: &str| -> Option<usize> {
+        let mut offset = 0usize;
+        for line in text.split_inclusive('\n') {
+            let trimmed_eol = line.trim_end_matches(['\r', '\n']);
+            if !line.starts_with(' ') && !line.starts_with('\t') && trimmed_eol.trim_end() == header {
+                return Some(offset + trimmed_eol.len());
+            }
+            offset += line.len();
+        }
+        None
+    };
+
     let groups_sorted: Vec<String> = groups_by_ip.values().cloned().collect();
     if !groups_sorted.is_empty() {
         let block = format!("{GROUPS_BEGIN}\n{}\n{GROUPS_END}\n", groups_sorted.join("\n"));
-        let pos = content
-            .find("proxy-groups:")
-            .ok_or("В config.yaml нет секции proxy-groups:")?
-            + "proxy-groups:".len();
+        let pos = find_top_section_end(&content, "proxy-groups:")
+            .ok_or("В config.yaml нет секции proxy-groups:")?;
         let prefix = if content[..pos].ends_with('\n') { "" } else { "\n" };
         content = format!("{}{prefix}{}\n{}", &content[..pos], block, &content[pos..]);
     }
@@ -419,7 +434,8 @@ pub fn apply_assignments(
         .collect();
     if !rules_sorted.is_empty() {
         let block = format!("{RULES_BEGIN}\n{}\n{RULES_END}\n", rules_sorted.join("\n"));
-        let pos = content.find("rules:").ok_or("В config.yaml нет секции rules:")? + "rules:".len();
+        let pos = find_top_section_end(&content, "rules:")
+            .ok_or("В config.yaml нет секции rules:")?;
         let prefix = if content[..pos].ends_with('\n') { "" } else { "\n" };
         content = format!("{}{prefix}{}\n{}", &content[..pos], block, &content[pos..]);
     }
@@ -433,8 +449,15 @@ pub fn regex_escape(s: &str) -> String {
 }
 
 /// Подстрочный OR-regex для exclude-filter провайдеров (надёжнее к эмодзи/вариант-селекторам).
+/// BUG-040: фильтруем пустые/пробельные элементы, иначе `BadNode|` в Go regexp матчит любую строку.
 fn filter_line(ignore: &[String]) -> String {
-    ignore.iter().map(|s| regex_escape(s.trim())).collect::<Vec<_>>().join("|")
+    ignore
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(regex_escape)
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// Имена статических прокси из секции proxies верхнего уровня.
@@ -491,6 +514,7 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
     let rendered = |indent: &str| format!("{indent}exclude-filter: '{}'", filter.replace('\'', "''"));
 
     let mut out: Vec<String> = Vec::with_capacity(yaml.lines().count() + 16);
+    let mut in_proxy_groups = false;
     let mut in_target = false;
     let mut filter_done = false;
     let mut proxies_done = false;
@@ -502,7 +526,26 @@ pub fn apply_ignore_to_groups(yaml: &str, ignore: &[String]) -> Result<String, S
     for line in yaml.lines() {
         let indent_len = line.len() - line.trim_start().len();
         let trimmed = line.trim();
-        let is_group_start = trimmed.starts_with("- name:") && indent_len <= 4;
+        let is_top_section = !line.starts_with(' ') && !trimmed.is_empty() && !trimmed.starts_with('#');
+        if is_top_section {
+            if in_target {
+                if !filter_done && !filter.is_empty() {
+                    out.push(rendered("    "));
+                }
+                if use_explicit && !proxies_done && !kept.is_empty() {
+                    push_proxies_block(&mut out, &kept);
+                }
+                if !use_explicit && !include_seen && (!has_use_in_group || !kept.is_empty()) && !has_empty_use_fallback {
+                    out.push("    include-all: true".to_string());
+                }
+                in_target = false;
+                in_old_proxies_list = false;
+            }
+            in_proxy_groups = trimmed == "proxy-groups:";
+            out.push(line.to_string());
+            continue;
+        }
+        let is_group_start = in_proxy_groups && trimmed.starts_with("- name:") && indent_len <= 4;
         let is_target_start = is_group_start && matches!(
             trimmed,
             "- name: Fastest"
@@ -678,6 +721,35 @@ mod tests {
         assert_eq!(format_src_ip_cidr("not-an-ip"), None);
         assert_eq!(format_src_ip_cidr("192.168.1.1/99"), None);
         assert_eq!(format_src_ip_cidr(""), None);
+    }
+
+    #[test]
+    fn regression_bug_040_ignore_filter_strips_empty_and_stays_in_proxy_groups() {
+        let yaml = concat!(
+            "proxies:\n",
+            "  - name: Fastest\n",
+            "    type: vless\n",
+            "    server: 1.2.3.4\n",
+            "  - name: NodeA\n",
+            "    type: vless\n",
+            "    server: 1.2.3.5\n",
+            "  - name: NodeB\n",
+            "    type: vless\n",
+            "    server: 1.2.3.6\n",
+            "proxy-groups:\n",
+            "  - name: Fastest\n",
+            "    type: url-test\n",
+            "    include-all: true\n",
+            "rules:\n",
+            "  - MATCH,Fastest\n",
+        );
+        let ignore = vec!["NodeA".to_string(), "".to_string(), "  ".to_string()];
+        let out = apply_ignore_to_groups(yaml, &ignore).expect("apply_ignore_to_groups ok");
+        assert!(out.contains("exclude-filter: 'NodeA'"), "should contain exact NodeA filter: {out}");
+        assert!(!out.contains("NodeA|"), "empty alternatives must not leak into exclude-filter: {out}");
+        // Секция `proxies:` (в частности прокси с именем Fastest) не должна модифицироваться
+        let proxies_part = out.split("proxy-groups:").next().unwrap_or("");
+        assert!(!proxies_part.contains("exclude-filter:"), "proxies section must not be touched: {proxies_part}");
     }
 }
 

@@ -16,8 +16,9 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 
   // 2. Fallback через document.execCommand('copy') для HTTP
+  let ta: HTMLTextAreaElement | null = null
   try {
-    const ta = document.createElement('textarea')
+    ta = document.createElement('textarea')
     ta.value = text
     ta.setAttribute('readonly', '')
     ta.style.position = 'fixed'
@@ -27,10 +28,12 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     document.body.appendChild(ta)
     ta.focus()
     ta.select()
-    const success = document.execCommand('copy')
-    document.body.removeChild(ta)
-    return success
+    return document.execCommand('copy')
   } catch {
     return false
+  } finally {
+    if (ta && ta.parentNode) {
+      ta.parentNode.removeChild(ta)
+    }
   }
 }

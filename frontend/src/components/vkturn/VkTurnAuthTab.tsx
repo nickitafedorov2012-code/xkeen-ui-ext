@@ -9,6 +9,7 @@ import {
   saveVkTurnConfig,
 } from '../../api'
 import { generateQrSvg } from '../../utils/qrCode'
+import { copyToClipboard } from '../../utils/clipboard'
 import { errMessage, parseVkAuthInput, VK_AUTH_URL } from './vkturnHelpers'
 import { BanDisclaimerModal } from './BanDisclaimerModal'
 
@@ -111,7 +112,7 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
   const requestModeChange = (patch: { vk_auth_mode?: string; vk_hash_mode?: string }) => {
     const wantsAutoJs = patch.vk_auth_mode === 'auto_js' || patch.vk_hash_mode === 'auto_js'
     if (wantsAutoJs && !status.ban_disclaimer_accepted) {
-      setPendingModeChange({ vk_auth_mode: 'auto_js', vk_hash_mode: 'auto_js' })
+      setPendingModeChange(patch)
       setDisclaimerOpen(true)
       return
     }
@@ -253,9 +254,13 @@ export function VkTurnAuthTab({ status, notify, onRefreshStatus }: VkTurnAuthTab
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(VK_AUTH_URL)
-                      notify('Ссылка авторизации скопирована')
+                    onClick={async () => {
+                      const ok = await copyToClipboard(VK_AUTH_URL)
+                      if (ok) {
+                        notify('Ссылка авторизации скопирована')
+                      } else {
+                        notify('Не удалось скопировать ссылку авторизации', true)
+                      }
                     }}
                     style={{ whiteSpace: 'nowrap' }}
                   >

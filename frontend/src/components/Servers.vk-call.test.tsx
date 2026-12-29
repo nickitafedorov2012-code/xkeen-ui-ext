@@ -126,11 +126,10 @@ describe('regression_vkturn_25_frontend — Block B cross-panel integration', ()
 
       // Check provider modal hides vkturn
       const subBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Подписки'))
-      if (subBtn) {
-        await act(async () => { subBtn.click() })
-        expect(container.textContent).toContain('Main Sub')
-        expect(container.textContent).not.toContain('vkturn')
-      }
+      expect(subBtn).toBeDefined()
+      await act(async () => { subBtn!.click() })
+      expect(container.textContent).toContain('Main Sub')
+      expect(container.textContent).not.toContain('vkturn')
 
       // Click Настройки ВК -> xr:switch-tab 'vkturn'
       const vkSettingsBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Настройки ВК'))

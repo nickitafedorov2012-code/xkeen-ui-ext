@@ -147,6 +147,8 @@ describe('AdGuard Component — Dashboard, Query Log, Filtering & Rewrites', () 
     container?.remove()
     container = null
     root = null
+    vi.restoreAllMocks()
+    notifyMock.mockReset()
   })
 
   it('renders AdGuard Home banner, version badge, and overview statistics', async () => {

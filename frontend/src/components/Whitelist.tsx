@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet, apiPost, detectWhitelistServers, applyDetectedWhitelistServers, runWhitelistDetectorCheck } from '../api'
 import { useDirtyGuard } from '../utils/dirtyGuard'
 import { WhitelistClassifierModal } from './WhitelistClassifierModal'
@@ -15,6 +15,7 @@ import {
   type WhitelistStatusResponse,
   type WhitelistStrategy,
 } from '../types'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface Props {
   notify: (msg: string, isError?: boolean) => void
@@ -27,6 +28,8 @@ interface DomesticCatalogEntryView {
   category: string
   description?: string
 }
+
+const DEVICE_PAGE_SIZE = 50
 
 const CATEGORY_MAP: Record<string, { label: string; filterKey: string }> = {
   all: { label: 'Все', filterKey: 'all' },
@@ -56,12 +59,11 @@ export default function Whitelist({ notify, status, refresh }: Props) {
   const [activeServer, setActiveServer] = useState<string>('')
   const [isBsServer, setIsBsServer] = useState<boolean>(false)
   const [devicesList, setDevicesList] = useState<DeviceInfo[]>([])
-  const [, setServersListUnused] = useState<ServerInfo[]>([])
-  void setServersListUnused
   const [catalogItems, setCatalogItems] = useState<DomesticCatalogEntryView[]>([])
   const [catalogTotal, setCatalogTotal] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
+  const hasLoadedRef = useRef(false)
   const [busy, setBusy] = useState(false)
   const [serversList, setServersList] = useState<ServerInfo[]>([])
   const [providersList, setProvidersList] = useState<Array<{ id: string; name: string }>>([])
@@ -76,6 +78,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
 
   // Поиск устройств для исключений
   const [deviceSearch, setDeviceSearch] = useState('')
+  const [visibleDevicesLimit, setVisibleDevicesLimit] = useState(DEVICE_PAGE_SIZE)
 
   // Вкладка менеджера доменов ('catalog' | 'custom')
   const [domainTab, setDomainTab] = useState<'catalog' | 'custom'>('catalog')
@@ -92,16 +95,19 @@ export default function Whitelist({ notify, status, refresh }: Props) {
     try {
       const [wlStatus, devRes, srvRes, catRes, provRes] = await Promise.all([
         apiGet<WhitelistStatusResponse>('whitelist').catch(() => null),
-        apiGet<{ devices: DeviceInfo[] }>('devices').catch(() => ({ devices: [] })),
-        apiGet<{ servers: ServerInfo[] }>('servers').catch(() => ({ servers: [] })),
+        apiGet<{ devices?: DeviceInfo[] }>('devices').catch(() => null),
+        apiGet<{ servers?: ServerInfo[] }>('servers').catch(() => null),
         apiGet<WhitelistCatalogResponse>('whitelist/catalog').catch(() => null),
-        apiGet<{ providers: Array<{ id: string; name: string }> }>('providers').catch(() => ({ providers: [] })),
+        apiGet<{ providers?: Array<{ id: string; name: string }> }>('providers').catch(() => null),
       ])
 
       if (!wlStatus) {
-        setLoadFailed(true)
+        if (!hasLoadedRef.current) {
+          setLoadFailed(true)
+        }
         return
       }
+      hasLoadedRef.current = true
       setLoadFailed(false)
       if (wlStatus) {
         setConfig({
@@ -157,12 +163,14 @@ export default function Whitelist({ notify, status, refresh }: Props) {
         } else {
           setCatalogItems([])
         }
-      } else {
+      } else if (!hasLoadedRef.current) {
         setCatalogTotal(null)
         setCatalogItems([])
       }
     } catch (e) {
-      setLoadFailed(true)
+      if (!hasLoadedRef.current) {
+        setLoadFailed(true)
+      }
       notify(e instanceof Error ? e.message : 'Ошибка загрузки данных белых списков', true)
     } finally {
       setLoading(false)
@@ -269,32 +277,51 @@ export default function Whitelist({ notify, status, refresh }: Props) {
   }
 
   // Исключение / возврат устройства в белый список (Zero-Touch Exclusions)
-  const handleToggleExclude = async (deviceKey: string, currentlyExcluded: boolean) => {
+  const handleToggleExclude = async (device: DeviceInfo, currentlyExcluded: boolean) => {
     setBusy(true)
     const nextExcluded = !currentlyExcluded
+    const labelKey = device.mac || device.ip
     try {
-      await apiPost('whitelist/exclude', {
-        id: deviceKey,
-        excluded: nextExcluded,
-      })
-      setConfig((prev) => {
-        const list = [...(prev.excluded_devices || [])]
-        if (nextExcluded) {
-          if (!list.some((x) => x.toLowerCase() === deviceKey.toLowerCase())) {
-            list.push(deviceKey)
+      if (nextExcluded) {
+        await apiPost('whitelist/exclude', {
+          id: device.mac,
+          excluded: true,
+        })
+        setConfig((prev) => {
+          const list = [...(prev.excluded_devices || [])]
+          if (!list.some((x) => x.toLowerCase() === device.mac.toLowerCase())) {
+            list.push(device.mac)
           }
-        } else {
-          return {
-            ...prev,
-            excluded_devices: list.filter((x) => x.toLowerCase() !== deviceKey.toLowerCase()),
-          }
+          return { ...prev, excluded_devices: list }
+        })
+      } else {
+        const exList = config.excluded_devices || []
+        const matchedKeys = exList.filter(
+          (item) =>
+            item.toLowerCase() === device.mac.toLowerCase() ||
+            (Boolean(device.ip) && item === device.ip)
+        )
+        const keysToRemove = matchedKeys.length > 0 ? matchedKeys : [device.mac]
+        for (const key of keysToRemove) {
+          await apiPost('whitelist/exclude', {
+            id: key,
+            excluded: false,
+          })
         }
-        return { ...prev, excluded_devices: list }
-      })
+        const removeLower = new Set(keysToRemove.map((k) => k.toLowerCase()))
+        removeLower.add(device.mac.toLowerCase())
+        if (device.ip) removeLower.add(device.ip.toLowerCase())
+        setConfig((prev) => ({
+          ...prev,
+          excluded_devices: (prev.excluded_devices || []).filter(
+            (x) => !removeLower.has(x.toLowerCase())
+          ),
+        }))
+      }
       notify(
         nextExcluded
-          ? `⚪ Устройство ${deviceKey} исключено из белых списков (DIRECT)`
-          : `🛡️ Устройство ${deviceKey} возвращено в режим белых списков`
+          ? `⚪ Устройство ${labelKey} исключено из белых списков (DIRECT)`
+          : `🛡️ Устройство ${labelKey} возвращено в режим белых списков`
       )
       window.dispatchEvent(new CustomEvent('xr:refresh-status'))
     } catch (e) {
@@ -311,7 +338,9 @@ export default function Whitelist({ notify, status, refresh }: Props) {
     const prevDevices = config.devices
     const ip = device.ip || ''
     const nextDevices = (() => {
-      const others = config.devices.filter((d) => d.ip !== ip && d.mac.toLowerCase() !== device.mac.toLowerCase())
+      const others = config.devices.filter(
+        (d) => !(Boolean(ip) && d.ip === ip) && d.mac.toLowerCase() !== device.mac.toLowerCase()
+      )
       if (!serverId) {
         return others
       }
@@ -424,6 +453,12 @@ export default function Whitelist({ notify, status, refresh }: Props) {
       )
     })
   }, [devicesList, deviceSearch])
+
+  const visibleDevices = useMemo(
+    () => filteredDevices.slice(0, visibleDevicesLimit),
+    [filteredDevices, visibleDevicesLimit]
+  )
+  const remainingDevices = Math.max(0, filteredDevices.length - visibleDevices.length)
 
   // Фильтрация и пагинация базового каталога (376)
   const filteredCatalog = useMemo(() => {
@@ -643,8 +678,8 @@ export default function Whitelist({ notify, status, refresh }: Props) {
             notify(res.message || 'Проверка завершена')
             refresh?.()
             await loadData()
-          } catch (e: any) {
-            notify(e?.message || 'Ошибка проверки детектора', true)
+          } catch (e: unknown) {
+            notify(getErrorMessage(e, 'Ошибка проверки детектора'), true)
           } finally {
             setWlDetectorChecking(false)
           }
@@ -670,8 +705,8 @@ export default function Whitelist({ notify, status, refresh }: Props) {
             setWlClassifierModalOpen(false)
             refresh?.()
             await loadData()
-          } catch (e: any) {
-            notify(e?.message || 'Ошибка применения белых списков', true)
+          } catch (e: unknown) {
+            notify(getErrorMessage(e, 'Ошибка применения белых списков'), true)
           } finally {
             setWlClassifierApplying(false)
           }
@@ -918,7 +953,10 @@ export default function Whitelist({ notify, status, refresh }: Props) {
               placeholder="🔍 Поиск устройства..."
               style={{ width: 220, height: 32, fontSize: 12 }}
               value={deviceSearch}
-              onChange={(e) => setDeviceSearch(e.target.value)}
+              onChange={(e) => {
+                setDeviceSearch(e.target.value)
+                setVisibleDevicesLimit(DEVICE_PAGE_SIZE)
+              }}
               data-testid="device-search-input"
             />
           </div>
@@ -944,10 +982,12 @@ export default function Whitelist({ notify, status, refresh }: Props) {
                   </td>
                 </tr>
               ) : (
-                filteredDevices.map((d) => {
+                visibleDevices.map((d) => {
                   const excluded = isDeviceExcluded(d)
                   const pinned = config.devices.find(
-                    (pd) => pd.enabled && (pd.ip === d.ip || pd.mac.toLowerCase() === d.mac.toLowerCase())
+                    (pd) =>
+                      pd.enabled &&
+                      ((Boolean(d.ip) && pd.ip === d.ip) || pd.mac.toLowerCase() === d.mac.toLowerCase())
                   )
                   const pinnedServer = pinned?.server || ''
                   return (
@@ -975,7 +1015,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
                             className="btn btn-xs btn-secondary"
                             data-testid={`btn-include-${d.mac}`}
                             disabled={busy}
-                            onClick={() => handleToggleExclude(d.mac, true)}
+                            onClick={() => handleToggleExclude(d, true)}
                             title="Вернуть устройство в режим белых списков"
                             style={{ minWidth: 120 }}
                           >
@@ -987,7 +1027,7 @@ export default function Whitelist({ notify, status, refresh }: Props) {
                             className="btn btn-xs btn-primary"
                             data-testid={`btn-exclude-${d.mac}`}
                             disabled={busy}
-                            onClick={() => handleToggleExclude(d.mac, false)}
+                            onClick={() => handleToggleExclude(d, false)}
                             title="Исключить устройство из режима белых списков"
                             style={{ minWidth: 120, background: 'rgba(16, 185, 129, 0.2)', border: '1px solid #10b981', color: '#34d399' }}
                           >
@@ -1032,6 +1072,18 @@ export default function Whitelist({ notify, status, refresh }: Props) {
             </tbody>
           </table>
         </div>
+        {remainingDevices > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'center', marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              data-testid="whitelist-devices-load-more"
+              onClick={() => setVisibleDevicesLimit((prev) => prev + DEVICE_PAGE_SIZE)}
+            >
+              Показать ещё ({Math.min(DEVICE_PAGE_SIZE, remainingDevices)} из {remainingDevices})
+            </button>
+          </div>
+        )}
       </div>
 
       {/* 5. Domain Manager: Built-in 376 Catalog & Custom Domains */}

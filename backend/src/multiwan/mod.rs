@@ -42,6 +42,9 @@ const CPU_HIGH_HOLD_SECS: u64 = 30;
 const CPU_STEP_INTERVAL_SECS: u64 = 12;
 const CPU_SCALE_STEP: usize = 8;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+const DNS_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_DNS_RESOLVE_HOSTS: usize = 48;
+const MAX_DNS_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiWanChannelStatus {
@@ -338,6 +341,7 @@ pub fn renormalize_routes_for_vk(
 struct SupervisorRuntime {
     health: HashMap<String, ChannelHealthEntry>,
     prev_active_wans: HashMap<String, (String, u32)>,
+    pinned_wan_slots: HashMap<String, u8>,
     last_plan: Option<RoutingPlan>,
     last_wan_marks_spec: String,
     last_auto_workers: Option<usize>,
@@ -404,18 +408,32 @@ impl MultiWanManager {
     }
 
     pub fn spawn_supervisor(state: AppState) {
+        const DISABLED_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
         let cancel = crate::shutdown::global();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(SUPERVISOR_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_disabled_reconcile: Option<Instant> = None;
             loop {
-                tokio::select! {
+                let notified = tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = interval.tick() => {}
-                    _ = state.multiwan.reconcile_notify.notified() => {}
-                }
+                    _ = interval.tick() => false,
+                    _ = state.multiwan.reconcile_notify.notified() => true,
+                };
                 if cancel.is_cancelled() {
                     break;
+                }
+                let mw_enabled = state.cfg_snapshot().await.multiwan.enabled;
+                if !mw_enabled && !notified {
+                    let now = Instant::now();
+                    if last_disabled_reconcile
+                        .is_some_and(|prev| now.saturating_duration_since(prev) < DISABLED_RECONCILE_INTERVAL)
+                    {
+                        continue;
+                    }
+                    last_disabled_reconcile = Some(now);
+                } else {
+                    last_disabled_reconcile = None;
                 }
                 let _ = state.multiwan.reconcile_inner(&state, true, false).await;
             }
@@ -431,6 +449,9 @@ impl MultiWanManager {
     }
 
     pub async fn shutdown(&self) {
+        // BUG-172: сериализуемся с reconcile_inner и сбрасываем last_plan, чтобы следующий reconcile переприменил план.
+        let _guard = self.reconcile_lock.lock().await;
+        self.runtime.lock().await.last_plan = None;
         teardown_routing().await;
     }
 
@@ -444,7 +465,11 @@ impl MultiWanManager {
         let cfg = state.cfg_snapshot().await;
         let mw_cfg = &cfg.multiwan;
 
-        let (discovered, lan_cidrs) = discover_wans(&state.http, &cfg).await;
+        let (mut discovered, lan_cidrs) = discover_wans(&state.http, &cfg).await;
+        {
+            let mut rt = self.runtime.lock().await;
+            crate::multiwan::discovery::assign_stable_wan_slots(&mut discovered, &mut rt.pinned_wan_slots);
+        }
         let gateway_collision_warning = detect_gateway_collision(&discovered);
         let net_dev_raw = read_proc_net_dev().await;
         let net_counters = parse_proc_net_dev(&net_dev_raw);
@@ -470,14 +495,12 @@ impl MultiWanManager {
             rt.dns_cache.clone()
         };
         let (all_proxy_ips, updated_dns) = if mw_cfg.enabled {
-            let mut hosts_to_resolve = all_proxy_hosts.clone();
-            if mw_cfg.single_ip_subscriptions {
-                for h in &paid_proxy_hosts {
-                    if !hosts_to_resolve.contains(h) {
-                        hosts_to_resolve.push(h.clone());
-                    }
-                }
-            }
+            let hosts_to_resolve = prioritize_proxy_hosts_for_dns(
+                &paid_proxy_hosts,
+                &all_proxy_hosts,
+                mw_cfg.single_ip_subscriptions,
+                MAX_DNS_RESOLVE_HOSTS,
+            );
             resolve_hosts_cached(&hosts_to_resolve, cached_dns, now).await
         } else {
             (HashMap::new(), HashMap::new())
@@ -516,25 +539,67 @@ impl MultiWanManager {
             )
         };
 
+        // Запускаем системные пробы (subprocess) ВНЕ runtime lock (Atomicity #8).
+        let (need_xt, need_ipset, need_ecmp) = if mw_cfg.enabled {
+            let rt = self.runtime.lock().await;
+            (
+                rt.xt_statistic_ok.is_none(),
+                rt.ipset_ok.is_none(),
+                rt.ecmp_ok.is_none(),
+            )
+        } else {
+            (false, false, false)
+        };
+        let probed_xt = if need_xt {
+            Some(probe_xt_statistic().await)
+        } else {
+            None
+        };
+        let probed_ipset = if need_ipset {
+            Some(probe_ipset_available().await)
+        } else {
+            None
+        };
+        let probed_ecmp = if need_ecmp {
+            Some(probe_ecmp_nexthop_supported().await)
+        } else {
+            None
+        };
+        let main_default_iface = if mw_cfg.enabled {
+            detect_main_default_iface().await
+        } else {
+            None
+        };
+
         let (channels_status, active_routes, dropped_wans, plan, wan_marks_spec, prev_spec) = {
             let mut rt = self.runtime.lock().await;
             if mw_cfg.enabled {
                 rt.dns_cache = updated_dns;
+                // Периодическая очистка устаревших записей DNS-кэша (BUG-056)
+                rt.dns_cache.retain(|_, (ts, ips)| {
+                    let ttl = if ips.is_empty() { DNS_NEGATIVE_CACHE_TTL } else { DNS_CACHE_TTL };
+                    now.saturating_duration_since(*ts) < ttl
+                });
+                if rt.dns_cache.len() > MAX_DNS_CACHE_ENTRIES {
+                    rt.dns_cache.clear();
+                }
             }
-            if rt.xt_statistic_ok.is_none() && mw_cfg.enabled {
-                rt.xt_statistic_ok = Some(probe_xt_statistic().await);
+            if let Some(v) = probed_xt {
+                rt.xt_statistic_ok = Some(v);
             }
-            if rt.ipset_ok.is_none() && mw_cfg.enabled {
-                rt.ipset_ok = Some(probe_ipset_available().await);
+            if let Some(v) = probed_ipset {
+                rt.ipset_ok = Some(v);
             }
-            if rt.ecmp_ok.is_none() && mw_cfg.enabled {
-                rt.ecmp_ok = Some(probe_ecmp_nexthop_supported().await);
+            if let Some(v) = probed_ecmp {
+                rt.ecmp_ok = Some(v);
             }
             let use_statistic = rt.xt_statistic_ok.unwrap_or(true);
             let use_ipset = rt.ipset_ok.unwrap_or(true);
             let ecmp_supported = rt.ecmp_ok.unwrap_or(true);
 
             let mut snapshots = Vec::with_capacity(discovered.len());
+            let discovered_ids: HashSet<&str> = discovered.iter().map(|w| w.rci_id.as_str()).collect();
+            rt.health.retain(|id, _| discovered_ids.contains(id.as_str()));
             for wan in &discovered {
                 let entry = rt.health.entry(wan.rci_id.clone()).or_default();
                 entry.update_counters(net_counters.get(&wan.linux_iface), now);
@@ -699,10 +764,11 @@ impl MultiWanManager {
                 });
             }
 
+            // BUG-054: сбрасываем conntrack не только для исчезнувших WAN, но и для rci_id со сменившимся fwmark/IP
             let dropped: Vec<(String, u32)> = rt
                 .prev_active_wans
                 .iter()
-                .filter(|(id, _)| !current_active_map.contains_key(*id))
+                .filter(|(id, prev)| current_active_map.get(*id) != Some(*prev))
                 .map(|(_, v)| v.clone())
                 .collect();
             rt.prev_active_wans = current_active_map;
@@ -729,12 +795,6 @@ impl MultiWanManager {
             if !mgmt_ports.contains(&panel_port) {
                 mgmt_ports.push(panel_port);
             }
-
-            let main_default_iface = if mw_cfg.enabled {
-                detect_main_default_iface().await
-            } else {
-                None
-            };
 
             let plan = if mw_cfg.enabled {
                 Some(
@@ -920,6 +980,46 @@ fn is_usable_proxy_host(raw: &str) -> bool {
     !h.contains(' ') && !h.contains(':')
 }
 
+/// Ищет ключ `server:` вне кавычек (начало строки / после `-`, `{`, `,`), возвращает смещение сразу после двоеточия (BUG-172).
+fn find_server_key_value_start(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut expect_key = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && q == b'"' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_quote = Some(b);
+                expect_key = false;
+            }
+            b'-' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => expect_key = true,
+            b'{' | b',' => expect_key = true,
+            b' ' | b'\t' => {}
+            b'#' if i == 0 || bytes[i - 1] == b' ' => return None,
+            _ => {
+                if expect_key && line[i..].starts_with("server:") {
+                    return Some(i + "server:".len());
+                }
+                expect_key = false;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Извлекает значения `server:` из секции `proxies:` (или файла провайдера `proxies:`), поддерживая flow и block YAML.
 pub fn extract_proxy_servers_from_yaml(yaml: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -940,14 +1040,18 @@ pub fn extract_proxy_servers_from_yaml(yaml: &str) -> Vec<String> {
         }
 
         // Flow-формат: - { name: ..., server: example.com, port: 443 }
-        if let Some(pos) = trimmed.find("server:") {
-            let after = &trimmed[pos + "server:".len()..];
-            let val = after
-                .split([',', '}', '#'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(['"', '\'']);
+        if let Some(vpos) = find_server_key_value_start(trimmed) {
+            let after = trimmed[vpos..].trim_start();
+            let val = if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                after[1..].split(q).next().unwrap_or("").trim()
+            } else {
+                after
+                    .split([',', '}', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(['"', '\''])
+            };
             if is_usable_proxy_host(val) && !out.iter().any(|x| x == val) {
                 out.push(val.to_string());
             }
@@ -1018,6 +1122,47 @@ pub async fn collect_proxy_hosts_from_files(
     (all_hosts, paid_hosts)
 }
 
+/// Приоритизирует платные прокси-хосты перед бесплатными в пределах бюджета `limit` (BUG-056),
+/// чтобы >=48 бесплатных узлов никогда не вытеснили платные серверы из `SINGLE_IP_SET`.
+pub(crate) fn prioritize_proxy_hosts_for_dns(
+    paid_hosts: &[String],
+    all_hosts: &[String],
+    single_ip_subscriptions: bool,
+    limit: usize,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(limit.min(paid_hosts.len() + all_hosts.len()));
+    let mut seen: HashSet<&str> = HashSet::new();
+    if single_ip_subscriptions {
+        for h in paid_hosts {
+            if out.len() >= limit {
+                break;
+            }
+            if seen.insert(h.as_str()) {
+                out.push(h.clone());
+            }
+        }
+    }
+    for h in all_hosts {
+        if out.len() >= limit {
+            break;
+        }
+        if seen.insert(h.as_str()) {
+            out.push(h.clone());
+        }
+    }
+    out
+}
+
+/// Возвращает `true`, если запись DNS-кэша ещё свежа с учётом короткого негативного TTL для пустых ответов (BUG-056).
+pub(crate) fn is_dns_cache_entry_fresh(ts: Instant, ips: &[String], now: Instant) -> bool {
+    let ttl = if ips.is_empty() {
+        DNS_NEGATIVE_CACHE_TTL
+    } else {
+        DNS_CACHE_TTL
+    };
+    now.saturating_duration_since(ts) < ttl
+}
+
 async fn resolve_hosts_cached(
     hosts: &[String],
     mut cache: HashMap<String, (Instant, Vec<String>)>,
@@ -1026,13 +1171,13 @@ async fn resolve_hosts_cached(
     let mut resolved_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut to_lookup: Vec<String> = Vec::new();
 
-    for host in hosts.iter().take(48) {
+    for host in hosts.iter().take(MAX_DNS_RESOLVE_HOSTS) {
         if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
             resolved_map.insert(host.clone(), vec![ip.to_string()]);
             continue;
         }
         if let Some((ts, ips)) = cache.get(host) {
-            if now.saturating_duration_since(*ts) < DNS_CACHE_TTL {
+            if is_dns_cache_entry_fresh(*ts, ips, now) {
                 resolved_map.insert(host.clone(), ips.clone());
                 continue;
             }
@@ -1080,4 +1225,54 @@ fn flatten_resolved_ips(hosts: &[String], map: &HashMap<String, Vec<String>>) ->
         }
     }
     out
+}
+
+#[cfg(test)]
+mod multiwan_bug172_tests {
+    use super::*;
+
+    #[test]
+    fn regression_bug_172_extract_servers_ignores_server_substring_in_name() {
+        let yaml = "proxies:\n  - { name: \"My server: DE\", server: 95.164.10.20, port: 443 }\n  - name: \"x server: FR\"\n    server: 8.8.4.4\n  - { name: 'a', server: \"9.9.9.9\" }\n";
+        let got = extract_proxy_servers_from_yaml(yaml);
+        assert_eq!(got, vec!["95.164.10.20", "8.8.4.4", "9.9.9.9"]);
+        assert!(!got.iter().any(|h| h == "DE" || h == "FR"));
+    }
+
+    #[test]
+    fn regression_bug_172_shutdown_takes_reconcile_lock_and_clears_plan() {
+        let src = include_str!("mod.rs");
+        let prod = &src[..src.find("mod multiwan_bug172_tests").unwrap_or(src.len())];
+        let start = prod.find("pub async fn shutdown(&self)").expect("shutdown");
+        let end = prod[start..].find("async fn reconcile_inner").map(|o| start + o).expect("reconcile_inner");
+        let body = &prod[start..end];
+        assert!(body.contains("reconcile_lock.lock()"));
+        assert!(body.contains("last_plan = None"));
+    }
+}
+
+#[cfg(test)]
+mod multiwan_bug056_tests {
+    use super::*;
+
+    #[test]
+    fn regression_bug_056_paid_hosts_prioritized_over_60_free_and_negative_dns_ttl() {
+        let free_hosts: Vec<String> = (0..60).map(|i| format!("free-{i}.example.com")).collect();
+        let paid_hosts = vec!["paid-1.example.com".to_string(), "paid-2.example.com".to_string()];
+        let selected = prioritize_proxy_hosts_for_dns(&paid_hosts, &free_hosts, true, 48);
+        assert_eq!(selected.len(), 48);
+        assert_eq!(selected[0], "paid-1.example.com");
+        assert_eq!(selected[1], "paid-2.example.com");
+
+        let t0 = Instant::now();
+        let t_20s = t0 + Duration::from_secs(20);
+        assert!(
+            !is_dns_cache_entry_fresh(t0, &[], t_20s),
+            "empty DNS failure result must expire after <=15s, not 300s"
+        );
+        assert!(
+            is_dns_cache_entry_fresh(t0, &["1.2.3.4".to_string()], t_20s),
+            "positive DNS entry must remain cached for 300s"
+        );
+    }
 }

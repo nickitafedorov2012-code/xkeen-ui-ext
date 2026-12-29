@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../api'
+import { getErrorMessage } from '../utils/errorMessage'
 
 export interface DeviceSchedule {
   id: string
@@ -48,6 +49,14 @@ export default function DeviceScheduleModal({
   const [revision, setRevision] = useState<string | undefined>(undefined)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const isMountedRef = useRef(true)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
 
   // Новое / редактируемое расписание
   const [startTime, setStartTime] = useState('23:00')
@@ -72,12 +81,15 @@ export default function DeviceScheduleModal({
     setLoading(true)
     try {
       const res = await apiGet<{ schedules: DeviceSchedule[]; revision?: string }>('schedules')
+      if (!isMountedRef.current) return
       setAllSchedules(res.schedules || [])
       setRevision(res.revision)
-    } catch (e: any) {
-      notify('Ошибка загрузки расписаний: ' + e.message, true)
+    } catch (e: unknown) {
+      if (!isMountedRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка загрузки расписаний: ' + msg, true)
     } finally {
-      setLoading(false)
+      if (isMountedRef.current) setLoading(false)
     }
   }
 
@@ -91,9 +103,9 @@ export default function DeviceScheduleModal({
         if (!isMounted) return
         setAllSchedules(res.schedules || [])
         setRevision(res.revision)
-      } catch (e: any) {
+      } catch (e: unknown) {
         if (!isMounted) return
-        notify('Ошибка загрузки расписаний: ' + e.message, true)
+        notify('Ошибка загрузки расписаний: ' + getErrorMessage(e), true)
       } finally {
         if (isMounted) setLoading(false)
       }
@@ -139,18 +151,22 @@ export default function DeviceScheduleModal({
         schedules: updated,
         expected_revision: revision,
       })
+      if (!isMountedRef.current) return
       setAllSchedules(updated)
       if (res?.revision) setRevision(res.revision)
       notify('Расписание добавлено')
-    } catch (e: any) {
-      notify('Ошибка сохранения: ' + e.message, true)
+    } catch (e: unknown) {
+      if (!isMountedRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка сохранения: ' + msg, true)
       await load()
     } finally {
-      setSaving(false)
+      if (isMountedRef.current) setSaving(false)
     }
   }
 
   const handleDeleteSchedule = async (id: string) => {
+    if (saving) return
     const updated = allSchedules.filter((s) => s.id !== id)
     setSaving(true)
     try {
@@ -158,29 +174,39 @@ export default function DeviceScheduleModal({
         schedules: updated,
         expected_revision: revision,
       })
+      if (!isMountedRef.current) return
       setAllSchedules(updated)
       if (res?.revision) setRevision(res.revision)
       notify('Расписание удалено')
-    } catch (e: any) {
-      notify('Ошибка: ' + e.message, true)
+    } catch (e: unknown) {
+      if (!isMountedRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка: ' + msg, true)
       await load()
     } finally {
-      setSaving(false)
+      if (isMountedRef.current) setSaving(false)
     }
   }
 
   const handleToggleSchedule = async (id: string) => {
+    if (saving) return
     const updated = allSchedules.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s))
+    setSaving(true)
     try {
       const res = await apiPost<{ saved: boolean; revision?: string }>('schedules', {
         schedules: updated,
         expected_revision: revision,
       })
+      if (!isMountedRef.current) return
       setAllSchedules(updated)
       if (res?.revision) setRevision(res.revision)
-    } catch (e: any) {
-      notify('Ошибка: ' + e.message, true)
+    } catch (e: unknown) {
+      if (!isMountedRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка: ' + msg, true)
       await load()
+    } finally {
+      if (isMountedRef.current) setSaving(false)
     }
   }
 
@@ -222,13 +248,17 @@ export default function DeviceScheduleModal({
                       {s.action === 'block' ? 'Блокировка' : s.action === 'direct' ? 'DIRECT' : (getServerName(s.target_server) || 'Прокси')}
                     </span>
                     <button
+                      type="button"
                       className="btn btn-xs btn-secondary"
+                      disabled={saving}
                       onClick={() => handleToggleSchedule(s.id)}
                     >
                       {s.enabled ? 'Включено' : 'Выключено'}
                     </button>
                     <button
+                      type="button"
                       className="btn-icon-danger"
+                      disabled={saving}
                       onClick={() => handleDeleteSchedule(s.id)}
                       title="Удалить"
                     >

@@ -24,12 +24,13 @@ export default function OutboundGeneratorModal({
   const [importing, setImporting] = useState(false)
 
   useEffect(() => {
+    if (!isOpen) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape' && !importing) onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  }, [isOpen, importing, onClose])
 
   // Парсинг нод и профилей csqtt:// в реальном времени при вводе текста
   const csqttLines = useMemo(() => {
@@ -74,7 +75,12 @@ export default function OutboundGeneratorModal({
 
     setImporting(true)
     try {
+      let importedCsqtt = false
+      let importedNodes = false
       if (csqttLines.length > 0) {
+        if (csqttLines.length > 1) {
+          notify(`Обнаружено ${csqttLines.length} ссылок csqtt:// — будет импортирован первый профиль`, true)
+        }
         let profile = parseCsqttLink(csqttLines[0])
         if (!profile) {
           const dec = await decryptCsqttProfile(csqttLines[0])
@@ -82,40 +88,47 @@ export default function OutboundGeneratorModal({
         }
         if (!profile) {
           notify('Не удалось распознать профиль VK-туннеля csqtt://', true)
-          return
+          if (parsedNodes.length === 0) return
+        } else {
+          await saveVkTurnConfig({
+            enabled: true,
+            peer: `${profile.host}:${profile.port}`,
+            password: profile.password,
+            ...(profile.hashes && profile.hashes.length > 0
+              ? {
+                  links: profile.hashes.map((h) => `https://vk.com/call/join/${h}`),
+                  auth_mode: 'manual',
+                }
+              : {}),
+            ...(profile.token
+              ? { profile_token: profile.token, auth_mode: 'profile_token' }
+              : {}),
+            ...(profile.power ? { streams: profile.power } : {}),
+          })
+          importedCsqtt = true
+          notify(`✓ Профиль VK-туннеля (${profile.host}:${profile.port}) успешно импортирован`)
         }
-        await saveVkTurnConfig({
-          enabled: true,
-          peer: `${profile.host}:${profile.port}`,
-          password: profile.password,
-          ...(profile.hashes && profile.hashes.length > 0
-            ? {
-                links: profile.hashes.map((h) => `https://vk.com/call/join/${h}`),
-                auth_mode: 'manual',
-              }
-            : {}),
-          ...(profile.token
-            ? { profile_token: profile.token, auth_mode: 'profile_token' }
-            : {}),
-          ...(profile.power ? { streams: profile.power } : {}),
-        })
-        notify(`✓ Профиль VK-туннеля (${profile.host}:${profile.port}) успешно импортирован`)
-        if (onImportSuccess) onImportSuccess()
-        onClose()
-        window.dispatchEvent(new CustomEvent('xr:switch-tab', { detail: 'vkturn' }))
-        return
       }
 
-      const res = await apiPost<{ imported: boolean; target: string; file?: string }>('servers/import-node', {
-        yaml_content: combinedYaml,
-        target,
-        provider_name: target === 'provider' ? providerName : undefined,
-      })
+      if (parsedNodes.length > 0) {
+        const res = await apiPost<{ imported: boolean; target: string; file?: string }>('servers/import-node', {
+          yaml_content: combinedYaml,
+          target,
+          provider_name: target === 'provider' ? providerName : undefined,
+        })
 
-      if (res.imported) {
-        notify(`✓ Успешно импортировано ${parsedNodes.length} нод(ы) в ${target === 'config' ? 'config.yaml' : providerName + '.yaml'}`)
+        if (res.imported) {
+          importedNodes = true
+          notify(`✓ Успешно импортировано ${parsedNodes.length} нод(ы) в ${target === 'config' ? 'config.yaml' : providerName + '.yaml'}`)
+        }
+      }
+
+      if (importedCsqtt || importedNodes) {
         if (onImportSuccess) onImportSuccess()
         onClose()
+        if (importedCsqtt && !importedNodes) {
+          window.dispatchEvent(new CustomEvent('xr:switch-tab', { detail: 'vkturn' }))
+        }
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)

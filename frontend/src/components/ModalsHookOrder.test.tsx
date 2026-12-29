@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+﻿import { describe, it, expect, vi, afterEach } from 'vitest'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import ShareNodeModal from './ShareNodeModal'
@@ -8,10 +8,35 @@ import ConfigEditor from './ConfigEditor'
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 describe('Modals React Hook Order and State Lifecycle', () => {
+  const originalFetch = global.fetch
+  let activeContainer: HTMLDivElement | null = null
+  let activeRoot: ReturnType<typeof createRoot> | null = null
+
+  function mountFresh() {
+    activeContainer = document.createElement('div')
+    document.body.appendChild(activeContainer)
+    activeRoot = createRoot(activeContainer)
+    return { container: activeContainer, root: activeRoot }
+  }
+
+  afterEach(async () => {
+    if (activeRoot) {
+      await act(async () => {
+        activeRoot!.unmount()
+      })
+      activeRoot = null
+    }
+    if (activeContainer) {
+      activeContainer.remove()
+      activeContainer = null
+    }
+    global.fetch = originalFetch
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
   it('regression: ShareNodeModal open/close cycles maintain hook consistency and handle null server', async () => {
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
+    const { container, root } = mountFresh()
     const notify = vi.fn()
     const onClose = vi.fn()
 
@@ -84,38 +109,38 @@ describe('Modals React Hook Order and State Lifecycle', () => {
       root.render(<ShareNodeModal isOpen={false} server={null} onClose={onClose} notify={notify} />)
     })
     expect(container.innerHTML).toBe('')
-
-    act(() => {
-      root.unmount()
-      container.remove()
-    })
   })
 
   it('regression: ConfigEditor open/close cycles execute all hooks in stable order', async () => {
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
+    const { container, root } = mountFresh()
     const notify = vi.fn()
     const onClose = vi.fn()
 
-    // Mock API fetch
-    const originalFetch = global.fetch
+    // Mock API fetch with { success: true } matching apiGet contract
     global.fetch = vi.fn().mockImplementation((url: string) => {
       if (url.includes('config-files/list')) {
         return Promise.resolve({
           ok: true,
-          json: () => Promise.resolve({ ok: true, data: [{ id: 'mihomo', name: 'Mihomo', path: '/opt/etc/mihomo/config.yaml', syntax: 'yaml' }] }),
+          json: () =>
+            Promise.resolve({
+              success: true,
+              data: [{ id: 'mihomo', name: 'Mihomo', path: '/opt/etc/mihomo/config.yaml', syntax: 'yaml' }],
+            }),
         })
       }
       if (url.includes('config-files/read')) {
         return Promise.resolve({
           ok: true,
-          json: () => Promise.resolve({ ok: true, data: { file: 'mihomo', content: 'port: 7890\n' } }),
+          json: () =>
+            Promise.resolve({
+              success: true,
+              data: { file: 'mihomo', path: '/opt/etc/mihomo/config.yaml', content: 'port: 7890\n' },
+            }),
         })
       }
       return Promise.resolve({
         ok: true,
-        json: () => Promise.resolve({ ok: true }),
+        json: () => Promise.resolve({ success: true, data: {} }),
       })
     })
 
@@ -130,6 +155,7 @@ describe('Modals React Hook Order and State Lifecycle', () => {
       root.render(<ConfigEditor isOpen={true} onClose={onClose} notify={notify} />)
     })
     expect(container.innerHTML).toContain('Редактор конфигураций')
+    expect(notify).not.toHaveBeenCalled()
 
     // 3. Close editor
     await act(async () => {
@@ -142,22 +168,16 @@ describe('Modals React Hook Order and State Lifecycle', () => {
       root.render(<ConfigEditor isOpen={true} onClose={onClose} notify={notify} />)
     })
     expect(container.innerHTML).toContain('Редактор конфигураций')
+    expect(notify).not.toHaveBeenCalled()
 
     // 5. Final close
     await act(async () => {
       root.render(<ConfigEditor isOpen={false} onClose={onClose} notify={notify} />)
     })
     expect(container.innerHTML).toBe('')
-
-    act(() => {
-      root.unmount()
-      container.remove()
-      global.fetch = originalFetch
-    })
   })
 
   it('regression: Settings component renders without hook order errors during loading and loaded states', async () => {
-    const originalFetch = global.fetch
     global.fetch = vi.fn().mockImplementation((url: string) => {
       if (url.includes('settings')) {
         return Promise.resolve({
@@ -200,9 +220,7 @@ describe('Modals React Hook Order and State Lifecycle', () => {
     })
 
     const Settings = (await import('./Settings')).default
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
+    const { container, root } = mountFresh()
     const notify = vi.fn()
 
     // 1. Initial render (settings is null -> renders loading placeholder)
@@ -213,14 +231,8 @@ describe('Modals React Hook Order and State Lifecycle', () => {
 
     // 2. Wait for async fetch to populate settings -> transition to full view without React invariant 310 error
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 10))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
     })
     expect(container.innerHTML).toContain('Failover')
-
-    act(() => {
-      root.unmount()
-      container.remove()
-      global.fetch = originalFetch
-    })
   })
 })

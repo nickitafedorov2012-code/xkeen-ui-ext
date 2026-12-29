@@ -242,24 +242,53 @@ pub async fn probe_subdomains(domain: &str) -> Vec<String> {
 pub const HTML_CDN_SCAN_MAX_BYTES: usize = 150 * 1024;
 
 /// Быстрый парсер HTML с защитой от SSRF и строгим потоковым лимитом 150 KiB для выявления доменов статики.
-pub async fn scan_html_cdns(domain: &str, _proxy_url: &str) -> Vec<String> {
+/// Пробрасывает `proxy_url` (если задан) в `safe_http`, чтобы сканировать заблокированные `force_domains` через Mihomo.
+pub async fn scan_html_cdns(domain: &str, proxy_url: &str) -> Vec<String> {
     let mut found = BTreeSet::new();
     let clean = domain.trim().trim_start_matches("www.").to_lowercase();
     if clean.is_empty() || !crate::config::is_valid_domain(&clean) {
         return Vec::new();
     }
 
+    let proxy_opt = {
+        let trimmed = proxy_url.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+
     let url = format!("https://{clean}/");
-    let html = match crate::safe_http::fetch_text_bounded(&url, HTML_CDN_SCAN_MAX_BYTES, 3, false, &[]).await {
-        Ok(t) => t,
+    let bytes = match crate::safe_http::fetch_bytes_bounded_with_proxy(
+        &url,
+        HTML_CDN_SCAN_MAX_BYTES,
+        4,
+        false,
+        &[],
+        proxy_opt,
+    )
+    .await
+    {
+        Ok(b) => b,
         Err(_) => {
             let url_http = format!("http://{clean}/");
-            match crate::safe_http::fetch_text_bounded(&url_http, HTML_CDN_SCAN_MAX_BYTES, 3, false, &[]).await {
-                Ok(t) => t,
+            match crate::safe_http::fetch_bytes_bounded_with_proxy(
+                &url_http,
+                HTML_CDN_SCAN_MAX_BYTES,
+                4,
+                false,
+                &[],
+                proxy_opt,
+            )
+            .await
+            {
+                Ok(b) => b,
                 Err(_) => return Vec::new(),
             }
         }
     };
+    let html = String::from_utf8_lossy(&bytes);
 
     // Извлекаем URL из src="..." и href="..."
     let root_keyword = clean.split('.').next().unwrap_or(&clean);
@@ -461,6 +490,62 @@ mod tests {
             .await
             .expect_err("200 KiB body must be rejected by 150 KiB streaming cap");
         assert!(err.contains("лимит") || err.contains("153600"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn regression_bug_039_scan_html_cdns_forwards_proxy_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = proxy_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if req.starts_with("CONNECT ") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let body = r#"<html><script src="https://static.example.test/app.js"></script><img src="https://example-cdn.net/a.png"></html>"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let found = scan_html_cdns("example.test", &format!("http://{addr}")).await;
+        assert!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "scan_html_cdns must route requests through the provided proxy_url"
+        );
+        assert!(
+            found.contains(&"static.example.test".to_string()),
+            "expected static.example.test in discovered CDNs, got {:?}",
+            found
+        );
+        assert!(
+            found.contains(&"example-cdn.net".to_string()),
+            "expected example-cdn.net in discovered CDNs, got {:?}",
+            found
+        );
+
         srv.abort();
     }
 }

@@ -30,6 +30,7 @@ fn auth_routes() -> Router<AppState> {
 
 fn system_routes() -> Router<AppState> {
     Router::new()
+        .route("/api/health", get(api::health))
         .route("/api/status", get(api::status))
         .route("/api/system/diagnostics", get(api::get_system_diagnostics))
         .route("/api/system/logs/recent", get(api::get_recent_logs))

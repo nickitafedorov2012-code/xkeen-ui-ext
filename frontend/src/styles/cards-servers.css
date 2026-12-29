@@ -1,10 +1,10 @@
 
-/* сетки и тулбары */
+/*    */
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
 @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
 .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
 
-/* инпуты/кнопки */
+/* / */
 select, .select, .editor-select, .input, .input-text {
   background: var(--panel-2);
   color: var(--text);
@@ -117,7 +117,7 @@ select option, .select option, .editor-select option {
 .row span { color: var(--muted); font-size: 13px; }
 .row .input, .row .input-text, .row .select { max-width: 55%; }
 
-/* пинг и метки */
+/*    */
 .ping { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .ping-good { color: var(--accent-green); }
 .ping-mid { color: #eab308; }
@@ -154,7 +154,7 @@ select option, .select option, .editor-select option {
   gap: 3px;
 }
 
-/* модальное окно */
+/*   */
 .active-node-telemetry {
   background: rgba(15, 23, 42, 0.55);
   border: 1px solid rgba(56, 189, 248, 0.18);
@@ -173,7 +173,7 @@ select option, .select option, .editor-select option {
   padding: 16px;
   animation: modal-fade-in 0.18s ease-out;
 }
-.modal { background: var(--card, #171a21); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 12px; padding: 18px 20px; width: min(720px, 94vw); max-height: 86vh; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6); position: relative; }
+.modal { background: var(--bg-surface); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 12px; padding: 18px 20px; width: min(720px, 94vw); max-height: 86vh; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6); position: relative; }
 .modal h2 { margin: 0; font-size: 17px; }
 .modal-filter-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
 .modal-filter-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex-shrink: 0; }
@@ -184,7 +184,7 @@ select option, .select option, .editor-select option {
 .modal-actions {
   position: sticky;
   bottom: 0;
-  background: var(--card, #171a21);
+  background: var(--bg-surface);
   display: flex;
   justify-content: flex-end;
   align-items: center;
@@ -222,7 +222,7 @@ select option, .select option, .editor-select option {
   font-weight: 600;
 }
 
-/* Карточки серверов и сетка колонок (1, 2, 3, 4 столбца) */
+/*      (1, 2, 3, 4 ) */
 .server-list {
   display: grid;
   gap: 10px;
@@ -328,7 +328,7 @@ select option, .select option, .editor-select option {
   background: var(--border);
 }
 
-/* 1. Верхняя строка карточки: Метаданные (слева) + Метрики (справа) */
+/* 1.   :  () +  () */
 .server-card-top {
   display: flex;
   justify-content: space-between;
@@ -388,7 +388,7 @@ select option, .select option, .editor-select option {
   white-space: nowrap;
 }
 
-/* 2. Средняя строка: Название сервера во всю ширину (только один раз) */
+/* 2.  :      (  ) */
 .server-card-main {
   min-width: 0;
   padding: 2px 0 3px;
@@ -403,7 +403,7 @@ select option, .select option, .editor-select option {
   line-height: 1.35;
 }
 
-/* 3. Нижняя строка: Кнопки действий (никогда не переносятся беспорядочно) */
+/* 3.  :   (   ) */
 .server-card-actions {
   display: flex;
   justify-content: space-between;
@@ -461,7 +461,7 @@ select option, .select option, .editor-select option {
   }
 }
 
-/* Обратная совместимость для старых классов */
+/*      */
 .server-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .server-name { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .server-host { color: var(--muted); font-size: 12px; margin: 4px 0 8px 2px; }
@@ -472,7 +472,7 @@ select option, .select option, .editor-select option {
   border-radius: 999px; padding: 6px 14px; font-size: 12.5px; font-weight: 600;
 }
 
-/* Компактный режим (табличный вид) */
+/*   ( ) */
 .view-toggle {
   display: inline-flex;
   background: var(--panel-2);
@@ -535,7 +535,7 @@ select option, .select option, .editor-select option {
   text-overflow: ellipsis;
 }
 
-/* Компактность карточек при 3, 4 столбцах и авто-режиме */
+/*    3, 4   - */
 .cols-0 .server-card,
 .cols-3 .server-card,
 .cols-4 .server-card {
@@ -562,7 +562,7 @@ select option, .select option, .editor-select option {
   gap: 6px;
 }
 
-/* Кнопки действий серверов */
+/*    */
 .btn.btn-connect,
 .btn-connect {
   background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
@@ -612,7 +612,7 @@ select option, .select option, .editor-select option {
   background: rgba(168, 85, 247, 0.2);
 }
 
-/* Выпадающее меню подписок с мультивыбором */
+/*      */
 .subscription-dropdown {
   position: relative;
   display: inline-block;
@@ -638,7 +638,7 @@ select option, .select option, .editor-select option {
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
-  z-index: 100;
+  z-index: var(--z-popover, 200);
   min-width: 250px;
   background: #151922;
   border: 1px solid var(--border);
@@ -678,7 +678,7 @@ select option, .select option, .editor-select option {
   margin-left: auto;
 }
 
-/* Мини-прогресс-бары */
+/* -- */
 .mini-progress-bar {
   width: 38px;
   height: 6px;
@@ -703,7 +703,7 @@ select option, .select option, .editor-select option {
 .mini-progress-fill.fill-red { background: var(--accent-red); box-shadow: 0 0 6px rgba(239, 68, 68, 0.4); }
 .mini-progress-fill.fill-blue { background: var(--accent-blue); box-shadow: 0 0 6px rgba(56, 189, 248, 0.4); }
 
-/* Компактная инфо-полоса дашборда */
+/*  -  */
 .dash-info-strip {
   display: flex;
   align-items: center;
@@ -744,7 +744,7 @@ select option, .select option, .editor-select option {
   font-size: 11px;
 }
 
-/* Интеллектуальный журнал событий Failover (без уродливых скобок) */
+/*    Failover (  ) */
 .events-container {
   display: flex;
   flex-direction: column;
@@ -822,7 +822,7 @@ select option, .select option, .editor-select option {
   justify-content: center;
 }
 
-/* Карточка Активного Сервера */
+/*    */
 .active-server-hero {
   display: flex;
   flex-direction: column;
@@ -951,7 +951,7 @@ table.devices tr.me { background: rgba(79, 140, 255, 0.05); }
 }
 .toast-icon { font-size: 15px; flex-shrink: 0; line-height: 1; }
 
-/* --- Плавное появление вкладок и нейтральный скелетон загрузки --- */
+/* ---        --- */
 .tab-panel-enter {
   animation: tab-enter 0.16s ease-out;
 }
@@ -978,7 +978,7 @@ table.devices tr.me { background: rgba(79, 140, 255, 0.05); }
 .tab-skeleton-line.wide { width: 88%; height: 16px; }
 .tab-skeleton-line.short { width: 42%; }
 
-/* --- Индикатор обновления панели --- */
+/* ---    --- */
 .upd-glow {
   position: relative;
   border-color: var(--accent-blue);
@@ -1012,7 +1012,7 @@ table.devices tr.me { background: rgba(79, 140, 255, 0.05); }
   will-change: opacity;
 }
 
-/* --- Современный тумблер-переключатель (Switch) --- */
+/* ---  - (Switch) --- */
 .switch {
   position: relative;
   display: inline-block;
@@ -1064,7 +1064,7 @@ table.devices tr.me { background: rgba(79, 140, 255, 0.05); }
   cursor: not-allowed;
 }
 
-/* --- Бейдж подписки (Provider Tag) --- */
+/* ---   (Provider Tag) --- */
 .tag-provider {
   display: inline-flex;
   align-items: center;
@@ -1097,7 +1097,7 @@ table.devices tr.me { background: rgba(79, 140, 255, 0.05); }
   transform: none;
 }
 
-/* Строка управления подпиской в модальном окне */
+/*       */
 .provider-edit-row {
   display: flex;
   align-items: center;
@@ -1129,7 +1129,7 @@ table.devices tr.me { background: rgba(79, 140, 255, 0.05); }
   flex: 1;
 }
 
-/* Компактное пустое состояние карточки активного узла */
+/*       */
 .servers-active-deck-card.is-empty {
   justify-content: center;
   min-height: auto;
@@ -1158,7 +1158,7 @@ table.devices tr.me { background: rgba(79, 140, 255, 0.05); }
   align-items: center;
 }
 
-/* Чистый 2-строчный HIG тулбар справа */
+/*  2- HIG   */
 .servers-controls-deck-card {
   gap: 10px;
 }

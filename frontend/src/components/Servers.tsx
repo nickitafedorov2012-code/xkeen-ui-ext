@@ -50,7 +50,6 @@ export default function Servers({ notify, status, refresh }: Props) {
   const [columns, setColumns] = useState<number>(loadServersColumns)
 
   const [filter, setFilter] = useState('')
-  const [poolOnly] = useState(false)
   const [showPools, setShowPools] = useState(false)
   const [lastPingTime, setLastPingTime] = useState<string | null>(() => {
     try {
@@ -62,7 +61,6 @@ export default function Servers({ notify, status, refresh }: Props) {
   const [limit, setLimit] = useState(PAGE)
   const [loading, setLoading] = useState(true)
   const [pinging, setPinging] = useState(false)
-  const [_moreMenuOpen, setMoreMenuOpen] = useState(false)
 
   // Apple-grade фильтры и сортировка
   const [hideOffline, setHideOffline] = useState<boolean>(() => {
@@ -107,6 +105,26 @@ export default function Servers({ notify, status, refresh }: Props) {
   const [hwidInput, setHwidInput] = useState('')
   const [copiedHwidId, setCopiedHwidId] = useState<string | null>(null)
   const [savingHwidId, setSavingHwidId] = useState<string | null>(null)
+  const [switchingId, setSwitchingId] = useState<string | null>(null)
+  const [whitelistBusyIds, setWhitelistBusyIds] = useState<Set<string>>(new Set())
+  const whitelistBusyRef = useRef<Set<string>>(new Set())
+  const serversRef = useRef<ServerInfo[]>([])
+  const loadReqIdRef = useRef(0)
+  const loadControllerRef = useRef<AbortController | null>(null)
+  const copiedUrlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copiedHwidTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    serversRef.current = servers
+  }, [servers])
+
+  useEffect(() => {
+    return () => {
+      loadControllerRef.current?.abort()
+      if (copiedUrlTimerRef.current) clearTimeout(copiedUrlTimerRef.current)
+      if (copiedHwidTimerRef.current) clearTimeout(copiedHwidTimerRef.current)
+    }
+  }, [])
 
   // Добавление новой подписки
   const [newSubOpen, setNewSubOpen] = useState(false)
@@ -119,16 +137,12 @@ export default function Servers({ notify, status, refresh }: Props) {
 
   const searchInputRef = useRef<HTMLInputElement>(null)
   const subDropdownRef = useRef<HTMLDivElement>(null)
-  const moreMenuRef = useRef<HTMLDivElement>(null)
 
   // Закрытие выпадающих списков при клике вне их
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (subDropdownRef.current && !subDropdownRef.current.contains(e.target as Node)) {
         setSubDropdownOpen(false)
-      }
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setMoreMenuOpen(false)
       }
     }
     document.addEventListener('mousedown', handleClickOutside)
@@ -174,17 +188,33 @@ export default function Servers({ notify, status, refresh }: Props) {
 
   const load = useCallback(async () => {
     void loadProviders()
+    const reqId = ++loadReqIdRef.current
+    loadControllerRef.current?.abort()
+    const controller = new AbortController()
+    loadControllerRef.current = controller
     try {
-      const [data, ig] = await Promise.all([
-        apiGet<{ servers: ServerInfo[] }>('servers'),
-        apiGet<{ servers: string[] }>('ignore').catch(() => ({ servers: [] as string[] })),
+      const [serversRes, ignoreRes] = await Promise.allSettled([
+        apiGet<{ servers: ServerInfo[] }>('servers', controller.signal),
+        apiGet<{ servers: string[] }>('ignore', controller.signal),
       ])
-      setServers(Array.isArray(data?.servers) ? data.servers : [])
-      setIgnored(new Set(Array.isArray(ig?.servers) ? ig.servers : []))
-    } catch (e) {
-      notify(e instanceof Error ? e.message : 'Ошибка загрузки серверов', true)
+      if (reqId !== loadReqIdRef.current || controller.signal.aborted) return
+
+      if (serversRes.status === 'fulfilled') {
+        if (Array.isArray(serversRes.value?.servers)) {
+          setServers(serversRes.value.servers)
+        }
+      } else {
+        const err = serversRes.reason
+        notify(err instanceof Error ? err.message : 'Ошибка загрузки серверов', true)
+      }
+
+      if (ignoreRes.status === 'fulfilled' && Array.isArray(ignoreRes.value?.servers)) {
+        setIgnored(new Set(ignoreRes.value.servers))
+      }
     } finally {
-      setLoading(false)
+      if (reqId === loadReqIdRef.current && !controller.signal.aborted) {
+        setLoading(false)
+      }
     }
   }, [loadProviders, notify])
 
@@ -221,9 +251,10 @@ export default function Servers({ notify, status, refresh }: Props) {
     const bgTimer = setInterval(() => {
       if (document.hidden || bgInFlight) return
       bgInFlight = true
+      const bgReqId = loadReqIdRef.current
       apiGet<{ servers: ServerInfo[] }>('servers', bgController.signal)
         .then((data) => {
-          if (!bgActive) return
+          if (!bgActive || bgReqId !== loadReqIdRef.current) return
           if (Array.isArray(data?.servers)) {
             const freshById = new Map(data.servers.map((f) => [f.id, f]))
             setServers((prev) => {
@@ -317,6 +348,7 @@ export default function Servers({ notify, status, refresh }: Props) {
   useEffect(() => {
     let active = true
     let inFlight = false
+    const trafficController = new AbortController()
     const pollTraffic = async () => {
       if (document.hidden || inFlight) return
       inFlight = true
@@ -327,7 +359,7 @@ export default function Servers({ notify, status, refresh }: Props) {
           whitelist_active?: boolean
           down?: number
           up?: number
-        }>('traffic/poll')
+        }>('traffic/poll', trafficController.signal)
         if (active && snap) {
           setLiveTraffic(snap)
         }
@@ -340,6 +372,7 @@ export default function Servers({ notify, status, refresh }: Props) {
     const interval = setInterval(pollTraffic, 3000)
     return () => {
       active = false
+      trafficController.abort()
       clearInterval(interval)
     }
   }, [])
@@ -359,7 +392,7 @@ export default function Servers({ notify, status, refresh }: Props) {
       notify(trimmed ? `Имя сервера изменено на «${trimmed}»` : 'Пользовательский псевдоним сброшен')
       setEditingAliasId(null)
       refresh?.()
-    } catch (e: any) {
+    } catch (e: unknown) {
       notify(e instanceof Error ? e.message : 'Ошибка сохранения имени', true)
     } finally {
       setAliasSaving(false)
@@ -369,8 +402,11 @@ export default function Servers({ notify, status, refresh }: Props) {
   const saveAlias = (serverId: string) => saveAliasWithVal(serverId, aliasInput)
 
   const toggleWhitelist = async (serverId: string) => {
+    if (whitelistBusyRef.current.has(serverId)) return
+    whitelistBusyRef.current.add(serverId)
+    setWhitelistBusyIds((prev) => new Set(prev).add(serverId))
     try {
-      const isCurrentlyWhitelisted = servers.find((s) => s.id === serverId)?.is_whitelist ?? false
+      const isCurrentlyWhitelisted = serversRef.current.find((s) => s.id === serverId)?.is_whitelist ?? false
       const nextWhitelisted = !isCurrentlyWhitelisted
       await apiPost('servers/whitelist', { server_id: serverId, enabled: nextWhitelisted })
       setServers((prev) =>
@@ -378,12 +414,22 @@ export default function Servers({ notify, status, refresh }: Props) {
       )
       notify(nextWhitelisted ? 'Сервер добавлен в белый список аварийного туннеля' : 'Сервер удалён из белого списка')
       refresh?.()
-    } catch (e: any) {
+    } catch (e: unknown) {
       notify(e instanceof Error ? e.message : 'Ошибка обновления белого списка', true)
+    } finally {
+      whitelistBusyRef.current.delete(serverId)
+      setWhitelistBusyIds((prev) => {
+        const next = new Set(prev)
+        next.delete(serverId)
+        return next
+      })
     }
   }
 
   const makeServerNormal = async (serverId: string) => {
+    if (whitelistBusyRef.current.has(serverId)) return
+    whitelistBusyRef.current.add(serverId)
+    setWhitelistBusyIds((prev) => new Set(prev).add(serverId))
     try {
       await apiPost('servers/whitelist', { server_id: serverId, normal: true })
       setServers((prev) =>
@@ -391,8 +437,15 @@ export default function Servers({ notify, status, refresh }: Props) {
       )
       notify('Узел помечен как обычный (теги белых списков отключены)')
       refresh?.()
-    } catch (e: any) {
+    } catch (e: unknown) {
       notify(e instanceof Error ? e.message : 'Ошибка сохранения настройки узла', true)
+    } finally {
+      whitelistBusyRef.current.delete(serverId)
+      setWhitelistBusyIds((prev) => {
+        const next = new Set(prev)
+        next.delete(serverId)
+        return next
+      })
     }
   }
 
@@ -407,21 +460,14 @@ export default function Servers({ notify, status, refresh }: Props) {
       const isPool = isPoolServer(s)
       const isFreeSubCard = s.protocol === 'FREE-VPN' || s.protocol === 'FREE-WL'
       const isAutoGroupCard = s.id === 'Fastest' || s.id === 'Fallback'
-      if (poolOnly && !isPool) {
-        return false
-      }
-      if (!poolOnly && !showPools && isPool && !isFreeSubCard && !isAutoGroupCard && !selectedProviders.has('__pool__')) {
+      if (!showPools && isPool && !isFreeSubCard && !isAutoGroupCard) {
         return false
       }
       if (hideOffline && !isFreeSubCard && !isAutoGroupCard && !s.is_active && (s.ping_ms <= 0 || s.ping_ms >= 9999)) {
         return false
       }
       if (selectedProviders.size > 0) {
-        if (selectedProviders.has('__static__') && !s.provider) {
-          // подходит статический
-        } else if (s.provider && selectedProviders.has(s.provider)) {
-          // подходит провайдер
-        } else {
+        if (!s.provider || !selectedProviders.has(s.provider)) {
           return false
         }
       }
@@ -469,7 +515,7 @@ export default function Servers({ notify, status, refresh }: Props) {
       })
     }
     return sorted
-  }, [servers, filter, selectedProviders, poolOnly, showPools, hideOffline, sortMode, ignored])
+  }, [servers, filter, selectedProviders, showPools, hideOffline, sortMode, ignored])
 
   // Активный сервер (из списка или глобального статуса)
   const activeServer = useMemo(() => {
@@ -542,6 +588,7 @@ export default function Servers({ notify, status, refresh }: Props) {
   const activate = async (s: ServerInfo) => {
     if (switchingRef.current) return
     switchingRef.current = true
+    setSwitchingId(s.id)
     try {
       const data = await apiPost<{ message: string }>('servers/switch', { server_id: s.id })
       notify(data.message || `Подключено: ${s.name}`)
@@ -551,6 +598,7 @@ export default function Servers({ notify, status, refresh }: Props) {
       notify(e instanceof Error ? e.message : 'Ошибка переключения', true)
     } finally {
       switchingRef.current = false
+      setSwitchingId(null)
     }
   }
 
@@ -745,10 +793,18 @@ export default function Servers({ notify, status, refresh }: Props) {
   }
 
   const copySubUrl = async (id: string, url: string) => {
-    await copyToClipboard(url)
+    const ok = await copyToClipboard(url)
+    if (!ok) {
+      notify('Не удалось скопировать URL подписки', true)
+      return
+    }
     setCopiedUrlId(id)
     notify('URL подписки скопирован в буфер обмена')
-    setTimeout(() => setCopiedUrlId(null), 2500)
+    if (copiedUrlTimerRef.current) clearTimeout(copiedUrlTimerRef.current)
+    copiedUrlTimerRef.current = setTimeout(() => {
+      copiedUrlTimerRef.current = null
+      setCopiedUrlId((prev) => (prev === id ? null : prev))
+    }, 2500)
   }
 
   const generateHwid = () => {
@@ -797,7 +853,7 @@ export default function Servers({ notify, status, refresh }: Props) {
       )
       setEditingHwidId(null)
       load()
-    } catch (e: any) {
+    } catch (e: unknown) {
       notify(e instanceof Error ? e.message : 'Ошибка сохранения HWID', true)
     } finally {
       setSavingHwidId(null)
@@ -805,10 +861,18 @@ export default function Servers({ notify, status, refresh }: Props) {
   }
 
   const handleCopyHwid = async (id: string, hwid: string) => {
-    await copyToClipboard(hwid)
+    const ok = await copyToClipboard(hwid)
+    if (!ok) {
+      notify('Не удалось скопировать HWID', true)
+      return
+    }
     setCopiedHwidId(id)
     notify('HWID скопирован в буфер обмена')
-    setTimeout(() => setCopiedHwidId(null), 2500)
+    if (copiedHwidTimerRef.current) clearTimeout(copiedHwidTimerRef.current)
+    copiedHwidTimerRef.current = setTimeout(() => {
+      copiedHwidTimerRef.current = null
+      setCopiedHwidId((prev) => (prev === id ? null : prev))
+    }, 2500)
   }
 
   const handleDeleteSubscription = (id: string, name: string) => {
@@ -875,6 +939,7 @@ export default function Servers({ notify, status, refresh }: Props) {
           measureLiveJitter={measureLiveJitter}
           toggleWhitelist={toggleWhitelist}
           makeServerNormal={makeServerNormal}
+          whitelistBusyIds={whitelistBusyIds}
           addToFailover={addToFailover}
           hasServers={servers.length > 0}
           hasFreeSubs={servers.some((s) => s.id === 'free_vpn' || s.id === 'free_wl' || s.provider === 'free_vpn' || s.provider === 'free_wl')}
@@ -1204,6 +1269,8 @@ export default function Servers({ notify, status, refresh }: Props) {
         saveAlias={saveAlias}
         saveAliasWithVal={saveAliasWithVal}
         activate={activate}
+        switchingId={switchingId}
+        whitelistBusyIds={whitelistBusyIds}
         runSpeedtest={runSpeedtest}
         toggleWhitelist={toggleWhitelist}
         makeServerNormal={makeServerNormal}

@@ -4,6 +4,8 @@ export interface ParsedBackupPayload {
   [key: string]: unknown
 }
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 export function validateAndParseBackupPayload(
   text: string,
   fileName: string
@@ -17,21 +19,35 @@ export function validateAndParseBackupPayload(
   if (
     !payload ||
     typeof payload !== 'object' ||
-    !('files' in payload) ||
-    !(payload as { files?: unknown }).files ||
-    typeof (payload as { files?: unknown }).files !== 'object'
+    Array.isArray(payload) ||
+    !('files' in payload)
   ) {
     throw new Error('Некорректный формат архива бэкапа: отсутствует секция files')
   }
   const record = payload as Record<string, unknown>
+  const rawFiles = record.files
+  if (!rawFiles || typeof rawFiles !== 'object' || Array.isArray(rawFiles)) {
+    throw new Error('Некорректный формат архива бэкапа: секция files должна быть объектом')
+  }
+  const validatedFiles: Record<string, string> = {}
+  for (const [key, val] of Object.entries(rawFiles as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      throw new Error(`Некорректный ключ файла в архиве бэкапа: ${key}`)
+    }
+    if (typeof val !== 'string') {
+      throw new Error(`Некорректное содержимое файла "${key}" в архиве бэкапа`)
+    }
+    validatedFiles[key] = val
+  }
+  const fallbackName = fileName.replace(/\.[^/.]+$/, '').trim()
   const name =
-    typeof record.name === 'string' && record.name.length > 0
+    typeof record.name === 'string' && record.name.trim().length > 0
       ? record.name
-      : fileName.replace(/\.[^/.]+$/, '')
+      : fallbackName || 'xr-imported-fallback'
   return {
     ...record,
     name,
-    files: record.files as Record<string, string>,
+    files: validatedFiles,
   }
 }
 
@@ -41,5 +57,5 @@ export function sanitizeBackupName(rawName: string): string {
   if (!base) {
     return 'xr-imported-fallback'
   }
-  return filtered.startsWith('xr-') ? filtered : `xr-${filtered}`
+  return `xr-${base}`
 }

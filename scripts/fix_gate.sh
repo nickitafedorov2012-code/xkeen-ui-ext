@@ -11,7 +11,7 @@
 #                                                    тест должен пройти; нужна цитата git diff в ledger
 #   bash scripts/fix_gate.sh green <N> be:<фильтр> — после исправления: целевой тест + все наборы
 #   bash scripts/fix_gate.sh status                — сводка по логам
-set -u
+set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
 LOGS="docs/fix_logs"
@@ -21,20 +21,27 @@ NOW="$(date '+%Y-%m-%d %H:%M:%S')"
 BANNED='#\[ignore|\.skip\(|\.only\(|it\.todo|test\.todo|todo!\(|unimplemented!\(|assert!\(true|assert_eq!\(true, *true|toBe\(true\)\.toBe|expect\(true\)|#\[allow\(|#!\[allow\(|@ts-ignore|@ts-nocheck|@ts-expect-error|eslint-disable|as any\b|--no-verify'
 
 rules_hash() { sha256sum docs/FIX_RULES.md | cut -c1-12; }
-diff_hash()  { { git diff; git ls-files --others --exclude-standard | grep -v "^$LOGS/" | sort | xargs -r -d '\n' cat 2>/dev/null; } | sha256sum | cut -c1-12; }
+diff_hash() {
+  {
+    git diff
+    { git ls-files --others --exclude-standard | grep -v "^$LOGS/" || true; } | sort | while IFS= read -r f; do
+      [ -f "$f" ] && cat -- "$f" 2>/dev/null || true
+    done
+  } | sha256sum | cut -c1-12
+}
 
 count_tests() {
   local be fe
-  be=$(grep -rhoE '#\[(tokio::)?test' backend/src backend/tests 2>/dev/null | wc -l)
-  fe=$(grep -rhoE '^\s*(it|test)\(' frontend/src --include='*.test.ts' --include='*.test.tsx' 2>/dev/null | wc -l)
+  be=$({ grep -rhE '^[[:space:]]*#\[(tokio::)?test' backend/src backend/tests 2>/dev/null || true; } | wc -l | tr -d '[:space:]')
+  fe=$({ grep -rhE '^[[:space:]]*(it|test)\(' frontend/src --include='*.test.ts' --include='*.test.tsx' 2>/dev/null || true; } | wc -l | tr -d '[:space:]')
   echo "$be $fe"
 }
 
 banned_hits() {
   {
-    git diff -U0 -- backend frontend scripts | grep -E '^\+' | grep -vE '^\+\+\+' | grep -E "$BANNED"
-    git ls-files --others --exclude-standard -- backend frontend | grep -vE 'node_modules|target/' | while IFS= read -r f; do
-      grep -HnE "$BANNED" "$f" 2>/dev/null
+    { git diff -U0 -- backend frontend scripts | grep -E '^\+' | grep -vE '^\+\+\+' | grep -E "$BANNED"; } || true
+    { git ls-files --others --exclude-standard -- backend frontend | grep -vE 'node_modules|target/' || true; } | while IFS= read -r f; do
+      [ -f "$f" ] && grep -HnE "$BANNED" "$f" 2>/dev/null || true
     done
   } | sort -u
 }
@@ -47,7 +54,7 @@ run_target() { # $1 = be:<filter> | fe:<file>[::<name>]
     fe:*)
       local rest="${spec#fe:}" file name
       file="${rest%%::*}"; name=""
-      [ "$rest" != "$file" ] && name="${rest#*::}"
+      if [ "$rest" != "$file" ]; then name="${rest#*::}"; fi
       if [ -n "$name" ]; then (cd frontend && npx vitest run "$file" -t "$name" 2>&1)
       else (cd frontend && npx vitest run "$file" 2>&1); fi ;;
     *) echo "Спецификация теста должна начинаться с be: или fe:"; return 2 ;;
@@ -81,7 +88,7 @@ case "$cmd" in
   red)
     N="${2:?номер бага}"; SPEC="${3:?be:<фильтр> или fe:<файл>}"
     LOG="$LOGS/bug-$N-red.log"
-    { echo "# RED bug $N | $NOW | spec $SPEC | diff $(diff_hash)"; run_target "$SPEC"; echo "# exit=$?"; } > "$LOG" 2>&1
+    { echo "# RED bug $N | $NOW | spec $SPEC | diff $(diff_hash)"; T=0; run_target "$SPEC" || T=$?; echo "# exit=$T"; } > "$LOG" 2>&1
     tail -40 "$LOG"
     if grep -q '^# exit=0$' "$LOG"; then
       echo "!!! RED НЕ ПОЛУЧЕН: тест проходит на старом коде, значит он НЕ ловит баг $N. Переписать тест."; exit 1
@@ -99,7 +106,7 @@ case "$cmd" in
     N="${2:?номер бага}"; SPEC="${3:?be:<фильтр> или fe:<файл>}"
     [ -f "$LOGS/bug-$N-red.log" ] && { echo "!!! для бага $N уже есть red — already запрещён"; exit 1; }
     LOG="$LOGS/bug-$N-already.log"
-    { echo "# ALREADY bug $N | $NOW | spec $SPEC | diff $(diff_hash)"; run_target "$SPEC"; echo "# exit=$?"; echo "## git diff --stat"; git diff --stat; } > "$LOG" 2>&1
+    { echo "# ALREADY bug $N | $NOW | spec $SPEC | diff $(diff_hash)"; T=0; run_target "$SPEC" || T=$?; echo "# exit=$T"; echo "## git diff --stat"; git diff --stat; } > "$LOG" 2>&1
     tail -30 "$LOG"
     if ! grep -q '^# exit=0$' "$LOG" || ! ran_tests "$LOG"; then rm -f "$LOG"; echo "!!! тест не прошёл или не найден — баг НЕ исправлен, делай обычный red"; exit 1; fi
     echo "=== ALREADY записан для bug $N. В ledger ОБЯЗАТЕЛЬНО hunk из git diff, который это исправляет. ===" ;;
@@ -118,10 +125,10 @@ case "$cmd" in
     fi
     {
       echo "# GREEN bug $N | $NOW | spec $SPEC | diff $(diff_hash) | rules $(rules_hash)"
-      echo "## 1. целевой тест"; run_target "$SPEC"; T=$?; echo "# target_exit=$T"
-      echo "## 2. backend: cargo test"; (set -o pipefail; cd backend && cargo test 2>&1 | tail -60); B=$?; echo "# cargo_exit=$B"
-      echo "## 3. frontend: vitest"; (set -o pipefail; cd frontend && npx vitest run 2>&1 | tail -40); F=$?; echo "# vitest_exit=$F"
-      echo "## 4. frontend: tsc"; (set -o pipefail; cd frontend && npx tsc --noEmit 2>&1 | tail -40); C=$?; echo "# tsc_exit=$C"
+      echo "## 1. целевой тест"; T=0; run_target "$SPEC" || T=$?; echo "# target_exit=$T"
+      echo "## 2. backend: cargo test"; B=0; (set -o pipefail; cd backend && cargo test 2>&1 | tail -60) || B=$?; echo "# cargo_exit=$B"
+      echo "## 3. frontend: vitest"; F=0; (set -o pipefail; cd frontend && npx vitest run 2>&1 | tail -40) || F=$?; echo "# vitest_exit=$F"
+      echo "## 4. frontend: tsc"; C=0; (set -o pipefail; cd frontend && npx tsc --noEmit 2>&1 | tail -40) || C=$?; echo "# tsc_exit=$C"
       echo "## 5. запрещённые конструкции (новые относительно baseline)"
       banned_hits > "$LOGS/.banned_now.txt"
       NEWB=$(comm -13 "$LOGS/baseline_banned.txt" "$LOGS/.banned_now.txt")
@@ -141,7 +148,7 @@ case "$cmd" in
     grep -q  '^# tests_count=ok$' "$LOG" || FAIL=1
     sed -n '/## 1. целевой тест/,/target_exit/p' "$LOG" > "$LOGS/.t.txt"
     if ! ran_tests "$LOGS/.t.txt"; then FAIL=1; echo "# target=ZERO_TESTS" >> "$LOG"; fi
-    grep -E '^# |^backend .* -> |^нет$' "$LOG"
+    grep -E '^# |^backend .* -> |^нет$' "$LOG" || true
     if [ $FAIL -ne 0 ]; then echo "!!! GATE FAIL bug $N. Статус FIXED ставить ЗАПРЕЩЕНО. Лог: $LOG"; exit 1; fi
     echo "# GATE OK" >> "$LOG"
     echo "=== GATE OK bug $N | diff $(diff_hash) | лог $LOG ===" ;;
@@ -150,10 +157,10 @@ case "$cmd" in
     for f in "$LOGS"/bug-*-green.log; do
       [ -e "$f" ] || { echo "ещё нет ни одного green"; break; }
       n=$(basename "$f" | sed 's/bug-\(.*\)-green.log/\1/')
-      k="red"; [ -f "$LOGS/bug-$n-already.log" ] && k="already"
+      k="red"; if [ -f "$LOGS/bug-$n-already.log" ]; then k="already"; fi
       if grep -q '^# GATE OK$' "$f"; then echo "bug $n: GATE OK ($k)"; else echo "bug $n: FAIL"; fi
     done
-    echo "перечитываний правил: $(wc -l < "$LOGS/rules_reads.log" 2>/dev/null || echo 0)" ;;
+    echo "перечитываний правил: $([ -f "$LOGS/rules_reads.log" ] && wc -l < "$LOGS/rules_reads.log" | tr -d '[:space:]' || echo 0)" ;;
 
   *) sed -n '2,12p' "$0"; exit 2 ;;
 esac

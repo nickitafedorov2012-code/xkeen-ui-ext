@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiGet } from '../api'
 import { IconShield, IconRefresh } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface DeviceNode {
   ip: string
@@ -53,8 +54,8 @@ export default function PoliciesMap({ notify }: PoliciesMapProps) {
       if (safeDevices.length > 0 && !selectedDeviceIp) {
         setSelectedDeviceIp(safeDevices[0].ip)
       }
-    } catch (e: any) {
-      notify('Ошибка загрузки карты политик: ' + e.message, true)
+    } catch (e: unknown) {
+      notify('Ошибка загрузки карты политик: ' + getErrorMessage(e), true)
     } finally {
       setLoading(false)
     }

@@ -7,9 +7,10 @@ use super::presets::{
     apply_zapret_conf_save, apply_zapret_preset_action, build_dpi_test_script,
     commit_zapret_config_with_routing, convert_lua_to_legacy_desync, detect_zapret_hardware,
     is_nfqws1_available, is_nfqws2_available, merge_zapret_features, normalize_engine_choice,
-    persist_zapret_enabled_strict, reset_zapret_features, should_use_nfqws2,
-    sync_zapret_conf_only, sync_zapret_files, sync_zapret_files_with_config_path,
-    validate_custom_args, validate_zapret_conf, zapret_set_enabled_core, ZapretActionReq,
+    persist_zapret_enabled_strict, reset_zapret_features, run_s51_zapret_bounded,
+    should_use_nfqws2, sync_zapret_conf_only, sync_zapret_files,
+    sync_zapret_files_with_config_path, validate_custom_args, validate_zapret_conf,
+    zapret_set_enabled_core, ZapretActionReq,
 };
 use crate::api::{api_err, api_err_bad_request, api_ok, atomic_write_file};
 use crate::zapret::{ZapretLockGuard, ZapretOperationState};
@@ -21,10 +22,7 @@ async fn run_s51_zapret_with_in_process_lock(
     arg: &str,
 ) -> std::io::Result<std::process::Output> {
     let _guard = ZapretLockGuard::acquire_in_process(state.zapret_lock.clone(), op_state).await;
-    tokio::process::Command::new("/opt/etc/init.d/S51zapret")
-        .arg(arg)
-        .output()
-        .await
+    run_s51_zapret_bounded("/opt/etc/init.d/S51zapret", arg).await
 }
 
 async fn reload_zapret_hosts_if_running(state: &AppState, enabled: bool) {
@@ -201,78 +199,10 @@ async fn handle_zapret_switch_engine(
     let proxy_url = state.cfg_snapshot().await.mihomo_proxy_url();
 
     if target_engine == "v1" {
-        let (target_arch, z2_arch) =
-            zapret_target_tuple(crate::updater::current_arch(), cfg!(target_endian = "little"));
-        let restore_v1_cmd = r#"
-            mkdir -p /opt/zapret/nfq /opt/etc/zapret
-            if [ ! -x /opt/zapret/nfq/nfqws ]; then
-              if [ -x /opt/zapret/nfqws.bak ]; then
-                cp -f /opt/zapret/nfqws.bak /opt/zapret/nfq/nfqws 2>/dev/null || true
-              elif [ -x /opt/sbin/nfqws ]; then
-                cp -f /opt/sbin/nfqws /opt/zapret/nfq/nfqws 2>/dev/null || true
-              elif [ -x /opt/bin/nfqws ]; then
-                cp -f /opt/bin/nfqws /opt/zapret/nfq/nfqws 2>/dev/null || true
-              fi
-              chmod +x /opt/zapret/nfq/nfqws 2>/dev/null || true
-            fi
-            if [ ! -x /opt/zapret/nfq/nfqws ] && [ ! -x /opt/sbin/nfqws ]; then
-              TARGET_ARCH="${ZAPRET_TARGET_ARCH:-}"
-              if [ -z "$TARGET_ARCH" ]; then
-                ARCH=$(uname -m)
-                case "$ARCH" in
-                  aarch64|arm64) TARGET_ARCH="linux-arm64" ;;
-                  armv7*|armv8*|arm*) TARGET_ARCH="linux-arm" ;;
-                  mips*)
-                    if [ "$(hexdump -s 5 -n 1 -e '"%02x"' /bin/sh 2>/dev/null)" = "02" ] || \
-                       [ "$(od -t x1 -j 5 -N 1 /bin/sh 2>/dev/null | awk 'NR==1{print $2}')" = "02" ]; then
-                      TARGET_ARCH="linux-mips32r2-msb"
-                    else
-                      TARGET_ARCH="linux-mips32r2-lsb"
-                    fi
-                    ;;
-                  x86_64) TARGET_ARCH="linux-x86_64" ;;
-                  *) TARGET_ARCH="linux-arm64" ;;
-                esac
-              fi
-              PROXY="${MIHOMO_PROXY:-http://127.0.0.1:7890}"
-              for url in \
-                "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.tar.gz"; do
-                if curl -fsSL --connect-timeout 10 -m 60 -x "$PROXY" "$url" -o /tmp/z1.tar.gz 2>/dev/null || \
-                   curl -fsSL --connect-timeout 10 -m 60 "$url" -o /tmp/z1.tar.gz 2>/dev/null; then
-                  tar -xzf /tmp/z1.tar.gz -C /tmp/ 2>/dev/null || true
-                  rm -f /tmp/z1.tar.gz
-                  Z1_DIR=$(find /tmp -maxdepth 1 -type d -name "zapret-v*" | head -n 1)
-                  if [ -n "$Z1_DIR" ] && [ -f "$Z1_DIR/binaries/$TARGET_ARCH/nfqws" ]; then
-                    cp -f "$Z1_DIR/binaries/$TARGET_ARCH/nfqws" /opt/zapret/nfq/nfqws
-                    chmod +x /opt/zapret/nfq/nfqws
-                    ln -sf /opt/zapret/nfq/nfqws /opt/sbin/nfqws
-                  fi
-                  rm -rf "$Z1_DIR" 2>/dev/null || true
-                  break
-                fi
-              done
-            fi
-        "#;
-        let _ = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(restore_v1_cmd)
-            .env("MIHOMO_PROXY", &proxy_url)
-            .env("ZAPRET_TARGET_ARCH", target_arch)
-            .env("ZAPRET_Z2_ARCH", z2_arch)
-            .output()
-            .await;
-
-        for nfq_path in ["/opt/zapret/nfq/nfqws", "/opt/sbin/nfqws"] {
-            if let Ok(bytes) = std::fs::read(nfq_path) {
-                if let Err(e) = crate::updater::validate_elf_header(
-                    &bytes[..bytes.len().min(20)],
-                    crate::updater::current_arch(),
-                ) {
-                    let _ = std::fs::remove_file(nfq_path);
-                    return api_err(format!("Некорректный ELF-бинарник nfqws ({nfq_path}): {e}"));
-                }
-                break;
-            }
+        // BUG-007: локальное восстановление без скачивания + безопасная загрузка v1 через Rust
+        // (с fail-closed SHA-256 и safe_extract_targz_to_dir) вместо shell `curl | tar`.
+        if let Err(e) = ensure_zapret_v1_installed(&state.http, Some(&proxy_url)).await {
+            return api_err(e);
         }
 
         if !is_nfqws1_available() && !std::path::Path::new("/opt/etc/zapret/zapret.v1.conf.bak").exists() {
@@ -418,7 +348,7 @@ async fn handle_zapret_apply_strategy(state: &AppState, body: &ZapretActionReq) 
                     .await;
                 let _ = state
                     .update_config(|c| {
-                        c.zapret = prev_zapret;
+                        c.zapret.custom_args = prev_zapret.custom_args.clone();
                     })
                     .await;
                 let _ = run_s51_zapret_with_in_process_lock(
@@ -430,12 +360,12 @@ async fn handle_zapret_apply_strategy(state: &AppState, body: &ZapretActionReq) 
                 return api_err(format!("Ошибка применения стратегии Zapret:\n{}", err_msg.trim()));
             }
             Err(e) => {
-                // Z-10: rollback симметричен ветке Ok(!success)
+                // Z-10 + Atomicity #6: rollback симметричен ветке Ok(!success), field-level без затирания чужих полей
                 let _ = sync_zapret_files_guarded(state, ZapretOperationState::Reloading, &prev_zapret)
                     .await;
                 let _ = state
                     .update_config(|c| {
-                        c.zapret = prev_zapret;
+                        c.zapret.custom_args = prev_zapret.custom_args.clone();
                     })
                     .await;
                 let _ = run_s51_zapret_with_in_process_lock(
@@ -502,7 +432,12 @@ async fn handle_zapret_test_dpi(state: &AppState) -> Response {
 
     // Быстрая параллельная проверка доступности: прямой запрос и через прокси Mihomo (макс 2.5 сек)
     let test_cmd = build_dpi_test_script(&proxy_q);
-    let out = tokio::process::Command::new("sh").arg("-c").arg(&test_cmd).output().await;
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(&test_cmd).kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok);
     let line = out
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
@@ -578,7 +513,15 @@ async fn handle_zapret_save_config(state: &AppState, body: &ZapretActionReq) -> 
         Ok(c) => c,
         Err(e) => {
             if let Some(prev) = prev_conf {
-                let _ = atomic_write_file("/opt/etc/zapret/zapret.conf", &prev).await;
+                if let Ok(_g) = ZapretLockGuard::acquire(
+                    state.zapret_lock.clone(),
+                    ZapretOperationState::Configuring,
+                    10,
+                )
+                .await
+                {
+                    let _ = atomic_write_file("/opt/etc/zapret/zapret.conf", &prev).await;
+                }
             }
             return api_err(format!("Ошибка применения конфигурации Zapret: {e}"));
         }
@@ -595,7 +538,15 @@ async fn handle_zapret_save_config(state: &AppState, body: &ZapretActionReq) -> 
                     String::from_utf8_lossy(&out.stderr)
                 );
                 if let Some(ref prev) = prev_conf {
-                    let _ = atomic_write_file("/opt/etc/zapret/zapret.conf", prev).await;
+                    if let Ok(_g) = ZapretLockGuard::acquire(
+                        state.zapret_lock.clone(),
+                        ZapretOperationState::Configuring,
+                        10,
+                    )
+                    .await
+                    {
+                        let _ = atomic_write_file("/opt/etc/zapret/zapret.conf", prev).await;
+                    }
                     let _ = apply_zapret_conf_save(state, prev).await;
                 } else {
                     let _ = sync_zapret_files_guarded(
@@ -618,7 +569,15 @@ async fn handle_zapret_save_config(state: &AppState, body: &ZapretActionReq) -> 
             }
             Err(e) => {
                 if let Some(ref prev) = prev_conf {
-                    let _ = atomic_write_file("/opt/etc/zapret/zapret.conf", prev).await;
+                    if let Ok(_g) = ZapretLockGuard::acquire(
+                        state.zapret_lock.clone(),
+                        ZapretOperationState::Configuring,
+                        10,
+                    )
+                    .await
+                    {
+                        let _ = atomic_write_file("/opt/etc/zapret/zapret.conf", prev).await;
+                    }
                     let _ = apply_zapret_conf_save(state, prev).await;
                 }
                 return api_err(format!("Ошибка вызова S51zapret restart: {e}"));
@@ -641,10 +600,90 @@ async fn handle_zapret_save_config(state: &AppState, body: &ZapretActionReq) -> 
     }))
 }
 
+const MAX_ZAPRET_HOSTS_BYTES: usize = 512 * 1024;
+
+/// Валидация URL внешнего списка сообщества (BUG-119): строго `https://` + SSRF-check.
+pub(crate) fn validate_community_hostlist_url(raw: &str) -> Result<String, String> {
+    let u = raw.trim();
+    if u.is_empty() {
+        return Err("URL списка сообщества не может быть пустым".to_string());
+    }
+    if !u.starts_with("https://") {
+        return Err("Разрешены только https:// URL для списка сообщества".to_string());
+    }
+    crate::safe_http::validate_public_url(u)?;
+    Ok(u.to_string())
+}
+
+/// Валидация и очистка содержимого zapret-hosts.txt (BUG-119): лимит размера и доменная проверка.
+pub(crate) fn sanitize_zapret_hosts_content(raw: &str) -> Result<String, String> {
+    if raw.len() > MAX_ZAPRET_HOSTS_BYTES {
+        return Err(format!(
+            "Размер zapret-hosts.txt превышает допустимый лимит ({} КБ)",
+            MAX_ZAPRET_HOSTS_BYTES / 1024
+        ));
+    }
+    if raw.contains('\0') {
+        return Err("Содержимое zapret-hosts.txt содержит недопустимый NUL-байт".to_string());
+    }
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            out.push(trimmed.to_string());
+            continue;
+        }
+        let domain = crate::config::normalize_domain(trimmed);
+        if !crate::config::is_valid_domain(&domain) {
+            return Err(format!("Некорректный домен в строке {}: '{}'", idx + 1, trimmed));
+        }
+        out.push(domain);
+    }
+    Ok(out.join("\n"))
+}
+
+/// Парсинг списка доменов из внешнего community hostlist (BUG-119): строгий `is_valid_domain`.
+pub(crate) fn parse_community_hostlist_domains(text: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut valid_domains: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let domain = crate::config::normalize_domain(trimmed);
+        if !domain.is_empty() && crate::config::is_valid_domain(&domain) && seen.insert(domain.clone()) {
+            valid_domains.push(domain);
+        }
+    }
+    valid_domains
+}
+
+/// Парсер `/proc/<pid>/stat` с корректной обработкой пробелов и скобок в `(comm)` (BUG-130).
+/// Возвращает `(utime, stime, starttime)`.
+pub(crate) fn parse_proc_stat_ticks(stat_str: &str) -> Option<(u64, u64, u64)> {
+    let rparen = stat_str.rfind(')')?;
+    let after = stat_str.get(rparen + 1..)?.trim_start();
+    // После `)` поля начинаются с поля #3 (`state`, индекс 0):
+    // utime = поле #14 -> индекс 11, stime = поле #15 -> индекс 12, starttime = поле #22 -> индекс 19.
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    if fields.len() <= 19 {
+        return None;
+    }
+    let utime = fields[11].parse::<u64>().ok()?;
+    let stime = fields[12].parse::<u64>().ok()?;
+    let starttime = fields[19].parse::<u64>().ok()?;
+    Some((utime, stime, starttime))
+}
+
 /// 2.1 Сохранение списка доменов zapret-hosts.txt.
 async fn handle_zapret_save_hosts(state: &AppState, body: &ZapretActionReq) -> Response {
     let Some(content) = body.hosts_content.as_deref() else {
         return api_err("Отсутствует содержимое hosts_content");
+    };
+    let clean_content = match sanitize_zapret_hosts_content(content) {
+        Ok(c) => c,
+        Err(e) => return api_err_bad_request(e),
     };
     let mut guard = match ZapretLockGuard::acquire(
         state.zapret_lock.clone(),
@@ -657,7 +696,7 @@ async fn handle_zapret_save_hosts(state: &AppState, body: &ZapretActionReq) -> R
         Err(e) => return api_err(format!("Служба Zapret занята другой операцией: {e}")),
     };
     let _ = tokio::fs::create_dir_all("/opt/etc/zapret").await;
-    if let Err(e) = atomic_write_file("/opt/etc/zapret/zapret-hosts.txt", content).await {
+    if let Err(e) = atomic_write_file("/opt/etc/zapret/zapret-hosts.txt", &clean_content).await {
         return api_err(format!("Ошибка записи zapret-hosts.txt: {e}"));
     }
     // Освобождаем файловый lockdir перед вызовом S51zapret reload-hosts
@@ -665,10 +704,7 @@ async fn handle_zapret_save_hosts(state: &AppState, body: &ZapretActionReq) -> R
 
     let is_running = crate::zapret::find_our_zapret_pid().await.is_some();
     if is_running {
-        let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
-            .arg("reload-hosts")
-            .output()
-            .await;
+        let _ = run_s51_zapret_bounded("/opt/etc/init.d/S51zapret", "reload-hosts").await;
     }
     api_ok(json!({
         "saved": true,
@@ -678,8 +714,28 @@ async fn handle_zapret_save_hosts(state: &AppState, body: &ZapretActionReq) -> R
     }))
 }
 
-/// 4. Установка службы Zapret (сетевое скачивание и ConfigTx выполняются без zapret_lock).
+/// Установка службы Zapret (BUG-006: строгий validate_semver_tag, Rust safe_http,
+/// fail-closed SHA-256 и safe_extract_targz_to_dir — без shell curl/tar).
 async fn handle_zapret_install(state: &AppState, body: &ZapretActionReq) -> Response {
+    let requested = body.version.as_deref().unwrap_or("").trim();
+    let target_ver = if !requested.is_empty() {
+        match validate_semver_tag(requested) {
+            Ok(v) => v,
+            Err(e) => return api_err_bad_request(e),
+        }
+    } else {
+        let cfg = state.cfg_snapshot().await;
+        let lat = cfg.zapret.latest_version.as_deref().unwrap_or("").trim();
+        if !lat.is_empty() && lat != "v1.0.5.2" {
+            match validate_semver_tag(lat) {
+                Ok(v) => v,
+                Err(e) => return api_err_bad_request(e),
+            }
+        } else {
+            "v1.0.6".to_string()
+        }
+    };
+
     let proxy_url = state.cfg_snapshot().await.mihomo_proxy_url();
     // Z-02: останавливаем запущенную службу до копирования бинарника (ETXTBSY)
     let zap_enabled_before_install = state.cfg_snapshot().await.zapret.enabled;
@@ -687,219 +743,86 @@ async fn handle_zapret_install(state: &AppState, body: &ZapretActionReq) -> Resp
         let _ = run_s51_zapret_with_in_process_lock(state, ZapretOperationState::Configuring, "stop")
             .await;
     }
-    let target_ver = {
-        let requested = body.version.as_deref().unwrap_or("").trim();
-        if !requested.is_empty() {
-            if requested.starts_with('v') {
-                requested.to_string()
-            } else {
-                format!("v{requested}")
-            }
-        } else {
-            let cfg = state.cfg_snapshot().await;
-            let lat = cfg.zapret.latest_version.as_deref().unwrap_or("").trim();
-            if !lat.is_empty() && lat != "v1.0.5.2" {
-                if lat.starts_with('v') {
-                    lat.to_string()
-                } else {
-                    format!("v{lat}")
-                }
-            } else {
-                "v1.0.6".to_string()
-            }
-        }
-    };
-    let target_ver_no_v = target_ver.trim_start_matches('v').to_string();
-    let (target_arch, z2_arch) =
-        zapret_target_tuple(crate::updater::current_arch(), cfg!(target_endian = "little"));
 
-    let install_cmd = r#"
-        TARGET_VER="${TARGET_VER:-v1.0.6}"
-        TARGET_VER_NO_V="${TARGET_VER_NO_V:-${TARGET_VER#v}}"
-        ARCH=$(uname -m)
-        TARGET_ARCH="${ZAPRET_TARGET_ARCH:-}"
-        Z2_ARCH="${ZAPRET_Z2_ARCH:-}"
-        if [ -z "$TARGET_ARCH" ] || [ -z "$Z2_ARCH" ]; then
-          case "$ARCH" in
-            aarch64|arm64) TARGET_ARCH="linux-arm64"; Z2_ARCH="arm64" ;;
-            armv7*|armv8*|arm*) TARGET_ARCH="linux-arm"; Z2_ARCH="arm" ;;
-            mips*)
-              if [ "$(hexdump -s 5 -n 1 -e '"%02x"' /bin/sh 2>/dev/null)" = "02" ] || \
-                 [ "$(od -t x1 -j 5 -N 1 /bin/sh 2>/dev/null | awk 'NR==1{print $2}')" = "02" ] || \
-                 [ "$(echo -n I | hexdump -o 2>/dev/null | awk '{ print substr($2,6,1); exit }')" = "0" ]; then
-                TARGET_ARCH="linux-mips32r2-msb"; Z2_ARCH="mips"
-              else
-                TARGET_ARCH="linux-mips32r2-lsb"; Z2_ARCH="mipsel"
-              fi
-              ;;
-            x86_64) TARGET_ARCH="linux-x86_64"; Z2_ARCH="x86_64" ;;
-            *) TARGET_ARCH="linux-arm64"; Z2_ARCH="arm64" ;;
-          esac
-        fi
-
-        echo "[1/4] Архитектура целевой системы: $TARGET_ARCH ($ARCH, Z2_ARCH=$Z2_ARCH)"
-
-        mkdir -p /opt/zapret2 /opt/zapret2/lua /opt/zapret2/binaries /opt/etc/init.d /opt/etc/zapret /opt/sbin /opt/zapret
-
-        cd /opt
-        echo "[2/4] Загрузка дистрибутива Zapret 2 ($TARGET_VER)..."
-        rm -f /tmp/z2.tar.gz
-        PROXY="${MIHOMO_PROXY:-http://127.0.0.1:7890}"
-        for url in \
-          "https://github.com/bol-van/zapret2/releases/download/$TARGET_VER/zapret2-$TARGET_VER.tar.gz" \
-          "https://github.com/bol-van/zapret2/releases/latest/download/zapret2-$TARGET_VER.tar.gz" \
-          "https://github.com/bol-van/zapret2/releases/download/$TARGET_VER/zapret2-$TARGET_VER_NO_V.tar.gz" \
-          "https://github.com/bol-van/zapret2/archive/refs/tags/$TARGET_VER.tar.gz"; do
-          if curl -fsSL --connect-timeout 10 -m 60 -x "$PROXY" "$url" -o /tmp/z2.tar.gz 2>/dev/null || \
-             curl -fsSL --connect-timeout 10 -m 60 "$url" -o /tmp/z2.tar.gz 2>/dev/null; then
-            if [ -s /tmp/z2.tar.gz ] && [ $(wc -c < /tmp/z2.tar.gz 2>/dev/null || echo 0) -gt 10000 ]; then
-              break
-            fi
-          fi
-          rm -f /tmp/z2.tar.gz
-        done
-
-        echo "[3/4] Распаковка архива и копирование бинарных файлов nfqws2 и Lua модулей..."
-        if [ -f /tmp/z2.tar.gz ]; then
-          tar -xzf /tmp/z2.tar.gz -C /tmp/ 2>/dev/null || true
-          rm -f /tmp/z2.tar.gz
-          Z2_DIR=$(find /tmp -maxdepth 1 -type d \( -name "zapret2*" -o -name "zapret-v*" \) | head -n 1)
-          if [ -n "$Z2_DIR" ]; then
-            echo "Распакован каталог сборки: $Z2_DIR"
-            if [ -d "$Z2_DIR/binaries" ]; then
-              cp -rf "$Z2_DIR/binaries/"* /opt/zapret2/binaries/ 2>/dev/null || true
-            fi
-            if [ -n "$Z2_ARCH" ] && [ -f "$Z2_DIR/binaries/$Z2_ARCH/nfqws2" ]; then
-              kill $(pidof nfqws2 2>/dev/null) 2>/dev/null || true; sleep 1
-              cp -f "$Z2_DIR/binaries/$Z2_ARCH/nfqws2" /opt/zapret2/nfqws2 || { echo "ERROR: не удалось заменить /opt/zapret2/nfqws2 (busy?)" >&2; exit 1; }
-              echo "Скопирован nfqws2 для $Z2_ARCH"
-            elif [ -f "$Z2_DIR/binaries/$TARGET_ARCH/nfqws2" ]; then
-              kill $(pidof nfqws2 2>/dev/null) 2>/dev/null || true; sleep 1
-              cp -f "$Z2_DIR/binaries/$TARGET_ARCH/nfqws2" /opt/zapret2/nfqws2 || { echo "ERROR: не удалось заменить /opt/zapret2/nfqws2 (busy?)" >&2; exit 1; }
-              echo "Скопирован nfqws2 для $TARGET_ARCH"
-            elif [ -f "$Z2_DIR/nfqws2" ]; then
-              kill $(pidof nfqws2 2>/dev/null) 2>/dev/null || true; sleep 1
-              cp -f "$Z2_DIR/nfqws2" /opt/zapret2/nfqws2 || { echo "ERROR: не удалось заменить /opt/zapret2/nfqws2 (busy?)" >&2; exit 1; }
-              echo "Скопирован nfqws2"
-            else
-              echo "ОШИБКА: nfqws2 не найден в архиве Zapret 2 для $TARGET_ARCH" >&2
-              rm -rf "$Z2_DIR" /tmp/zapret-v* 2>/dev/null || true
-              exit 1
-            fi
-            if [ -d "$Z2_DIR/files/lua" ]; then
-              cp -rf "$Z2_DIR/files/lua/"* /opt/zapret2/lua/ 2>/dev/null || true
-              echo "Скопированы Lua библиотеки из files/lua в /opt/zapret2/lua"
-            fi
-            if [ -d "$Z2_DIR/lua" ]; then
-              cp -rf "$Z2_DIR/lua/"* /opt/zapret2/lua/ 2>/dev/null || true
-              echo "Скопированы Lua библиотеки из lua в /opt/zapret2/lua"
-            fi
-            rm -rf "$Z2_DIR" /tmp/zapret-v* 2>/dev/null || true
-          fi
-        fi
-
-        for lf in zapret-lib.lua zapret-antidpi.lua zapret-auto.lua; do
-          if [ ! -s "/opt/zapret2/lua/$lf" ] || [ $(wc -c < "/opt/zapret2/lua/$lf" 2>/dev/null || echo 0) -lt 80 ] || grep -q "404: Not Found" "/opt/zapret2/lua/$lf" 2>/dev/null; then
-            rm -f "/opt/zapret2/lua/$lf"
-            (curl -sSL -x "$PROXY" "https://raw.githubusercontent.com/bol-van/zapret2/master/lua/$lf" -o "/opt/zapret2/lua/$lf" || \
-             curl -sSL "https://raw.githubusercontent.com/bol-van/zapret2/master/lua/$lf" -o "/opt/zapret2/lua/$lf") 2>/dev/null || true
-            if [ $(wc -c < "/opt/zapret2/lua/$lf" 2>/dev/null || echo 0) -lt 80 ] || grep -q "404: Not Found" "/opt/zapret2/lua/$lf" 2>/dev/null; then
-              rm -f "/opt/zapret2/lua/$lf"
-            fi
-          fi
-        done
-
-        echo "[4/4] Настройка прав доступа, симлинков и инициализация /opt/zapret2..."
-        [ -f /opt/zapret2/nfqws2 ] && chmod +x /opt/zapret2/nfqws2 && ln -sf /opt/zapret2/nfqws2 /opt/sbin/nfqws2
-        chmod 644 /opt/zapret2/lua/*.lua 2>/dev/null || true
-        echo "$TARGET_VER" > /opt/zapret2/version.txt
-        echo "Установка Zapret 2.0 ($TARGET_VER) успешно завершена."
-    "#;
-    match tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(install_cmd)
-        .env("MIHOMO_PROXY", &proxy_url)
-        .env("TARGET_VER", &target_ver)
-        .env("TARGET_VER_NO_V", &target_ver_no_v)
-        .env("ZAPRET_TARGET_ARCH", target_arch)
-        .env("ZAPRET_Z2_ARCH", z2_arch)
-        .output()
-        .await
+    let output_str = match tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        run_zapret2_upgrade(&state.http, Some(&proxy_url), &target_ver),
+    )
+    .await
     {
-        Ok(out) => {
-            let output_str = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            // AUDIT-064: проверяем реальное наличие и архитектуру ELF-бинарника nfqws2 перед фиксацией установки
-            let has_valid_elf = ["/opt/zapret2/nfqws2", "/opt/sbin/nfqws2"].iter().any(|p| {
-                std::fs::read(p)
-                    .map(|b| {
-                        crate::updater::validate_elf_header(
-                            &b[..b.len().min(20)],
-                            crate::updater::current_arch(),
-                        )
-                        .is_ok()
-                    })
-                    .unwrap_or(false)
-            });
-            if !has_valid_elf {
-                return api_err(format!(
-                    "Установка Zapret 2.0 прервана: бинарник nfqws2 не загружен или не соответствует архитектуре ({}).\n{}",
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return api_err(format!("Ошибка установки Zapret 2.0: {e}")),
+        Err(_) => return api_err("Таймаут (180 с) при установке Zapret 2.0"),
+    };
+
+    // AUDIT-064: проверяем реальное наличие и архитектуру ELF-бинарника nfqws2 перед фиксацией установки
+    let has_valid_elf = ["/opt/zapret2/nfqws2", "/opt/sbin/nfqws2"].iter().any(|p| {
+        std::fs::read(p)
+            .map(|b| {
+                crate::updater::validate_elf_header(
+                    &b[..b.len().min(20)],
                     crate::updater::current_arch(),
-                    output_str.trim()
+                )
+                .is_ok()
+            })
+            .unwrap_or(false)
+    });
+    if !has_valid_elf {
+        return api_err(format!(
+            "Установка Zapret 2.0 прервана: бинарник nfqws2 не загружен или не соответствует архитектуре ({}).\n{}",
+            crate::updater::current_arch(),
+            output_str.trim()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file("/opt/sbin/nfqws2");
+        let _ = std::os::unix::fs::symlink("/opt/zapret2/nfqws2", "/opt/sbin/nfqws2");
+    }
+
+    let _ = tokio::fs::create_dir_all("/opt/zapret2").await;
+    let _ = tokio::fs::write("/opt/zapret2/version.txt", format!("{target_ver}\n")).await;
+    {
+        let mut tx = match crate::transaction::ConfigTx::begin(state).await {
+            Ok(tx) => tx,
+            Err(e) => return api_err(e),
+        };
+        tx.config_mut().zapret.latest_version = Some(target_ver.clone());
+        tx.config_mut().zapret.update_available = false;
+        let _ = tx.commit_without_reload().await;
+    }
+    let cfg = state.cfg_snapshot().await;
+    {
+        let mut guard = match ZapretLockGuard::acquire(
+            state.zapret_lock.clone(),
+            ZapretOperationState::Starting,
+            10,
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err(e) => return api_err(format!("Служба Zapret занята другой операцией: {e}")),
+        };
+        let _ = sync_zapret_files(&cfg.zapret).await;
+        guard.release_fs_lock();
+        if let Ok(out) = run_s51_zapret_bounded("/opt/etc/init.d/S51zapret", "start").await {
+            if !out.status.success() {
+                return api_err(format!(
+                    "Ошибка запуска Zapret: {}",
+                    String::from_utf8_lossy(&out.stderr)
                 ));
             }
-            let _ = tokio::fs::create_dir_all("/opt/zapret2").await;
-            let _ = tokio::fs::write("/opt/zapret2/version.txt", format!("{target_ver}\n")).await;
-            {
-                let mut tx = match crate::transaction::ConfigTx::begin(state).await {
-                    Ok(tx) => tx,
-                    Err(e) => return api_err(e),
-                };
-                tx.config_mut().zapret.latest_version = Some(target_ver.clone());
-                tx.config_mut().zapret.update_available = false;
-                let _ = tx.commit_without_reload().await;
-            }
-            let cfg = state.cfg_snapshot().await;
-            {
-                let mut guard = match ZapretLockGuard::acquire(
-                    state.zapret_lock.clone(),
-                    ZapretOperationState::Starting,
-                    10,
-                )
-                .await
-                {
-                    Ok(g) => g,
-                    Err(e) => return api_err(format!("Служба Zapret занята другой операцией: {e}")),
-                };
-                let _ = sync_zapret_files(&cfg.zapret).await;
-                guard.release_fs_lock();
-                if let Ok(out) = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
-                    .arg("start")
-                    .output()
-                    .await
-                {
-                    if !out.status.success() {
-                        return api_err(format!(
-                            "Ошибка запуска Zapret: {}",
-                            String::from_utf8_lossy(&out.stderr)
-                        ));
-                    }
-                }
-            }
-            let installed = std::path::Path::new("/opt/etc/init.d/S51zapret").exists();
-            api_ok(json!({
-                "success": installed,
-                "version": &target_ver,
-                "latest_version": &target_ver,
-                "update_available": false,
-                "output": output_str.trim()
-            }))
         }
-        Err(e) => api_err(format!("Ошибка установки Zapret: {}", e)),
     }
+    let installed = std::path::Path::new("/opt/etc/init.d/S51zapret").exists();
+    api_ok(json!({
+        "success": installed,
+        "version": &target_ver,
+        "latest_version": &target_ver,
+        "update_available": false,
+        "output": output_str.trim()
+    }))
 }
 
 /// 5. Управление независимыми режимами и выключателями (toggle_feature / set_features / reset_features).
@@ -914,6 +837,11 @@ async fn handle_zapret_features(
         } else if let Some(ref new_features) = body.features {
             if let Some(ref ca) = new_features.custom_args {
                 validate_custom_args(ca)?;
+            }
+            if let Some(url) = new_features.community_hostlist_url.as_deref() {
+                if !url.trim().is_empty() {
+                    validate_community_hostlist_url(url)?;
+                }
             }
             *zapret = merge_zapret_features(zapret, new_features);
         } else if let (Some(feat), Some(val)) = (body.feature.as_deref(), body.enabled) {
@@ -936,7 +864,7 @@ async fn handle_zapret_features(
             }
             if let Some(ref u) = body.url {
                 if !u.trim().is_empty() {
-                    zapret.community_hostlist_url = u.trim().to_string();
+                    zapret.community_hostlist_url = validate_community_hostlist_url(u)?;
                 }
             }
         }
@@ -966,20 +894,26 @@ async fn handle_zapret_features(
     );
 
     if is_running && !cfg.zapret.enabled {
+        flush_zapret_saved_bytes(state).await;
         let _guard = ZapretLockGuard::acquire_in_process(
             state.zapret_lock.clone(),
             ZapretOperationState::Stopping,
         )
         .await;
-        let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
-            .arg("stop")
-            .output()
-            .await;
-        let _ = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("kill -9 $(pidof nfqws2 2>/dev/null) $(pidof nfqws 2>/dev/null) 2>/dev/null; rm -f /opt/var/run/zapret.pid /opt/var/run/zapret_failsafe.pid")
-            .output()
-            .await;
+        let _ = run_s51_zapret_bounded("/opt/etc/init.d/S51zapret", "stop").await;
+        // Atomicity #6: безопасное завершение ТОЛЬКО наших процессов по find_our_zapret_pid (без слепого kill -9 $(pidof ...))
+        for _ in 0..4 {
+            let Some(pid) = crate::zapret::find_our_zapret_pid().await else {
+                break;
+            };
+            let _ = tokio::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .output()
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let _ = tokio::fs::remove_file("/opt/var/run/zapret.pid").await;
+        let _ = tokio::fs::remove_file("/opt/var/run/zapret_failsafe.pid").await;
     } else if cfg.zapret.enabled && !is_no_reload {
         let cmd_arg = if is_running && is_domain_only {
             "reload-hosts"
@@ -988,8 +922,9 @@ async fn handle_zapret_features(
         } else {
             "start"
         };
-        let _ = run_s51_zapret_with_in_process_lock(state, ZapretOperationState::Reloading, cmd_arg)
-            .await;
+        if let Err(e) = run_s51_zapret_with_in_process_lock(state, ZapretOperationState::Reloading, cmd_arg).await {
+            crate::log_w!("[ZAPRET] Ошибка вызова S51zapret {cmd_arg} после обновления параметров: {e}");
+        }
     }
 
     let hot_reloaded = is_running && is_domain_only;
@@ -1330,10 +1265,9 @@ static ZAPRET_PERIOD_SAVED_BYTES: portable_atomic::AtomicU64 = portable_atomic::
 static ZAPRET_LAST_FLUSHED_BYTES: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 static ZAPRET_PERIOD_INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const ZAPRET_ANALYTICS_FLUSH_DELTA_BYTES: u64 = 5 * 1024 * 1024;
-
-/// Атомарно учитывает спасённый трафик Zapret без захвата `config.write()` на каждый GET-опрос;
-/// на диск сбрасывает только при накоплении дельты >= 5 МБ через `try_update_config_nonblocking`.
+/// Desync #1 (Flash Protection): атомарно учитывает спасённый трафик Zapret СТРОГО в RAM.
+/// `GET /api/zapret/analytics` никогда не пишет `config.json` на флеш; сброс на диск
+/// выполняется только через `flush_zapret_saved_bytes` при остановке Zapret или shutdown панели.
 pub(crate) async fn record_zapret_saved_bytes(state: &AppState, total_bytes: u64) -> u64 {
     use std::sync::atomic::Ordering;
 
@@ -1352,7 +1286,7 @@ pub(crate) async fn record_zapret_saved_bytes(state: &AppState, total_bytes: u64
         total_bytes
     };
 
-    let period_bytes = if delta_bytes > 0 {
+    if delta_bytes > 0 {
         ZAPRET_PERIOD_SAVED_BYTES
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_add(delta_bytes).max(total_bytes))
@@ -1361,21 +1295,30 @@ pub(crate) async fn record_zapret_saved_bytes(state: &AppState, total_bytes: u64
             .unwrap_or(total_bytes)
     } else {
         ZAPRET_PERIOD_SAVED_BYTES.load(Ordering::Acquire).max(total_bytes)
-    };
-
-    let last_flushed = ZAPRET_LAST_FLUSHED_BYTES.load(Ordering::Relaxed);
-    if period_bytes.saturating_sub(last_flushed) >= ZAPRET_ANALYTICS_FLUSH_DELTA_BYTES {
-        if let Some(Ok(_)) = state
-            .try_update_config_nonblocking(|cfg| {
-                cfg.zapret.period_saved_bytes = cfg.zapret.period_saved_bytes.max(period_bytes);
-            })
-            .await
-        {
-            ZAPRET_LAST_FLUSHED_BYTES.store(period_bytes, Ordering::Relaxed);
-        }
     }
+}
 
-    period_bytes
+/// Сохраняет накопленный в RAM счётчик `ZAPRET_PERIOD_SAVED_BYTES` в `config.json`
+/// при явной остановке Zapret или graceful shutdown панели (если значение выросло).
+pub async fn flush_zapret_saved_bytes(state: &AppState) {
+    use std::sync::atomic::Ordering;
+    if !ZAPRET_PERIOD_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let period_bytes = ZAPRET_PERIOD_SAVED_BYTES.load(Ordering::Acquire);
+    let last_flushed = ZAPRET_LAST_FLUSHED_BYTES.load(Ordering::Relaxed);
+    if period_bytes <= last_flushed {
+        return;
+    }
+    if state
+        .update_config(|cfg| {
+            cfg.zapret.period_saved_bytes = cfg.zapret.period_saved_bytes.max(period_bytes);
+        })
+        .await
+        .is_ok()
+    {
+        ZAPRET_LAST_FLUSHED_BYTES.store(period_bytes, Ordering::Relaxed);
+    }
 }
 
 /// GET /api/zapret/analytics — Live-монитор и счётчик спасённого трафика (DPI Analytics)
@@ -1429,11 +1372,8 @@ pub async fn get_zapret_analytics(State(state): State<AppState>) -> Response {
             tokio::fs::read_to_string("/proc/uptime").await,
             tokio::fs::read_to_string(format!("/proc/{}/stat", pid)).await,
         ) {
-            let tokens: Vec<&str> = stat_str.split_whitespace().collect();
-            if tokens.len() >= 15 {
-                let utime: u64 = tokens[13].parse().unwrap_or(0);
-                let stime: u64 = tokens[14].parse().unwrap_or(0);
-                let current_ticks = utime + stime;
+            if let Some((utime, stime, start_tick)) = parse_proc_stat_ticks(&stat_str) {
+                let current_ticks = utime.saturating_add(stime);
                 let now = std::time::Instant::now();
                 if let Ok(mut guard) = LAST_NFQWS_CPU.lock() {
                     if let Some((prev_time, prev_ticks)) = *guard {
@@ -1446,11 +1386,9 @@ pub async fn get_zapret_analytics(State(state): State<AppState>) -> Response {
                     }
                     *guard = Some((now, current_ticks));
                 }
-            }
 
-            if let Some(sys_sec) = sys_uptime_str.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
-                if let Some(start_tick) = stat_str.split_whitespace().nth(21).and_then(|s| s.parse::<f64>().ok()) {
-                    let start_sec = start_tick / 100.0;
+                if let Some(sys_sec) = sys_uptime_str.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                    let start_sec = (start_tick as f64) / 100.0;
                     if sys_sec > start_sec {
                         uptime_seconds = (sys_sec - start_sec) as u64;
                     }
@@ -1502,8 +1440,13 @@ pub async fn run_mini_blockcheck(State(state): State<AppState>) -> Response {
         dc_cdn=$(curl -4 -k -m 4 -s -o /dev/null -w "%{http_code}:%{time_total}" https://cdn.discordapp.com 2>/dev/null || echo "000:0.0")
         echo "$yt_out#$dc_out#$yt_cdn#$dc_cdn"
     "#;
-    let out = tokio::process::Command::new("sh").arg("-c").arg(test_cmd).output().await;
-    let (base_yt_code, base_yt_time, base_yt_tls, base_dc_code, base_dc_time, base_dc_tls, yt_cdn_ok, dc_cdn_ok) = if let Ok(o) = out {
+    let mut blockcheck_cmd = tokio::process::Command::new("sh");
+    blockcheck_cmd.arg("-c").arg(test_cmd).kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), blockcheck_cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let (base_yt_code, base_yt_time, base_yt_tls, base_dc_code, base_dc_time, base_dc_tls, yt_cdn_ok, dc_cdn_ok) = if let Some(o) = out {
         let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
         let parts: Vec<&str> = s.split('#').collect();
         let parse_triple = |p: &str| -> (u16, f64, f64) {
@@ -1698,25 +1641,13 @@ pub async fn do_sync_community_hostlist(
         (final_url, cfg.zapret.community_hostlist_auto_update)
     };
 
-    // SEC-10 / AUD-10: Валидация URL и скачивание через единый SSRF-safe bounded клиент
-    if !target_url.starts_with("https://") {
-        return Err("Разрешены только https:// URL для загрузки community hostlist".to_string());
-    }
+    // SEC-10 / AUD-10 / BUG-119: Валидация URL и скачивание через единый SSRF-safe bounded клиент
+    let target_url = validate_community_hostlist_url(&target_url)?;
     let text = crate::safe_http::fetch_text_bounded(&target_url, 10 * 1024 * 1024, 20, false, &[])
         .await
         .map_err(|e| format!("Ошибка скачивания community hostlist: {e}"))?;
 
-    let mut valid_domains: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        let domain = crate::config::normalize_domain(trimmed);
-        if !domain.is_empty() && domain.contains('.') && !valid_domains.contains(&domain) {
-            valid_domains.push(domain);
-        }
-    }
+    let valid_domains = parse_community_hostlist_domains(&text);
 
     let count = valid_domains.len();
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1739,16 +1670,17 @@ pub async fn do_sync_community_hostlist(
     .await
     .map_err(|e| format!("Служба Zapret занята другой операцией: {e}"))?;
     let community_file_path = "/opt/etc/zapret/community-hosts.txt";
-    let _ = tokio::fs::create_dir_all("/opt/etc/zapret").await;
-    let _ = tokio::fs::write(community_file_path, valid_domains.join("\n")).await;
+    tokio::fs::create_dir_all("/opt/etc/zapret")
+        .await
+        .map_err(|e| format!("Ошибка создания каталога /opt/etc/zapret: {e}"))?;
+    atomic_write_file(community_file_path, &valid_domains.join("\n"))
+        .await
+        .map_err(|e| format!("Ошибка атомарной записи community-hosts.txt: {e}"))?;
     let _ = sync_zapret_files(&cfg.zapret).await;
     guard.release_fs_lock();
 
     // Fast SIGHUP hostlist reload
-    let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
-        .arg("reload-hosts")
-        .output()
-        .await;
+    let _ = run_s51_zapret_bounded("/opt/etc/init.d/S51zapret", "reload-hosts").await;
 
     Ok((count, now))
 }
@@ -1800,60 +1732,34 @@ pub struct DeviceZapretToggleReq {
     pub devices: Option<Vec<DeviceZapretBatchItem>>,
 }
 
-static ZAPRET_FW_RELOAD_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static ZAPRET_FW_RELOAD_RUNNING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(crate) use crate::shared_utils::schedule_zapret_reload_fw_with_runner;
 
-/// Single-flight коалесцирующий планировщик фонового `S51zapret reload-fw`:
-/// быстрая серия кликов по устройствам в UI склеивается в один reload-fw без блокировки HTTP-ответа,
-/// а double-checked цикл гарантирует применение финального `zapret.conf` при кликах во время перезагрузки.
-pub(crate) fn schedule_zapret_reload_fw_with_runner<F, Fut>(
+fn schedule_zapret_reload_fw(
+    zapret_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    init_script: &'static str,
     debounce_ms: u64,
-    runner: F,
-) where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    use std::sync::atomic::Ordering;
-    ZAPRET_FW_RELOAD_PENDING.store(true, Ordering::Release);
-    if ZAPRET_FW_RELOAD_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-
-    tokio::spawn(async move {
-        if debounce_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
-        }
-        loop {
-            while ZAPRET_FW_RELOAD_PENDING.swap(false, Ordering::AcqRel) {
-                runner().await;
+) {
+    schedule_zapret_reload_fw_with_runner(debounce_ms, move || {
+        let lock = zapret_lock.clone();
+        async move {
+            // Atomicity #6 & Desync #6: сериализуем фоновый reload-fw с zapret_lock и CURRENT_OPERATION_STATE
+            let _guard = ZapretLockGuard::acquire_in_process(
+                lock,
+                ZapretOperationState::Reloading,
+            )
+            .await;
+            match run_s51_zapret_bounded(init_script, "reload-fw").await {
+                Ok(out) if !out.status.success() => {
+                    crate::log_w!(
+                        "[ZAPRET] Фоновый reload-fw завершился с ошибкой: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Err(e) => {
+                    crate::log_w!("[ZAPRET] Фоновый reload-fw не удался: {e}");
+                }
+                Ok(_) => {}
             }
-            ZAPRET_FW_RELOAD_RUNNING.store(false, Ordering::Release);
-            if !ZAPRET_FW_RELOAD_PENDING.load(Ordering::Acquire) {
-                break;
-            }
-            if ZAPRET_FW_RELOAD_RUNNING
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-}
-
-fn schedule_zapret_reload_fw(init_script: &'static str, debounce_ms: u64) {
-    schedule_zapret_reload_fw_with_runner(debounce_ms, move || async move {
-        if let Err(e) = tokio::process::Command::new(init_script)
-            .arg("reload-fw")
-            .output()
-            .await
-        {
-            crate::log_w!("[ZAPRET] Фоновый reload-fw не удался: {e}");
         }
     });
 }
@@ -1941,17 +1847,25 @@ pub async fn toggle_device_zapret(
     };
 
     const INIT_SCRIPT: &str = "/opt/etc/init.d/S51zapret";
-    let init_exists = std::path::Path::new(INIT_SCRIPT).exists();
-    if !init_exists && (is_nfqws1_available() || is_nfqws2_available()) {
-        let _ = sync_zapret_files_with_config_path(&cfg.zapret, &state.config_path).await;
-    } else {
-        let _ = sync_zapret_conf_only(&cfg.zapret, cfg.adguard.enabled || cfg.adblock_enabled).await;
+    {
+        let _z_guard = ZapretLockGuard::acquire(
+            state.zapret_lock.clone(),
+            ZapretOperationState::Configuring,
+            10,
+        )
+        .await;
+        let init_exists = std::path::Path::new(INIT_SCRIPT).exists();
+        if !init_exists && (is_nfqws1_available() || is_nfqws2_available()) {
+            let _ = sync_zapret_files_with_config_path(&cfg.zapret, &state.config_path).await;
+        } else {
+            let _ = sync_zapret_conf_only(&cfg.zapret, cfg.adguard.enabled || cfg.adblock_enabled).await;
+        }
     }
 
     // Коалесцированное асинхронное обновление iptables правил (ответ UI < 50 мс)
     let fw_reload_queued = cfg.zapret.enabled && std::path::Path::new(INIT_SCRIPT).exists();
     if fw_reload_queued {
-        schedule_zapret_reload_fw(INIT_SCRIPT, 150);
+        schedule_zapret_reload_fw(state.zapret_lock.clone(), INIT_SCRIPT, 150);
     }
 
     let message = if applied_count > 1 {
@@ -2605,6 +2519,212 @@ async fn run_zapret2_upgrade(
     Ok(logs.join("\n"))
 }
 
+/// Безопасное восстановление/загрузка бинарника Zapret 1 (`nfqws`, v72.13) без shell `curl`/`tar` (BUG-007).
+/// Проверяет SHA-256 fail-closed через GitHub Releases API, распаковывает через `safe_extract_targz_to_dir`
+/// и валидирует ELF-заголовок.
+async fn ensure_zapret_v1_installed(
+    http: &reqwest::Client,
+    proxy_url: Option<&str>,
+) -> Result<(), String> {
+    const V1_TAG: &str = "v72.13";
+    const V1_ASSET_NAME: &str = "zapret-v72.13.tar.gz";
+    const V1_ARCHIVE_URL: &str =
+        "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.tar.gz";
+
+    let _ = tokio::fs::create_dir_all("/opt/zapret/nfq").await;
+    let _ = tokio::fs::create_dir_all("/opt/etc/zapret").await;
+    let _ = tokio::fs::create_dir_all("/opt/sbin").await;
+
+    let target_bin = std::path::Path::new("/opt/zapret/nfq/nfqws");
+    if !target_bin.is_file() {
+        for cand in [
+            "/opt/zapret/nfqws.bak",
+            "/opt/sbin/nfqws",
+            "/opt/bin/nfqws",
+        ] {
+            if std::path::Path::new(cand).is_file()
+                && tokio::fs::copy(cand, target_bin).await.is_ok()
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        target_bin,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+                break;
+            }
+        }
+    }
+
+    if !is_nfqws1_available() {
+        let (target_arch, _) =
+            zapret_target_tuple(crate::updater::current_arch(), cfg!(target_endian = "little"));
+        let proxy_str = proxy_url.unwrap_or("");
+
+        let matched_rel = crate::updater::fetch_github_release_by_tag(
+            http,
+            proxy_str,
+            "bol-van/zapret",
+            V1_TAG,
+        )
+        .await
+        .ok();
+        let matched_asset = matched_rel.as_ref().and_then(|r| {
+            r.assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(V1_ASSET_NAME))
+                .cloned()
+        });
+        let download_url = matched_asset
+            .as_ref()
+            .map(|a| a.browser_download_url.clone())
+            .unwrap_or_else(|| V1_ARCHIVE_URL.to_string());
+        let extra_checksum_urls = vec![
+            format!("{download_url}.sha256"),
+            format!("https://github.com/bol-van/zapret/releases/download/{V1_TAG}/sha256sums.txt"),
+            format!("https://github.com/bol-van/zapret/releases/download/{V1_TAG}/SHA256SUMS"),
+        ];
+
+        let (expected_sha256, _) = crate::updater::resolve_release_asset_sha256(
+            matched_rel.as_ref(),
+            matched_asset.as_ref(),
+            V1_ASSET_NAME,
+            proxy_url,
+            &extra_checksum_urls,
+        )
+        .await
+        .map_err(|details| {
+            format!(
+                "SHA-256 проверка Zapret 1 обязательна (fail-closed): манифест контрольных сумм недоступен ({details})"
+            )
+        })?;
+
+        let archive_bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            fetch_bytes_with_proxy_fallback(&download_url, proxy_url, 64 * 1024 * 1024, 60),
+        )
+        .await
+        .map_err(|_| "Таймаут (90 с) при загрузке архива Zapret 1".to_string())?
+        .map_err(|e| format!("Не удалось скачать архив Zapret 1: {e}"))?;
+
+        verify_and_extract_v1_archive_binary(
+            &archive_bytes,
+            &expected_sha256,
+            target_arch,
+            target_bin,
+        )
+        .await?;
+
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file("/opt/sbin/nfqws");
+            let _ = std::os::unix::fs::symlink("/opt/zapret/nfq/nfqws", "/opt/sbin/nfqws");
+        }
+    }
+
+    for nfq_path in ["/opt/zapret/nfq/nfqws", "/opt/sbin/nfqws"] {
+        if let Ok(bytes) = std::fs::read(nfq_path) {
+            if let Err(e) = crate::updater::validate_elf_header(
+                &bytes[..bytes.len().min(20)],
+                crate::updater::current_arch(),
+            ) {
+                let _ = std::fs::remove_file(nfq_path);
+                return Err(format!("Некорректный ELF-бинарник nfqws ({nfq_path}): {e}"));
+            }
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Проверяет SHA-256 архива Zapret 1, безопасно распаковывает его (защита от Tar Slip)
+/// и копирует `binaries/<target_arch>/nfqws` в `dest_bin`.
+pub async fn verify_and_extract_v1_archive_binary(
+    archive_bytes: &[u8],
+    expected_sha256: &str,
+    target_arch: &str,
+    dest_bin: &std::path::Path,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+
+    let actual_hex = hex::encode(Sha256::digest(archive_bytes));
+    crate::updater::verify_release_checksum(&actual_hex, Some(expected_sha256))
+        .map_err(|e| format!("Ошибка верификации SHA-256 архива Zapret 1: {e}"))?;
+
+    let runtime_base = crate::system::private_runtime_dir();
+    let stage_dir = runtime_base.join(format!(
+        "z1_stage_{}_{}",
+        std::process::id(),
+        crate::auth::random_hex(6)
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&stage_dir)
+            .map_err(|e| format!("Не удалось создать приватный каталог {stage_dir:?}: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    tokio::fs::create_dir_all(&stage_dir)
+        .await
+        .map_err(|e| format!("Не удалось создать staging-каталог: {e}"))?;
+
+    let owned_bytes = archive_bytes.to_vec();
+    let stage_clone = stage_dir.clone();
+    let extract_res = tokio::task::spawn_blocking(move || {
+        safe_extract_targz_to_dir(&owned_bytes, &stage_clone)
+    })
+    .await
+    .map_err(|e| format!("Ошибка задачи распаковки Zapret 1: {e}"))?;
+
+    if let Err(e) = extract_res {
+        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        return Err(e);
+    }
+
+    let mut z1_root = stage_dir.clone();
+    if let Ok(mut rd) = tokio::fs::read_dir(&stage_dir).await {
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if ent.path().is_dir() && name.starts_with("zapret-v") {
+                z1_root = ent.path();
+                break;
+            }
+        }
+    }
+
+    let candidate = z1_root.join("binaries").join(target_arch).join("nfqws");
+    if !candidate.is_file() {
+        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        return Err(format!(
+            "Исполняемый файл nfqws для {target_arch} не найден в архиве Zapret 1"
+        ));
+    }
+
+    if let Some(parent) = dest_bin.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let tmp_dest = dest_bin.with_extension("new");
+    let copy_res = tokio::fs::copy(&candidate, &tmp_dest).await;
+    let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+    copy_res.map_err(|e| format!("Ошибка копирования nfqws: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_dest, std::fs::Permissions::from_mode(0o755));
+    }
+    tokio::fs::rename(&tmp_dest, dest_bin)
+        .await
+        .map_err(|e| format!("Не удалось установить {}: {e}", dest_bin.display()))?;
+    Ok(())
+}
+
 /// Генерация динамического списка URL для скачивания архива релиза Zapret 2
 pub fn build_zapret2_download_urls(target_version: &str) -> Vec<String> {
     let raw = target_version.trim();
@@ -2691,9 +2811,17 @@ mod tests {
         r1.unwrap();
         r2.unwrap();
 
-        // Следующий тик опроса после освобождения config_lock сбрасывает накопленную дельту на диск
-        let flushed = record_zapret_saved_bytes(&state, 6 * 1_100_000).await;
-        assert!(flushed >= 6 * 1_100_000);
+        // Desync #1 (Flash Protection): GET/record_zapret_saved_bytes не должен писать config.json на диск
+        let in_ram = record_zapret_saved_bytes(&state, 6 * 1_100_000).await;
+        assert!(in_ram >= 6 * 1_100_000);
+        let before_flush_disk = config::load(&cfg_path);
+        assert_eq!(
+            before_flush_disk.zapret.period_saved_bytes, 1024,
+            "GET /api/zapret/analytics must not write period_saved_bytes to flash"
+        );
+
+        // Явный flush (shutdown / stop) сохраняет дельту без затирания параллельных ConfigTx-правок
+        flush_zapret_saved_bytes(&state).await;
 
         let mem = state.cfg_snapshot().await;
         let on_disk = config::load(&cfg_path);
@@ -2903,5 +3031,179 @@ mod tests {
         .expect_err("missing sha256 must fail closed");
         assert!(err.contains("asset.digest"));
         assert!(err.contains("release.body"));
+    }
+
+    #[test]
+    fn regression_nr06_zapret_shell_commands_have_timeouts_and_kill_on_drop() {
+        let src = include_str!("diagnostics.rs").replace("\r\n", "\n");
+        let start = src
+            .find("async fn handle_zapret_install(")
+            .expect("handle_zapret_install must exist");
+        let end = src[start..]
+            .find("async fn handle_zapret_features(")
+            .map(|i| start + i)
+            .unwrap_or(src.len());
+        let install_body = &src[start..end];
+        assert!(
+            install_body.contains("run_zapret2_upgrade(&state.http, Some(&proxy_url), &target_ver)"),
+            "handle_zapret_install must reuse safe Rust run_zapret2_upgrade (BUG-006)"
+        );
+        assert!(
+            install_body.contains("tokio::time::timeout(")
+                && install_body.contains("std::time::Duration::from_secs(180)"),
+            "handle_zapret_install must be bounded by tokio::time::timeout"
+        );
+        assert!(
+            src.contains("cmd.arg(\"-c\").arg(&test_cmd).kill_on_drop(true)"),
+            "handle_zapret_test_dpi must kill child process on drop"
+        );
+        assert!(
+            src.contains("blockcheck_cmd.arg(\"-c\").arg(test_cmd).kill_on_drop(true)"),
+            "run_mini_blockcheck must kill child process on drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_bug_006_handle_zapret_install_rejects_bad_version_and_uses_safe_loader() {
+        let mut cfg = config::AppConfig::default();
+        cfg.zapret.enabled = false;
+        let cfg_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let state = AppState {
+            config: cfg_arc.clone(),
+            config_path: Arc::new(std::env::temp_dir().join("xkeen_bug006_cfg.json")),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: Arc::new(crate::antigravity::AntigravityManager::new(cfg_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        for bad_ver in ["../../../attacker/malicious", "../evil", "; id", "v1.0.6$(id)"] {
+            let req = ZapretActionReq {
+                action: "install".to_string(),
+                preset: None,
+                custom_args: None,
+                config_content: None,
+                hosts_content: None,
+                feature: None,
+                enabled: None,
+                features: None,
+                domain: None,
+                strategy_id: None,
+                url: None,
+                engine: Some("v2".to_string()),
+                version: Some(bad_ver.to_string()),
+            };
+            let resp = handle_zapret_install(&state, &req).await;
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid version '{bad_ver}' must be rejected with 400"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_bug_007_v1_archive_verifies_sha256_and_blocks_tar_slip() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        fn build_targz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut tar_buf = Vec::new();
+            for (name, data) in entries {
+                let mut hdr = [0u8; 512];
+                let name_bytes = name.as_bytes();
+                hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+                let size_str = format!("{:011o}\0", data.len());
+                hdr[124..136].copy_from_slice(size_str.as_bytes());
+                hdr[156] = b'0';
+                hdr[257..263].copy_from_slice(b"ustar\0");
+                hdr[263..265].copy_from_slice(b"00");
+                hdr[148..156].copy_from_slice(b"        ");
+                let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+                let csum_str = format!("{:06o}\0 ", csum);
+                hdr[148..156].copy_from_slice(csum_str.as_bytes());
+                tar_buf.extend_from_slice(&hdr);
+                tar_buf.extend_from_slice(data);
+                let pad = (512 - (data.len() % 512)) % 512;
+                tar_buf.extend(std::iter::repeat_n(0u8, pad));
+            }
+            tar_buf.extend(std::iter::repeat_n(0u8, 1024));
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&tar_buf).unwrap();
+            enc.finish().unwrap()
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "xkeen_bug007_v1_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("nfqws");
+
+        // 1. Mismatched SHA-256 fails closed without writing binary
+        let good_archive = build_targz(&[("zapret-v72.13/binaries/linux-arm64/nfqws", b"fake-elf")]);
+        let wrong_sha = "f".repeat(64);
+        assert!(
+            verify_and_extract_v1_archive_binary(&good_archive, &wrong_sha, "linux-arm64", &dest)
+                .await
+                .is_err()
+        );
+        assert!(!dest.exists(), "nfqws must not be written when SHA-256 mismatches");
+
+        // 2. Archive with Tar Slip ('../') is rejected even with matching SHA-256
+        let slip_archive = build_targz(&[("../escape", b"pwn")]);
+        let slip_sha = hex::encode(Sha256::digest(&slip_archive));
+        assert!(
+            verify_and_extract_v1_archive_binary(&slip_archive, &slip_sha, "linux-arm64", &dest)
+                .await
+                .is_err()
+        );
+        assert!(!dest.exists(), "nfqws must not be written on Tar Slip archive");
+
+        // 3. Valid archive with matching SHA-256 succeeds
+        let good_sha = hex::encode(Sha256::digest(&good_archive));
+        verify_and_extract_v1_archive_binary(&good_archive, &good_sha, "linux-arm64", &dest)
+            .await
+            .expect("valid v1 archive must extract");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"fake-elf");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_bug_119_community_hostlist_url_and_hosts_validation() {
+        assert!(validate_community_hostlist_url("http://127.0.0.1:9090/configs").is_err());
+        assert!(validate_community_hostlist_url("https://127.0.0.1/hosts.txt").is_err());
+        assert!(validate_community_hostlist_url("https://192.168.1.1/hosts.txt").is_err());
+        assert!(validate_community_hostlist_url("http://example.com/hosts.txt").is_err());
+        assert!(validate_community_hostlist_url("https://raw.githubusercontent.com/zapret-info/z-block/master/hosts.txt").is_ok());
+
+        let parsed = parse_community_hostlist_domains(
+            "# comment\nyoutube.com\ninvalid domain.com\n;foo\n-bad.com\ndiscord.gg\nyoutube.com\n",
+        );
+        assert_eq!(parsed, vec!["youtube.com".to_string(), "discord.gg".to_string()]);
+
+        assert!(sanitize_zapret_hosts_content("youtube.com\n# ok\ndiscord.gg").is_ok());
+        assert!(sanitize_zapret_hosts_content("bad host!@#").is_err());
+        assert!(sanitize_zapret_hosts_content(&"a.com\n".repeat(120_000)).is_err());
+    }
+
+    #[test]
+    fn regression_bug_130_proc_stat_parser_handles_spaces_and_parens_in_comm() {
+        // pid (nfqws 2 (dpi)) S ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime
+        let line = "4242 (nfqws 2 (dpi)) S 1 4242 4242 0 -1 4194304 100 0 0 0 123 456 0 0 20 0 1 0 98765 0 0";
+        let (utime, stime, starttime) = parse_proc_stat_ticks(line).expect("must parse stat with spaces/parens");
+        assert_eq!(utime, 123);
+        assert_eq!(stime, 456);
+        assert_eq!(starttime, 98765);
+        assert!(parse_proc_stat_ticks("malformed").is_none());
     }
 }

@@ -35,7 +35,7 @@ static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SYSLOG: OnceLock<RwLock<Option<SyslogTarget>>> = OnceLock::new();
 static LOG_TX: OnceLock<tokio::sync::broadcast::Sender<String>> = OnceLock::new();
 static FILE_TX: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
-static MIN_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=info 1=warn 2=error
+static MIN_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1); // 0=debug 1=info 2=warn 3=error (BUG-131: по умолчанию INFO)
 static RING_BUFFER: OnceLock<Mutex<VecDeque<LogEntry>>> = OnceLock::new();
 
 fn ring_buffer() -> &'static Mutex<VecDeque<LogEntry>> {
@@ -81,13 +81,31 @@ fn syslog_store() -> &'static RwLock<Option<SyslogTarget>> {
     SYSLOG.get_or_init(|| RwLock::new(None))
 }
 
+/// Разбор "host:port" без DNS (BUG-131: резолв выносится из async-потока).
+fn parse_syslog_host_port(remote_syslog: &str) -> Option<(String, u16)> {
+    let (host, port) = remote_syslog.trim().split_once(':')?;
+    let host = host.trim();
+    let port: u16 = port.trim().parse().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+/// Счётчик ротации без залипания на `u32::MAX` (BUG-131): true, когда накоплено >= 16 строк.
+fn rotation_due(since_last_rotate: &mut u32, drained: u32) -> bool {
+    *since_last_rotate = since_last_rotate.saturating_add(drained);
+    if *since_last_rotate >= 16 {
+        *since_last_rotate = 0;
+        true
+    } else {
+        false
+    }
+}
+
 fn build_syslog_target(remote_syslog: &str) -> Option<SyslogTarget> {
-    remote_syslog.trim().split_once(':').and_then(|(host, port)| {
-        let host = host.trim();
-        let port: u16 = port.trim().parse().ok()?;
-        if host.is_empty() || port == 0 {
-            return None;
-        }
+    parse_syslog_host_port(remote_syslog).and_then(|(host, port)| {
+        let host = host.as_str();
         let dest = format!("{host}:{port}");
         let addr = dest.to_socket_addrs().ok()?.next()?;
         let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -212,6 +230,15 @@ pub fn redact_sensitive(msg: &str) -> String {
     for (pat, rep, ci, stop_slash) in [
         ("vk1.a.", "vk1.a.***", false, true),
         ("vk.com/call/join/", "vk.com/call/join/***", false, true),
+        ("vk.ru/call/join/", "vk.ru/call/join/***", false, true),
+        ("x-ndma-tkn: ", "X-Ndma-Tkn: ***", true, true),
+        ("x-ndma-tkn:", "X-Ndma-Tkn: ***", true, true),
+        ("rci_token=", "rci_token=***", true, true),
+        ("rci_token: ", "rci_token: ***", true, true),
+        ("rci_token:", "rci_token:***", true, true),
+        ("profile_token=", "profile_token=***", true, true),
+        ("profile_token: ", "profile_token: ***", true, true),
+        ("profile_token:", "profile_token:***", true, true),
         ("access_token=", "access_token=***", true, true),
         ("password=", "password=***", true, true),
         ("CSQTT_PASSWORD=", "CSQTT_PASSWORD=***", false, false),
@@ -234,10 +261,33 @@ pub fn redact_sensitive(msg: &str) -> String {
 
 /// Горячее переключение адреса удалённого syslog без перезапуска демона.
 pub fn reconfigure_syslog(remote_syslog: &str) {
-    let target = build_syslog_target(remote_syslog);
-    if let Ok(mut guard) = syslog_store().write() {
-        *guard = target;
+    let Some((host, _)) = parse_syslog_host_port(remote_syslog) else {
+        if let Ok(mut guard) = syslog_store().write() {
+            *guard = None;
+        }
+        return;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        // IP-литерал: DNS не нужен, применяем сразу.
+        let target = build_syslog_target(remote_syslog);
+        if let Ok(mut guard) = syslog_store().write() {
+            *guard = target;
+        }
+        return;
     }
+    // BUG-131: DNS-резолв имени может блокировать на секунды — выносим в отдельный поток.
+    if let Ok(mut guard) = syslog_store().write() {
+        *guard = None;
+    }
+    let spec = remote_syslog.to_string();
+    let _ = std::thread::Builder::new()
+        .name("xr-syslog-dns".into())
+        .spawn(move || {
+            let target = build_syslog_target(&spec);
+            if let Ok(mut guard) = syslog_store().write() {
+                *guard = target;
+            }
+        });
 }
 
 #[cfg(test)]
@@ -269,7 +319,7 @@ pub fn init_with_mode(config_path: &Path, remote_syslog: &str, ram_logs: bool) {
         .name("xr-logger".into())
         .spawn(move || {
             use std::io::Write;
-            let mut count = 0u32;
+            let mut since_rotate = 0u32;
             let mut batch = String::with_capacity(4096);
             while let Ok(first_line) = rx.recv() {
                 batch.clear();
@@ -286,8 +336,7 @@ pub fn init_with_mode(config_path: &Path, remote_syslog: &str, ram_logs: bool) {
                         Err(_) => break,
                     }
                 }
-                count = count.saturating_add(drained as u32);
-                if count % 16 <= drained as u32 {
+                if rotation_due(&mut since_rotate, drained as u32) {
                     rotate_if_needed(&log_path_clone, max_bytes);
                 }
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path_clone) {
@@ -405,6 +454,10 @@ pub fn path() -> Option<&'static PathBuf> {
 }
 
 pub fn clear() -> Result<(), String> {
+    // BUG-131: очищаем и in-memory кольцевой буфер, иначе get_recent_logs() вернёт старые записи.
+    if let Ok(mut rb) = ring_buffer().lock() {
+        rb.clear();
+    }
     let path = LOG_PATH
         .get()
         .ok_or_else(|| "лог не инициализирован".to_string())?;
@@ -416,7 +469,16 @@ pub fn read_all() -> Result<String, String> {
     let path = LOG_PATH
         .get()
         .ok_or_else(|| "лог не инициализирован".to_string())?;
-    std::fs::read_to_string(path).map_err(|e| e.to_string())
+    // BUG-131: чтение ограничено MAX_BYTES (хвост файла), без загрузки неограниченного объёма.
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > MAX_BYTES {
+        f.seek(SeekFrom::Start(len - MAX_BYTES)).map_err(|e| e.to_string())?;
+    }
+    let mut bytes = Vec::new();
+    f.take(MAX_BYTES).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Фильтрация и ограничение последних логов по уровню.
@@ -486,8 +548,11 @@ mod tests {
         rb.push_back(entry);
     }
 
+    static LOGGER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn tail_handles_multibyte_boundary() {
+        let _guard = LOGGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join("xr-log-test");
         let cfg = dir.join("config.json");
         let _ = std::fs::remove_dir_all(&dir);
@@ -498,10 +563,10 @@ mod tests {
         }
         // Даём фоновому потоку время записать строки на диск под параллельной нагрузкой
         let mut out = String::new();
-        for _ in 0..50 {
+        for _ in 0..100 {
             std::thread::sleep(std::time::Duration::from_millis(20));
             if let Ok(s) = tail(50) {
-                if !s.is_empty() {
+                if s.contains("Проверка кириллицы") {
                     out = s;
                     break;
                 }
@@ -562,6 +627,46 @@ mod tests {
         let limited = filter_recent_logs(test_rb.iter(), None, 10);
         assert_eq!(limited.len(), 10);
         assert_eq!(limited.last().unwrap().message, "Лог сообщение #249");
+    }
+
+    #[test]
+    fn regression_bug_131_min_level_default_is_info_and_rotation_counter_no_stick() {
+        // Значение по умолчанию (до set_level) соответствует INFO.
+        assert_eq!(level_num("INFO"), 1);
+        let src = include_str!("logger.rs");
+        assert!(src.contains("AtomicU8::new(1); // 0=debug"));
+        // Ротация срабатывает даже при максимальном счётчике.
+        let mut since = u32::MAX;
+        assert!(rotation_due(&mut since, 1));
+        assert_eq!(since, 0);
+        let mut since = 0u32;
+        assert!(!rotation_due(&mut since, 5));
+        assert!(rotation_due(&mut since, 11));
+    }
+
+    #[test]
+    fn regression_bug_131_syslog_host_port_parse_without_dns() {
+        assert_eq!(parse_syslog_host_port(" host.invalid : 514 "), Some(("host.invalid".into(), 514)));
+        assert_eq!(parse_syslog_host_port("host:0"), None);
+        assert_eq!(parse_syslog_host_port(":514"), None);
+    }
+
+    #[test]
+    fn regression_bug_131_clear_resets_ring_buffer() {
+        let _guard = LOGGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Сериализуем через LOGGER_TEST_LOCK, чтобы clear() не обнулял файл во время tail_handles_multibyte_boundary.
+        {
+            let mut rb = ring_buffer().lock().unwrap();
+            rb.push_back(LogEntry {
+                timestamp: "t".into(),
+                level: "INFO".into(),
+                message: "bug131-marker".into(),
+            });
+        }
+        // clear() очищает ring_buffer() ДО проверки LOG_PATH (даже если логгер ещё не инициализирован)
+        let _ = clear();
+        let recent = get_recent_logs(None, RING_BUFFER_CAP);
+        assert!(!recent.iter().any(|e| e.message == "bug131-marker"));
     }
 
     #[test]
@@ -632,5 +737,15 @@ mod tests {
         assert!(red.contains("xr_session=***; Path=/"), "cookie tail lost: {red}");
         assert!(!red.contains("ClashApiKey777"), "clash secret leaked: {red}");
         assert!(red.contains("secret=***&level=info"), "clash query tail lost: {red}");
+    }
+
+    #[test]
+    fn regression_br29_redact_vk_ru_call_link_and_rci_tokens() {
+        let raw = "link=https://vk.ru/call/join/SECRET_HASH_12345 X-Ndma-Tkn: NdmaSecret99 rci_token=RciSec77 profile_token: ProfSec88";
+        let red = redact_sensitive(raw);
+        assert!(!red.contains("SECRET_HASH_12345"), "vk.ru call hash leaked: {red}");
+        assert!(!red.contains("NdmaSecret99"), "X-Ndma-Tkn leaked: {red}");
+        assert!(!red.contains("RciSec77"), "rci_token leaked: {red}");
+        assert!(!red.contains("ProfSec88"), "profile_token leaked: {red}");
     }
 }

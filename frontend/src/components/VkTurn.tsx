@@ -94,18 +94,19 @@ export default function VkTurn({ notify }: VkTurnProps) {
     }
   }, [])
 
-  const fetchStatus = useCallback(async (isBackground = false) => {
+  const fetchStatus = useCallback(async (isBackground = false, signal?: AbortSignal) => {
     if (isBackground && document.hidden) return
+    if (signal?.aborted) return
     if (statusInFlightRef.current) return
     statusInFlightRef.current = true
     try {
-      const s = await getVkTurnStatus()
-      if (!mountedRef.current) return
+      const s = await (getVkTurnStatus as (s?: AbortSignal) => Promise<VkTurnStatus>)(signal)
+      if (!mountedRef.current || signal?.aborted) return
       setStatus(s)
       setStatusUnavailable(false)
       setLoading(false)
     } catch {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || signal?.aborted) return
       setStatusUnavailable(true)
       setLoading(false)
     } finally {
@@ -113,38 +114,47 @@ export default function VkTurn({ notify }: VkTurnProps) {
     }
   }, [])
 
-  const fetchLogs = useCallback(async (isBackground = false) => {
+  const fetchLogs = useCallback(async (isBackground = false, signal?: AbortSignal) => {
     if (isBackground && document.hidden) return
+    if (signal?.aborted) return
     if (logsInFlightRef.current) return
     logsInFlightRef.current = true
     if (!isBackground) {
       setLoadingLogs(true)
     }
     try {
-      const res = await getVkTurnLogs()
-      if (!mountedRef.current) return
+      const res = await (getVkTurnLogs as (s?: AbortSignal) => Promise<{ lines: string[] }>)(signal)
+      if (!mountedRef.current || signal?.aborted) return
       setLogs(res.lines || [])
     } catch {
       // ignore transient log fetch errors
     } finally {
       logsInFlightRef.current = false
-      if (mountedRef.current && !isBackground) {
+      if (mountedRef.current && !signal?.aborted && !isBackground) {
         setLoadingLogs(false)
       }
     }
   }, [])
 
   useEffect(() => {
-    void fetchStatus(false)
-    const timer = window.setInterval(() => void fetchStatus(true), 3000)
-    return () => window.clearInterval(timer)
+    const controller = new AbortController()
+    void fetchStatus(false, controller.signal)
+    const timer = window.setInterval(() => void fetchStatus(true, controller.signal), 3000)
+    return () => {
+      controller.abort()
+      window.clearInterval(timer)
+    }
   }, [fetchStatus])
 
   useEffect(() => {
     if (activeTab !== 'logs') return
-    void fetchLogs(false)
-    const timer = window.setInterval(() => void fetchLogs(true), 4000)
-    return () => window.clearInterval(timer)
+    const controller = new AbortController()
+    void fetchLogs(false, controller.signal)
+    const timer = window.setInterval(() => void fetchLogs(true, controller.signal), 4000)
+    return () => {
+      controller.abort()
+      window.clearInterval(timer)
+    }
   }, [activeTab, fetchLogs])
 
   // Умный автофокус на 2-ю под-вкладку «Авторизация VK» при auth_required

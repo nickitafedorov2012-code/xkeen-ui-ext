@@ -9,79 +9,46 @@ vi.mock('../../api', () => ({
 }))
 
 import { apiGet, apiPost } from '../../api'
+import type { AutoTuneStatus, MultiWanStatus } from '../../types'
+import { makeAutoTuneStatus, makeMultiWanChannel, makeMultiWanStatus } from '../../test/fixtures'
 
-const sampleStatus = {
-  enabled: true,
+const mockedApiGet = vi.mocked<(path: string, signal?: AbortSignal, timeoutMs?: number) => Promise<unknown>>(apiGet)
+const mockedApiPost = vi.mocked<(path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number) => Promise<unknown>>(apiPost)
+
+const sampleStatus: MultiWanStatus = makeMultiWanStatus({
   mode: 'manual',
   single_ip_subscriptions: true,
-  active_count: 2,
   total_rx_mbps: 42.5,
   total_tx_mbps: 11.2,
   wan_marks_spec: '0x10000000:60@192.168.10.22,0x20000000:40@192.168.2.52',
-  last_reconcile_ts: 1700000000,
-  last_error: null,
   channels: [
-    {
-      rci_id: 'WifiMaster0/WifiStation0',
-      name: 'Modem-1',
-      kind: 'wisp',
-      linux_iface: 'apcli0',
-      ipv4: '192.168.10.22',
-      gateway: '192.168.10.1',
-      slot: 0,
-      table_id: 180,
-      fwmark_hex: '0x10000000',
-      enabled: true,
-      state: 'online',
-      flapping: false,
+    makeMultiWanChannel({
       rx_mbps: 25.0,
       tx_mbps: 6.0,
       rtt_ms: 28,
-      loss_pct: 0,
       manual_weight: 60,
       effective_weight: 60,
-    },
-    {
+    }),
+    makeMultiWanChannel({
       rci_id: 'WifiMaster1/WifiStation0',
       name: 'Modem-2',
-      kind: 'wisp',
       linux_iface: 'apcli1',
       ipv4: '192.168.2.52',
       gateway: '192.168.2.1',
       slot: 1,
       table_id: 181,
       fwmark_hex: '0x20000000',
-      enabled: true,
       state: 'standby',
-      flapping: false,
       rx_mbps: 17.5,
       tx_mbps: 5.2,
       rtt_ms: 35,
-      loss_pct: 0,
       manual_weight: 0,
       effective_weight: 0,
-    },
+    }),
   ],
-}
+})
 
-const idleAutoTune = {
-  running: false,
-  generation: 0,
-  stage: 'idle',
-  progress_pct: 0,
-  current_step_label: '',
-  started_ts: 0,
-  finished_ts: null,
-  elapsed_secs: 0,
-  auto_apply: true,
-  applied: false,
-  log_lines: [],
-  per_wan: [],
-  direct_result: null,
-  vk_steps: [],
-  recommendation: null,
-  error: null,
-}
+const idleAutoTune: AutoTuneStatus = makeAutoTuneStatus()
 
 describe('MultiWanCard', () => {
   let container: HTMLDivElement | null = null
@@ -92,14 +59,15 @@ describe('MultiWanCard', () => {
     document.body.appendChild(container)
     root = createRoot(container)
     vi.clearAllMocks()
-    vi.mocked(apiGet).mockImplementation(async (path: string) => {
-      if (path === 'multiwan/autotune/status') return idleAutoTune as never
-      return sampleStatus as never
+    mockedApiGet.mockImplementation(async (path: string) => {
+      if (path === 'multiwan/autotune/status') return idleAutoTune
+      return sampleStatus
     })
-    vi.mocked(apiPost).mockResolvedValue(sampleStatus as never)
+    mockedApiPost.mockResolvedValue(sampleStatus)
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     act(() => {
       root?.unmount()
     })
@@ -109,7 +77,7 @@ describe('MultiWanCard', () => {
   })
 
   it('renders channels, weights, standby badge, collision/flapping warnings, and toggles mode', async () => {
-    vi.mocked(apiGet).mockResolvedValueOnce({
+    mockedApiGet.mockResolvedValueOnce({
       ...sampleStatus,
       gateway_collision_warning: 'Обнаружена коллизия адресов модемов: совпадает шлюз 192.168.8.1',
       channels: [
@@ -120,7 +88,7 @@ describe('MultiWanCard', () => {
           flapping: true,
         },
       ],
-    } as never)
+    })
 
     const notify = vi.fn()
     await act(async () => {
@@ -212,7 +180,7 @@ describe('MultiWanCard', () => {
           probe_reason: 'captive_or_tls_reset',
         },
       ],
-    } as never)
+    })
 
     await act(async () => {
       root?.render(<MultiWanCard notify={vi.fn()} />)
@@ -286,7 +254,7 @@ describe('MultiWanCard', () => {
       ],
     }
 
-    vi.mocked(apiPost).mockResolvedValueOnce(runningState as never)
+    mockedApiPost.mockResolvedValueOnce(runningState)
     const notify = vi.fn()
     await act(async () => {
       root?.render(<MultiWanCard notify={notify} />)

@@ -188,12 +188,25 @@ pub fn get_active_provider_id() -> Option<String> {
     }
 }
 
+pub const MAX_PROVIDER_TRAFFIC_DELTAS: usize = 128;
+
 pub fn add_provider_live_delta(provider_id: &str, delta_bytes: u64) {
     if provider_id.is_empty() || delta_bytes == 0 {
         return;
     }
+    let active_id = get_active_provider_id();
     if let Ok(mut lock) = PROVIDER_TRAFFIC_DELTAS.write() {
         let map = lock.get_or_insert_with(std::collections::HashMap::new);
+        if !map.contains_key(provider_id) && map.len() >= MAX_PROVIDER_TRAFFIC_DELTAS {
+            if let Some(evict_key) = map
+                .iter()
+                .filter(|(k, _)| active_id.as_deref() != Some(k.as_str()))
+                .min_by_key(|(_, v)| **v)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&evict_key);
+            }
+        }
         let cur = map.entry(provider_id.to_string()).or_insert(0);
         *cur = cur.saturating_add(delta_bytes);
     }
@@ -315,10 +328,12 @@ pub fn reset_traffic(target: &str) -> TrafficSnapshot {
         "proxy" | "vps" => {
             TOTAL_PROXY_BYTES.store(0, Ordering::Relaxed);
             TOTAL_PROXY_DOWN_BYTES.store(0, Ordering::Relaxed);
+            TOTAL_PROXY_UP_BYTES.store(0, Ordering::Relaxed);
         }
         "whitelist" | "bs" => {
             TOTAL_WHITELIST_BYTES.store(0, Ordering::Relaxed);
             TOTAL_WHITELIST_DOWN_BYTES.store(0, Ordering::Relaxed);
+            TOTAL_WHITELIST_UP_BYTES.store(0, Ordering::Relaxed);
         }
         _ => {
             // "all"
@@ -326,7 +341,9 @@ pub fn reset_traffic(target: &str) -> TrafficSnapshot {
             TOTAL_PROXY_BYTES.store(0, Ordering::Relaxed);
             TOTAL_WHITELIST_BYTES.store(0, Ordering::Relaxed);
             TOTAL_PROXY_DOWN_BYTES.store(0, Ordering::Relaxed);
+            TOTAL_PROXY_UP_BYTES.store(0, Ordering::Relaxed);
             TOTAL_WHITELIST_DOWN_BYTES.store(0, Ordering::Relaxed);
+            TOTAL_WHITELIST_UP_BYTES.store(0, Ordering::Relaxed);
         }
     }
     save_stats_to_disk();
@@ -1501,17 +1518,49 @@ mod tests {
         reset_traffic("all");
         TOTAL_PROXY_BYTES.store(100, Ordering::Relaxed);
         TOTAL_PROXY_DOWN_BYTES.store(80, Ordering::Relaxed);
+        TOTAL_PROXY_UP_BYTES.store(20, Ordering::Relaxed);
         TOTAL_WHITELIST_BYTES.store(200, Ordering::Relaxed);
         TOTAL_WHITELIST_DOWN_BYTES.store(150, Ordering::Relaxed);
+        TOTAL_WHITELIST_UP_BYTES.store(50, Ordering::Relaxed);
 
         reset_traffic("vps");
         assert_eq!(TOTAL_PROXY_BYTES.load(Ordering::Relaxed), 0);
         assert_eq!(TOTAL_PROXY_DOWN_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL_PROXY_UP_BYTES.load(Ordering::Relaxed), 0);
         assert_eq!(TOTAL_WHITELIST_DOWN_BYTES.load(Ordering::Relaxed), 150);
+        assert_eq!(TOTAL_WHITELIST_UP_BYTES.load(Ordering::Relaxed), 50);
 
         reset_traffic("whitelist");
         assert_eq!(TOTAL_WHITELIST_BYTES.load(Ordering::Relaxed), 0);
         assert_eq!(TOTAL_WHITELIST_DOWN_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL_WHITELIST_UP_BYTES.load(Ordering::Relaxed), 0);
+
+        TOTAL_PROXY_UP_BYTES.store(33, Ordering::Relaxed);
+        TOTAL_WHITELIST_UP_BYTES.store(44, Ordering::Relaxed);
         reset_traffic("all");
+        assert_eq!(TOTAL_PROXY_UP_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL_WHITELIST_UP_BYTES.load(Ordering::Relaxed), 0);
+        assert_eq!(get_mode_up_down_bytes(false), (0, 0));
+        assert_eq!(get_mode_up_down_bytes(true), (0, 0));
+    }
+
+    #[test]
+    fn regression_desync_provider_traffic_deltas_bounded() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut lock) = PROVIDER_TRAFFIC_DELTAS.write() {
+            *lock = Some(std::collections::HashMap::new());
+        }
+        set_active_provider_id(Some("active_prov".to_string()));
+        add_provider_live_delta("active_prov", 1);
+        for i in 0..(MAX_PROVIDER_TRAFFIC_DELTAS + 25) {
+            add_provider_live_delta(&format!("prov_{i}"), (i as u64) + 10);
+        }
+        let len = PROVIDER_TRAFFIC_DELTAS
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|m| m.len()))
+            .unwrap_or(0);
+        assert!(len <= MAX_PROVIDER_TRAFFIC_DELTAS, "PROVIDER_TRAFFIC_DELTAS must stay <= {MAX_PROVIDER_TRAFFIC_DELTAS}, got {len}");
+        assert_eq!(get_provider_live_delta("active_prov"), 1, "active provider must not be evicted");
     }
 }

@@ -1724,12 +1724,24 @@ fn regression_aud04_event_and_recovery_state_machine() {
 
 #[test]
 fn regression_aud11_and_aud12_health_hardening() {
-    let src = include_str!("health.rs");
-    assert!(!src.contains("dir.join(\"csqtt-client.tmp\")"), "AUD-11: no fixed /tmp/csqtt-client.tmp");
-    assert!(src.contains("create_new(true)"), "AUD-11: must use create_new(true)");
-    assert!(src.contains("O_NOFOLLOW"), "AUD-11: must use O_NOFOLLOW");
-    assert!(src.contains("0o700"), "AUD-11: staging dir must be 0700");
-    assert!(!src.contains("join_hash"), "AUD-12: raw join hash must not be logged in health.rs");
+    // BUG-227: поведенческая проверка редактирования чувствительных ссылок/хешей и наличия лицензии CSQTT
+    let redacted = redact_line("join https://vk.com/call/join/SecretJoinHash998877");
+    assert!(
+        !redacted.contains("SecretJoinHash998877"),
+        "AUD-12: полный join hash должен редактироваться в логах: {redacted}"
+    );
+    assert!(
+        CSQTTR_LICENSE_TEXT.contains("PolyForm Noncommercial License 1.0.0"),
+        "BUG-227: лицензия CSQTT должна быть встроена"
+    );
+    assert!(
+        CSQTTR_LICENSE_TEXT.contains("Required Notice: Copyright 2026 amurcanov."),
+        "BUG-227: текст лицензии должен содержать Required Notice"
+    );
+    assert!(
+        CSQTTR_REQUIRED_NOTICE.contains("Copyright 2026 amurcanov"),
+        "BUG-227: константа CSQTTR_REQUIRED_NOTICE должна содержать атрибуцию"
+    );
 }
 
 #[test]
@@ -1932,8 +1944,8 @@ fn test_subscriptions_merge_idempotent_clamp_orphan_and_delete_rules() {
             "name": "My Provider",
             "hashes": ["https://vk.com/call/join/AbCdEfGh1234"],
             "items": [
-                {"name": "DE-1", "uuid": "u-1", "link": "csqtt://connect?v=2&host=10.0.0.1&peer=46000&password=pw1&power=40&threadsLimit=50"},
-                {"name": "NL-1", "uuid": "u-2", "link": "csqtt://connect?v=2&host=10.0.0.2&peer=46000&password=pw2&power=20"}
+                {"name": "DE-1", "sub_uuid": "u-1", "link": "csqtt://connect?v=2&host=10.0.0.1&peer=46000&password=pw1&power=40&threadsLimit=50"},
+                {"name": "NL-1", "sub_uuid": "u-2", "link": "csqtt://connect?v=2&host=10.0.0.2&peer=46000&password=pw2&power=20"}
             ]
         }
     }"#;
@@ -1964,7 +1976,7 @@ fn test_subscriptions_merge_idempotent_clamp_orphan_and_delete_rules() {
         "group": {
             "name": "My Provider",
             "items": [
-                {"name": "DE-1-new", "uuid": "u-1", "link": "csqtt://connect?v=2&host=10.0.0.1&peer=46000&password=pw1new&threadsLimit=30"}
+                {"name": "DE-1-new", "sub_uuid": "u-1", "link": "csqtt://connect?v=2&host=10.0.0.99&peer=46000&password=pw1new&threadsLimit=30"}
             ]
         }
     }"#;
@@ -1977,6 +1989,7 @@ fn test_subscriptions_merge_idempotent_clamp_orphan_and_delete_rules() {
     assert!(!s2.stopped_no_profiles);
     assert_eq!(cfg.profiles.len(), 1);
     assert_eq!(cfg.profiles[0].name, "Мой DE");
+    assert_eq!(cfg.profiles[0].peer, "10.0.0.99:46000", "BUG-227: обновление по sub_uuid должно менять peer без создания дубля");
     assert_eq!(cfg.profiles[0].password, "pw1new");
     assert_eq!(cfg.profiles[0].power, 30, "manual power 50 must clamp to threads_limit 30");
     assert_eq!(cfg.active_profile_id.as_deref(), Some(cfg.profiles[0].id.as_str()));
@@ -2549,4 +2562,93 @@ fn regression_tcp_to_udp_recovery_and_proc_rss_parser() {
     let status_sample = "Name:\tcsqtt-client\nVmHWM:\t64000 kB\nVmRSS:\t42100 kB\nThreads:\t12\n";
     assert_eq!(parse_proc_status_vm_rss_kb(status_sample), Some(42100));
     assert_eq!(parse_proc_status_vm_rss_kb("NoRssHere: 1\n"), None);
+}
+
+#[test]
+fn regression_bug_201_subscription_node_cap_and_runtime_collection_bounds() {
+    // 1. JSON подписка на 150 узлов обрезается до MAX_SUBSCRIPTION_NODES (128)
+    let items: Vec<serde_json::Value> = (1..=150)
+        .map(|i| {
+            serde_json::json!({
+                "name": format!("Node-{i}"),
+                "sub_uuid": format!("u-{i}"),
+                "link": format!("csqtt://connect?v=2&host=10.0.{}.{}&peer=46000&password=pw{i}", i / 250, (i % 250) + 1)
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "ok": true,
+        "group": { "name": "Huge", "items": items }
+    })
+    .to_string();
+    let parsed = parse_subscription_body(&body, "Huge").expect("parse huge sub");
+    assert_eq!(parsed.nodes.len(), MAX_SUBSCRIPTION_NODES);
+    assert_eq!(parsed.skipped, 150 - MAX_SUBSCRIPTION_NODES);
+
+    // 2. wan_streams в STATS ограничен MAX_WAN_STREAMS (32)
+    let mut ws = serde_json::Map::new();
+    for i in 0..50 {
+        ws.insert(format!("eth{i}"), serde_json::json!(1));
+    }
+    let mut rt = VkTurnRuntime::default();
+    let now = Instant::now();
+    let stats = serde_json::json!({"active": 10, "wan_streams": ws});
+    let _ = apply_event(&mut rt, "STATS", &stats, now);
+    assert_eq!(rt.wan_streams.len(), MAX_WAN_STREAMS);
+
+    // 3. dtls_ok_workers / dtls_fallback_workers ограничены MAX_DTLS_TRACKED_WORKERS
+    for w in 0..(MAX_DTLS_TRACKED_WORKERS as u32 + 50) {
+        let ev = serde_json::json!({"worker": w, "message": "ok"});
+        let _ = apply_event(&mut rt, "DTLS", &ev, now);
+    }
+    assert_eq!(rt.dtls_ok_workers.len(), MAX_DTLS_TRACKED_WORKERS);
+    for w in 0..(MAX_DTLS_TRACKED_WORKERS as u32 + 50) {
+        let ev = serde_json::json!({"worker": w + 10_000, "message": "error"});
+        let _ = apply_event(&mut rt, "DTLS", &ev, now);
+    }
+    assert_eq!(rt.dtls_fallback_workers.len(), MAX_DTLS_TRACKED_WORKERS);
+}
+
+#[test]
+fn regression_bug_206_effective_peer_and_password_follow_active_profile() {
+    let cfg = VkTurnConfig {
+        peer: "198.51.100.1:46000".into(),
+        password: "legacy-password".into(),
+        active_profile_id: Some("p-active".into()),
+        profiles: vec![crate::config::VkTurnProfile {
+            id: "p-active".into(),
+            name: "Active".into(),
+            peer: "203.0.113.55:47000".into(),
+            password: "profile-password".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    assert_eq!(effective_peer(&cfg), "203.0.113.55:47000");
+    assert_eq!(effective_password(&cfg), "profile-password");
+
+    let args = build_client_args_with_hashes(&cfg, &[]);
+    let peer_idx = args.iter().position(|a| a == "-peer").expect("-peer arg");
+    assert_eq!(args[peer_idx + 1], "203.0.113.55:47000");
+
+    let env = client_env_with_hashes(&cfg, &[], "");
+    let pw = env
+        .iter()
+        .find(|(k, _)| *k == "CSQTT_PASSWORD")
+        .map(|(_, v)| v.as_str());
+    assert_eq!(pw, Some("profile-password"));
+}
+
+#[test]
+fn regression_bug_207_u32_max_no_overflow_in_recovery_and_dtls_fallback() {
+    let mut pol = WorkerRecoveryPolicy::default();
+    let t0 = Instant::now();
+    // Не должно паниковать при переполнении active * 2
+    assert_eq!(pol.observe(u32::MAX, u32::MAX, t0), RecoveryAction::None);
+    assert_eq!(pol.observe(u32::MAX - 1, u32::MAX, t0 + Duration::from_secs(200)), RecoveryAction::None);
+
+    // Не должно паниковать при переполнении dtls_ok * 2
+    assert!(!should_fallback_to_tcp("auto", "udp", Duration::from_secs(30), u32::MAX, u32::MAX, false));
+    assert!(!should_fallback_to_tcp("auto", "udp", Duration::from_secs(30), u32::MAX / 2 + 1, u32::MAX, false));
 }

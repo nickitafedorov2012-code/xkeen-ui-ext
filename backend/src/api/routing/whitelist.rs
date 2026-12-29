@@ -120,20 +120,21 @@ pub async fn set_whitelist_strategy(
         return api_err(e);
     }
 
-    if let Err(e) = tx.commit().await {
-        return api_err(format!("Ошибка сохранения config.json: {e}"));
-    }
-
-    // BS-FIX: смена стратегии включает/выключает полный перехват XKEEN_BS немедленно
+    // Atomicity #5: применяем XKEEN_BS iptables ДО tx.commit(), откатывая ConfigTx при сбое
     {
-        let yaml = tokio::fs::read_to_string(&tx.config().mihomo.config_path).await.unwrap_or_default();
-        let ports = routing::redir_ports(&yaml);
+        let ports = routing::redir_ports(&new_yaml);
         let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
         let dns_port = resolve_active_dns_port(tx.config());
         if let Err(e) = sync_full_tunnel_modes(tx.config(), redir_port, tproxy_port, dns_port).await {
-            return api_err(format!("Стратегия сохранена, но не удалось применить правила iptables: {e}"));
+            let _ = tx.rollback().await;
+            return api_err(format!("Не удалось применить правила iptables (выполнен откат): {e}"));
         }
     }
+
+    if let Err(e) = tx.commit().await {
+        return api_err(format!("Ошибка сохранения config.json: {e}"));
+    }
+    drop(tx);
 
     log_i!("Стратегия белых списков переключена на: {:?}", body.strategy);
     api_ok(json!({ "strategy": body.strategy }))
@@ -209,23 +210,25 @@ pub async fn toggle_whitelist_exclude(
         return api_err(e);
     }
 
-    if let Err(e) = tx.commit().await {
-        return api_err(format!("Ошибка сохранения config.json: {e}"));
-    }
-
-    // BS-FIX: список исключений изменил состав перехвата — синхронизируем iptables сразу
+    // Atomicity #5: список исключений изменил состав перехвата — синхронизируем iptables ДО tx.commit()
     {
-        let yaml = tokio::fs::read_to_string(&tx.config().mihomo.config_path).await.unwrap_or_default();
-        let ports = routing::redir_ports(&yaml);
+        let ports = routing::redir_ports(&new_yaml);
         let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
         let dns_port = resolve_active_dns_port(tx.config());
         if let Err(e) = sync_full_tunnel_modes(tx.config(), redir_port, tproxy_port, dns_port).await {
-            return api_err(format!("Стратегия сохранена, но не удалось применить правила iptables: {e}"));
+            let _ = tx.rollback().await;
+            return api_err(format!("Не удалось применить правила iptables (выполнен откат): {e}"));
         }
     }
 
+    if let Err(e) = tx.commit().await {
+        return api_err(format!("Ошибка сохранения config.json: {e}"));
+    }
+    let excluded_devices = tx.config().whitelist.excluded_devices.clone();
+    drop(tx);
+
     log_i!("Статус исключения устройства {} из белых списков: {}", id_clean, body.excluded);
-    api_ok(json!({ "excluded_devices": tx.config().whitelist.excluded_devices }))
+    api_ok(json!({ "excluded_devices": excluded_devices }))
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -466,6 +469,12 @@ pub async fn save_whitelist(
         Err(e) => return api_err(e),
     };
 
+    // BUG-124: инвариант device_conflicts (Gaming vs Whitelist) до коммита
+    let conflicts = config::device_conflicts(tx.config());
+    if !conflicts.is_empty() {
+        return api_err_bad_request(config::format_device_conflicts(&conflicts));
+    }
+
     // BS-PIN: per-device select-группы для закреплённых устройств создаются ДО
     // генерации правил БС — правило SRC-IP-CIDR ссылается на группу по имени
     // (group_name_for), а провайдерные ноды правилам напрямую недоступны.
@@ -511,20 +520,34 @@ pub async fn save_whitelist(
         return api_err(e);
     }
 
+    // Atomicity #5: применяем полный перехват XKEEN_BS ДО tx.commit(), откатывая ConfigTx при сбое
+    {
+        let ports = routing::redir_ports(&new_yaml);
+        let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
+        let dns_port = resolve_active_dns_port(tx.config());
+        if let Err(e) = sync_full_tunnel_modes(tx.config(), redir_port, tproxy_port, dns_port).await {
+            let _ = tx.rollback().await;
+            return api_err(format!("Не удалось применить правила iptables (выполнен откат): {e}"));
+        }
+    }
+
     if let Err(e) = tx.commit().await {
         return api_err(format!("Ошибка сохранения config.json: {e}"));
     }
+    let committed_cfg = tx.config().clone();
+    // Atomicity #5: освобождаем config_lock + routing_lock ДО best-effort HTTP-вызовов в Mihomo
+    drop(tx);
 
-    sync_whitelist_runtime_after_commit(&state, tx.config()).await;
+    sync_whitelist_runtime_after_commit(&state, &committed_cfg).await;
 
     // BS-PIN: выбираем закреплённую ноду в per-device группе (runtime, вне Failover)
     // Баг 40: используем switch_group_scoped, чтобы не рвать соединения всей сети
-    for dev in &tx.config().whitelist.devices {
+    for dev in &committed_cfg.whitelist.devices {
         let srv = dev.server.as_deref().map(str::trim).unwrap_or("");
         let ip = dev.ip.trim();
         if !srv.is_empty() && !ip.is_empty() {
             let gname = routing::group_name_for(ip, dev.name.as_deref().unwrap_or(""));
-            if let Err(e) = mihomo::switch_group_scoped(&state.http, tx.config(), &gname, srv).await {
+            if let Err(e) = mihomo::switch_group_scoped(&state.http, &committed_cfg, &gname, srv).await {
                 log_w!("[BS-PIN] Не удалось выбрать ноду '{}' в группе '{}': {}", srv, gname, e);
             } else {
                 log_i!("[BS-PIN] Устройство {} ({}) закреплено за нодой '{}' (группа '{}')", dev.name.as_deref().unwrap_or("?"), ip, srv, gname);
@@ -533,7 +556,7 @@ pub async fn save_whitelist(
     }
 
     log_i!("Настройки режима белых списков успешно сохранены и применены");
-    api_ok(json!({ "saved": true, "whitelist": tx.config().whitelist }))
+    api_ok(json!({ "saved": true, "whitelist": committed_cfg.whitelist }))
 }
 
 #[derive(Deserialize)]
@@ -547,22 +570,13 @@ pub struct WhitelistDeviceToggleReq {
 
 /// POST /api/whitelist/device/toggle — быстрое переключение устройства в режиме белых списков
 /// Синхронизация рантайма БС после коммита конфигурации (баг 38): туннель БС для активного сервера
-/// и полный перехват iptables XKEEN_BS. Общая для save_whitelist и toggle_whitelist_device.
+/// и сброс старых соединений (полный перехват iptables XKEEN_BS уже применён атомарно до tx.commit()).
 pub async fn sync_whitelist_runtime_after_commit(state: &AppState, cfg: &config::AppConfig) {
     if cfg.whitelist.enabled {
         let active_id = mihomo::get_active_server(&state.http, cfg).await.ok().flatten().map(|s| s.id).unwrap_or_default();
         if !active_id.is_empty() {
             let _ = sync_whitelist_mode_tunnel(state, &active_id).await;
         }
-    }
-    // BS-FIX: полный перехват всех портов (iptables XKEEN_BS) применяется/снимается сразу,
-    // а не только после перезапуска панели
-    let yaml = tokio::fs::read_to_string(&cfg.mihomo.config_path).await.unwrap_or_default();
-    let ports = routing::redir_ports(&yaml);
-    let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
-    let dns_port = resolve_active_dns_port(cfg);
-    if let Err(e) = sync_full_tunnel_modes(cfg, redir_port, tproxy_port, dns_port).await {
-        log_w!("[WHITELIST] Ошибка синхронизации полного перехвата: {}", e);
     }
     let _ = mihomo::close_server_connections(&state.http, cfg, routing::WHITELIST_GROUP_NAME).await;
 }
@@ -755,12 +769,26 @@ pub async fn toggle_whitelist_device(
         return api_err(e);
     }
 
+    // Atomicity #5: применяем XKEEN_BS iptables ДО tx.commit(), откатывая ConfigTx при сбое
+    {
+        let ports = routing::redir_ports(&new_yaml);
+        let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
+        let dns_port = resolve_active_dns_port(tx.config());
+        if let Err(e) = sync_full_tunnel_modes(tx.config(), redir_port, tproxy_port, dns_port).await {
+            let _ = tx.rollback().await;
+            return api_err(format!("Не удалось применить правила iptables (выполнен откат): {e}"));
+        }
+    }
+
     if let Err(e) = tx.commit().await {
         return api_err(format!("Ошибка сохранения config.json: {e}"));
     }
+    let committed_cfg = tx.config().clone();
+    // Atomicity #5: освобождаем config_lock + routing_lock ДО best-effort HTTP-вызовов в Mihomo
+    drop(tx);
 
-    // Баг 38: та же синхронизация туннеля БС и iptables XKEEN_BS, что и при сохранении настроек БС
-    sync_whitelist_runtime_after_commit(&state, tx.config()).await;
+    // Баг 38: та же синхронизация туннеля БС, что и при сохранении настроек БС
+    sync_whitelist_runtime_after_commit(&state, &committed_cfg).await;
 
     log_i!(
         "Режим белых списков переключен для устройства ip='{}', mac='{}' -> enabled={}",
@@ -771,7 +799,7 @@ pub async fn toggle_whitelist_device(
         "ip": ip_str,
         "mac": mac_str,
         "enabled": body.enabled,
-        "whitelist_enabled": tx.config().whitelist.enabled,
+        "whitelist_enabled": committed_cfg.whitelist.enabled,
     }))
 }
 
@@ -808,5 +836,52 @@ mod tests {
         let none_ok = finish_rci_apply(0, vec!["mac1: timeout".to_string()], None)
             .expect_err("zero applied must return Err");
         assert!(none_ok.contains("timeout"));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_124_save_whitelist_rejects_gaming_device_conflict() {
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(format!("xkeen-bug124-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let yaml_path = root.join("config.yaml");
+        let json_path = root.join("config.json");
+        std::fs::write(&yaml_path, "mode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.gaming.enabled = true;
+        cfg.gaming.devices.push(crate::config::GamingDevice {
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            ip: "192.168.1.77".into(),
+            ipv6: vec![],
+            name: "PS5".into(),
+            enabled: true,
+            server: None,
+        });
+        crate::config::save(&json_path, &cfg).await.unwrap();
+
+        let cfg_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let state = crate::AppState {
+            config: cfg_arc.clone(),
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: Arc::new(crate::antigravity::AntigravityManager::new(cfg_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let req: super::WhitelistUpdateReq = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "excluded_devices": ["192.168.1.77"]
+        }))
+        .unwrap();
+        let resp = super::save_whitelist(axum::extract::State(state), axum::Json(req)).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

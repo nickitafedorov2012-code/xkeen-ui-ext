@@ -125,6 +125,7 @@ pub fn is_flash_protected_storage() -> bool {
 }
 
 /// Разбирает `/proc/mounts` и определяет, находится ли `target_path` на USB-накопителе (`ext4`/`vfat`/`exfat`/`ntfs` на `/dev/sd*` или `/tmp/mnt/*`).
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_mounts_is_usb_storage(mounts: &str, target_path: &str) -> bool {
     let norm_target = target_path.trim_end_matches('/');
     let norm_target = if norm_target.is_empty() { "/" } else { norm_target };
@@ -410,7 +411,13 @@ pub fn heal_torrserver_init_script_file(
             .unwrap_or(0)
     );
     let tmp_path = parent.join(tmp_name);
-    std::fs::write(&tmp_path, &updated).map_err(|e| e.to_string())?;
+    // BUG-133: sync_all() перед rename для защиты init-скрипта при потере питания
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        f.write_all(updated.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -632,7 +639,8 @@ pub fn sync_mihomo_memory_profile(cfg: &crate::config::AppConfig) -> (u32, u32) 
         if xkeen_json_path.exists() {
             if let Ok(raw) = std::fs::read_to_string(xkeen_json_path) {
                 if let Some(serialized) = apply_mihomo_memory_profile_to_xkeen_json(&raw, mem_mb, gogc) {
-                    let _ = std::fs::write(xkeen_json_path, serialized);
+                    // BUG-133: атомарная запись xkeen.json с sync_all вместо std::fs::write
+                    let _ = crate::transaction::sync_atomic_write_or_remove(xkeen_json_path, Some(&serialized));
                 }
             }
         }
@@ -665,9 +673,68 @@ fi";
 /// Гард межпроцессной (`flock` на `/tmp/xkeen-netfilter.lock`) и внутрипроцессной (`tokio::sync::Mutex`)
 /// блокировки изменений netfilter (`iptables` / `ip6tables` / `ipset` / `ip rule`).
 pub struct NetfilterLockGuard {
-    _async_guard: tokio::sync::MutexGuard<'static, ()>,
+    _async_guard: Option<tokio::sync::MutexGuard<'static, ()>>,
     #[cfg(unix)]
     _lock_file: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+const NETFILTER_FLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+#[cfg(unix)]
+fn try_flock_with_timeout(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            crate::log_w!("[netfilter-lock] WARN: не удалось открыть {}: {e}", path.display());
+            return None;
+        }
+    };
+    let fd = file.as_raw_fd();
+    let deadline = std::time::Instant::now() + timeout;
+    let max_iters = ((timeout.as_millis() / 25) as usize).saturating_add(16).max(2);
+    for _ in 0..max_iters {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Some(file);
+        }
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error();
+        if raw == Some(libc::EINTR) {
+            continue;
+        }
+        if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
+            if std::time::Instant::now() >= deadline {
+                crate::log_w!(
+                    "[netfilter-lock] WARN: таймаут ({:?}) ожидания flock({}); продолжаем без зависания",
+                    timeout,
+                    path.display()
+                );
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            continue;
+        }
+        crate::log_w!("[netfilter-lock] WARN: flock({}) failed: {err}", path.display());
+        return None;
+    }
+    crate::log_w!(
+        "[netfilter-lock] WARN: исчерпан лимит итераций ожидания flock({})",
+        path.display()
+    );
+    None
 }
 
 #[cfg(unix)]
@@ -689,83 +756,50 @@ pub async fn acquire_netfilter_lock() -> NetfilterLockGuard {
 
     #[cfg(unix)]
     let lock_file = tokio::task::spawn_blocking(|| {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-        let file = match std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open("/tmp/xkeen-netfilter.lock")
-        {
-            Ok(f) => f,
-            Err(e) => {
-                crate::log_w!("[netfilter-lock] WARN: не удалось открыть /tmp/xkeen-netfilter.lock: {e}");
-                return None;
-            }
-        };
-        let fd = file.as_raw_fd();
-        loop {
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            crate::log_w!("[netfilter-lock] WARN: flock(/tmp/xkeen-netfilter.lock) failed: {err}");
-            return None;
-        }
-        Some(file)
+        try_flock_with_timeout(
+            std::path::Path::new("/tmp/xkeen-netfilter.lock"),
+            NETFILTER_FLOCK_TIMEOUT,
+        )
     })
     .await
     .unwrap_or(None);
 
     NetfilterLockGuard {
-        _async_guard: async_guard,
+        _async_guard: Some(async_guard),
         #[cfg(unix)]
         _lock_file: lock_file,
     }
 }
 
 /// Синхронный вариант захвата единого netfilter-лока (для sync-функций вроде `apply_adguard_iptables`).
-/// Безопасен при случайном вызове из многопоточного Tokio runtime (`block_in_place`).
+/// Безопасен при вызове как из многопоточного (`block_in_place`), так и из `current_thread` Tokio runtime (без паники).
 #[cfg(any(target_os = "linux", test))]
 pub fn acquire_netfilter_lock_blocking() -> NetfilterLockGuard {
     let mutex = NETFILTER_ASYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let async_guard = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| mutex.blocking_lock())
+            Some(tokio::task::block_in_place(|| mutex.blocking_lock()))
         }
-        _ => mutex.blocking_lock(),
+        Ok(_) => {
+            // На current_thread runtime вызов blocking_lock() паникует — пробуем неблокирующий захват.
+            let mut acquired = None;
+            for _ in 0..40 {
+                if let Ok(g) = mutex.try_lock() {
+                    acquired = Some(g);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            acquired
+        }
+        Err(_) => Some(mutex.blocking_lock()),
     };
 
     #[cfg(unix)]
-    let lock_file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open("/tmp/xkeen-netfilter.lock")
-            .ok()
-            .and_then(|file| {
-                let fd = file.as_raw_fd();
-                loop {
-                    let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-                    if rc == 0 {
-                        return Some(file);
-                    }
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() != Some(libc::EINTR) {
-                        return None;
-                    }
-                }
-            })
-    };
+    let lock_file = try_flock_with_timeout(
+        std::path::Path::new("/tmp/xkeen-netfilter.lock"),
+        NETFILTER_FLOCK_TIMEOUT,
+    );
 
     NetfilterLockGuard {
         _async_guard: async_guard,
@@ -1325,9 +1359,11 @@ fn collect_linux_snapshot() -> TaskManagerSnapshot {
     let mut guard = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
     let mut proc_cpu_map: HashMap<u32, f64> = HashMap::new();
 
+    let mut should_update_tracker = guard.is_none();
     if let Some(prev) = guard.as_ref() {
         let elapsed = now.duration_since(prev.timestamp).as_secs_f64();
         if elapsed >= 0.2 {
+            should_update_tracker = true;
             let delta_total = current_total_all.saturating_sub(prev.total_cpu_time);
             let delta_work = current_total_work.saturating_sub(prev.work_cpu_time);
 
@@ -1380,13 +1416,17 @@ fn collect_linux_snapshot() -> TaskManagerSnapshot {
         }
     }
 
-    *guard = Some(CpuSample {
-        timestamp: now,
-        total_cpu_time: current_total_all,
-        work_cpu_time: current_total_work,
-        core_cpu_times: current_cores,
-        proc_times: current_proc_times,
-    });
+    // BUG-133: обновляем TRACKER только если elapsed >= 0.2 или это первый сэмпл,
+    // чтобы частые запросы UI (< 200 мс) не обнуляли cpu_total_percent и proc_cpu_map.
+    if should_update_tracker {
+        *guard = Some(CpuSample {
+            timestamp: now,
+            total_cpu_time: current_total_all,
+            work_cpu_time: current_total_work,
+            core_cpu_times: current_cores,
+            proc_times: current_proc_times,
+        });
+    }
 
     let mut processes: Vec<ProcessInfo> = raw_procs
         .into_iter()
@@ -2254,21 +2294,50 @@ pub fn detect_listening_ports(agh_port: u16, mihomo_mixed: u16, mihomo_dns: u16)
     map
 }
 
-/// Проверка состояния хранилища /opt
+/// Разбор `/proc/mounts`: возвращает `Some(true)` если точка монтирования для `target` имеет флаг `rw`,
+/// `Some(false)` если `ro`, `None` если не найдена (BUG-133: без записи на flash).
+pub fn parse_proc_mounts_is_rw(mounts_content: &str, target: &str) -> Option<bool> {
+    let mut best_len = 0usize;
+    let mut best_rw: Option<bool> = None;
+    for line in mounts_content.lines() {
+        let mut cols = line.split_whitespace();
+        let _dev = cols.next()?;
+        let mp = cols.next()?;
+        let _fs = cols.next()?;
+        let opts = cols.next()?;
+        let matches = mp == target
+            || (mp == "/" && target.starts_with('/'))
+            || (target.starts_with(mp) && target.as_bytes().get(mp.len()) == Some(&b'/'));
+        if matches && mp.len() >= best_len {
+            best_len = mp.len();
+            let is_ro = opts.split(',').any(|o| o == "ro");
+            let is_rw = opts.split(',').any(|o| o == "rw");
+            best_rw = Some(is_rw && !is_ro);
+        }
+    }
+    best_rw
+}
+
+/// Проверка состояния хранилища /opt (BUG-133: без создания/удаления файла на NAND/USB flash).
 pub fn check_opt_storage() -> StorageDiagnostics {
     let (free_mb, total_mb) = get_opt_disk_space_mb().unwrap_or((0, 0));
     let opt_mounted = std::path::Path::new("/opt").is_dir();
-    let opt_rw = match std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open("/opt/.xkeen_write_test")
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file("/opt/.xkeen_write_test");
-            true
+    let opt_rw = if !opt_mounted {
+        false
+    } else if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        parse_proc_mounts_is_rw(&mounts, "/opt").unwrap_or(false)
+    } else {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            CString::new("/opt")
+                .ok()
+                .is_some_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 })
         }
-        Err(_) => false,
+        #[cfg(not(unix))]
+        {
+            std::fs::metadata("/opt").map(|m| !m.permissions().readonly()).unwrap_or(false)
+        }
     };
     StorageDiagnostics {
         opt_mounted,
@@ -2320,22 +2389,22 @@ pub fn build_direct_mihomo_fallback_script(
     } else {
         "/opt/var/log/mihomo.log"
     };
-    let config_path = cfg.mihomo.config_path.trim();
-    let config_path = if config_path.is_empty() {
+    let config_path_raw = cfg.mihomo.config_path.trim();
+    let config_path = if config_path_raw.is_empty() {
         "/opt/etc/mihomo/config.yaml"
+    } else if crate::config::is_valid_init_script_path(config_path_raw) {
+        config_path_raw
     } else {
-        config_path
+        return "echo \"Некорректный путь к конфигу Mihomo\" >&2\nexit 1\n".to_string();
     };
     let config_dir = std::path::Path::new(config_path)
         .parent()
         .and_then(|p| p.to_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && crate::config::is_valid_init_script_path(s))
         .unwrap_or("/opt/etc/mihomo");
     let custom_bin = cfg.system.mihomo_bin.trim();
     let custom_bin_check = if !custom_bin.is_empty()
-        && !custom_bin.contains('\'')
-        && !custom_bin.contains('"')
-        && !custom_bin.contains(';')
+        && crate::config::is_valid_init_script_path(custom_bin)
     {
         format!("if [ -x '{custom_bin}' ]; then MIHOMO_BIN='{custom_bin}'; ")
     } else {
@@ -2421,6 +2490,16 @@ pub async fn start_or_restart_mihomo_core(
             init_script,
             cfg.mihomo.config_path
         );
+    }
+
+    let cfg_path_trimmed = cfg.mihomo.config_path.trim();
+    if !cfg_path_trimmed.is_empty() && !crate::config::is_valid_init_script_path(cfg_path_trimmed) {
+        let msg = format!(
+            "[CORE] ({context}) Отклонён небезопасный путь к конфигу Mihomo: '{}'",
+            cfg_path_trimmed
+        );
+        crate::log_e!("{msg}");
+        return Err(msg);
     }
 
     let kill_existing = action == "restart";
@@ -2680,8 +2759,17 @@ mod tests {
 
     #[test]
     fn test_is_process_running_regression() {
-        // Гарантирует наличие и работоспособность функции проверки процесса по имени (предотвращает регрессию сборки в Linux CI)
-        assert!(is_process_running("AdGuardHome"));
+        // Независимо от наличия AdGuardHome в окружении Linux CI: проверяем отсутствие несуществующего процесса
+        // и совпадение с собственным PID. На Windows stub возвращает true.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!is_process_running("__xkeen_nonexistent_process_guard__"));
+            assert!(is_process_running_match(std::process::id(), ""));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(is_process_running("AdGuardHome"));
+        }
     }
 
     #[test]
@@ -2799,5 +2887,94 @@ Filesystem           1K-blocks      Used Available Use% Mounted on
         );
         assert!(diag.contains("код 127"), "must include exit code: {diag}");
         assert!(diag.contains("not found"), "must include stderr: {diag}");
+    }
+
+    #[test]
+    fn regression_bug_002_direct_mihomo_fallback_rejects_shell_injection() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.config_path = "/opt/etc/mihomo/a';id;#.yaml".to_string();
+        let script = build_direct_mihomo_fallback_script(&cfg, 96, 20, false, false);
+        assert!(
+            !script.contains("id") && !script.contains("nohup"),
+            "malicious config_path must be rejected fail-closed: {script}"
+        );
+        assert!(script.contains("exit 1"));
+
+        let mut cfg2 = crate::config::AppConfig::default();
+        cfg2.system.mihomo_bin = "/opt/sbin/$(id)".to_string();
+        let script2 = build_direct_mihomo_fallback_script(&cfg2, 96, 20, false, false);
+        assert!(
+            !script2.contains("$(id)"),
+            "malicious mihomo_bin must not be interpolated: {script2}"
+        );
+        assert!(script2.contains("if false; then :; "));
+
+        let mut cfg3 = crate::config::AppConfig::default();
+        cfg3.system.mihomo_bin = "/opt/sbin/`id`\nrm -rf /".to_string();
+        let script3 = build_direct_mihomo_fallback_script(&cfg3, 96, 20, false, false);
+        assert!(
+            !script3.contains("`id`") && !script3.contains("rm -rf"),
+            "backtick/newline in mihomo_bin must not be interpolated: {script3}"
+        );
+    }
+
+    #[test]
+    fn regression_bug_133_check_opt_storage_no_flash_write_and_mounts_parser() {
+        let mounts_rw = "/dev/root / squashfs ro 0 0\n/dev/sda1 /opt ext4 rw,noatime 0 0\n";
+        assert_eq!(parse_proc_mounts_is_rw(mounts_rw, "/opt"), Some(true));
+        let mounts_ro = "/dev/root / squashfs ro 0 0\n/dev/sda1 /opt ext4 ro,errors=remount-ro 0 0\n";
+        assert_eq!(parse_proc_mounts_is_rw(mounts_ro, "/opt"), Some(false));
+        let src = include_str!("system.rs");
+        let prod_src = src.split("mod tests {").next().unwrap_or(src);
+        let probe_file = concat!("/opt/", ".xkeen_write_test");
+        assert!(!prod_src.contains(probe_file), "check_opt_storage must not write test file to flash");
+        assert!(prod_src.contains("if should_update_tracker"), "TRACKER must not be overwritten when elapsed < 0.2s");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn regression_bug_074_netfilter_lock_bounded_timeout_and_current_thread_safe() {
+        // Calling acquire_netfilter_lock_blocking inside a current_thread Tokio runtime must not panic
+        let guard = acquire_netfilter_lock_blocking();
+        drop(guard);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_path = std::env::temp_dir().join(format!(
+                "xkeen_bug074_flock_{}.lock",
+                std::process::id()
+            ));
+            let holder = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+            let started = std::time::Instant::now();
+            let res = try_flock_with_timeout(&lock_path, std::time::Duration::from_millis(120));
+            let elapsed = started.elapsed();
+            assert!(res.is_none(), "held flock must time out instead of blocking forever");
+            assert!(elapsed < std::time::Duration::from_secs(2), "timeout took too long: {:?}", elapsed);
+
+            drop(holder);
+            let _ = std::fs::remove_file(&lock_path);
+        }
+    }
+
+    #[test]
+    fn test_parse_proc_mounts_is_usb_storage() {
+        let usb_opt = "rootfs / rootfs rw 0 0\n/dev/sda1 /opt ext4 rw,noatime 0 0\n";
+        assert!(parse_proc_mounts_is_usb_storage(usb_opt, "/opt"));
+        assert!(parse_proc_mounts_is_usb_storage(usb_opt, "/opt/etc/xkeen-route"));
+        assert!(!parse_proc_mounts_is_usb_storage(usb_opt, "/"));
+
+        let tmp_mnt_usb = "rootfs / rootfs rw 0 0\n/tmp/mnt/usb /opt vfat rw 0 0\n";
+        assert!(parse_proc_mounts_is_usb_storage(tmp_mnt_usb, "/opt"));
+
+        let nand_opt = "rootfs / rootfs rw 0 0\nubi0:storage /opt ubifs rw 0 0\n";
+        assert!(!parse_proc_mounts_is_usb_storage(nand_opt, "/opt"));
+        assert!(!parse_proc_mounts_is_usb_storage("rootfs / rootfs rw 0 0\n", "/"));
     }
 }

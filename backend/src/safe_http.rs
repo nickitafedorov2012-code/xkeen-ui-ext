@@ -35,14 +35,51 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return is_disallowed_ipv4(v4);
     }
-    let seg0 = v6.segments()[0];
+    let segs = v6.segments();
+    let seg0 = segs[0];
     let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
     let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+    // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+    let is_ipv4_compat = segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0;
+    // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    let is_nat64 = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) || segs[2] == 0x0001);
+    // 6to4 (2002::/16): reject if embedded IPv4 is disallowed
+    let is_disallowed_6to4 = if segs[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        is_disallowed_ipv4(embedded)
+    } else {
+        false
+    };
+    // Documentation (2001:db8::/32), Discard-Only (100::/64), Benchmarking (2001:2::/48), Teredo (2001::/32)
+    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
         || is_link_local
         || is_ula
+        || is_ipv4_compat
+        || is_nat64
+        || is_disallowed_6to4
+        || is_documentation
+        || is_discard
+        || is_benchmarking
+        || is_teredo
 }
 
 /// Валидация публичного HTTP/HTTPS URL (SSRF-защита).
@@ -340,41 +377,73 @@ where
     .await?;
 
     let total_bytes = resp.content_length();
-    let file = tokio::fs::File::create(dest_path)
-        .await
-        .map_err(|e| format!("Не удалось создать файл {}: {e}", dest_path.display()))?;
-    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    on_progress(0, total_bytes);
+    static FILE_FETCH_NONCE: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+    let nonce = FILE_FETCH_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dest_path.with_file_name(format!(
+        "{}.{}.{}.part",
+        dest_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "download".to_string()),
+        std::process::id(),
+        nonce
+    ));
 
-    let mut stream = resp.bytes_stream();
-    loop {
-        let next = tokio::time::timeout(Duration::from_secs(20), stream.next())
+    let write_res: Result<(u64, String), String> = async {
+        let file = tokio::fs::File::create(&tmp_path)
             .await
-            .map_err(|_| "Таймаут чтения HTTP-потока (нет данных 20 с)".to_string())?;
-        let Some(chunk_res) = next else {
-            break;
-        };
-        let chunk = chunk_res.map_err(|e| format!("Ошибка чтения HTTP-потока: {}", e.without_url()))?;
-        if downloaded.saturating_add(chunk.len() as u64) > opts.max_bytes as u64 {
-            let _ = tokio::fs::remove_file(dest_path).await;
-            return Err(format!("Размер ответа превышает лимит {} байт", opts.max_bytes));
+            .map_err(|e| format!("Не удалось создать файл {}: {e}", tmp_path.display()))?;
+        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        on_progress(0, total_bytes);
+
+        let mut stream = resp.bytes_stream();
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(20), stream.next())
+                .await
+                .map_err(|_| "Таймаут чтения HTTP-потока (нет данных 20 с)".to_string())?;
+            let Some(chunk_res) = next else {
+                break;
+            };
+            let chunk =
+                chunk_res.map_err(|e| format!("Ошибка чтения HTTP-потока: {}", e.without_url()))?;
+            if downloaded.saturating_add(chunk.len() as u64) > opts.max_bytes as u64 {
+                return Err(format!("Размер ответа превышает лимит {} байт", opts.max_bytes));
+            }
+            hasher.update(&chunk);
+            writer
+                .write_all(&chunk)
+                .await
+                .map_err(|e| format!("Ошибка записи на диск: {e}"))?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            on_progress(downloaded, total_bytes);
         }
-        hasher.update(&chunk);
-        writer
-            .write_all(&chunk)
-            .await
-            .map_err(|e| format!("Ошибка записи на диск: {e}"))?;
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        on_progress(downloaded, total_bytes);
-    }
 
-    writer
-        .flush()
-        .await
-        .map_err(|e| format!("Ошибка завершения записи файла: {e}"))?;
-    let hex_digest = hex::encode(hasher.finalize());
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("Ошибка завершения записи файла: {e}"))?;
+        let hex_digest = hex::encode(hasher.finalize());
+        Ok((downloaded, hex_digest))
+    }
+    .await;
+
+    let (downloaded, hex_digest) = match write_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = tokio::fs::rename(&tmp_path, dest_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!(
+            "Не удалось атомарно сохранить файл {}: {e}",
+            dest_path.display()
+        ));
+    }
     Ok((downloaded, total_bytes, hex_digest))
 }
 
@@ -564,5 +633,71 @@ mod tests {
             .is_err());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn regression_bug_011_ipv6_ssrf_and_partial_file_cleanup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Extended IPv6 SSRF checks: NAT64, 6to4 private, documentation, discard, IPv4-compatible
+        for ip_str in [
+            "64:ff9b::192.168.1.1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2002:c0a8:0101::1",
+            "2001:db8::1",
+            "100::1",
+            "2001:2::1",
+            "2001::1",
+            "::127.0.0.1",
+        ] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(is_disallowed_ip(ip), "IPv6 {ip_str} must be disallowed");
+        }
+        // Public 6to4 (1.1.1.1 = 0101:0101) and public global IPv6 remain allowed
+        assert!(!is_disallowed_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_disallowed_ip("2002:0101:0101::1".parse().unwrap()));
+
+        // 2. Truncated stream mid-download must NOT leave partial dest_path or corrupt existing file
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\npartial")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("xkeen_bug011_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dest = dir.join("target.bin");
+        std::fs::write(&dest, b"original-good-content").unwrap();
+
+        let res = fetch_to_file_bounded_with_proxy(
+            &format!("http://{addr}/truncated"),
+            &dest,
+            FileFetchOptions {
+                max_bytes: 1024 * 1024,
+                timeout_secs: 5,
+                allow_private: true,
+                headers: &[],
+                proxy_url: None,
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(res.is_err(), "truncated response must fail");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"original-good-content",
+            "existing dest_path must remain intact after failed download"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

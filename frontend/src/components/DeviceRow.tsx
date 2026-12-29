@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { kbpsToMbpsInput, mbpsInputToKbps } from '../utils/deviceSpeed'
 import {
   type DeviceInfo,
@@ -98,7 +98,7 @@ function CustomSelect({
           cursor: disabled ? 'not-allowed' : 'pointer',
           outline: 'none',
           boxShadow: open ? '0 0 0 2px rgba(56, 189, 248, 0.2)' : 'none',
-          transition: 'all 0.15s ease',
+          transition: 'background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease',
           userSelect: 'none',
         }}
       >
@@ -287,6 +287,7 @@ function SpeedCell({
 
   const clearLimit = (e: React.MouseEvent) => {
     e.stopPropagation()
+    setEditing(false)
     setVal('')
     applySpeed([mac], 0)
   }
@@ -318,6 +319,7 @@ function SpeedCell({
             type="button"
             className="device-speed-clear-btn"
             title="Снять ограничение скорости (без лимита)"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={clearLimit}
           >
             ✕
@@ -355,8 +357,30 @@ const DeviceRow = memo(function DeviceRow({
   onToggleWhitelist,
 }: Props) {
   const cleanName = d.name.replace(/\s*-\s*Home network.*$/i, '').trim()
-  const isOfflineOrNoIp = !d.online || !d.ip || d.ip === '0.0.0.0' || d.ip === '—'
+  const isOnline = Boolean(d.online || d.is_current_device)
+  const isOfflineOrNoIp = !isOnline || !d.ip || d.ip === '0.0.0.0' || d.ip === '—'
   const cleanIp = isOfflineOrNoIp ? '—' : d.ip
+
+  const policyOptions = useMemo<CustomSelectOption[]>(
+    () => [
+      { value: d.policy, label: d.policy_name },
+      ...policies.filter((p) => p.id !== d.policy).map((p) => ({ value: p.id, label: p.name })),
+    ],
+    [d.policy, d.policy_name, policies]
+  )
+
+  const serverOptions = useMemo<CustomSelectOption[]>(
+    () => [
+      { value: 'default', label: '🌐 Общий активный узел' },
+      ...(assigned && assigned !== 'default' && assigned !== 'PROXY' && !servers.some((s) => s.id === assigned)
+        ? [{ value: assigned, label: serverLabel(assigned) }]
+        : []),
+      ...servers
+        .filter((s) => !s.is_pool && s.id !== 'PROXY' && s.id !== 'GLOBAL' && s.id !== 'Fastest' && s.id !== 'Fallback')
+        .map((s) => ({ value: s.id, label: serverLabel(s.id) })),
+    ],
+    [assigned, servers, serverLabel]
+  )
 
   return (
     <tr className={`device-row ${selected ? 'selected' : ''} ${d.is_current_device ? 'me' : ''} ${isOfflineOrNoIp ? 'device-row-offline' : ''}`}>
@@ -369,7 +393,7 @@ const DeviceRow = memo(function DeviceRow({
       </td>
       <td>
         <div className="device-name-wrap">
-          <span className={`device-dot ${d.online ? 'online' : 'offline'}`} />
+          <span className={`device-dot ${isOnline ? 'online' : 'offline'}`} />
           <b className="device-name-text" title={`${d.mac}${d.interface ? ` · ${d.interface}` : ''}`}>{cleanName || d.name}</b>
           {d.is_current_device && (
             <span className="badge-you" title="Текущее устройство (с которого открыта панель)">
@@ -384,19 +408,14 @@ const DeviceRow = memo(function DeviceRow({
         </div>
       </td>
       <td>
-        <span className="device-ip-text">{cleanIp}</span>
+        <span className="device-ip-text tabular-nums">{cleanIp}</span>
       </td>
       <td>
         <CustomSelect
           value={d.policy}
           disabled={busy}
           onChange={(newVal) => applyPolicy([d.mac], newVal)}
-          options={[
-            { value: d.policy, label: d.policy_name },
-            ...policies
-              .filter((p) => p.id !== d.policy)
-              .map((p) => ({ value: p.id, label: p.name })),
-          ]}
+          options={policyOptions}
         />
       </td>
       <td>
@@ -410,7 +429,7 @@ const DeviceRow = memo(function DeviceRow({
       <td>
         {traffic && (traffic.download_bytes > 0 || traffic.upload_bytes > 0 || traffic.active_connections > 0) ? (
           <div
-            className="device-traffic-cell"
+            className="device-traffic-cell tabular-nums"
             title={`Всего скачано: ${fmtBytes(traffic.download_bytes)}\nВсего отдано: ${fmtBytes(traffic.upload_bytes)}\nАктивных соединений: ${traffic.active_connections}${traffic.recent_hosts?.length ? '\nХосты: ' + traffic.recent_hosts.slice(0, 5).join(', ') : ''}`}
             style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11, fontFamily: 'Consolas, monospace' }}
           >
@@ -435,40 +454,9 @@ const DeviceRow = memo(function DeviceRow({
                 if (isOfflineOrNoIp) return
                 applyServer(d.ip, d.name, newVal)
               }}
-              options={[
-                { value: 'default', label: '🌐 Общий активный узел' },
-                ...(assigned && assigned !== 'default' && assigned !== 'PROXY' && !servers.some((s) => s.id === assigned)
-                  ? [{ value: assigned, label: serverLabel(assigned) }]
-                  : []),
-                ...servers
-                  .filter((s) => !s.is_pool && s.id !== 'PROXY' && s.id !== 'GLOBAL' && s.id !== 'Fastest' && s.id !== 'Fallback')
-                  .map((s) => ({ value: s.id, label: serverLabel(s.id) })),
-              ]}
+              options={serverOptions}
             />
           </div>
-          <select
-            className="device-select"
-            style={{ display: 'none' }}
-            tabIndex={-1}
-            aria-hidden="true"
-            value={assigned || 'default'}
-            onChange={(e) => {
-              if (isOfflineOrNoIp) return
-              applyServer(d.ip, d.name, e.target.value)
-            }}
-          >
-            <option value="default">🌐 Общий активный узел</option>
-            {assigned && assigned !== 'default' && assigned !== 'PROXY' && !servers.some((s) => s.id === assigned) && (
-              <option value={assigned}>{serverLabel(assigned)}</option>
-            )}
-            {servers
-              .filter((s) => !s.is_pool && s.id !== 'PROXY' && s.id !== 'GLOBAL' && s.id !== 'Fastest' && s.id !== 'Fallback')
-              .map((s) => (
-                <option key={s.id} value={s.id}>
-                  {serverLabel(s.id)}
-                </option>
-              ))}
-          </select>
           {isGamingCompat && (
             <span
               className="badge badge-gaming-compat"

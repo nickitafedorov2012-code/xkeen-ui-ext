@@ -7,9 +7,7 @@ import Settings from './Settings'
 import Whitelist from './Whitelist'
 import * as api from '../api'
 import type { GamingStatus } from '../types'
-
-// @ts-ignore
-globalThis.IS_REACT_ACT_ENVIRONMENT = true
+import { makeStatusInfo } from '../test/fixtures'
 
 function makeBaseGamingStatus(overrides: Partial<GamingStatus> = {}): GamingStatus {
   return {
@@ -274,13 +272,21 @@ describe('Bug 50 — UI conflict pairs integration', () => {
       if (path === 'notifications') return { telegram: { enabled: false, bot_token: '', chat_id: '' }, webhook: { enabled: false, url: '' } }
       if (path === 'whitelist/detector') return { enabled: false, auto_switch: false, threshold: 3, whitelist_active: false }
       if (path === 'geo/info') return { geoip: null, geosite: null }
-      if (path === 'status') return { xkeen_running: true, mihomo_running: true, active_server: 'srv_nl' }
+      if (path === 'status') {
+        return makeStatusInfo({
+          service_running: true,
+          active_server: { id: 'srv_nl', name: 'NL Fast', ping_ms: 35 },
+        })
+      }
       return {}
     })
 
-    const postSpy = vi.spyOn(api, 'apiPost').mockImplementation(async (path: string, body?: any) => {
-      if (path === 'adguard/protection') return { protection_enabled: Boolean(body?.enabled) }
-      if (path === 'adblock/toggle') return { enabled: Boolean(body?.enabled) }
+    const postSpy = vi.spyOn(api, 'apiPost').mockImplementation(async (path: string, body?: unknown) => {
+      const rec = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}
+      if (path === '/adguard/protection' || path === 'adguard/protection') {
+        return { enabled: Boolean(rec.enabled), protection_enabled: Boolean(rec.enabled) }
+      }
+      if (path === 'adblock/toggle') return { enabled: Boolean(rec.enabled) }
       return { ok: true }
     })
 
@@ -363,7 +369,7 @@ describe('Bug 50 — UI conflict pairs integration', () => {
   })
 
   it('bug 50: smart mode toggle and "Не реагировать" are not overwritten by subsequent save', async () => {
-    const baseStatus: any = {
+    const baseStatus: GamingStatus = {
       ...makeBaseGamingStatus(),
       recent_gaming_conns: [
         {

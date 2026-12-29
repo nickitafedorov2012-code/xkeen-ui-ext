@@ -523,32 +523,40 @@ pub fn apply_adblock_rules(yaml: &str, enabled: bool) -> Result<String, String> 
 
 /// Чистое удаление инжектированных адресов AdGuard Home из секции DNS
 pub fn remove_adguard_dns_upstream(yaml: &str) -> String {
-    let mut out = Vec::new();
-    let mut skip_dns = false;
-    let mut skip_direct = false;
-    for line in yaml.lines() {
-        let t = line.trim();
-        if t == AGH_DNS_BEGIN {
-            skip_dns = true;
-            continue;
+    let s = strip_marker_block_safe(yaml, AGH_DNS_BEGIN, AGH_DNS_END);
+    strip_marker_block_safe(&s, AGH_DIRECT_DNS_BEGIN, AGH_DIRECT_DNS_END)
+}
+
+/// Срезает inline YAML-комментарий (`# ...`) вне одинарных и двойных кавычек (BUG-139).
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true;
+    let mut prev_bs = false;
+    for (i, ch) in s.char_indices() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if ch == '"' && !prev_bs {
+                in_double = false;
+            }
+            prev_bs = ch == '\\' && !prev_bs;
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => {
+                    in_double = true;
+                    prev_bs = false;
+                }
+                '#' if prev_ws => return s[..i].trim_end(),
+                _ => {}
+            }
         }
-        if t == AGH_DNS_END {
-            skip_dns = false;
-            continue;
-        }
-        if t == AGH_DIRECT_DNS_BEGIN {
-            skip_direct = true;
-            continue;
-        }
-        if t == AGH_DIRECT_DNS_END {
-            skip_direct = false;
-            continue;
-        }
-        if !skip_dns && !skip_direct {
-            out.push(line);
-        }
+        prev_ws = ch.is_whitespace();
     }
-    out.join("\n")
+    s.trim_end()
 }
 
 /// Применение интеграции AdGuard Home в секцию DNS ядра Mihomo (nameserver / direct-nameserver).
@@ -567,12 +575,8 @@ fn inject_adguard_into_dns_list(
         return Ok(false);
     }
     let rest = trimmed[prefix.len()..].trim();
-    // Отделяем inline-комментарий, если он есть после значения
-    let rest_no_comment = if rest.starts_with('#') {
-        ""
-    } else {
-        rest.trim()
-    };
+    // BUG-139: отделяем inline-комментарий после значения (например `[1.1.1.1] # wan`)
+    let rest_no_comment = strip_yaml_inline_comment(rest).trim();
     let base_indent = line.len() - line.trim_start().len();
     let indent_str = " ".repeat(base_indent);
     let item_indent = " ".repeat(base_indent + 2);
@@ -748,7 +752,7 @@ pub fn ensure_dns_anti_poison(yaml: &str) -> String {
             if let Some(rest) = t.strip_prefix("nameserver:") {
                 in_nameserver = true;
                 nameserver_insert_pos = Some(dns_body.len());
-                let rest = rest.trim();
+                let rest = strip_yaml_inline_comment(rest.trim()).trim();
                 if rest.starts_with('[') && rest.ends_with(']') {
                     let inner = &rest[1..rest.len() - 1];
                     let items: Vec<&str> = inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -898,24 +902,14 @@ pub fn parse_mihomo_dns_listen_port(yaml: &str) -> Option<u16> {
 }
 
 pub fn find_proxy_target_group(yaml: &str) -> String {
+    // BUG-139: ищем точное совпадение среди реальных имён proxy-groups (а не по всему YAML / proxies:)
+    let existing = parse_existing_group_names(yaml);
     for gname in ["PROXY", "Proxy", "proxy", "Google AI", "Google-AI", "GoogleFlow", "Flow", "AI", "Fastest", "Auto", "Fallback"] {
-        let pattern_unquoted = format!("- name: {gname}");
-        let pattern_single = format!("- name: '{gname}'");
-        let pattern_double = format!("- name: \"{gname}\"");
-        for line in yaml.lines() {
-            let t = line.trim();
-            if t == pattern_unquoted
-                || t == pattern_single
-                || t == pattern_double
-                || t.starts_with(&format!("- name: {gname} "))
-                || t.starts_with(&format!("- name: '{gname}'"))
-                || t.starts_with(&format!("- name: \"{gname}\""))
-            {
-                return gname.to_string();
-            }
+        if existing.iter().any(|g| g == gname) {
+            return gname.to_string();
         }
     }
-    for g in parse_existing_group_names(yaml) {
+    for g in existing {
         if g != "DIRECT" && g != "REJECT" && g != "GLOBAL" && g != GAMING_GROUP_NAME {
             return g;
         }
@@ -1154,9 +1148,9 @@ pub fn apply_gaming_fake_ip_filter(
     }
 
     let mut domains = get_gaming_domains_filtered(cfg, exclude_discord);
-    for c in &cfg.custom_domains {
-        let norm = crate::config::normalize_domain(c);
-        if !norm.is_empty() && !domains.iter().any(|d| d.eq_ignore_ascii_case(&norm)) {
+    // BUG-013: пропускаем custom_domains через sanitize_domains, чтобы исключить YAML/rule-инъекции
+    for norm in sanitize_domains(&cfg.custom_domains) {
+        if !domains.iter().any(|d| d.eq_ignore_ascii_case(&norm)) {
             domains.push(norm);
         }
     }
@@ -1257,9 +1251,9 @@ pub fn get_gaming_domains_filtered(cfg: &crate::config::GamingConfig, exclude_di
     if p.supercell { domains.extend(GAMING_SUPERCELL_DOMAINS.iter().map(|&s| s.to_string())); }
     if p.nintendo { domains.extend(GAMING_NINTENDO_DOMAINS.iter().map(|&s| s.to_string())); }
     if p.roblox { domains.extend(GAMING_ROBLOX_DOMAINS.iter().map(|&s| s.to_string())); }
-    for c in &cfg.custom_domains {
-        let t = c.trim().to_lowercase();
-        if !t.is_empty() && !domains.contains(&t) {
+    // BUG-013: валидируем custom_domains через sanitize_domains (запрет запятых, кавычек, \n)
+    for t in sanitize_domains(&cfg.custom_domains) {
+        if !domains.contains(&t) {
             domains.push(t);
         }
     }
@@ -1472,28 +1466,24 @@ pub fn apply_gaming_rules_with_zapret(
                 let ip = dev.ip.trim();
                 if ip.is_empty() {
                     crate::log_w!("Игровое устройство '{}' (MAC {}) пропущено в Compatibility-правилах: пустой IP", dev.name, dev.mac);
-                } else {
-                    let cidr = if ip.contains('/') { ip.to_string() } else { format!("{ip}/32") };
+                } else if let Some(cidr) = format_src_ip_cidr(ip) {
                     gaming_rules.push(format!("  - SRC-IP-CIDR,{cidr},{target}"));
                     routed_any = true;
+                } else {
+                    crate::log_w!("Игровое устройство '{}' пропущено: невалидный IP '{}'", dev.name, ip);
                 }
                 for v6 in &dev.ipv6 {
                     let v6 = v6.trim();
                     let v6_lower = v6.to_lowercase();
                     if !v6.is_empty() && !v6_lower.starts_with("fe80:") && !v6_lower.starts_with("::1") {
-                        let cidr = if v6.contains('/') { v6.to_string() } else { format!("{v6}/128") };
-                        gaming_rules.push(format!("  - SRC-IP-CIDR,{cidr},{target}"));
-                        routed_any = true;
+                        if let Some(cidr) = format_src_ip_cidr(v6) {
+                            gaming_rules.push(format!("  - SRC-IP-CIDR,{cidr},{target}"));
+                            routed_any = true;
+                        }
                     }
                 }
             }
             if !routed_any {
-                for c in &cfg.custom_domains {
-                    let t = c.trim().to_lowercase();
-                    if !t.is_empty() {
-                        gaming_rules.push(format!("  - DOMAIN-SUFFIX,{t},{GAMING_GROUP_NAME}"));
-                    }
-                }
                 let domains = get_gaming_domains_filtered(cfg, exclude_discord);
                 for d in &domains {
                     gaming_rules.push(format!("  - DOMAIN-SUFFIX,{d},{GAMING_GROUP_NAME}"));
@@ -1518,8 +1508,7 @@ pub fn apply_gaming_rules_with_zapret(
                 let ip = dev.ip.trim();
                 if ip.is_empty() {
                     crate::log_w!("Игровое устройство '{}' (MAC {}) пропущено в BypassRu-правилах: пустой IP", dev.name, dev.mac);
-                } else {
-                    let cidr = if ip.contains('/') { ip.to_string() } else { format!("{ip}/32") };
+                } else if let Some(cidr) = format_src_ip_cidr(ip) {
                     gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(GEOIP,RU)),DIRECT"));
                     if has_ru_ruleset {
                         gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(RULE-SET,category-ru@domain)),DIRECT"));
@@ -1531,36 +1520,42 @@ pub fn apply_gaming_rules_with_zapret(
                     }
                     gaming_rules.push(format!("  - SRC-IP-CIDR,{cidr},{target}"));
                     routed_any = true;
+                } else {
+                    crate::log_w!("Игровое устройство '{}' пропущено: невалидный IP '{}'", dev.name, ip);
                 }
                 for v6 in &dev.ipv6 {
                     let v6 = v6.trim();
                     let v6_lower = v6.to_lowercase();
                     if !v6.is_empty() && !v6_lower.starts_with("fe80:") && !v6_lower.starts_with("::1") {
-                        let cidr = if v6.contains('/') { v6.to_string() } else { format!("{v6}/128") };
-                        gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(GEOIP,RU)),DIRECT"));
-                        if has_ru_ruleset {
-                            gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(RULE-SET,category-ru@domain)),DIRECT"));
-                            if has_ip_ruleset {
-                                gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(RULE-SET,category-ru@ipcidr)),DIRECT"));
+                        if let Some(cidr) = format_src_ip_cidr(v6) {
+                            gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(GEOIP,RU)),DIRECT"));
+                            if has_ru_ruleset {
+                                gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(RULE-SET,category-ru@domain)),DIRECT"));
+                                if has_ip_ruleset {
+                                    gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(RULE-SET,category-ru@ipcidr)),DIRECT"));
+                                }
+                            } else {
+                                gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(GEOSITE,category-ru)),DIRECT"));
                             }
-                        } else {
-                            gaming_rules.push(format!("  - AND,((SRC-IP-CIDR,{cidr}),(GEOSITE,category-ru)),DIRECT"));
+                            gaming_rules.push(format!("  - SRC-IP-CIDR,{cidr},{target}"));
+                            routed_any = true;
                         }
-                        gaming_rules.push(format!("  - SRC-IP-CIDR,{cidr},{target}"));
-                        routed_any = true;
                     }
                 }
             }
-            for c in &cfg.custom_domains {
-                let t = c.trim().to_lowercase();
-                if !t.is_empty() {
-                    gaming_rules.push(format!("  - DOMAIN-SUFFIX,{t},{GAMING_GROUP_NAME}"));
+            for t in sanitize_domains(&cfg.custom_domains) {
+                let rule = format!("  - DOMAIN-SUFFIX,{t},{GAMING_GROUP_NAME}");
+                if !gaming_rules.contains(&rule) {
+                    gaming_rules.push(rule);
                 }
             }
             if !routed_any {
                 let domains = get_gaming_domains_filtered(cfg, exclude_discord);
                 for d in &domains {
-                    gaming_rules.push(format!("  - DOMAIN-SUFFIX,{d},{GAMING_GROUP_NAME}"));
+                    let rule = format!("  - DOMAIN-SUFFIX,{d},{GAMING_GROUP_NAME}");
+                    if !gaming_rules.contains(&rule) {
+                        gaming_rules.push(rule);
+                    }
                 }
             }
         }
@@ -1571,12 +1566,6 @@ pub fn apply_gaming_rules_with_zapret(
             }
             if cfg.platforms.category_games {
                 gaming_rules.push(format!("  - GEOSITE,category-games,{GAMING_GROUP_NAME}"));
-            }
-            for c in &cfg.custom_domains {
-                let t = c.trim().to_lowercase();
-                if !t.is_empty() {
-                    gaming_rules.push(format!("  - DOMAIN-SUFFIX,{t},{GAMING_GROUP_NAME}"));
-                }
             }
         }
     }
@@ -1668,31 +1657,81 @@ const GAMING_FAKEIP_END: &str = "# --- XKEEN-GAMING-FAKEIP-END ---";
 
 /// Удаление блока игровых доменов из `dns.fake-ip-filter`.
 pub fn remove_gaming_fake_ip_filter(yaml: &str) -> String {
-    let mut out = Vec::new();
-    let mut skipping = false;
-    for line in yaml.lines() {
-        let t = line.trim();
-        if t == GAMING_FAKEIP_BEGIN {
-            skipping = true;
-            continue;
-        }
-        if t == GAMING_FAKEIP_END {
-            skipping = false;
-            continue;
-        }
-        if !skipping {
-            out.push(line);
-        }
-    }
-    let mut res = out.join("\n");
-    if yaml.ends_with('\n') && !res.ends_with('\n') {
-        res.push('\n');
-    }
-    res
+    strip_marker_block_safe(yaml, GAMING_FAKEIP_BEGIN, GAMING_FAKEIP_END)
 }
 
 /// Применение правил Zapret Hybrid (YouTube DIRECT, Discord DIRECT, Изоляция PROXY).
 #[cfg(test)]
 pub fn apply_zapret_hybrid_rules(yaml: &str, zapret_cfg: &crate::config::ZapretConfig) -> Result<String, String> {
     apply_zapret_hybrid_rules_with_force(yaml, zapret_cfg, &[])
+}
+
+#[cfg(test)]
+mod wave1_dns_redirect_tests {
+    use super::*;
+
+    #[test]
+    fn regression_bug_013_gaming_custom_domains_and_ips_reject_yaml_injection() {
+        let base_yaml = concat!(
+            "dns:\n",
+            "  fake-ip-filter:\n",
+            "    - '*.lan'\n",
+            "proxy-groups:\n",
+            "  - name: PROXY\n",
+            "    type: select\n",
+            "    proxies:\n",
+            "      - DIRECT\n",
+            "rules:\n",
+            "  - MATCH,PROXY\n",
+        );
+        let g = crate::config::GamingConfig {
+            enabled: true,
+            mode: crate::config::GamingMode::BypassRu,
+            custom_domains: vec![
+                "evil.com,DIRECT".into(),
+                "bad.com'\n  - MATCH,DIRECT".into(),
+                "valid-game.com".into(),
+            ],
+            devices: vec![crate::config::GamingDevice {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                ip: "192.168.1.10,DIRECT\n  - MATCH,DIRECT".into(),
+                ipv6: vec!["not-an-ipv6,DIRECT".into()],
+                name: "BadDev".into(),
+                enabled: true,
+                server: None,
+            }],
+            ..Default::default()
+        };
+
+        let out = apply_gaming_rules_with_zapret(base_yaml, &g, &[], false).expect("ok");
+        assert!(!out.contains("evil.com,DIRECT"), "injected domain must be dropped:\n{out}");
+        assert!(!out.contains("bad.com'"), "newline/quote injected domain must be dropped:\n{out}");
+        assert!(!out.contains("192.168.1.10,DIRECT"), "injected IP must be dropped:\n{out}");
+        assert!(!out.contains("not-an-ipv6"), "injected IPv6 must be dropped:\n{out}");
+        assert!(out.contains("valid-game.com"), "valid domain must remain:\n{out}");
+        assert!(crate::transaction::validate_yaml_syntax(&out).is_ok(), "output must be valid YAML:\n{out}");
+    }
+
+    #[test]
+    fn regression_bug_099_orphan_begin_markers_do_not_truncate_yaml() {
+        let tail = "proxy-groups:\n  - name: PROXY\n    type: select\nrules:\n  - MATCH,PROXY\n";
+        type MarkerRemover = (&'static str, fn(&str) -> String);
+        let cases: Vec<MarkerRemover> = vec![
+            (QUIC_REJECT_BEGIN, remove_quic_reject_rules),
+            (WHITELIST_BEGIN, remove_whitelist_rules),
+            (WHITELIST_DNS_BEGIN, remove_whitelist_dns),
+            (CANARY_GROUP_BEGIN, remove_canary_rules),
+            (AGH_DNS_BEGIN, remove_adguard_dns_upstream),
+            (GAMING_FAKEIP_BEGIN, remove_gaming_fake_ip_filter),
+            (ROUTING_PRESETS_BEGIN, remove_routing_presets_rules),
+        ];
+        for (marker, remover) in cases {
+            let broken = format!("mode: rule\n{marker}\n  - SOME,RULE,DIRECT\n{tail}");
+            let out = remover(&broken);
+            assert!(
+                out.contains("MATCH,PROXY") && out.contains("proxy-groups:"),
+                "remover for {marker} must not truncate tail when END is missing:\n{out}"
+            );
+        }
+    }
 }

@@ -16,12 +16,20 @@ pub fn ip_from_group_name(gname: &str) -> Option<String> {
 
 /// PING-AUTO: время жизни записи кэша пингов (3 цикла фонового обновления по 30 с).
 pub const PING_CACHE_TTL_SECS: u64 = 90;
+/// Жёсткий верхний предел числа записей в `PING_CACHE` (Desync #7: вытеснение самых старых).
+pub const PING_CACHE_MAX_ENTRIES: usize = 512;
 
 type PingCache = std::sync::RwLock<std::collections::HashMap<String, (i64, std::time::Instant)>>;
 static PING_CACHE: std::sync::OnceLock<PingCache> = std::sync::OnceLock::new();
 
 fn ping_cache() -> &'static PingCache {
     PING_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Полная инвалидация кэша пингов (Desync #4: вызывается после reload и обновления провайдеров).
+pub async fn invalidate_ping_cache() {
+    let mut cache = ping_cache().write().unwrap_or_else(|e| e.into_inner());
+    cache.clear();
 }
 
 /// Сохраняет свежие замеры пингов (delay > 0) в общий кэш панели.
@@ -40,9 +48,21 @@ pub fn store_ping_cache(pings: &BTreeMap<String, i64>) {
             cache.remove(id);
         }
     }
-    // Не даём кэшу расти бесконечно: выкидываем протухшие записи
-    if cache.len() > 512 {
+    // Не даём кэшу расти бесконечно: сначала выкидываем протухшие записи,
+    // а если всё равно превышен жёсткий лимит PING_CACHE_MAX_ENTRIES — вытесняем самые старые.
+    if cache.len() > PING_CACHE_MAX_ENTRIES {
         cache.retain(|_, (_, at)| now.duration_since(*at).as_secs() < PING_CACHE_TTL_SECS);
+    }
+    if cache.len() > PING_CACHE_MAX_ENTRIES {
+        let excess = cache.len() - PING_CACHE_MAX_ENTRIES;
+        let mut by_age: Vec<(String, std::time::Instant)> = cache
+            .iter()
+            .map(|(k, (_, at))| (k.clone(), *at))
+            .collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        for (k, _) in by_age.into_iter().take(excess) {
+            cache.remove(&k);
+        }
     }
 }
 
@@ -55,6 +75,14 @@ pub fn cached_ping(id: &str) -> Option<i64> {
     } else {
         None
     }
+}
+
+/// Глобальная блокировка для сериализации использования изолированной группы `Canary Probe`
+/// между `probe_server_l7`, `speedtest::run_speedtest` и Canary-проверками (BUG-076, BUG-078).
+static CANARY_PROBE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+pub fn canary_probe_lock() -> &'static tokio::sync::Mutex<()> {
+    CANARY_PROBE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Плейсхолдер хоста, когда в пуле/группе нет реальных серверов (COMPATIBLE/DIRECT/пусто).
@@ -131,10 +159,10 @@ pub async fn m_get(http: &reqwest::Client, cfg: &AppConfig, path: &str) -> Resul
     }
     let resp = req.send().await.map_err(|e| format!("Mihomo {path}: {e}"))?;
     let status = resp.status();
-    let body: Value = resp.json().await.map_err(|e| format!("Mihomo {path}: {e}"))?;
     if !status.is_success() {
         return Err(format!("Mihomo {path}: статус {status}"));
     }
+    let body: Value = resp.json().await.map_err(|e| format!("Mihomo {path}: {e}"))?;
     Ok(body)
 }
 
@@ -428,7 +456,7 @@ pub fn invalidate_proxies_cache() {
     *p_guard = None;
 }
 
-/// Проверка наличия свежего кэша в пределах TTL (3 секунды).
+/// Проверка наличия свежего кэша в пределах TTL (5 секунд, `PROXIES_CACHE_TTL_SECS`).
 #[cfg(test)]
 pub fn get_cached_proxies_if_fresh() -> Option<BTreeMap<String, Value>> {
     let guard = PROXIES_CACHE.read().unwrap_or_else(|e| e.into_inner());
@@ -523,10 +551,19 @@ fn get_cached_provider_proxies_if_recent_for(host: &str, port: u16) -> Option<(B
     None
 }
 
+/// BUG-134: singleflight-мьютекс для `/proxies` (защита от шторма на холодном кэше).
+static PROXIES_FETCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Mihomo отвечает на /proxies объектом {"proxies": {...}} — достаём карту.
-/// Оптимизировано 3-секундным TTL-кэшем с защитой от сбоев (stale-if-error).
+/// Оптимизировано 5-секундным TTL-кэшем (`PROXIES_CACHE_TTL_SECS`) с защитой от сбоев (stale-if-error).
 pub async fn get_proxies(http: &reqwest::Client, cfg: &AppConfig) -> Result<BTreeMap<String, Value>, String> {
     // 1. Быстрый возврат из кэша (zero network I/O, zero JSON parsing)
+    if let Some(cached) = get_cached_proxies_if_fresh_for(&cfg.mihomo.host, cfg.mihomo.port) {
+        return Ok(cached);
+    }
+
+    // 1b. Singleflight: сериализуем холодные запросы и повторно проверяем кэш под блокировкой
+    let _fetch_guard = PROXIES_FETCH_LOCK.lock().await;
     if let Some(cached) = get_cached_proxies_if_fresh_for(&cfg.mihomo.host, cfg.mihomo.port) {
         return Ok(cached);
     }
@@ -903,6 +940,7 @@ pub async fn force_update_provider(http: &reqwest::Client, cfg: &AppConfig, name
         return Err(format!("Mihomo update {name}: статус {}", resp.status()));
     }
     invalidate_proxies_cache();
+    invalidate_ping_cache().await;
     Ok(())
 }
 
@@ -2745,8 +2783,9 @@ pub async fn probe_server_l7(
     };
 
     if let Some(pg) = probe_group_opt {
+        let _canary_guard = canary_probe_lock().lock().await;
         let enc_pg = urlencoding_lite(pg);
-        // Переключаем только тестовую группу БЕЗ сброса клиентских соединений
+        // Переключаем только тестовую группу БЕЗ сброса клиентских соединений (сериализовано через CANARY_PROBE_LOCK)
         if m_put(http, cfg, &format!("/proxies/{enc_pg}"), serde_json::json!({ "name": server_id }), 3).await.is_ok() {
             let check_url = urlencoding_lite(test_url);
             let url = format!(
@@ -3024,7 +3063,10 @@ pub async fn ping_all_url(
             if let Some(&d) = out.get(&leaf).or_else(|| resolved_leaf_delays.get(&leaf)) {
                 delay = d;
             } else {
-                delay = ping_server_url_expected_range(http, cfg, &vpid, effective_timeout, test_url, None).await;
+                // BUG-134: для generate_204 требуем 204, чтобы captive portal 200/302 не считался живым пингом
+                let effective_url = test_url.unwrap_or_else(|| cfg.health_check_url());
+                let expected = expected_status_for_probe_url(effective_url);
+                delay = ping_server_url_expected_range(http, cfg, &vpid, effective_timeout, test_url, expected).await;
                 resolved_leaf_delays.insert(leaf, delay);
             }
         }
@@ -3075,6 +3117,19 @@ pub const AUTO_PING_COOLDOWN_SECS: u64 = 20;
 
 static MANUAL_PING_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAST_MANUAL_PING_AT: std::sync::RwLock<Option<std::time::Instant>> = std::sync::RwLock::new(None);
+/// WAN-11: счётчик подряд идущих 100%-провалов авто-пинга и момент окончания backoff.
+static AUTO_PING_FAIL_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static AUTO_PING_BACKOFF_UNTIL: std::sync::RwLock<Option<std::time::Instant>> = std::sync::RwLock::new(None);
+
+/// WAN-11: длительность backoff авто-пинга после `streak` подряд идущих 100%-провалов (60с -> 120с -> 240с -> 300с).
+pub fn auto_ping_failure_backoff(streak: u32) -> std::time::Duration {
+    if streak == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let shift = streak.saturating_sub(1).min(4);
+    let secs = (60u64.saturating_mul(1u64 << shift)).min(300);
+    std::time::Duration::from_secs(secs)
+}
 
 pub struct ManualPingGuard;
 
@@ -3094,8 +3149,15 @@ pub fn begin_manual_ping() -> ManualPingGuard {
     ManualPingGuard
 }
 
-/// Возвращает true, если фоновый тик PING-AUTO нужно пропустить (идёт ручной пинг или прошёл < 20 с).
+/// Возвращает true, если фоновый тик PING-AUTO нужно пропустить (идёт ручной пинг, прошёл < 20 с,
+/// остановлен сервис, WAN офлайн или активен backoff после 100% провала).
 pub fn should_skip_auto_ping() -> bool {
+    if crate::watchdog::is_service_stopped() {
+        return true;
+    }
+    if !crate::failover::scoring::is_wan_online_cached() {
+        return true;
+    }
     if MANUAL_PING_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0 {
         return true;
     }
@@ -3105,10 +3167,17 @@ pub fn should_skip_auto_ping() -> bool {
             return true;
         }
     }
+    drop(guard);
+    let bo = AUTO_PING_BACKOFF_UNTIL.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(until) = *bo {
+        if std::time::Instant::now() < until {
+            return true;
+        }
+    }
     false
 }
 
-/// Выполняет один тик фонового PING-AUTO, если не активен ручной пинг.
+/// Выполняет один тик фонового PING-AUTO, если не активен ручной пинг / WAN-офлайн / backoff.
 /// Возвращает `true`, если тик был выполнен, и `false`, если пропущен.
 pub async fn run_auto_ping_tick(http: &reqwest::Client, cfg: &AppConfig) -> bool {
     if should_skip_auto_ping() {
@@ -3116,7 +3185,19 @@ pub async fn run_auto_ping_tick(http: &reqwest::Client, cfg: &AppConfig) -> bool
     }
     let ids = collect_auto_ping_ids(cfg);
     if !ids.is_empty() {
-        let _ = ping_all_url(http, cfg, &ids, 2500, None).await;
+        let results = ping_all_url(http, cfg, &ids, 2500, None).await;
+        let any_ok = results.values().any(|&d| d > 0);
+        if any_ok {
+            AUTO_PING_FAIL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
+            *AUTO_PING_BACKOFF_UNTIL.write().unwrap_or_else(|e| e.into_inner()) = None;
+        } else {
+            let streak = AUTO_PING_FAIL_STREAK
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1);
+            let wait = auto_ping_failure_backoff(streak);
+            *AUTO_PING_BACKOFF_UNTIL.write().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now() + wait);
+        }
     }
     true
 }
@@ -3269,6 +3350,15 @@ pub fn evaluate_selector_auto_heal<'a>(
     evaluate_selector_auto_heal_for_group("", now, all, proxies_has_key, &AppConfig::default())
 }
 
+/// Определяет ожидаемый HTTP-код для проверочного URL (BUG-134: защита от captive portal 200/302).
+fn expected_status_for_probe_url(url: &str) -> Option<&'static str> {
+    if url.contains("generate_204") || url.contains("gen_204") {
+        Some("204")
+    } else {
+        None
+    }
+}
+
 /// Автоматическое восстановление зависших селекторов групп (если текущий сервер удален из подписки или переименован)
 pub async fn auto_heal_proxy_selectors(http: &reqwest::Client, cfg: &AppConfig) {
     let proxies = match get_proxies(http, cfg).await {
@@ -3276,9 +3366,11 @@ pub async fn auto_heal_proxy_selectors(http: &reqwest::Client, cfg: &AppConfig) 
         Err(_) => return,
     };
 
+    let mut healed_any = false;
     for (name, val) in &proxies {
         let p_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if p_type != "Selector" {
+        // BUG-134: регистронезависимая проверка типа Selector
+        if !p_type.eq_ignore_ascii_case("selector") {
             continue;
         }
 
@@ -3298,15 +3390,22 @@ pub async fn auto_heal_proxy_selectors(http: &reqwest::Client, cfg: &AppConfig) 
                 now,
                 target
             );
-            let _ = m_put(
+            if m_put(
                 http,
                 cfg,
                 &format!("/proxies/{}", urlencoding_lite(name)),
                 json!({ "name": target }),
                 3,
             )
-            .await;
+            .await
+            .is_ok()
+            {
+                healed_any = true;
+            }
         }
+    }
+    if healed_any {
+        invalidate_proxies_cache();
     }
 }
 
@@ -3385,12 +3484,21 @@ pub fn desired_tunnel_server_for_cfg(
     None
 }
 
-/// Восстанавливает активные селекторы `PROXY` и `🛡️ Whitelist` после `reload_config` или на старте,
-/// чтобы перезагрузка YAML не сбрасывала выбранный сервер к первому элементу списка.
+/// Восстанавливает активные селекторы (`PROXY`, `🛡️ Whitelist`, `🎮 Gaming`, `Google AI` Flow и `AUTO-DEVICE-*`)
+/// после `reload_config` или на старте, чтобы перезагрузка YAML не сбрасывала выбранные серверы к первому элементу списка.
 pub async fn restore_active_selectors_after_reload(
     http: &reqwest::Client,
     cfg: &AppConfig,
     pre_reload_proxy_now: Option<&str>,
+) {
+    restore_active_selectors_after_reload_with_snapshot(http, cfg, pre_reload_proxy_now, None).await;
+}
+
+async fn restore_active_selectors_after_reload_with_snapshot(
+    http: &reqwest::Client,
+    cfg: &AppConfig,
+    pre_reload_proxy_now: Option<&str>,
+    pre_reload_selectors: Option<&BTreeMap<String, String>>,
 ) {
     invalidate_proxies_cache();
     let proxies = match get_proxies(http, cfg).await {
@@ -3411,9 +3519,11 @@ pub async fn restore_active_selectors_after_reload(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    if !cfg.whitelist.enabled
-        && pre_reload_proxy_now.is_some_and(|p| p.trim().eq_ignore_ascii_case("DIRECT"))
-    {
+    let primary_direct_held = !cfg.whitelist.enabled
+        && pre_reload_proxy_now.is_some_and(|p| p.trim().eq_ignore_ascii_case("DIRECT"));
+
+    let mut desired_for_primary: Option<String> = None;
+    if primary_direct_held {
         let direct_in_primary = primary_all.is_empty()
             || primary_all.iter().any(|x| x.eq_ignore_ascii_case("DIRECT"));
         if direct_in_primary && !primary_now.eq_ignore_ascii_case("DIRECT") {
@@ -3425,34 +3535,33 @@ pub async fn restore_active_selectors_after_reload(
                 );
             }
         }
-        return;
-    }
+    } else {
+        let effective_pre_reload = pre_reload_proxy_now
+            .filter(|p| !(cfg.whitelist.enabled && p.trim().eq_ignore_ascii_case("DIRECT")));
+        let candidate = desired_tunnel_server_for_cfg(cfg, effective_pre_reload);
+        desired_for_primary = match candidate {
+            Some(ref c) if primary_all.is_empty() || primary_all.iter().any(|x| x == c) => Some(c.clone()),
+            _ => desired_tunnel_server_for_cfg(cfg, None)
+                .filter(|c| primary_all.is_empty() || primary_all.iter().any(|x| x == c)),
+        };
 
-    let effective_pre_reload = pre_reload_proxy_now
-        .filter(|p| !(cfg.whitelist.enabled && p.trim().eq_ignore_ascii_case("DIRECT")));
-    let candidate = desired_tunnel_server_for_cfg(cfg, effective_pre_reload);
-    let desired_for_primary = match candidate {
-        Some(ref c) if primary_all.is_empty() || primary_all.iter().any(|x| x == c) => Some(c.clone()),
-        _ => desired_tunnel_server_for_cfg(cfg, None)
-            .filter(|c| primary_all.is_empty() || primary_all.iter().any(|x| x == c)),
-    };
-
-    if let Some(ref target) = desired_for_primary {
-        if primary_now != target {
-            if let Err(e) = switch_selector(http, cfg, &primary_group, target).await {
-                crate::log_w!(
-                    "[MIHOMO] Не удалось восстановить селектор '{}' -> '{}' после reload: {}",
-                    primary_group,
-                    target,
-                    e
-                );
-            } else {
-                crate::log_i!(
-                    "[MIHOMO] Селектор '{}' восстановлен на '{}' после reload (было '{}')",
-                    primary_group,
-                    target,
-                    primary_now
-                );
+        if let Some(ref target) = desired_for_primary {
+            if primary_now != target {
+                if let Err(e) = switch_selector(http, cfg, &primary_group, target).await {
+                    crate::log_w!(
+                        "[MIHOMO] Не удалось восстановить селектор '{}' -> '{}' после reload: {}",
+                        primary_group,
+                        target,
+                        e
+                    );
+                } else {
+                    crate::log_i!(
+                        "[MIHOMO] Селектор '{}' восстановлен на '{}' после reload (было '{}')",
+                        primary_group,
+                        target,
+                        primary_now
+                    );
+                }
             }
         }
     }
@@ -3507,33 +3616,184 @@ pub async fn restore_active_selectors_after_reload(
             }
         }
     }
+
+    // Atomicity #9: восстанавливаем вспомогательные селекторы (🎮 Gaming, Google AI Flow, AUTO-DEVICE-*),
+    // чтобы несвязанные reload_config (домены, AdBlock, Zapret) не сбрасывали их на первый элемент списка.
+    let restore_if_valid = |gname: &str, desired: &str| -> Option<String> {
+        let desired = desired.trim();
+        if desired.is_empty() {
+            return None;
+        }
+        let grp = proxies.get(gname)?;
+        if grp.get("type").and_then(|t| t.as_str()) != Some("Selector") {
+            return None;
+        }
+        let now = grp.get("now").and_then(|n| n.as_str()).unwrap_or("");
+        if now == desired {
+            return None;
+        }
+        let all: Vec<&str> = grp
+            .get("all")
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        if all.is_empty() || all.contains(&desired) {
+            Some(desired.to_string())
+        } else {
+            None
+        }
+    };
+
+    // 1. 🎮 Gaming и per-device gaming группы
+    if cfg.gaming.enabled {
+        let gaming_desired = pre_reload_selectors
+            .and_then(|m| m.get(crate::routing::GAMING_GROUP_NAME))
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let t = cfg.gaming.target_server.trim();
+                if t.is_empty() { "Fastest" } else { t }
+            });
+        if let Some(target) = restore_if_valid(crate::routing::GAMING_GROUP_NAME, gaming_desired) {
+            if let Err(e) = switch_selector(http, cfg, crate::routing::GAMING_GROUP_NAME, &target).await {
+                crate::log_w!("[MIHOMO] Не удалось восстановить селектор '{}' -> '{}' после reload: {}", crate::routing::GAMING_GROUP_NAME, target, e);
+            }
+        }
+        for dev in &cfg.gaming.devices {
+            if !crate::config::is_gaming_device_active(dev, true) || dev.ip.trim().is_empty() {
+                continue;
+            }
+            let gname = crate::routing::gaming_device_group_name(&dev.ip, &dev.name);
+            let desired_dev = pre_reload_selectors
+                .and_then(|m| m.get(&gname))
+                .map(String::as_str)
+                .or(dev.server.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "default");
+            if let Some(desired) = desired_dev {
+                if let Some(target) = restore_if_valid(&gname, desired) {
+                    let _ = switch_selector(http, cfg, &gname, &target).await;
+                }
+            }
+        }
+    }
+
+    // 2. Google AI / Flow группы
+    for (gname, val) in &proxies {
+        if val.get("type").and_then(|t| t.as_str()) != Some("Selector") {
+            continue;
+        }
+        if crate::routing::is_flow_group_name(gname) {
+            let flow_desired = pre_reload_selectors
+                .and_then(|m| m.get(gname))
+                .map(String::as_str)
+                .filter(|s| is_concrete_server_candidate(s))
+                .or_else(|| cfg.flow_server.as_deref().map(str::trim).filter(|s| is_concrete_server_candidate(s)));
+            if let Some(desired) = flow_desired {
+                if let Some(target) = restore_if_valid(gname, desired) {
+                    if let Err(e) = switch_selector(http, cfg, gname, &target).await {
+                        crate::log_w!("[MIHOMO] Не удалось восстановить селектор Flow '{}' -> '{}' после reload: {}", gname, target, e);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Per-device AUTO-DEVICE группы (сопоставление по IP из имени группы)
+    for (gname, val) in &proxies {
+        if val.get("type").and_then(|t| t.as_str()) != Some("Selector") {
+            continue;
+        }
+        if gname == &primary_group
+            || gname == crate::routing::WHITELIST_GROUP_NAME
+            || gname == crate::routing::GAMING_GROUP_NAME
+            || crate::routing::is_flow_group_name(gname)
+        {
+            continue;
+        }
+        let Some(ip) = ip_from_group_name(gname) else {
+            continue;
+        };
+        let desired_dev = pre_reload_selectors
+            .and_then(|m| m.get(gname))
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                cfg.whitelist
+                    .devices
+                    .iter()
+                    .find(|d| d.ip.trim() == ip)
+                    .and_then(|d| d.server.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                cfg.device_routing
+                    .get(&ip)
+                    .and_then(|dr| dr.servers.first())
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(desired) = desired_dev {
+            if let Some(target) = restore_if_valid(gname, desired) {
+                if let Err(e) = switch_selector(http, cfg, gname, &target).await {
+                    crate::log_w!("[MIHOMO] Не удалось восстановить селектор устройства '{}' -> '{}' после reload: {}", gname, target, e);
+                }
+            }
+        }
+    }
 }
 
 /// Reload конфига Mihomo (после правки config.yaml). Путь — из настроек.
+/// Atomicity #9: ограниченный бюджет таймаутов (20с + 10с ретрай при транспортном сбое),
+/// пропуск `auto_heal_proxy_selectors` при ошибке reload, инвалидация `PING_CACHE` и восстановление всех селекторов.
 pub async fn reload_config(http: &reqwest::Client, cfg: &AppConfig) -> Result<(), String> {
     invalidate_proxies_cache();
-    let pre_reload_proxy_now = get_proxies(http, cfg).await.ok().and_then(|proxies| {
-        let pg = find_primary_group(&proxies)?;
-        proxies
-            .get(&pg)
-            .and_then(|v| v.get("now"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    });
+    let (pre_reload_proxy_now, pre_reload_selectors) = match get_proxies(http, cfg).await {
+        Ok(proxies) => {
+            let primary_now = find_primary_group(&proxies).and_then(|pg| {
+                proxies
+                    .get(&pg)
+                    .and_then(|v| v.get("now"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
+            let mut sels = BTreeMap::new();
+            for (gname, val) in &proxies {
+                if val.get("type").and_then(|t| t.as_str()) == Some("Selector") {
+                    if let Some(now) = val.get("now").and_then(|n| n.as_str()) {
+                        if !now.trim().is_empty() {
+                            sels.insert(gname.clone(), now.to_string());
+                        }
+                    }
+                }
+            }
+            (primary_now, Some(sels))
+        }
+        Err(_) => (None, None),
+    };
     let body = json!({ "path": cfg.mihomo.config_path });
-    let mut res = m_put(http, cfg, "/configs?force=true", body.clone(), 35).await;
+    let mut res = m_put(http, cfg, "/configs?force=true", body.clone(), 20).await;
     if let Err(ref err) = res {
         // При старте роутера / тяжёлом reload контроллер Mihomo может кратковременно сбросить/не принять соединение.
-        // HTTP 4xx/5xx ("статус ...") при невалидном YAML не ретраим, а транспортный сбой повторяем один раз.
+        // HTTP 4xx/5xx ("статус ...") при невалидном YAML не ретраим, а транспортный сбой повторяем один раз с ограниченным бюджетом.
         if !err.contains("статус ") {
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            res = m_put(http, cfg, "/configs?force=true", body, 35).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            res = m_put(http, cfg, "/configs?force=true", body, 10).await;
         }
     }
     invalidate_proxies_cache();
-    auto_heal_proxy_selectors(http, cfg).await;
+    invalidate_ping_cache().await;
     if res.is_ok() {
-        restore_active_selectors_after_reload(http, cfg, pre_reload_proxy_now.as_deref()).await;
+        auto_heal_proxy_selectors(http, cfg).await;
+        restore_active_selectors_after_reload_with_snapshot(
+            http,
+            cfg,
+            pre_reload_proxy_now.as_deref(),
+            pre_reload_selectors.as_ref(),
+        )
+        .await;
     }
     res
 }
@@ -3885,3 +4145,138 @@ pub use tests::{
     clear_proxies_cache_for_test, set_provider_proxies_cache_for_test, set_proxies_cache_for_test,
     PROXIES_CACHE_TEST_LOCK,
 };
+
+#[cfg(test)]
+mod bug_076_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    #[test]
+    fn regression_bug_076_probe_server_l7_serializes_canary_probe_group() {
+        tests::with_proxies_cache_lock(async {
+        clear_proxies_cache_for_test();
+
+        let events: Arc<AsyncMutex<Vec<String>>> = Arc::new(AsyncMutex::new(Vec::new()));
+        let ev_put = events.clone();
+        let ev_delay = events.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/proxies",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "proxies": {
+                            "PROXY": { "type": "Selector", "now": "OtherNode" },
+                            "Canary Probe": { "type": "Selector", "now": "OtherNode", "all": ["NodeA", "NodeB"] }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/proxies/{name}",
+                axum::routing::put(
+                    move |axum::extract::Json(body): axum::extract::Json<Value>| {
+                        let ev_put = ev_put.clone();
+                        async move {
+                            let target = body
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            ev_put.lock().await.push(format!("PUT:{target}"));
+                            axum::http::StatusCode::NO_CONTENT
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/proxies/{name}/delay",
+                axum::routing::get(move || {
+                    let ev_delay = ev_delay.clone();
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        ev_delay.lock().await.push("DELAY".to_string());
+                        axum::Json(serde_json::json!({ "delay": 42 }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".to_string();
+        cfg.mihomo.port = port;
+        let http = reqwest::Client::new();
+
+        let (d1, d2) = tokio::join!(
+            probe_server_l7(&http, &cfg, "NodeA", 1000, "http://www.gstatic.com/generate_204", 204),
+            probe_server_l7(&http, &cfg, "NodeB", 1000, "http://www.gstatic.com/generate_204", 204),
+        );
+        assert_eq!(d1, 42);
+        assert_eq!(d2, 42);
+
+        let log = events.lock().await.clone();
+        assert_eq!(log.len(), 4, "expected 2 PUT + 2 DELAY events, got {:?}", log);
+        assert!(
+            log[0].starts_with("PUT:") && log[1] == "DELAY" && log[2].starts_with("PUT:") && log[3] == "DELAY",
+            "PUT and DELAY for Canary Probe must not interleave across concurrent probes: {:?}",
+            log
+        );
+
+        srv.abort();
+        clear_proxies_cache_for_test();
+        });
+    }
+
+    #[test]
+    fn regression_bug_134_expected_status_for_probe_url_and_singleflight() {
+        assert_eq!(expected_status_for_probe_url("http://www.gstatic.com/generate_204"), Some("204"));
+        assert_eq!(expected_status_for_probe_url("https://cp.cloudflare.com/generate_204"), Some("204"));
+        assert_eq!(expected_status_for_probe_url("https://example.com/ok"), None);
+        let src = include_str!("mihomo.rs");
+        assert!(src.contains("PROXIES_FETCH_LOCK"), "get_proxies must use singleflight lock");
+        assert!(src.contains("p_type.eq_ignore_ascii_case(\"selector\")"));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_134_get_proxies_singleflight_coalesces_cold_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let app = axum::Router::new().route(
+            "/proxies",
+            axum::routing::get(move || {
+                let hits_c = hits_c.clone();
+                async move {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    axum::Json(serde_json::json!({ "proxies": { "Node1": { "type": "VLESS" } } }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut cfg = AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".into();
+        cfg.mihomo.port = port;
+        let http = reqwest::Client::new();
+        clear_proxies_cache_for_test();
+        let (r1, r2, r3) = tokio::join!(
+            get_proxies(&http, &cfg),
+            get_proxies(&http, &cfg),
+            get_proxies(&http, &cfg),
+        );
+        assert!(r1.is_ok() && r2.is_ok() && r3.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "concurrent cold get_proxies must hit /proxies once");
+        srv.abort();
+        clear_proxies_cache_for_test();
+    }
+}

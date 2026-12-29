@@ -139,6 +139,15 @@ pub async fn atomic_write_file(path: impl AsRef<std::path::Path>, content: &str)
     Ok(())
 }
 
+/// Легковесная проверка живости HTTP-сервера (для flash_safe healthcheck обновления).
+pub async fn health() -> Response {
+    (
+        axum::http::StatusCode::OK,
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
+
 /// Обработчик 404 для несуществующих API-эндпоинтов
 pub async fn api_not_found() -> Response {
     (
@@ -171,6 +180,35 @@ where
     tx.set_yaml(new_yaml.clone())?;
     tx.commit_and_reload().await?;
     Ok((new_cfg, new_yaml))
+}
+
+/// Единая валидация идентификатора соединения Clash/Mihomo (BUG-221).
+pub fn is_valid_connection_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Единое маскирование поля `password:` в `AdGuardHome.yaml` при чтении/экспорте (BUG-221).
+pub fn redact_adguard_yaml(content: &str) -> String {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("password:") {
+            let indent_len = line.len() - trimmed.len();
+            let indent = &line[..indent_len];
+            if !rest.trim().is_empty() {
+                out.push(format!("{indent}password: \"******\""));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+﻿import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import Header, { is5AmCheckDue } from './Header'
@@ -235,7 +235,7 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     })
 
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
     })
 
     const mihomoPill = container?.querySelector('[data-testid="header-mihomo-pill"]') as HTMLButtonElement | null
@@ -311,7 +311,7 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
 
     // Wait for async effect
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
     })
 
     const zapretPill = container?.querySelector('[data-testid="header-zapret-pill"]') as HTMLButtonElement | null
@@ -351,7 +351,7 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     })
 
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
     })
 
     const zapretPill = container?.querySelector('[data-testid="header-zapret-pill"]') as HTMLButtonElement | null
@@ -409,7 +409,7 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
     })
 
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 50))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
     })
 
     // 1. Whole integer rounded CPU temp & XKeen RAM consumption in UI text
@@ -801,7 +801,7 @@ describe('Header Component — Settings Navigation, Zapret 1/2 Pill & 5 AM Updat
       )
     })
 
-    expect(apiGetSpy).toHaveBeenCalledWith('mihomo/releases?light=1')
-    expect(apiGetSpy).not.toHaveBeenCalledWith('zapret/update/check')
+    expect(apiGetSpy).toHaveBeenCalledWith('mihomo/releases?light=1', expect.any(AbortSignal), 8000)
+    expect(apiGetSpy.mock.calls.some(([path]) => path === 'zapret/update/check')).toBe(false)
   })
 })

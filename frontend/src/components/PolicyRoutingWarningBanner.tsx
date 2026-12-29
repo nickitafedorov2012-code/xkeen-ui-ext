@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { apiPost } from '../api'
 import type { DeviceInfo, PolicyInfo, PolicySummary } from '../types'
 import { IconAlert, IconShield, IconZap } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface Props {
   policySummary?: PolicySummary | null
@@ -107,8 +108,8 @@ export default function PolicyRoutingWarningBanner({
       window.dispatchEvent(new CustomEvent('xr:data-changed'))
       window.dispatchEvent(new CustomEvent('xr:refresh-status'))
       onApplied?.()
-    } catch (e: any) {
-      notify('Ошибка смены политики: ' + (e?.message || e), true)
+    } catch (e: unknown) {
+      notify('Ошибка смены политики: ' + getErrorMessage(e), true)
     } finally {
       setBusyAction(null)
     }
@@ -123,8 +124,8 @@ export default function PolicyRoutingWarningBanner({
       window.dispatchEvent(new CustomEvent('xr:data-changed'))
       window.dispatchEvent(new CustomEvent('xr:refresh-status'))
       onApplied?.()
-    } catch (e: any) {
-      notify('Ошибка применения правил: ' + (e?.message || e), true)
+    } catch (e: unknown) {
+      notify('Ошибка применения правил: ' + getErrorMessage(e), true)
     } finally {
       setBusyAction(null)
     }

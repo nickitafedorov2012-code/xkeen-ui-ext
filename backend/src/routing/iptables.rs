@@ -203,15 +203,17 @@ pub fn apply_routing_with_filters_and_default_ips(
         }
         if !wl_pinned_assignments.is_empty() {
             let pinned = pinned_whitelist_ips(cfg);
-            if let Ok(with_devices) = apply_assignments(&current, &wl_pinned_assignments, &providers, &pinned) {
-                current = with_devices;
-            }
+            current = apply_assignments(&current, &wl_pinned_assignments, &providers, &pinned)?;
         }
 
-        if let Ok(with_agh_dns) = apply_adguard_dns_upstream(&current, agh_port, agh_enabled) {
-            current = with_agh_dns;
+        if let Err(e) = apply_adguard_dns_upstream(&current, agh_port, agh_enabled).map(|s| current = s) {
+            if agh_enabled && current.lines().any(|l| l.trim_end() == "dns:") {
+                return Err(e);
+            }
         }
-        if let Ok(with_vkturn) = crate::vkturn::apply_rules(&current, &cfg.vkturn) {
+        if cfg.vkturn.enabled {
+            current = crate::vkturn::apply_rules(&current, &cfg.vkturn)?;
+        } else if let Ok(with_vkturn) = crate::vkturn::apply_rules(&current, &cfg.vkturn) {
             current = with_vkturn;
         }
         current = ensure_tcp_concurrent(&current);
@@ -293,6 +295,23 @@ pub fn apply_routing_with_filters_and_default_ips(
             }
         }
     }
+    // BUG-043: включаем устройства из cfg.whitelist.devices с закреплённым сервером (BS-PIN)
+    // независимо от того, глобальный БС или WhitelistEnabledBy::Devices / StrictXKeen.
+    if cfg.whitelist.enabled {
+        for d in &cfg.whitelist.devices {
+            if d.enabled && !d.ip.trim().is_empty() {
+                if let Some(ref srv) = d.server {
+                    if !srv.trim().is_empty() && !assignments.iter().any(|a| a.ip == d.ip) {
+                        assignments.push(Assignment {
+                            ip: d.ip.clone(),
+                            name: d.name.clone().unwrap_or_default(),
+                            server: Some(srv.clone()),
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     let count = assignments.len();
     let pinned = pinned_whitelist_ips(cfg);
@@ -326,10 +345,8 @@ pub fn apply_routing_with_filters_and_default_ips(
 
     // В StrictXKeen пользовательские назначения устройств ставим после auto-блоков
     // игровых режимов/Zapret и до catch-all, чтобы они не теряли свой заданный маршрут.
-    if strict_whitelist_active {
-        if let Ok(with_devices) = apply_assignments(&current, &assignments, &providers, &pinned) {
-            current = with_devices;
-        }
+    if strict_whitelist_active && !assignments.is_empty() {
+        current = apply_assignments(&current, &assignments, &providers, &pinned)?;
     }
 
     // 5. Доменные правила (DIRECT / FORCE / PER-DEVICE DOMAINS).
@@ -356,13 +373,17 @@ pub fn apply_routing_with_filters_and_default_ips(
     current = apply_canary_rules_with_providers(&current, &providers);
 
     // 5.3. Блокировка рекламы на роутере (AdBlock) — применяется ко всем устройствам
-    if let Ok(with_adblock) = apply_adblock_rules(&current, cfg.adblock_enabled) {
+    if cfg.adblock_enabled {
+        current = apply_adblock_rules(&current, true)?;
+    } else if let Ok(with_adblock) = apply_adblock_rules(&current, false) {
         current = with_adblock;
     }
 
     // 5.4. Интеграция AdGuard Home DNS под прокси (Mihomo nameserver -> 127.0.0.1:5353/5354)
-    if let Ok(with_agh_dns) = apply_adguard_dns_upstream(&current, agh_port, agh_enabled) {
-        current = with_agh_dns;
+    if let Err(e) = apply_adguard_dns_upstream(&current, agh_port, agh_enabled).map(|s| current = s) {
+        if agh_enabled && current.lines().any(|l| l.trim_end() == "dns:") {
+            return Err(e);
+        }
     }
     // 5.5. Защита от DPI/NXDOMAIN-подмены на plain UDP/53 (1.1.1.1 / 8.8.8.8 -> DoH через PROXY)
     current = ensure_dns_anti_poison(&current);
@@ -370,12 +391,16 @@ pub fn apply_routing_with_filters_and_default_ips(
     // 6. Выделенный маршрут Google Flow & AI (высший приоритет — на самом верху секции rules)
     let flow_target = cfg.flow_server.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("PROXY");
     let flow_group = find_flow_group_name(&current);
-    if let Ok(with_flow) = apply_flow_rules(&current, flow_target.trim(), flow_group.as_deref()) {
+    if cfg.flow_server.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        current = apply_flow_rules(&current, flow_target.trim(), flow_group.as_deref())?;
+    } else if let Ok(with_flow) = apply_flow_rules(&current, flow_target.trim(), flow_group.as_deref()) {
         current = with_flow;
     }
 
     // 7. Правила прямого обхода VK-туннеля (TURN ВК / Телемост и VPS peer) в самый верх rules:
-    if let Ok(with_vkturn) = crate::vkturn::apply_rules(&current, &cfg.vkturn) {
+    if cfg.vkturn.enabled {
+        current = crate::vkturn::apply_rules(&current, &cfg.vkturn)?;
+    } else if let Ok(with_vkturn) = crate::vkturn::apply_rules(&current, &cfg.vkturn) {
         current = with_vkturn;
     }
 
@@ -427,10 +452,14 @@ pub fn apply_routing_with_filters_and_default_ips(
     Ok((current, count))
 }
 
-/// Цель правила Mihomo из строки `- TYPE,PAYLOAD,TARGET[,опции]` (MATCH — второй элемент,
-/// логические AND/OR/NOT — после закрывающей скобки).
-pub fn rule_target_of(line: &str) -> Option<String> {
-    let body = line.strip_prefix("- ")?.trim();
+/// Вычисляет точный байтовый диапазон `(start, end)` поля TARGET внутри строки правила Mihomo
+/// (BUG-044: структурно, чтобы не задевать `,no-resolve` при `target` = `"no"`/`"re"`/`""`).
+fn rule_target_span(line: &str) -> Option<(usize, usize)> {
+    let trimmed_start = line.len() - line.trim_start().len();
+    let rest = &line[trimmed_start..];
+    let after_dash = rest.strip_prefix("- ")?;
+    let body_offset = trimmed_start + 2 + (after_dash.len() - after_dash.trim_start().len());
+    let body = line[body_offset..].trim_end();
     if body.starts_with('#') || body.is_empty() {
         return None;
     }
@@ -438,15 +467,41 @@ pub fn rule_target_of(line: &str) -> Option<String> {
     if upper.starts_with("SUB-RULE,") {
         return None;
     }
-    if upper.starts_with("AND,") || upper.starts_with("OR,") || upper.starts_with("NOT,") {
+
+    let (raw_start, raw_end) = if upper.starts_with("AND,") || upper.starts_with("OR,") || upper.starts_with("NOT,") {
         let close = body.rfind("),")?;
-        return body[close + 2..].split(',').next().map(|t| t.trim().to_string());
-    }
-    let parts: Vec<&str> = body.split(',').collect();
-    if upper.starts_with("MATCH,") {
-        return parts.get(1).map(|t| t.trim().to_string());
-    }
-    parts.get(2).map(|t| t.trim().to_string())
+        let after = &body[close + 2..];
+        let seg_len = after.find(',').unwrap_or(after.len());
+        (body_offset + close + 2, body_offset + close + 2 + seg_len)
+    } else if upper.starts_with("MATCH,") {
+        let first_comma = body.find(',')?;
+        let after = &body[first_comma + 1..];
+        let seg_len = after.find(',').unwrap_or(after.len());
+        (body_offset + first_comma + 1, body_offset + first_comma + 1 + seg_len)
+    } else {
+        let c1 = body.find(',')?;
+        let after_c1 = &body[c1 + 1..];
+        let c2_rel = after_c1.find(',')?;
+        let c2 = c1 + 1 + c2_rel;
+        let after_c2 = &body[c2 + 1..];
+        let seg_len = after_c2.find(',').unwrap_or(after_c2.len());
+        (body_offset + c2 + 1, body_offset + c2 + 1 + seg_len)
+    };
+
+    let seg = &line[raw_start..raw_end];
+    let lead = seg.len() - seg.trim_start().len();
+    let trimmed = seg.trim();
+    let start = raw_start + lead;
+    let end = start + trimmed.len();
+    Some((start, end))
+}
+
+/// Цель правила Mihomo из строки `- TYPE,PAYLOAD,TARGET[,опции]` (MATCH — второй элемент,
+/// логические AND/OR/NOT — после закрывающей скобки).
+#[cfg(test)]
+pub fn rule_target_of(line: &str) -> Option<String> {
+    let (s, e) = rule_target_span(line)?;
+    Some(line[s..e].to_string())
 }
 
 /// Замена недопустимых целей правил (баги 12, 39, 51). В блоке БС — на 🛡️ Whitelist (не допускаем
@@ -485,7 +540,8 @@ pub fn sanitize_rule_targets(yaml: &str) -> (String, Vec<String>) {
         }
         // Правила пользователя вне AUTO-блоков не трогаем (например DOMAIN-REGEX с запятыми в шаблоне)
         if in_rules && in_auto {
-            if let Some(target) = rule_target_of(t) {
+            if let Some((t_start, t_end)) = rule_target_span(line) {
+                let target = line[t_start..t_end].to_string();
                 if !is_valid(&target) {
                     let fallback = match block {
                         Some("wl") if has_group(WHITELIST_GROUP_NAME) => WHITELIST_GROUP_NAME.to_string(),
@@ -493,8 +549,7 @@ pub fn sanitize_rule_targets(yaml: &str) -> (String, Vec<String>) {
                         _ => main_fallback.clone(),
                     };
                     if is_valid(&fallback) {
-                        let idx = line.rfind(&target).unwrap_or(0);
-                        let new_line = format!("{}{}{}", &line[..idx], fallback, &line[idx + target.len()..]);
+                        let new_line = format!("{}{}{}", &line[..t_start], fallback, &line[t_end..]);
                         replaced.push(target);
                         out.push(new_line);
                         continue;
@@ -807,16 +862,19 @@ pub fn build_tproxy_p2p_udp_bypass_commands(cfg: &crate::config::AppConfig) -> V
 }
 
 /// Применяет правила XKEEN_P2P_BYPASS в таблице mangle на Linux-роутере.
+/// BUG-080: сериализуется через `acquire_netfilter_lock()` с `tokio::time::timeout` и `kill_on_drop(true)`.
 pub async fn sync_tproxy_p2p_udp_bypass(cfg: &crate::config::AppConfig) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        const IPTABLES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let _nf_guard = crate::system::acquire_netfilter_lock().await;
         let cmds = build_tproxy_p2p_udp_bypass_commands(cfg);
         let script = cmds.join(" && ");
-        let out = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(&script).kill_on_drop(true);
+        let out = tokio::time::timeout(IPTABLES_TIMEOUT, cmd.output())
             .await
+            .map_err(|_| format!("Таймаут ({:?}) выполнения iptables для XKEEN_P2P_BYPASS", IPTABLES_TIMEOUT))?
             .map_err(|e| format!("Ошибка запуска iptables для XKEEN_P2P_BYPASS: {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
@@ -847,4 +905,78 @@ pub async fn cleanup_stale_mode_ipsets() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod wave1_iptables_tests {
+    use super::*;
+
+    #[test]
+    fn regression_bug_043_bs_pin_included_in_devices_whitelist_mode() {
+        let base_yaml = concat!(
+            "mode: rule\n",
+            "proxies:\n",
+            "  - name: NodeA\n",
+            "    type: vless\n",
+            "    server: 1.2.3.4\n",
+            "proxy-groups:\n",
+            "  - name: PROXY\n",
+            "    type: select\n",
+            "    proxies:\n",
+            "      - NodeA\n",
+            "rules:\n",
+            "  - MATCH,PROXY\n",
+        );
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.whitelist.enabled = true;
+        cfg.whitelist.enabled_by = crate::config::WhitelistEnabledBy::Devices;
+        cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
+        cfg.whitelist.devices = vec![crate::config::WhitelistDevice {
+            mac: "aa:bb:cc:dd:ee:11".into(),
+            ip: "192.168.1.42".into(),
+            name: Some("PinnedPhone".into()),
+            enabled: true,
+            server: Some("NodeA".into()),
+        }];
+
+        let (out, count) = apply_routing(base_yaml, &cfg).expect("apply_routing ok");
+        assert!(count >= 1, "pinned whitelist device must be counted in assignments");
+        let expected_group = group_name_for("192.168.1.42", "PinnedPhone");
+        assert!(
+            out.contains(&expected_group),
+            "device group '{expected_group}' must be created for BS-PIN in Devices mode:\n{out}"
+        );
+    }
+
+    #[test]
+    fn regression_bug_044_sanitize_rule_targets_preserves_no_resolve_suffix() {
+        let yaml = concat!(
+            "proxy-groups:\n",
+            "  - name: PROXY\n",
+            "    type: select\n",
+            "    proxies:\n",
+            "      - DIRECT\n",
+            "rules:\n",
+            "  # --- AUTO-TEST-BEGIN ---\n",
+            "  - AND,((SRC-IP-CIDR,192.168.1.10/32),(DOMAIN-SUFFIX,a.com)),no,no-resolve\n",
+            "  - IP-CIDR,1.2.3.0/24,re,no-resolve\n",
+            "  - IP-CIDR,5.6.7.0/24,,no-resolve\n",
+            "  # --- AUTO-TEST-END ---\n",
+            "  - MATCH,PROXY\n",
+        );
+        let (out, replaced) = sanitize_rule_targets(yaml);
+        assert_eq!(replaced.len(), 3);
+        assert!(
+            out.contains("  - AND,((SRC-IP-CIDR,192.168.1.10/32),(DOMAIN-SUFFIX,a.com)),PROXY,no-resolve"),
+            "AND rule with target 'no' must keep ,no-resolve intact:\n{out}"
+        );
+        assert!(
+            out.contains("  - IP-CIDR,1.2.3.0/24,PROXY,no-resolve"),
+            "IP-CIDR rule with target 're' must keep ,no-resolve intact:\n{out}"
+        );
+        assert!(
+            out.contains("  - IP-CIDR,5.6.7.0/24,PROXY,no-resolve"),
+            "IP-CIDR rule with empty target must keep ,no-resolve intact:\n{out}"
+        );
+    }
 }

@@ -158,6 +158,9 @@ pub struct AutoTuneStatus {
 struct PendingApplyPayload {
     weights: Vec<MultiWanChannelConfig>,
     vk_links: Option<Vec<String>>,
+    /// Желаемое число ссылок при ручном apply (BUG-053): при `auto_apply == false` временные звонки закрываются,
+    /// а свежие создаются при ручном `apply_last_recommendation`, чтобы не записывать мёртвые ссылки.
+    vk_target_links_count: Option<usize>,
     vk_streams: Option<u8>,
     vk_extra_threads: Option<bool>,
     vk_allow_hash_redistribution: Option<bool>,
@@ -307,12 +310,25 @@ impl AutoTuneManager {
             let orig_cfg = state.cfg_snapshot().await;
             let orig_mw = orig_cfg.multiwan.clone();
             let orig_vk = orig_cfg.vkturn.clone();
-            let fut = mgr.run_pipeline(state.clone(), req, gen);
+            // BUG-083: разделяем список созданных звонков VK через Arc<Mutex<...>>, чтобы закрыть их при общем таймауте
+            let shared_created_calls: Arc<tokio::sync::Mutex<Vec<(String, String)>>> =
+                Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let vk_token = crate::vkturn::selected_vk_token(&orig_vk).map(|s| s.to_string());
+            let fut = mgr.run_pipeline(state.clone(), req, gen, Arc::clone(&shared_created_calls));
             let timed_out = tokio::time::timeout(Duration::from_secs(MAX_AUTOTUNE_TOTAL_SECS), fut)
                 .await
                 .is_err();
             if timed_out {
                 log_w!("[MULTIWAN-AUTOTUNE] Превышен общий лимит времени авто-теста, откатываем конфигурации...");
+                if let Some(ref tok) = vk_token {
+                    let leaked: Vec<String> = {
+                        let mut guard = shared_created_calls.lock().await;
+                        guard.drain(..).map(|(_, id)| id).collect()
+                    };
+                    if !leaked.is_empty() {
+                        crate::vkturn::finish_vk_calls_batch(&state.http, tok, &leaked).await;
+                    }
+                }
                 rollback_configs(&state, &orig_mw, &orig_vk).await;
             }
             // Гарантированно снимаем флаг running даже при таймауте
@@ -364,14 +380,30 @@ impl AutoTuneManager {
         }
     }
 
-    async fn run_pipeline(&self, state: AppState, req: AutoTuneRequest, gen: u64) {
+    async fn run_pipeline(
+        &self,
+        state: AppState,
+        req: AutoTuneRequest,
+        gen: u64,
+        shared_created_calls: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+    ) {
         let dur = req.duration_secs.clamp(4, 15);
         let orig_cfg = state.cfg_snapshot().await;
         let orig_mw: MultiWanConfig = orig_cfg.multiwan.clone();
         let orig_vk: VkTurnConfig = orig_cfg.vkturn.clone();
 
         let outcome = self
-            .run_pipeline_inner(&state, &req, gen, dur, &orig_mw, &orig_vk)
+            .run_pipeline_inner(
+                &state,
+                PipelineRunCtx {
+                    req: &req,
+                    gen,
+                    dur,
+                    orig_mw: &orig_mw,
+                    orig_vk: &orig_vk,
+                    shared_created_calls: &shared_created_calls,
+                },
+            )
             .await;
 
         let cancelled = self.is_cancelled(gen);
@@ -458,12 +490,16 @@ impl AutoTuneManager {
     async fn run_pipeline_inner(
         &self,
         state: &AppState,
-        req: &AutoTuneRequest,
-        gen: u64,
-        dur: u8,
-        orig_mw: &MultiWanConfig,
-        orig_vk: &VkTurnConfig,
+        ctx: PipelineRunCtx<'_>,
     ) -> Result<(AutoTuneRecommendation, PendingApplyPayload), String> {
+        let PipelineRunCtx {
+            req,
+            gen,
+            dur,
+            orig_mw,
+            orig_vk,
+            shared_created_calls,
+        } = ctx;
         let script_path = deploy_bench_script().await?;
         let mw_status = state.multiwan.reconcile_now(state).await;
         let active_wans: Vec<_> = mw_status
@@ -707,7 +743,6 @@ impl AutoTuneManager {
             vk_steps.push(base_step.clone());
 
             let mut working_links = orig_vk.links.clone();
-            let mut created_calls: Vec<(String, String)> = Vec::new();
             let vk_token = crate::vkturn::selected_vk_token(orig_vk).map(|s| s.to_string());
             let mut prev_best_mbps = base_step.csq0_mbps;
             let mut prev_cpu = base_step.cpu_max_core_pct;
@@ -718,7 +753,10 @@ impl AutoTuneManager {
             for (s_idx, cand) in VK_LADDER_STEPS.iter().enumerate() {
                 if self.is_cancelled(gen) {
                     if let Some(ref tok) = vk_token {
-                        let cids: Vec<String> = created_calls.iter().map(|(_, id)| id.clone()).collect();
+                        let cids: Vec<String> = {
+                            let mut guard = shared_created_calls.lock().await;
+                            guard.drain(..).map(|(_, id)| id).collect()
+                        };
                         crate::vkturn::finish_vk_calls_batch(&state.http, tok, &cids).await;
                     }
                     return Err("cancelled".to_string());
@@ -765,14 +803,16 @@ impl AutoTuneManager {
                     match crate::vkturn::start_vk_call(&state.http, tok).await {
                         Ok((link, call_id)) => {
                             if !call_id.trim().is_empty() {
-                                created_calls.push((link.clone(), call_id));
+                                shared_created_calls.lock().await.push((link.clone(), call_id));
                             }
                             working_links.push(link);
-                            let mut st = self.status.write().await;
-                            push_log(
-                                &mut st.log_lines,
-                                format!("  Создана новая ссылка звонка VK (всего {})", working_links.len()),
-                            );
+                            {
+                                let mut st = self.status.write().await;
+                                push_log(
+                                    &mut st.log_lines,
+                                    format!("  Создана новая ссылка звонка VK (всего {})", working_links.len()),
+                                );
+                            }
                             tokio::time::sleep(Duration::from_millis(600)).await;
                         }
                         Err((_, e)) => {
@@ -825,7 +865,10 @@ impl AutoTuneManager {
                 let connected = self.wait_vk_ready(state, cand_streams, gen).await;
                 if self.is_cancelled(gen) {
                     if let Some(ref tok) = vk_token {
-                        let cids: Vec<String> = created_calls.iter().map(|(_, id)| id.clone()).collect();
+                        let cids: Vec<String> = {
+                            let mut guard = shared_created_calls.lock().await;
+                            guard.drain(..).map(|(_, id)| id).collect()
+                        };
                         crate::vkturn::finish_vk_calls_batch(&state.http, tok, &cids).await;
                     }
                     return Err("cancelled".to_string());
@@ -857,7 +900,10 @@ impl AutoTuneManager {
                     Ok(s) => s,
                     Err(e) => {
                         if let Some(ref tok) = vk_token {
-                            let cids: Vec<String> = created_calls.iter().map(|(_, id)| id.clone()).collect();
+                            let cids: Vec<String> = {
+                                let mut guard = shared_created_calls.lock().await;
+                                guard.drain(..).map(|(_, id)| id).collect()
+                            };
                             crate::vkturn::finish_vk_calls_batch(&state.http, tok, &cids).await;
                         }
                         return Err(e);
@@ -931,26 +977,40 @@ impl AutoTuneManager {
                 st.vk_steps = vk_steps.clone();
             }
 
-            // H-12: закрываем временные звонки VK, которые не вошли в финальный применяемый профиль
+            // H-12 + BUG-053: закрываем временные звонки VK, которые не вошли в финальный применяемый профиль
+            let mut closed_links: std::collections::HashSet<String> = std::collections::HashSet::new();
             if let Some(ref tok) = vk_token {
                 let kept_links: Vec<String> = if req.auto_apply {
                     best_vk_links.clone().unwrap_or_default()
                 } else {
                     Vec::new()
                 };
-                let to_close: Vec<String> = created_calls
-                    .into_iter()
-                    .filter(|(lnk, _)| !kept_links.iter().any(|k| k == lnk))
-                    .map(|(_, id)| id)
-                    .collect();
+                let drained: Vec<(String, String)> = {
+                    let mut guard = shared_created_calls.lock().await;
+                    guard.drain(..).collect()
+                };
+                let mut to_close: Vec<String> = Vec::new();
+                for (lnk, id) in drained {
+                    if !kept_links.iter().any(|k| k == &lnk) {
+                        closed_links.insert(lnk);
+                        to_close.push(id);
+                    }
+                }
                 if !to_close.is_empty() {
                     crate::vkturn::finish_vk_calls_batch(&state.http, tok, &to_close).await;
+                }
+            }
+            // BUG-053: если auto_apply == false и временные звонки закрыты — не сохраняем мёртвые ссылки в PendingApplyPayload
+            if !req.auto_apply && !closed_links.is_empty() {
+                if let Some(ref mut links) = best_vk_links {
+                    links.retain(|l| !closed_links.contains(l));
                 }
             }
         }
 
         let vk_base_mbps = vk_steps.first().map(|s| s.csq0_mbps);
         let vk_best_mbps = vk_steps.iter().find(|s| s.is_best).map(|s| s.csq0_mbps);
+        let best_vk_target_links = vk_steps.iter().find(|s| s.is_best).map(|s| s.links_count);
         let weights_str = per_wan_results
             .iter()
             .map(|w| format!("{} {}%", w.name, w.recommended_weight))
@@ -959,7 +1019,9 @@ impl AutoTuneManager {
 
         let summary = match (vk_base_mbps, vk_best_mbps, best_vk_streams) {
             (Some(base), Some(best), Some(strms)) => {
-                let links_n = best_vk_links.as_ref().map(|l| l.len()).unwrap_or(1);
+                let links_n = best_vk_target_links
+                    .or_else(|| best_vk_links.as_ref().map(|l| l.len()))
+                    .unwrap_or(1);
                 format!(
                     "Веса: {weights_str}. VK-туннель: {:.1} → {:.1} Мбит/с ({links_n} ссыл. / {strms} пот.)",
                     base, best
@@ -976,7 +1038,7 @@ impl AutoTuneManager {
 
         let rec = AutoTuneRecommendation {
             weights: next_channels.clone(),
-            vk_links_count: best_vk_links.as_ref().map(|v| v.len()),
+            vk_links_count: best_vk_target_links.or_else(|| best_vk_links.as_ref().map(|v| v.len())),
             vk_streams: best_vk_streams,
             vk_extra_threads: best_vk_extra_threads,
             vk_allow_hash_redistribution: best_vk_redist,
@@ -989,6 +1051,7 @@ impl AutoTuneManager {
         let payload = PendingApplyPayload {
             weights: next_channels,
             vk_links: best_vk_links,
+            vk_target_links_count: best_vk_target_links,
             vk_streams: best_vk_streams,
             vk_extra_threads: best_vk_extra_threads,
             vk_allow_hash_redistribution: best_vk_redist,
@@ -1045,21 +1108,30 @@ impl AutoTuneManager {
         if let Some(ifn) = iface {
             cmd.arg("--iface").arg(ifn);
         }
+        // BUG-083: запускаем sh в отдельной процессной группе (setpgid(0, 0)), чтобы при отмене/таймауте
+        // убивать всю группу (`-pgid`) вместе с дочерними curl/wget без процессов-сирот.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить скрипт замера: {e}"))?;
+        let child_pid = child.id();
         let mut stdout = child
             .stdout
             .take()
             .ok_or_else(|| "Не удалось перехватить stdout скрипта замера".to_string())?;
 
-        let read_fut = async move {
+        let read_fut = async {
             use tokio::io::AsyncReadExt;
             let mut buf = String::new();
             let _ = stdout.read_to_string(&mut buf).await;
-            let status = child.wait().await;
-            (buf, status)
+            buf
         };
 
         let deadline = tokio::time::sleep(Duration::from_secs((dur as u64) + 25));
@@ -1068,8 +1140,8 @@ impl AutoTuneManager {
 
         loop {
             tokio::select! {
-                (buf, status) = &mut read_fut => {
-                    match status {
+                buf = &mut read_fut => {
+                    match child.wait().await {
                         Ok(st) if st.success() => return parse_wan_bench_json(&buf),
                         Ok(st) => {
                             if let Ok(parsed) = parse_wan_bench_json(&buf) {
@@ -1081,16 +1153,31 @@ impl AutoTuneManager {
                     }
                 }
                 _ = &mut deadline => {
+                    kill_process_group(child_pid).await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
                     return Err("Таймаут скрипта замера скорости".to_string());
                 }
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
                     if self.is_cancelled(gen) {
+                        kill_process_group(child_pid).await;
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
                         return Err("cancelled".to_string());
                     }
                 }
             }
         }
     }
+}
+
+struct PipelineRunCtx<'a> {
+    req: &'a AutoTuneRequest,
+    gen: u64,
+    dur: u8,
+    orig_mw: &'a MultiWanConfig,
+    orig_vk: &'a VkTurnConfig,
+    shared_created_calls: &'a Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
 }
 
 /// Чистый парсер JSON-вывода `wan_bench.sh` (берёт последнюю непустую JSON-строку).
@@ -1209,30 +1296,46 @@ pub async fn create_vk_call_link(http: &reqwest::Client, vk_token: &str) -> Resu
         .map_err(|(_, e)| e)
 }
 
+async fn write_script_if_changed_atomic(path: &std::path::Path, content: &str) -> Result<bool, String> {
+    if let Ok(existing) = tokio::fs::read(path).await {
+        if existing == content.as_bytes() {
+            return Ok(false);
+        }
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("wan_bench.sh"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    tokio::fs::write(&tmp_path, content)
+        .await
+        .map_err(|e| format!("Не удалось записать временный скрипт замера: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+    }
+    tokio::fs::rename(&tmp_path, path)
+        .await
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Не удалось атомарно установить скрипт замера: {e}")
+        })?;
+    Ok(true)
+}
+
 async fn deploy_bench_script() -> Result<std::path::PathBuf, String> {
     let dir = crate::system::runtime_tmp_dir();
     let _ = tokio::fs::create_dir_all(&dir).await;
     let path = dir.join("wan_bench.sh");
     let lf_content = WAN_BENCH_SCRIPT.replace("\r\n", "\n");
-    tokio::fs::write(&path, &lf_content)
-        .await
-        .map_err(|e| format!("Не удалось записать скрипт замера: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
-    }
-    // Дополнительно дублируем в /opt/share/xkeen-route/scripts/ если каталог доступен
+    write_script_if_changed_atomic(&path, &lf_content).await?;
+    // Дополнительно дублируем в /opt/share/xkeen-route/scripts/ если каталог доступен (без лишнего износа флеша)
     let persistent_dir = std::path::Path::new("/opt/share/xkeen-route/scripts");
     if tokio::fs::create_dir_all(persistent_dir).await.is_ok() {
         let p = persistent_dir.join("wan_bench.sh");
-        if tokio::fs::write(&p, &lf_content).await.is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
-            }
-        }
+        let _ = write_script_if_changed_atomic(&p, &lf_content).await;
     }
     Ok(path)
 }
@@ -1255,6 +1358,29 @@ async fn apply_multiwan_weights(
     Ok(())
 }
 
+/// Чистое применение шага VK-туннеля к `VkTurnConfig` без затирания `oauth`/`auto_js` (BUG-053).
+pub(crate) fn apply_vkturn_step_to_config(
+    v: &mut VkTurnConfig,
+    links: &[String],
+    streams: u8,
+    extra_threads: bool,
+    allow_hash_redistribution: bool,
+) {
+    if !links.is_empty() {
+        v.links = links.to_vec();
+        // Сохраняем oauth/auto_js, выставляя manual только если режим был пустым
+        if v.vk_hash_mode.trim().is_empty() {
+            v.vk_hash_mode = "manual".to_string();
+        }
+        if v.auth_mode.trim().is_empty() {
+            v.auth_mode = "manual".to_string();
+        }
+    }
+    crate::config::set_vkturn_streams(v, streams);
+    v.extra_threads = extra_threads;
+    v.allow_hash_redistribution = allow_hash_redistribution;
+}
+
 async fn apply_vkturn_step(
     state: &AppState,
     links: &[String],
@@ -1265,14 +1391,7 @@ async fn apply_vkturn_step(
     let _guard = state.vkturn.config_update_lock.lock().await;
     let l = links.to_vec();
     let saved = crate::vkturn::commit_vkturn(state, move |v| {
-        if !l.is_empty() {
-            v.links = l;
-            v.vk_hash_mode = "manual".to_string();
-            v.auth_mode = "manual".to_string();
-        }
-        crate::config::set_vkturn_streams(v, streams);
-        v.extra_threads = extra_threads;
-        v.allow_hash_redistribution = allow_hash_redistribution;
+        apply_vkturn_step_to_config(v, &l, streams, extra_threads, allow_hash_redistribution);
         Ok(())
     })
     .await?;
@@ -1287,10 +1406,25 @@ async fn apply_payload_to_router(
     if !payload.weights.is_empty() {
         apply_multiwan_weights(state, &payload.weights).await?;
     }
-    if let (Some(links), Some(streams)) = (&payload.vk_links, payload.vk_streams) {
+    if let Some(streams) = payload.vk_streams {
+        let mut links = payload.vk_links.clone().unwrap_or_default();
+        // BUG-053: если при `auto_apply == false` временные ссылки были закрыты, досоздаём свежие до target count
+        if let Some(target_n) = payload.vk_target_links_count {
+            if links.len() < target_n {
+                let cfg_snap = state.cfg_snapshot().await;
+                if let Some(tok) = crate::vkturn::selected_vk_token(&cfg_snap.vkturn) {
+                    while links.len() < target_n && links.len() < crate::vkturn::MAX_LINKS {
+                        match crate::vkturn::start_vk_call(&state.http, tok).await {
+                            Ok((lnk, _)) => links.push(lnk),
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
         apply_vkturn_step(
             state,
-            links,
+            &links,
             streams,
             payload.vk_extra_threads.unwrap_or(false),
             payload.vk_allow_hash_redistribution.unwrap_or(false),
@@ -1333,9 +1467,98 @@ fn push_log(logs: &mut Vec<String>, line: impl Into<String>) {
     }
 }
 
+/// Завершает всю процессную группу (`-pgid`) при отмене/таймауте бенчмарка: SIGTERM -> 200ms -> SIGKILL (BUG-083).
+#[cfg(unix)]
+async fn kill_process_group(pid: Option<u32>) {
+    if let Some(p) = pid {
+        let pgid = -(p as libc::pid_t);
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGTERM);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn kill_process_group(_pid: Option<u32>) {}
+
 fn now_ts() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod autotune_wave1_tests {
+    use super::*;
+
+    #[test]
+    fn regression_bug_022_wan_bench_script_hardening_invariants() {
+        let script = include_str!("scripts/wan_bench.sh");
+        assert!(script.contains("[ $# -ge 2 ]"), "wan_bench.sh must guard shift 2 with $# -ge 2");
+        assert!(script.contains("is_valid_iface"), "wan_bench.sh must validate iface names");
+        assert!(script.contains("curl -sSL"), "wan_bench.sh must pass -L to follow 302 redirects");
+        assert!(script.contains(" -- \"$PICKED_URL\""), "wan_bench.sh must separate URL with --");
+        assert!(script.contains("json_escape"), "wan_bench.sh must escape JSON fields");
+        assert!(script.contains("3758096384.0"), "wan_bench.sh must guard 32-bit wrap threshold");
+        assert!(script.contains("USE_CURL"), "wan_bench.sh must check curl SIGILL and fallback to wget");
+    }
+
+    #[test]
+    fn regression_bug_053_apply_vkturn_step_preserves_oauth_and_auto_js_modes() {
+        let mut cfg = VkTurnConfig {
+            auth_mode: "oauth".to_string(),
+            vk_hash_mode: "auto_js".to_string(),
+            ..Default::default()
+        };
+        let links = vec!["https://vk.com/call/join/fresh".to_string()];
+        apply_vkturn_step_to_config(&mut cfg, &links, 40, true, true);
+        assert_eq!(cfg.auth_mode, "oauth", "apply_vkturn_step must NOT overwrite oauth with manual");
+        assert_eq!(cfg.vk_hash_mode, "auto_js", "apply_vkturn_step must NOT overwrite auto_js with manual");
+        assert_eq!(cfg.links, links);
+    }
+
+    #[test]
+    fn regression_bug_083_autotune_uses_process_group_kill_and_shared_created_calls() {
+        let src = include_str!("autotune.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(prod.contains("setpgid(0, 0)"), "run_bench_script must spawn sh in its own process group");
+        assert!(prod.contains("kill_process_group("), "timeout/cancel must terminate entire process group");
+        assert!(prod.contains("shared_created_calls"), "created VK calls must be tracked in shared Arc<Mutex> for timeout cleanup");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_216_deploy_bench_script_atomic_and_skips_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "xkeen_bug216_bench_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("wan_bench.sh");
+        let content = "#!/bin/sh\necho ok\n";
+
+        let wrote_first = write_script_if_changed_atomic(&target, content)
+            .await
+            .expect("first atomic write must succeed");
+        assert!(wrote_first, "first write must report changed=true");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), content);
+
+        let wrote_second = write_script_if_changed_atomic(&target, content)
+            .await
+            .expect("second check must succeed");
+        assert!(!wrote_second, "identical content must skip flash write");
+
+        let updated = "#!/bin/sh\necho v2\n";
+        let wrote_third = write_script_if_changed_atomic(&target, updated)
+            .await
+            .expect("updated atomic write must succeed");
+        assert!(wrote_third, "changed content must rewrite atomically");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), updated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

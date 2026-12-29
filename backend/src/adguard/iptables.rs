@@ -35,27 +35,34 @@ pub fn build_sync_tunnel_dns_ports_script(from_ports: &str, to_port: u16) -> Str
     format!(
         "set -f; \\\n\
         for chain in XKEEN_GAMING XKEEN_BS; do \\\n\
-            saved_rules=$({ipt} -t nat -S $chain 2>/dev/null | grep -E 'to-ports ({from_ports})'); \\\n\
-            for num in $({ipt} -t nat -L $chain -n --line-numbers 2>/dev/null | grep -E 'redir ports ({from_ports})' | awk '{{print $1}}' | sort -rn); do \\\n\
+            saved_rules=$({ipt} -t nat -S $chain 2>/dev/null | grep -E -- '--to-ports ({from_ports})([[:space:]]|$)'); \\\n\
+            for num in $({ipt} -t nat -L $chain -n --line-numbers 2>/dev/null | grep -E -- 'redir ports ({from_ports})([[:space:]]|$)' | awk '{{print $1}}' | sort -rn); do \\\n\
                 {ipt} -t nat -D $chain \"$num\" 2>/dev/null || true; \\\n\
             done; \\\n\
-            pos=1; \\\n\
+            pos=$({ipt} -t nat -S $chain 2>/dev/null | grep -E '^-A ' | awk '{{if ($0 ~ /-j RETURN([[:space:]]|$)/) c++; else exit}} END {{print c+1}}'); \\\n\
+            case \"$pos\" in ''|*[!0-9]*) pos=1 ;; esac; \\\n\
+            [ \"$pos\" -lt 1 ] && pos=1; \\\n\
             printf '%s\\n' \"$saved_rules\" | while IFS= read -r line; do \\\n\
                 [ -n \"$line\" ] || continue; \\\n\
-                proto=$(printf '%s' \"$line\" | sed -nE 's/.*-p (udp|tcp).*/\\1/p'); \\\n\
-                src=$(printf '%s' \"$line\" | sed -nE 's/.*-s ([^ ]+).*/\\1/p'); \\\n\
-                [ -n \"$proto\" ] || proto=\"udp\"; \\\n\
+                rule_body=$(printf '%s' \"$line\" | sed -E 's/^-A[[:space:]]+[^[:space:]]+[[:space:]]+//; s/--to-ports[[:space:]]+({from_ports})([[:space:]]|$)/--to-ports {to_port}\\2/g'); \\\n\
+                [ -n \"$rule_body\" ] || continue; \\\n\
                 if [ \"$pos\" -eq 1 ]; then \\\n\
-                    if [ -n \"$src\" ]; then {ipt} -t nat -I $chain 1 -s \"$src\" -p \"$proto\" --dport 53 -j REDIRECT --to-ports {to_port} 2>/dev/null || true; else {ipt} -t nat -I $chain 1 -p \"$proto\" --dport 53 -j REDIRECT --to-ports {to_port} 2>/dev/null || true; fi; \\\n\
+                    {ipt} -t nat -I $chain 1 $rule_body 2>/dev/null || true; \\\n\
                 else \\\n\
-                    if [ -n \"$src\" ]; then {ipt} -t nat -I $chain \"$pos\" -s \"$src\" -p \"$proto\" --dport 53 -j REDIRECT --to-ports {to_port} 2>/dev/null || true; else {ipt} -t nat -I $chain \"$pos\" -p \"$proto\" --dport 53 -j REDIRECT --to-ports {to_port} 2>/dev/null || true; fi; \\\n\
+                    {ipt} -t nat -I $chain \"$pos\" $rule_body 2>/dev/null || true; \\\n\
                 fi; \\\n\
                 pos=$((pos + 1)); \\\n\
             done; \\\n\
         done; \\\n\
         for hook in /opt/etc/ndm/netfilter.d/060-xkeen-gaming.sh /opt/etc/ndm/netfilter.d/061-xkeen-bs.sh; do \\\n\
             if [ -f \"$hook\" ]; then \\\n\
-                sed -i -E 's/--to-ports ({from_ports})/--to-ports {to_port}/g' \"$hook\" 2>/dev/null || true; \\\n\
+                tmp_hook=\"${{hook}}.tmp.$$\"; \\\n\
+                if sed -E 's/--to-ports ({from_ports})([[:space:]]|'\"'\"'|\"|$)/--to-ports {to_port}\\2/g' \"$hook\" > \"$tmp_hook\" 2>/dev/null; then \\\n\
+                    chmod 755 \"$tmp_hook\" 2>/dev/null || true; \\\n\
+                    mv -f \"$tmp_hook\" \"$hook\" 2>/dev/null || rm -f \"$tmp_hook\"; \\\n\
+                else \\\n\
+                    rm -f \"$tmp_hook\"; \\\n\
+                fi; \\\n\
             fi; \\\n\
         done",
         ipt = ipt,
@@ -65,8 +72,12 @@ pub fn build_sync_tunnel_dns_ports_script(from_ports: &str, to_port: u16) -> Str
 }
 
 pub fn build_adguard_ndm_hook_content(dns_port: u16) -> String {
+    build_adguard_ndm_hook_content_for(dns_port, &crate::config::MihomoConfig::default().config_path)
+}
+
+pub fn build_adguard_ndm_hook_content_for(dns_port: u16, mihomo_config_path: &str) -> String {
     let port_str = dns_port.to_string();
-    let mihomo_port = crate::routing::mihomo_dns_port_from_path(&crate::config::MihomoConfig::default().config_path);
+    let mihomo_port = crate::routing::mihomo_dns_port_from_path(mihomo_config_path);
     let sync_script = build_sync_tunnel_dns_ports_script(&format!("{mihomo_port}|5353|5354"), dns_port);
     let ipt = crate::system::iptables_cmd_str();
     let ip6t = if crate::system::iptables_wait_arg().is_some() { "ip6tables -w" } else { "ip6tables" };
@@ -79,10 +90,10 @@ pub fn build_adguard_ndm_hook_content(dns_port: u16) -> String {
         {ipt} -t nat -A {chain} -p udp --dport 53 -j REDIRECT --to-ports {port}\n\
         {ipt} -t nat -A {chain} -p tcp --dport 53 -j REDIRECT --to-ports {port}\n\
         for iface in br+ Bridge+ ra+; do\n\
-            {ipt} -t nat -C PREROUTING -i \"$iface\" -p udp --dport 53 -j {chain} 2>/dev/null || {ipt} -t nat -I PREROUTING 1 -i \"$iface\" -p udp --dport 53 -j {chain}\n\
-            {ipt} -t nat -C PREROUTING -i \"$iface\" -p tcp --dport 53 -j {chain} 2>/dev/null || {ipt} -t nat -I PREROUTING 1 -i \"$iface\" -p tcp --dport 53 -j {chain}\n\
             {ipt} -t filter -C INPUT -i \"$iface\" -p udp --dport {port} -j ACCEPT 2>/dev/null || {ipt} -t filter -I INPUT 1 -i \"$iface\" -p udp --dport {port} -j ACCEPT\n\
             {ipt} -t filter -C INPUT -i \"$iface\" -p tcp --dport {port} -j ACCEPT 2>/dev/null || {ipt} -t filter -I INPUT 1 -i \"$iface\" -p tcp --dport {port} -j ACCEPT\n\
+            {ipt} -t nat -C PREROUTING -i \"$iface\" -p udp --dport 53 -j {chain} 2>/dev/null || {ipt} -t nat -I PREROUTING 1 -i \"$iface\" -p udp --dport 53 -j {chain}\n\
+            {ipt} -t nat -C PREROUTING -i \"$iface\" -p tcp --dport 53 -j {chain} 2>/dev/null || {ipt} -t nat -I PREROUTING 1 -i \"$iface\" -p tcp --dport 53 -j {chain}\n\
             if command -v ip6tables >/dev/null 2>&1; then\n\
                 {ip6t} -t filter -C INPUT -i \"$iface\" -p udp --dport 53 -j DROP 2>/dev/null || {ip6t} -t filter -I INPUT 1 -i \"$iface\" -p udp --dport 53 -j DROP 2>/dev/null || true\n\
                 {ip6t} -t filter -C INPUT -i \"$iface\" -p tcp --dport 53 -j DROP 2>/dev/null || {ip6t} -t filter -I INPUT 1 -i \"$iface\" -p tcp --dport 53 -j DROP 2>/dev/null || true\n\
@@ -104,42 +115,80 @@ pub fn build_adguard_ndm_hook_content(dns_port: u16) -> String {
 
 /// Применение изолированной цепочки XKEEN_ADGUARD в iptables -t nat для перехвата портов 53 UDP/TCP
 pub fn apply_adguard_iptables(dns_port: u16) -> Result<(), String> {
+    apply_adguard_iptables_for(dns_port, &crate::config::MihomoConfig::default().config_path)
+}
+
+/// Применение изолированной цепочки XKEEN_ADGUARD с явным путём к `config.yaml` Mihomo
+/// (для синхронизации туннельных DNS-портов и NDM-хука с кастомным `mihomo.config_path`).
+pub fn apply_adguard_iptables_for(dns_port: u16, mihomo_config_path: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let _nf_lock = crate::system::acquire_netfilter_lock_blocking();
-        // 1. Создаем цепочку XKEEN_ADGUARD, если она не создана, и очищаем ее
-        if !crate::system::run_iptables_ok(&["-t", "nat", "-N", AGH_IPTABLES_CHAIN]) {
-            // Цепочка могла уже существовать — проверяем через -F ниже
-        }
-        crate::system::run_iptables(&["-t", "nat", "-F", AGH_IPTABLES_CHAIN])?;
-
-        // 2. Исключаем трафик loopback
-        crate::system::run_iptables(&["-t", "nat", "-A", AGH_IPTABLES_CHAIN, "-d", "127.0.0.1", "-j", "RETURN"])?;
-
-        // 3. Редирект входящих DNS-запросов (порт 53) на порт AdGuard Home
-        let port_str = dns_port.to_string();
-        crate::system::run_iptables(&["-t", "nat", "-A", AGH_IPTABLES_CHAIN, "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", &port_str])?;
-        crate::system::run_iptables(&["-t", "nat", "-A", AGH_IPTABLES_CHAIN, "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", &port_str])?;
-
-        // 4. Встраиваем переход в XKEEN_ADGUARD в PREROUTING для LAN мостов и Wi-Fi интерфейсов (br+, Bridge+, ra+)
-        for iface in AGH_LAN_INTERFACES {
-            if !crate::system::run_iptables_ok(&["-t", "nat", "-C", "PREROUTING", "-i", iface, "-p", "udp", "--dport", "53", "-j", AGH_IPTABLES_CHAIN]) {
-                crate::system::run_iptables(&["-t", "nat", "-I", "PREROUTING", "1", "-i", iface, "-p", "udp", "--dport", "53", "-j", AGH_IPTABLES_CHAIN])?;
+        let apply_res: Result<(), String> = (|| {
+            // 1. Создаем цепочку XKEEN_ADGUARD, если она не создана, и очищаем ее
+            if !crate::system::run_iptables_ok(&["-t", "nat", "-N", AGH_IPTABLES_CHAIN]) {
+                // Цепочка могла уже существовать — проверяем через -F ниже
             }
-            if !crate::system::run_iptables_ok(&["-t", "nat", "-C", "PREROUTING", "-i", iface, "-p", "tcp", "--dport", "53", "-j", AGH_IPTABLES_CHAIN]) {
-                crate::system::run_iptables(&["-t", "nat", "-I", "PREROUTING", "1", "-i", iface, "-p", "tcp", "--dport", "53", "-j", AGH_IPTABLES_CHAIN])?;
-            }
-        }
+            crate::system::run_iptables(&["-t", "nat", "-F", AGH_IPTABLES_CHAIN])?;
 
-        // 5. Разрешаем входящий трафик на порт AdGuard в цепочке INPUT таблицы filter ТОЛЬКО для LAN-интерфейсов и lo (защита от WAN-доступа, баг 44)
-        let mut allowed_input_ifaces = AGH_LAN_INTERFACES.to_vec();
-        allowed_input_ifaces.push("lo");
-        for iface in allowed_input_ifaces {
-            for proto in &["udp", "tcp"] {
-                if !crate::system::run_iptables_ok(&["-t", "filter", "-C", "INPUT", "-i", iface, "-p", proto, "--dport", &port_str, "-j", "ACCEPT"]) {
-                    crate::system::run_iptables(&["-t", "filter", "-I", "INPUT", "1", "-i", iface, "-p", proto, "--dport", &port_str, "-j", "ACCEPT"])?;
+            // 2. Исключаем трафик loopback
+            crate::system::run_iptables(&["-t", "nat", "-A", AGH_IPTABLES_CHAIN, "-d", "127.0.0.1", "-j", "RETURN"])?;
+
+            // 3. Редирект входящих DNS-запросов (порт 53) на порт AdGuard Home
+            let port_str = dns_port.to_string();
+            crate::system::run_iptables(&["-t", "nat", "-A", AGH_IPTABLES_CHAIN, "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", &port_str])?;
+            crate::system::run_iptables(&["-t", "nat", "-A", AGH_IPTABLES_CHAIN, "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", &port_str])?;
+
+            // 4. Сначала разрешаем входящий трафик на порт AdGuard в цепочке INPUT таблицы filter
+            // ТОЛЬКО для LAN-интерфейсов и lo (защита от WAN-доступа, баг 44; Atomicity #4: INPUT ACCEPT ДО PREROUTING REDIRECT)
+            let mut allowed_input_ifaces = AGH_LAN_INTERFACES.to_vec();
+            allowed_input_ifaces.push("lo");
+            for iface in &allowed_input_ifaces {
+                for proto in &["udp", "tcp"] {
+                    if !crate::system::run_iptables_ok(&["-t", "filter", "-C", "INPUT", "-i", iface, "-p", proto, "--dport", &port_str, "-j", "ACCEPT"]) {
+                        crate::system::run_iptables(&["-t", "filter", "-I", "INPUT", "1", "-i", iface, "-p", proto, "--dport", &port_str, "-j", "ACCEPT"])?;
+                    }
                 }
             }
+
+            // 5. Затем встраиваем переход в XKEEN_ADGUARD в PREROUTING для LAN мостов и Wi-Fi интерфейсов (br+, Bridge+, ra+)
+            for iface in AGH_LAN_INTERFACES {
+                if !crate::system::run_iptables_ok(&["-t", "nat", "-C", "PREROUTING", "-i", iface, "-p", "udp", "--dport", "53", "-j", AGH_IPTABLES_CHAIN]) {
+                    crate::system::run_iptables(&["-t", "nat", "-I", "PREROUTING", "1", "-i", iface, "-p", "udp", "--dport", "53", "-j", AGH_IPTABLES_CHAIN])?;
+                }
+                if !crate::system::run_iptables_ok(&["-t", "nat", "-C", "PREROUTING", "-i", iface, "-p", "tcp", "--dport", "53", "-j", AGH_IPTABLES_CHAIN]) {
+                    crate::system::run_iptables(&["-t", "nat", "-I", "PREROUTING", "1", "-i", iface, "-p", "tcp", "--dport", "53", "-j", AGH_IPTABLES_CHAIN])?;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = apply_res {
+            // Откатываем частично применённые правила PREROUTING, INPUT ACCEPT и цепочку XKEEN_ADGUARD (BUG-104 / Atomicity #4)
+            let port_str = dns_port.to_string();
+            for iface in AGH_LAN_INTERFACES {
+                for proto in &["udp", "tcp"] {
+                    for _ in 0..20 {
+                        if !crate::system::run_iptables_ok(&["-t", "nat", "-D", "PREROUTING", "-i", iface, "-p", proto, "--dport", "53", "-j", AGH_IPTABLES_CHAIN]) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut rollback_input_ifaces = AGH_LAN_INTERFACES.to_vec();
+            rollback_input_ifaces.push("lo");
+            for iface in rollback_input_ifaces {
+                for proto in &["udp", "tcp"] {
+                    for _ in 0..20 {
+                        if !crate::system::run_iptables_ok(&["-t", "filter", "-D", "INPUT", "-i", iface, "-p", proto, "--dport", &port_str, "-j", "ACCEPT"]) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = crate::system::run_iptables_ok(&["-t", "nat", "-F", AGH_IPTABLES_CHAIN]);
+            let _ = crate::system::run_iptables_ok(&["-t", "nat", "-X", AGH_IPTABLES_CHAIN]);
+            return Err(err);
         }
 
         // 5.1 AUD-16: закрываем утечку IPv6 DNS (port 53 INPUT/FORWARD на br+, Bridge+, ra+) в обход AdGuard Home
@@ -154,7 +203,7 @@ pub fn apply_adguard_iptables(dns_port: u16) -> Result<(), String> {
         }
 
         // 6. Синхронизируем XKEEN_GAMING и XKEEN_BS, если цепочки активны (перехват DNS туннелями на порт AdGuard, баг 1)
-        let mihomo_port = crate::routing::mihomo_dns_port_from_path(&crate::config::MihomoConfig::default().config_path);
+        let mihomo_port = crate::routing::mihomo_dns_port_from_path(mihomo_config_path);
         let sync_cmd = build_sync_tunnel_dns_ports_script(&format!("{mihomo_port}|5353|5354"), dns_port);
         if let Ok(out) = std::process::Command::new("sh").arg("-c").arg(&sync_cmd).output() {
             if !out.status.success() {
@@ -162,27 +211,34 @@ pub fn apply_adguard_iptables(dns_port: u16) -> Result<(), String> {
             }
         }
 
-        // 7. Устанавливаем NDM hook для защиты от сброса правил фаервола системой KeeneticOS
+        // 7. Устанавливаем NDM hook атомарно (tmp + sync_all + rename) для защиты от сброса правил KeeneticOS
         let hook_path = std::path::Path::new("/opt/etc/ndm/netfilter.d/040-adguard.sh");
         if let Some(parent) = hook_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let hook_content = build_adguard_ndm_hook_content(dns_port);
-        if let Ok(()) = std::fs::write(hook_path, hook_content) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(hook_path, std::fs::Permissions::from_mode(0o755));
-            }
+        let hook_content = build_adguard_ndm_hook_content_for(dns_port, mihomo_config_path);
+        crate::transaction::sync_atomic_write_or_remove(hook_path, Some(&hook_content))
+            .map_err(|e| format!("Не удалось записать NDM-хук 040-adguard.sh: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(hook_path, std::fs::Permissions::from_mode(0o755));
         }
     }
-    let _ = dns_port;
+    let _ = (dns_port, mihomo_config_path);
     Ok(())
 }
 
 /// Асинхронное применение правил XKEEN_ADGUARD (через spawn_blocking, без блокировки tokio-rt-worker).
 pub async fn apply_adguard_iptables_async(dns_port: u16) -> Result<(), String> {
     tokio::task::spawn_blocking(move || apply_adguard_iptables(dns_port))
+        .await
+        .map_err(|e| format!("Ошибка задачи iptables: {e}"))?
+}
+
+/// Асинхронное применение правил XKEEN_ADGUARD с явным путём к `config.yaml` Mihomo.
+pub async fn apply_adguard_iptables_async_for(dns_port: u16, mihomo_config_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || apply_adguard_iptables_for(dns_port, &mihomo_config_path))
         .await
         .map_err(|e| format!("Ошибка задачи iptables: {e}"))?
 }
@@ -302,6 +358,22 @@ pub fn remove_adguard_iptables_with_restore_port(restore_port: Option<u16>) -> R
     Ok(())
 }
 
+/// Токенная проверка наличия редиректа `--dport 53` -> `--to-ports {dns_port}` в выводе `iptables -t nat -S`.
+/// Исключает подстрочные ложные совпадения (например, `--to-ports 5354` при проверке порта `53`, BUG-052).
+pub fn rules_have_adguard_redirect(rules: &str, dns_port: u16) -> bool {
+    let target_port = dns_port.to_string();
+    rules.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let has_dport_53 = tokens
+            .windows(2)
+            .any(|w| w[0] == "--dport" && w[1] == "53");
+        let has_to_port = tokens
+            .windows(2)
+            .any(|w| w[0] == "--to-ports" && w[1] == target_port);
+        has_dport_53 && has_to_port
+    })
+}
+
 /// Проверка активности редиректа AdGuard в iptables.
 /// G-01: активность = (1) PREROUTING реально прыгает в XKEEN_ADGUARD И (2) цепочка
 /// содержит рабочий REDIRECT --to-ports {dns_port}. Раньше совпадение имени цепочки
@@ -317,7 +389,10 @@ pub fn is_adguard_iptables_active(dns_port: u16) -> bool {
             .map(|o| {
                 String::from_utf8_lossy(&o.stdout)
                     .lines()
-                    .any(|l| l.contains(&format!("-j {}", AGH_IPTABLES_CHAIN)))
+                    .any(|l| {
+                        let toks: Vec<&str> = l.split_whitespace().collect();
+                        toks.windows(2).any(|w| w[0] == "-j" && w[1] == AGH_IPTABLES_CHAIN)
+                    })
             })
             .unwrap_or(false);
         if !jump_active {
@@ -329,8 +404,7 @@ pub fn is_adguard_iptables_active(dns_port: u16) -> bool {
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
-        let port_str = format!("--to-ports {}", dns_port);
-        return rules.contains("--dport 53") && rules.contains(&port_str);
+        return rules_have_adguard_redirect(&rules, dns_port);
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -355,5 +429,38 @@ mod tests {
         assert!(hook.contains("FORWARD -i \"$iface\" -p udp --dport 53 -j DROP"));
         assert!(!hook.contains("eval "), "NDM hook must not use eval");
         assert!(!hook.contains("$del_cmd"), "NDM hook must not use unquoted $del_cmd");
+    }
+
+    #[test]
+    fn regression_bug_052_iptables_active_token_boundary() {
+        let rules = "-N XKEEN_ADGUARD\n-A XKEEN_ADGUARD -p udp --dport 53 -j REDIRECT --to-ports 5354\n";
+        assert!(!rules_have_adguard_redirect(rules, 53), "--to-ports 5354 must not match port 53");
+        assert!(!rules_have_adguard_redirect(rules, 535), "--to-ports 5354 must not match port 535");
+        assert!(rules_have_adguard_redirect(rules, 5354), "exact port 5354 must match");
+    }
+
+    #[test]
+    fn regression_bug_104_sync_tunnel_dns_ports_word_boundary_and_atomic_hook() {
+        let script = build_sync_tunnel_dns_ports_script("53|5353|5354", 5354);
+        assert!(
+            script.contains("([[:space:]]|$)"),
+            "grep/sed must use word boundaries so 53 does not corrupt 5354 -> 535454"
+        );
+        assert!(
+            !script.contains("sed -i"),
+            "NDM hooks must be updated atomically via tmp+mv instead of sed -i"
+        );
+        assert!(
+            script.contains("rule_body=") && script.contains("-I $chain 1 $rule_body"),
+            "reinsertion must preserve full rule matchers (-i, ! -d, -m comment, -m mac)"
+        );
+        assert!(
+            script.contains("-j RETURN([[:space:]]|$)"),
+            "reinsertion must place tunnel DNS rules after leading RETURN bypass rules"
+        );
+        let hook = build_adguard_ndm_hook_content(5353);
+        let input_pos = hook.find("-t filter -C INPUT -i \"$iface\" -p udp --dport 5353").expect("INPUT ACCEPT");
+        let pre_pos = hook.find("-t nat -C PREROUTING -i \"$iface\" -p udp --dport 53").expect("PREROUTING REDIRECT");
+        assert!(input_pos < pre_pos, "INPUT ACCEPT must be installed before PREROUTING REDIRECT");
     }
 }

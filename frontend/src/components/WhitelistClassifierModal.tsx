@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { IconSparkles } from './ui/Icons'
 
 export interface DetectedWhitelistItem {
@@ -39,7 +39,22 @@ export function WhitelistClassifierModal({
   modalTestId = 'whitelist-classifier-modal',
   applyBtnTestId = 'whitelist-apply-classifier-btn',
 }: WhitelistClassifierModalProps) {
+  useEffect(() => {
+    if (!open || !detected) return
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !applying) {
+        onClose()
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [open, detected, applying, onClose])
+
   if (!open || !detected) return null
+
+  const handleSafeClose = () => {
+    if (!applying) onClose()
+  }
 
   return (
     <div
@@ -58,7 +73,7 @@ export function WhitelistClassifierModal({
         zIndex: 9999,
         padding: 16,
       }}
-      onClick={onClose}
+      onClick={handleSafeClose}
     >
       <div
         className="modal-content card"
@@ -82,7 +97,7 @@ export function WhitelistClassifierModal({
               </>
             )}
           </h3>
-          <button type="button" className="btn ghost sm" onClick={onClose}>
+          <button type="button" className="btn ghost sm" onClick={handleSafeClose} disabled={applying}>
             ✕
           </button>
         </div>
@@ -149,7 +164,7 @@ export function WhitelistClassifierModal({
         )}
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-          <button type="button" className="btn ghost" onClick={onClose}>
+          <button type="button" className="btn ghost" onClick={handleSafeClose} disabled={applying}>
             Отмена
           </button>
           <button

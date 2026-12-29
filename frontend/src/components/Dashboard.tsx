@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiGet, apiPost, apiPut, runWhitelistDetectorCheck, detectWhitelistServers, applyDetectedWhitelistServers } from '../api'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { apiGet, apiPost, apiPut, enqueueApiMutation, runWhitelistDetectorCheck, detectWhitelistServers, applyDetectedWhitelistServers } from '../api'
 import { pingClass, type AuthStatus, type FailoverEventInfo, type PolicySummary, type StatusInfo, type AghStatus, type AghDiagnostics, type DomainCheckResult, type ProviderInfo, type ServerInfo } from '../types'
 import PolicyRoutingWarningBanner from './PolicyRoutingWarningBanner'
 import type { TabId } from '../utils/tabHash'
@@ -25,11 +25,12 @@ import {
   IconSparkles,
   IconZap,
 } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface Props {
   status: StatusInfo | null
   notify: (msg: string, error?: boolean) => void
-  refresh?: () => void
+  refresh?: () => Promise<void> | void
   onSwitchTab?: (tab: TabId) => void
 }
 
@@ -99,7 +100,7 @@ function formatBytesRu(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`
 }
 
-export default function Dashboard({ status, notify, refresh, onSwitchTab }: Props) {
+function Dashboard({ status, notify, refresh, onSwitchTab }: Props) {
   const liteMode = isLiteEdition(status)
   const [events, setEvents] = useState<FailoverEventInfo[]>([])
   const [checking, setChecking] = useState(false)
@@ -121,17 +122,23 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   useEffect(() => {
     let active = true
     let inFlight = false
+    let activeController: AbortController | null = null
     const fetchProviders = () => {
       if (document.hidden || inFlight) return
       inFlight = true
+      const controller = new AbortController()
+      activeController = controller
       Promise.all([
-        apiGet<{ providers: ProviderInfo[] }>('providers')
-          .then((d) => { if (active) setProviders(d.providers || []) })
+        apiGet<{ providers: ProviderInfo[] }>('providers', controller.signal, 8000)
+          .then((d) => { if (active && !controller.signal.aborted && d) setProviders(d.providers || []) })
           .catch(() => {}),
-        apiGet<{ servers: ServerInfo[] }>('servers')
-          .then((d) => { if (active) setAllServers(d.servers || []) })
+        apiGet<{ servers: ServerInfo[] }>('servers', controller.signal, 8000)
+          .then((d) => { if (active && !controller.signal.aborted && d) setAllServers(d.servers || []) })
           .catch(() => {}),
       ]).finally(() => {
+        if (activeController === controller) {
+          activeController = null
+        }
         inFlight = false
       })
     }
@@ -139,6 +146,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     const interval = setInterval(fetchProviders, 20000)
     return () => {
       active = false
+      activeController?.abort()
       clearInterval(interval)
     }
   }, [])
@@ -190,33 +198,60 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   const [authSetupRecommended, setAuthSetupRecommended] = useState(false)
   const [authBannerDismissed, setAuthBannerDismissed] = useState(false)
 
+  const failoverBusyRef = useRef(false)
+  const smartFailoverBusyRef = useRef(false)
+  const detectorBusyRef = useRef(false)
+  const adguardBusyRef = useRef(false)
+
   useEffect(() => {
+    let active = true
+    let activeController: AbortController | null = null
     const loadAuthStatus = async () => {
+      activeController?.abort()
+      const controller = new AbortController()
+      activeController = controller
       try {
-        const res = await apiGet<AuthStatus>('auth/status')
-        setAuthSetupRecommended(Boolean(res?.setup_recommended && !res?.enabled))
+        const res = await apiGet<AuthStatus>('auth/status', controller.signal, 6000)
+        if (active && !controller.signal.aborted) {
+          setAuthSetupRecommended(Boolean(res?.setup_recommended && !res?.enabled))
+        }
       } catch {
         /* ignore */
+      } finally {
+        if (activeController === controller) {
+          activeController = null
+        }
       }
     }
     loadAuthStatus()
     window.addEventListener('xr:auth-status-changed', loadAuthStatus)
-    return () => window.removeEventListener('xr:auth-status-changed', loadAuthStatus)
+    return () => {
+      active = false
+      activeController?.abort()
+      window.removeEventListener('xr:auth-status-changed', loadAuthStatus)
+    }
   }, [])
 
-  const loadAdguardStatus = useCallback(async () => {
+  const loadAdguardStatus = useCallback(async (signal?: AbortSignal) => {
     try {
       const [res, diag] = await Promise.all([
-        apiGet<AghStatus>('/adguard/status').catch(() => null),
-        apiGet<AghDiagnostics>('/adguard/diagnostics').catch(() => null),
+        apiGet<AghStatus>('/adguard/status', signal, 6000).catch(() => null),
+        apiGet<AghDiagnostics>('/adguard/diagnostics', signal, 6000).catch(() => null),
       ])
-      if (diag && typeof diag.iptables_redirect_active === 'boolean') {
-        setAdguardIptablesActive(diag.iptables_redirect_active)
-      }
+      if (signal?.aborted) return
+      const iptActive =
+        diag && typeof diag.iptables_redirect_active === 'boolean'
+          ? diag.iptables_redirect_active
+          : res && typeof res.iptables_active === 'boolean'
+            ? res.iptables_active
+            : res && typeof res.iptables_redirect_active === 'boolean'
+              ? res.iptables_redirect_active
+              : false
+      setAdguardIptablesActive(iptActive)
       if (res) {
         setAdguardStatus(res)
         if (res.running) {
-          setAdblockEnabled(res.protection_enabled && (diag ? diag.iptables_redirect_active : true))
+          setAdblockEnabled(Boolean(res.protection_enabled) && iptActive)
         }
       }
     } catch {
@@ -227,16 +262,25 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   useEffect(() => {
     if (liteMode) return
     let inFlight = false
+    let activeController: AbortController | null = null
     const pollAdguard = () => {
       if (document.hidden || inFlight) return
       inFlight = true
-      void loadAdguardStatus().finally(() => {
+      const controller = new AbortController()
+      activeController = controller
+      void loadAdguardStatus(controller.signal).finally(() => {
+        if (activeController === controller) {
+          activeController = null
+        }
         inFlight = false
       })
     }
     pollAdguard()
     const timer = setInterval(pollAdguard, 15000)
-    return () => clearInterval(timer)
+    return () => {
+      activeController?.abort()
+      clearInterval(timer)
+    }
   }, [loadAdguardStatus, liteMode])
 
   // Слушаем синхронизацию с вкладки AdGuard
@@ -261,12 +305,15 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   const isAghActive = (adguardStatus?.running ? adguardStatus.protection_enabled : adblockEnabled) && adguardIptablesActive
 
   const handleToggleAdblock = async () => {
-    if (adguardToggling) return
+    if (adguardBusyRef.current || adguardToggling) return
+    adguardBusyRef.current = true
     const nextState = !isAghActive
     setAdguardToggling(true)
     try {
       // AUDIT-069: единый вызов adblock/toggle (синхронизирует AdGuard protection, iptables 53->5353/5354 и Mihomo)
-      const adblockRes = await apiPost<{ enabled: boolean; iptables_active?: boolean }>('adblock/toggle', { enabled: nextState })
+      const adblockRes = await enqueueApiMutation('adblock:toggle', () =>
+        apiPost<{ enabled: boolean; iptables_active?: boolean }>('adblock/toggle', { enabled: nextState }),
+      )
       const effectiveState = adblockRes?.enabled !== undefined ? adblockRes.enabled : nextState
       const iptActive = adblockRes?.iptables_active !== undefined ? adblockRes.iptables_active : effectiveState
       setAdguardIptablesActive(iptActive)
@@ -285,14 +332,15 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
       window.dispatchEvent(new CustomEvent('xr:adguard-protection-changed', { detail: { enabled: effectiveState } }))
 
       notify(effectiveState ? 'Защита AdGuard Home включена' : 'Защита AdGuard Home отключена')
-      refresh?.()
-    } catch (e: any) {
-      const rawMsg = String(e?.message || e || 'Неизвестная ошибка')
+      await refresh?.()
+    } catch (e: unknown) {
+      const rawMsg = String(getErrorMessage(e) || 'Неизвестная ошибка')
       const cleanMsg = /^Ошибка переключения/i.test(rawMsg)
         ? rawMsg
         : 'Ошибка переключения AdGuard: ' + rawMsg
       notify(cleanMsg, true)
     } finally {
+      adguardBusyRef.current = false
       setAdguardToggling(false)
     }
   }
@@ -311,8 +359,8 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     try {
       const res = await apiGet<DomainCheckResult>(`diagnostics/check-domain?domain=${encodeURIComponent(d)}`)
       setDomainResult(res)
-    } catch (err: any) {
-      notify(`Ошибка проверки домена: ${err?.message || err}`, true)
+    } catch (err: unknown) {
+      notify(`Ошибка проверки домена: ${getErrorMessage(err)}`, true)
     } finally {
       setDomainChecking(false)
     }
@@ -323,11 +371,11 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     try {
       const res = await apiPost<{ message: string; rule: string }>('diagnostics/unblock-domain', { domain })
       notify(res?.message || `Домен ${domain} успешно разблокирован`)
-      if (domainResult) {
-        setDomainResult({ ...domainResult, is_blocked: false, block_reason: 'Разблокирован правилом исключения' })
-      }
-    } catch (err: any) {
-      notify(`Ошибка разблокировки: ${err?.message || err}`, true)
+      setDomainResult((prev) =>
+        prev ? { ...prev, is_blocked: false, block_reason: 'Разблокирован правилом исключения' } : prev
+      )
+    } catch (err: unknown) {
+      notify(`Ошибка разблокировки: ${getErrorMessage(err)}`, true)
     } finally {
       setUnblocking(false)
     }
@@ -340,12 +388,19 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   useEffect(() => {
     let active = true
     let inFlight = false
+    let activeController: AbortController | null = null
     const loadDevices = (force = false) => {
       if ((!force && document.hidden) || inFlight) return
       inFlight = true
-      apiGet<{ devices: Array<{ online?: boolean; is_current_device?: boolean }>; policy_summary?: PolicySummary | null }>('devices')
+      const controller = new AbortController()
+      activeController = controller
+      apiGet<{ devices: Array<{ online?: boolean; is_current_device?: boolean }>; policy_summary?: PolicySummary | null }>(
+        'devices',
+        controller.signal,
+        6000,
+      )
         .then((d) => {
-          if (active && d?.devices) {
+          if (active && !controller.signal.aborted && d?.devices) {
             const online = d.devices.filter((dev) => dev.online || dev.is_current_device).length
             setDevicesCount(online)
             setDevicesTotal(d.devices.length)
@@ -354,6 +409,9 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
         })
         .catch(() => {})
         .finally(() => {
+          if (activeController === controller) {
+            activeController = null
+          }
           inFlight = false
         })
     }
@@ -364,16 +422,19 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     window.addEventListener('xr:refresh-status', onSync)
     return () => {
       active = false
+      activeController?.abort()
       clearInterval(timer)
       window.removeEventListener('xr:data-changed', onSync)
       window.removeEventListener('xr:refresh-status', onSync)
     }
   }, [])
 
-  const loadEvents = useCallback(async () => {
+  const loadEvents = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = await apiGet<{ events: FailoverEventInfo[] }>('failover/events')
-      setEvents(data.events)
+      const data = await apiGet<{ events: FailoverEventInfo[] }>('failover/events', signal, 6000)
+      if (!signal?.aborted && data?.events) {
+        setEvents(data.events)
+      }
     } catch {
       /* ignore */
     }
@@ -381,16 +442,25 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
 
   useEffect(() => {
     let inFlight = false
+    let activeController: AbortController | null = null
     const pollEvents = (force = false) => {
       if ((!force && document.hidden) || inFlight) return
       inFlight = true
-      void loadEvents().finally(() => {
+      const controller = new AbortController()
+      activeController = controller
+      void loadEvents(controller.signal).finally(() => {
+        if (activeController === controller) {
+          activeController = null
+        }
         inFlight = false
       })
     }
     pollEvents(true)
     const t = setInterval(() => pollEvents(false), 15000)
-    return () => clearInterval(t)
+    return () => {
+      activeController?.abort()
+      clearInterval(t)
+    }
   }, [loadEvents])
 
   const runCheck = async () => {
@@ -399,7 +469,7 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
       const data = await apiPost<{ message: string }>('failover/check')
       notify(data.message)
       loadEvents()
-      refresh?.()
+      await refresh?.()
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Ошибка проверки', true)
     } finally {
@@ -408,27 +478,37 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
   }
 
   const toggleFailover = async (enabled: boolean) => {
+    if (failoverBusyRef.current || togglingFailover) return
+    failoverBusyRef.current = true
     setTogglingFailover(true)
     try {
-      await apiPut('settings', { failover: { enabled } })
+      await enqueueApiMutation('settings:failover', () =>
+        apiPut('settings', { failover: { enabled } }),
+      )
       notify(enabled ? 'Failover включён' : 'Failover выключен')
-      refresh?.()
+      await refresh?.()
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Ошибка переключения failover', true)
     } finally {
+      failoverBusyRef.current = false
       setTogglingFailover(false)
     }
   }
 
   const toggleSmartFailover = async (enabled: boolean) => {
+    if (smartFailoverBusyRef.current || togglingSmartFailover) return
+    smartFailoverBusyRef.current = true
     setTogglingSmartFailover(true)
     try {
-      await apiPut('settings', { failover: { smart_failover_enabled: enabled } })
+      await enqueueApiMutation('settings:failover', () =>
+        apiPut('settings', { failover: { smart_failover_enabled: enabled } }),
+      )
       notify(enabled ? 'Умный фейловер включён' : 'Умный фейловер выключен')
-      refresh?.()
+      await refresh?.()
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Ошибка переключения умного фейловера', true)
     } finally {
+      smartFailoverBusyRef.current = false
       setTogglingSmartFailover(false)
     }
   }
@@ -960,37 +1040,41 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
                     const remaining = providers.filter((p) => !pChain.includes(p.id))
                     const list = ordered.length > 0 ? ordered : remaining
 
-                    return list.slice(0, 4).map((p, idx) => {
-                      const isTier2 = Boolean(p.is_whitelist)
-                      return (
-                        <span
-                          key={p.id}
-                          className="badge"
-                          style={{
-                            fontSize: 10,
-                            padding: '1px 6px',
-                            background: isTier2 ? 'rgba(234, 179, 8, 0.12)' : 'rgba(56, 189, 248, 0.12)',
-                            color: isTier2 ? '#eab308' : '#38bdf8',
-                            border: `1px solid ${isTier2 ? 'rgba(234, 179, 8, 0.3)' : 'rgba(56, 189, 248, 0.3)'}`,
-                            fontWeight: 600,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 3,
-                          }}
-                          title={`${p.name || p.id} (${isTier2 ? 'Tier 2 Whitelist' : 'Tier 1 VPS'}) — ${p.count} серверов`}
-                        >
-                          <span style={{ opacity: 0.7 }}>#{idx + 1}</span>
-                          <span>{p.name || p.id}</span>
-                          {isTier2 ? <IconShield size={10} /> : <IconZap size={10} />}
-                        </span>
-                      )
-                    })
+                    return (
+                      <>
+                        {list.slice(0, 4).map((p, idx) => {
+                          const isTier2 = Boolean(p.is_whitelist)
+                          return (
+                            <span
+                              key={p.id}
+                              className="badge"
+                              style={{
+                                fontSize: 10,
+                                padding: '1px 6px',
+                                background: isTier2 ? 'rgba(234, 179, 8, 0.12)' : 'rgba(56, 189, 248, 0.12)',
+                                color: isTier2 ? '#eab308' : '#38bdf8',
+                                border: `1px solid ${isTier2 ? 'rgba(234, 179, 8, 0.3)' : 'rgba(56, 189, 248, 0.3)'}`,
+                                fontWeight: 600,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 3,
+                              }}
+                              title={`${p.name || p.id} (${isTier2 ? 'Tier 2 Whitelist' : 'Tier 1 VPS'}) — ${p.count} серверов`}
+                            >
+                              <span style={{ opacity: 0.7 }}>#{idx + 1}</span>
+                              <span>{p.name || p.id}</span>
+                              {isTier2 ? <IconShield size={10} /> : <IconZap size={10} />}
+                            </span>
+                          )
+                        })}
+                        {list.length > 4 && (
+                          <span className="muted" style={{ fontSize: 10, alignSelf: 'center' }}>
+                            +{list.length - 4}
+                          </span>
+                        )}
+                      </>
+                    )
                   })()}
-                  {providers.length > 4 && (
-                    <span className="muted" style={{ fontSize: 10, alignSelf: 'center' }}>
-                      +{providers.length - 4}
-                    </span>
-                  )}
                 </div>
               </li>
             )}
@@ -1046,31 +1130,35 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
         const triggerPct = detCfg?.trigger_offline_percent ?? 80
         const checkIntervalMins = detCfg?.check_interval_mins ?? detStatus?.check_interval_mins ?? 10
 
-        const activeWlProv = providers.find((p) => p.is_whitelist && (p.total_bytes ?? 0) > 0) || providers.find((p) => (p.total_bytes ?? 0) > 0)
+        const activeWlProv = providers.find((p) => p.is_whitelist && (p.total_bytes ?? 0) > 0)
         const total = activeWlProv?.total_bytes ?? 0
         const used = (activeWlProv?.upload_bytes ?? 0) + (activeWlProv?.download_bytes ?? 0)
         const remaining = total > 0 ? Math.max(0, total - used) : 0
 
         const handleToggleDetector = async () => {
-          if (togglingDetector) return
+          if (detectorBusyRef.current || togglingDetector) return
+          detectorBusyRef.current = true
           setTogglingDetector(true)
           try {
             const newEnabled = !isDetectorEnabled
             // Бэкенд мержит настройки глубоко — отправляем ТОЛЬКО изменённое поле.
             // Раньше в PUT уходил весь снимок status.failover (устаревшие priority_chain,
             // bs_priority_chain и др.), и он затирал свежие изменения failover.
-            await apiPut('settings', {
-              failover: {
-                whitelist_detector: {
-                  enabled: newEnabled,
+            await enqueueApiMutation('settings:failover', () =>
+              apiPut('settings', {
+                failover: {
+                  whitelist_detector: {
+                    enabled: newEnabled,
+                  },
                 },
-              },
-            })
+              }),
+            )
             notify(`Авто-детектор белых списков: ${newEnabled ? 'ВКЛ 🟢' : 'ВЫКЛ ⚪'}`)
-            refresh?.()
-          } catch (e: any) {
-            notify(e?.message || 'Ошибка переключения детектора', true)
+            await refresh?.()
+          } catch (e: unknown) {
+            notify(getErrorMessage(e, 'Ошибка переключения детектора'), true)
           } finally {
+            detectorBusyRef.current = false
             setTogglingDetector(false)
           }
         }
@@ -1084,8 +1172,8 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             setDetectorCheckResult(res.message || 'Проверка выполнена')
             notify(res.message || 'Проверка детектора завершена')
             refresh?.()
-          } catch (e: any) {
-            notify(e?.message || 'Ошибка проверки детектора', true)
+          } catch (e: unknown) {
+            notify(getErrorMessage(e, 'Ошибка проверки детектора'), true)
           } finally {
             setCheckingDetector(false)
           }
@@ -1110,8 +1198,8 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
             )
             setDetectorModalOpen(false)
             refresh?.()
-          } catch (e: any) {
-            notify(e?.message || 'Ошибка применения белых списков', true)
+          } catch (e: unknown) {
+            notify(getErrorMessage(e, 'Ошибка применения белых списков'), true)
           } finally {
             setClassifierApplying(false)
           }
@@ -1497,6 +1585,8 @@ export default function Dashboard({ status, notify, refresh, onSwitchTab }: Prop
     </div>
   )
 }
+
+export default memo(Dashboard)
 
 /// Мини-график пинга (плавная кривая Безье + круглый HTML-маркер без искажения SVG).
 function PingSparkline({ data }: { data: { ms: number; ok: boolean }[] }) {

@@ -3,11 +3,66 @@
  * и автоматической конвертации в YAML формат ядра Mihomo (Clash.Meta).
  */
 
+export interface ParsedNodeRaw {
+  name: string
+  type: string
+  server: string
+  port: number
+  uuid?: string
+  password?: string
+  cipher?: string
+  alterId?: number
+  udp?: boolean
+  tls?: boolean
+  sni?: string
+  servername?: string
+  flow?: string
+  network?: string
+  'client-fingerprint'?: string
+  'reality-opts'?: { 'public-key': string; 'short-id': string }
+  'grpc-opts'?: { 'grpc-service-name': string }
+  'ws-opts'?: { path: string; headers?: { Host: string } }
+  obfs?: string
+  'obfs-password'?: string
+  'congestion-controller'?: string
+  alpn?: string[]
+  [key: string]: unknown
+}
+
 export interface ParsedNode {
   name: string
   protocol: string
   yaml: string
-  raw: Record<string, any>
+  raw: ParsedNodeRaw
+}
+
+function safeDecodeURIComponent(str: string): string {
+  try {
+    return decodeURIComponent(str)
+  } catch {
+    return str
+  }
+}
+
+function encodeUtf8Base64(str: string): string {
+  const bytes = new TextEncoder().encode(str)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return btoa(binary)
+}
+
+function isValidPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65535
+}
+
+function parsePortStrict(portStr: string, defaultPort: number): number | null {
+  const trimmed = portStr.trim()
+  if (!trimmed) return defaultPort
+  if (!/^\d+$/.test(trimmed)) return null
+  const port = Number.parseInt(trimmed, 10)
+  return isValidPort(port) ? port : null
 }
 
 function decodeBase64Safe(str: string): string {
@@ -88,6 +143,7 @@ export function parseMultipleLinks(text: string): ParsedNode[] {
 function parseHostPort(hostPort: string, defaultPort = 443): { server: string; port: number } {
   const hp = hostPort.trim()
   if (!hp) return { server: '', port: defaultPort }
+  const invalid = { server: '', port: 0 }
 
   // Case 1: Bracketed IPv6, e.g. [2001:db8::1]:8443 or [2001:db8::1]
   if (hp.startsWith('[')) {
@@ -96,7 +152,8 @@ function parseHostPort(hostPort: string, defaultPort = 443): { server: string; p
       const server = hp.slice(1, closeBracketIdx)
       const after = hp.slice(closeBracketIdx + 1)
       if (after.startsWith(':')) {
-        const port = parseInt(after.slice(1), 10) || defaultPort
+        const port = parsePortStrict(after.slice(1), defaultPort)
+        if (port === null) return invalid
         return { server, port }
       }
       return { server, port: defaultPort }
@@ -117,7 +174,8 @@ function parseHostPort(hostPort: string, defaultPort = 443): { server: string; p
 
   const server = hp.slice(0, lastColon)
   const portStr = hp.slice(lastColon + 1)
-  const port = parseInt(portStr, 10) || defaultPort
+  const port = parsePortStrict(portStr, defaultPort)
+  if (port === null) return invalid
   return { server, port }
 }
 
@@ -126,10 +184,12 @@ function parseHostPort(hostPort: string, defaultPort = 443): { server: string; p
 // -------------------------------------------------------------
 function parseVless(link: string): ParsedNode | null {
   const hashIdx = link.indexOf('#')
-  const name = hashIdx !== -1 ? decodeURIComponent(link.slice(hashIdx + 1)) : 'VLESS Node'
+  const name = hashIdx !== -1 ? safeDecodeURIComponent(link.slice(hashIdx + 1)) : 'VLESS Node'
   const mainPart = hashIdx !== -1 ? link.slice(8, hashIdx) : link.slice(8)
 
-  const atIdx = mainPart.indexOf('@')
+  const qIdx0 = mainPart.indexOf('?')
+  const authority = qIdx0 !== -1 ? mainPart.slice(0, qIdx0) : mainPart
+  const atIdx = authority.lastIndexOf('@')
   if (atIdx === -1) return null
 
   const uuid = mainPart.slice(0, atIdx)
@@ -140,6 +200,7 @@ function parseVless(link: string): ParsedNode | null {
   const queryStr = qIdx !== -1 ? rest.slice(qIdx + 1) : ''
 
   const { server, port } = parseHostPort(hostPort, 443)
+  if (!server || !uuid || !isValidPort(port)) return null
 
   const params = new URLSearchParams(queryStr)
   const security = params.get('security') || 'none'
@@ -153,7 +214,7 @@ function parseVless(link: string): ParsedNode | null {
   const path = params.get('path') || ''
   const host = params.get('host') || ''
 
-  const node: Record<string, any> = {
+  const node: ParsedNodeRaw = {
     name,
     type: 'vless',
     server,
@@ -204,17 +265,22 @@ function parseVmess(link: string): ParsedNode | null {
   const jsonStr = decodeBase64Safe(b64)
   if (!jsonStr) return null
 
-  const obj = JSON.parse(jsonStr)
-  const name = obj.ps || 'VMess Node'
-  const server = obj.add
-  const port = parseInt(obj.port, 10) || 443
-  const uuid = obj.id
-  const alterId = parseInt(obj.aid, 10) || 0
-  const cipher = obj.scy || 'auto'
-  const net = obj.net || 'tcp'
+  const parsed: unknown = JSON.parse(jsonStr)
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const obj = parsed as Record<string, string | number | undefined>
+  const str = (v: unknown): string => (v === undefined || v === null ? '' : String(v))
+  const name = str(obj.ps) || 'VMess Node'
+  const server = str(obj.add).trim()
+  const portRaw = str(obj.port).trim()
+  const port = portRaw === '' ? 443 : /^\d+$/.test(portRaw) ? Number.parseInt(portRaw, 10) : 0
+  const uuid = str(obj.id).trim()
+  if (!server || !uuid || !isValidPort(port)) return null
+  const alterId = parseInt(str(obj.aid), 10) || 0
+  const cipher = str(obj.scy) || 'auto'
+  const net = str(obj.net) || 'tcp'
   const tls = obj.tls === 'tls'
 
-  const node: Record<string, any> = {
+  const node: ParsedNodeRaw = {
     name,
     type: 'vmess',
     server,
@@ -227,18 +293,18 @@ function parseVmess(link: string): ParsedNode | null {
 
   if (tls) {
     node['tls'] = true
-    if (obj.sni) node['servername'] = obj.sni
+    if (obj.sni) node['servername'] = str(obj.sni)
   }
   if (net === 'ws') {
     node['network'] = 'ws'
     node['ws-opts'] = {
-      path: obj.path || '/',
-      headers: obj.host ? { Host: obj.host } : undefined,
+      path: str(obj.path) || '/',
+      headers: obj.host ? { Host: str(obj.host) } : undefined,
     }
   } else if (net === 'grpc') {
     node['network'] = 'grpc'
     node['grpc-opts'] = {
-      'grpc-service-name': obj.path || '',
+      'grpc-service-name': str(obj.path),
     }
   }
 
@@ -255,7 +321,7 @@ function parseVmess(link: string): ParsedNode | null {
 // -------------------------------------------------------------
 function parseShadowsocks(link: string): ParsedNode | null {
   const hashIdx = link.indexOf('#')
-  const name = hashIdx !== -1 ? decodeURIComponent(link.slice(hashIdx + 1)) : 'SS Node'
+  const name = hashIdx !== -1 ? safeDecodeURIComponent(link.slice(hashIdx + 1)) : 'SS Node'
   const mainPart = hashIdx !== -1 ? link.slice(5, hashIdx) : link.slice(5)
 
   let cipher = ''
@@ -264,9 +330,12 @@ function parseShadowsocks(link: string): ParsedNode | null {
   let port = 8388
 
   if (mainPart.includes('@')) {
-    const [userinfo, hostport] = mainPart.split('@')
-    const decodedUser = decodeBase64Safe(userinfo) || userinfo
+    const at = mainPart.lastIndexOf('@')
+    const userinfo = mainPart.slice(0, at)
+    const hostport = mainPart.slice(at + 1)
+    const decodedUser = decodeBase64Safe(userinfo) || safeDecodeURIComponent(userinfo)
     const colonIdx = decodedUser.indexOf(':')
+    if (colonIdx === -1) return null
     cipher = decodedUser.slice(0, colonIdx)
     password = decodedUser.slice(colonIdx + 1)
     const cleanHp = hostport.split('?')[0].split('/')[0]
@@ -276,8 +345,11 @@ function parseShadowsocks(link: string): ParsedNode | null {
   } else {
     const decoded = decodeBase64Safe(mainPart)
     if (decoded.includes('@')) {
-      const [userinfo, hostport] = decoded.split('@')
+      const at = decoded.lastIndexOf('@')
+      const userinfo = decoded.slice(0, at)
+      const hostport = decoded.slice(at + 1)
       const colonIdx = userinfo.indexOf(':')
+      if (colonIdx === -1) return null
       cipher = userinfo.slice(0, colonIdx)
       password = userinfo.slice(colonIdx + 1)
       const cleanHp = hostport.split('?')[0].split('/')[0]
@@ -287,9 +359,9 @@ function parseShadowsocks(link: string): ParsedNode | null {
     }
   }
 
-  if (!server || !cipher) return null
+  if (!server || !cipher || !isValidPort(port)) return null
 
-  const node: Record<string, any> = {
+  const node: ParsedNodeRaw = {
     name,
     type: 'ss',
     server,
@@ -312,23 +384,25 @@ function parseShadowsocks(link: string): ParsedNode | null {
 // -------------------------------------------------------------
 function parseTrojan(link: string): ParsedNode | null {
   const hashIdx = link.indexOf('#')
-  const name = hashIdx !== -1 ? decodeURIComponent(link.slice(hashIdx + 1)) : 'Trojan Node'
+  const name = hashIdx !== -1 ? safeDecodeURIComponent(link.slice(hashIdx + 1)) : 'Trojan Node'
   const mainPart = hashIdx !== -1 ? link.slice(9, hashIdx) : link.slice(9)
 
-  const atIdx = mainPart.indexOf('@')
+  const qIdx0 = mainPart.indexOf('?')
+  const atIdx = (qIdx0 !== -1 ? mainPart.slice(0, qIdx0) : mainPart).lastIndexOf('@')
   if (atIdx === -1) return null
 
-  const password = decodeURIComponent(mainPart.slice(0, atIdx))
+  const password = safeDecodeURIComponent(mainPart.slice(0, atIdx))
   const rest = mainPart.slice(atIdx + 1)
   const qIdx = rest.indexOf('?')
   const hostPort = qIdx !== -1 ? rest.slice(0, qIdx) : rest
   const queryStr = qIdx !== -1 ? rest.slice(qIdx + 1) : ''
 
   const { server, port } = parseHostPort(hostPort, 443)
+  if (!server || !isValidPort(port)) return null
   const params = new URLSearchParams(queryStr)
   const sni = params.get('sni') || params.get('peer') || ''
 
-  const node: Record<string, any> = {
+  const node: ParsedNodeRaw = {
     name,
     type: 'trojan',
     server,
@@ -352,25 +426,27 @@ function parseTrojan(link: string): ParsedNode | null {
 function parseHysteria2(link: string): ParsedNode | null {
   const prefix = link.startsWith('hy2://') ? 'hy2://' : 'hysteria2://'
   const hashIdx = link.indexOf('#')
-  const name = hashIdx !== -1 ? decodeURIComponent(link.slice(hashIdx + 1)) : 'Hysteria2 Node'
+  const name = hashIdx !== -1 ? safeDecodeURIComponent(link.slice(hashIdx + 1)) : 'Hysteria2 Node'
   const mainPart = hashIdx !== -1 ? link.slice(prefix.length, hashIdx) : link.slice(prefix.length)
 
-  const atIdx = mainPart.indexOf('@')
+  const qIdx0 = mainPart.indexOf('?')
+  const atIdx = (qIdx0 !== -1 ? mainPart.slice(0, qIdx0) : mainPart).lastIndexOf('@')
   if (atIdx === -1) return null
 
-  const auth = decodeURIComponent(mainPart.slice(0, atIdx))
+  const auth = safeDecodeURIComponent(mainPart.slice(0, atIdx))
   const rest = mainPart.slice(atIdx + 1)
   const qIdx = rest.indexOf('?')
   const hostPort = qIdx !== -1 ? rest.slice(0, qIdx) : rest
   const queryStr = qIdx !== -1 ? rest.slice(qIdx + 1) : ''
 
   const { server, port } = parseHostPort(hostPort, 443)
+  if (!server || !isValidPort(port)) return null
   const params = new URLSearchParams(queryStr)
   const sni = params.get('sni') || ''
   const obfs = params.get('obfs') || ''
   const obfsPassword = params.get('obfs-password') || ''
 
-  const node: Record<string, any> = {
+  const node: ParsedNodeRaw = {
     name,
     type: 'hysteria2',
     server,
@@ -396,10 +472,11 @@ function parseHysteria2(link: string): ParsedNode | null {
 // -------------------------------------------------------------
 function parseTuic(link: string): ParsedNode | null {
   const hashIdx = link.indexOf('#')
-  const name = hashIdx !== -1 ? decodeURIComponent(link.slice(hashIdx + 1)) : 'TUIC Node'
+  const name = hashIdx !== -1 ? safeDecodeURIComponent(link.slice(hashIdx + 1)) : 'TUIC Node'
   const mainPart = hashIdx !== -1 ? link.slice(7, hashIdx) : link.slice(7)
 
-  const atIdx = mainPart.indexOf('@')
+  const qIdx0 = mainPart.indexOf('?')
+  const atIdx = (qIdx0 !== -1 ? mainPart.slice(0, qIdx0) : mainPart).lastIndexOf('@')
   if (atIdx === -1) return null
 
   const userpass = mainPart.slice(0, atIdx)
@@ -409,15 +486,16 @@ function parseTuic(link: string): ParsedNode | null {
   const queryStr = qIdx !== -1 ? rest.slice(qIdx + 1) : ''
 
   const colonIdx = userpass.indexOf(':')
-  const uuid = decodeURIComponent(colonIdx !== -1 ? userpass.slice(0, colonIdx) : userpass)
-  const password = decodeURIComponent(colonIdx !== -1 ? userpass.slice(colonIdx + 1) : '')
+  const uuid = safeDecodeURIComponent(colonIdx !== -1 ? userpass.slice(0, colonIdx) : userpass)
+  const password = safeDecodeURIComponent(colonIdx !== -1 ? userpass.slice(colonIdx + 1) : '')
   const { server, port } = parseHostPort(hostPort, 443)
+  if (!server || !uuid || !isValidPort(port)) return null
   const params = new URLSearchParams(queryStr)
   const sni = params.get('sni') || ''
   const congestion = params.get('congestion_control') || 'bbr'
   const alpn = params.get('alpn') || ''
 
-  const node: Record<string, any> = {
+  const node: ParsedNodeRaw = {
     name,
     type: 'tuic',
     server,
@@ -442,7 +520,7 @@ function parseTuic(link: string): ParsedNode | null {
 // -------------------------------------------------------------
 // YAML Formatter
 // -------------------------------------------------------------
-function objectToYamlNode(obj: Record<string, any>): string {
+function objectToYamlNode(obj: Record<string, unknown>): string {
   const lines: string[] = []
   const keys = Object.keys(obj)
 
@@ -454,13 +532,15 @@ function objectToYamlNode(obj: Record<string, any>): string {
 
     if (typeof val === 'object' && !Array.isArray(val)) {
       lines.push(`    ${k}:`)
-      for (const subk of Object.keys(val)) {
-        const subval = val[subk]
+      const valRec = val as Record<string, unknown>
+      for (const subk of Object.keys(valRec)) {
+        const subval = valRec[subk]
         if (subval !== undefined && subval !== null) {
           if (typeof subval === 'object') {
             lines.push(`      ${subk}:`)
-            for (const h of Object.keys(subval)) {
-              lines.push(`        ${h}: ${JSON.stringify(String(subval[h]))}`)
+            const subRec = subval as Record<string, unknown>
+            for (const h of Object.keys(subRec)) {
+              lines.push(`        ${h}: ${JSON.stringify(String(subRec[h]))}`)
             }
           } else {
             lines.push(`      ${subk}: ${JSON.stringify(String(subval))}`)
@@ -488,37 +568,45 @@ export function exportServerToLink(server: {
   host: string
   port: number
   resolved_ip?: string | null
-  raw?: Record<string, any>
+  raw?: Record<string, unknown>
 }): string {
   const name = encodeURIComponent(server.name)
+  const raw: Record<string, unknown> = server.raw || {}
+  const asStr = (v: unknown): string => (v === undefined || v === null ? '' : String(v))
+  const asObj = (v: unknown): Record<string, unknown> | undefined =>
+    typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
   let rawHost = (server.host || '').trim()
   if (/[^\x21-\x7E]|\s/.test(rawHost)) {
-    if (server.raw?.server && !/[^\x21-\x7E]|\s/.test(String(server.raw.server).trim())) {
-      rawHost = String(server.raw.server).trim()
+    if (raw.server && !/[^\x21-\x7E]|\s/.test(asStr(raw.server).trim())) {
+      rawHost = asStr(raw.server).trim()
     } else if (server.resolved_ip && !/[^\x21-\x7E]|\s/.test(server.resolved_ip.trim())) {
       rawHost = server.resolved_ip.trim()
-    } else if (server.raw?.servername && !/[^\x21-\x7E]|\s/.test(String(server.raw.servername).trim())) {
-      rawHost = String(server.raw.servername).trim()
-    } else if (server.raw?.sni && !/[^\x21-\x7E]|\s/.test(String(server.raw.sni).trim())) {
-      rawHost = String(server.raw.sni).trim()
+    } else if (raw.servername && !/[^\x21-\x7E]|\s/.test(asStr(raw.servername).trim())) {
+      rawHost = asStr(raw.servername).trim()
+    } else if (raw.sni && !/[^\x21-\x7E]|\s/.test(asStr(raw.sni).trim())) {
+      rawHost = asStr(raw.sni).trim()
     } else {
       rawHost = '127.0.0.1'
     }
   }
   const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost
-  const port = Number(server.port) > 0 ? Number(server.port) : (Number(server.raw?.port) || 443)
+  const port = Number(server.port) > 0 ? Number(server.port) : (Number(raw.port) || 443)
   const proto = (server.protocol || '').toLowerCase()
-  const raw = server.raw || {}
+  const rawType = asStr(raw.type).toLowerCase()
 
-  if (proto === 'vless' || raw.type?.toLowerCase() === 'vless') {
-    const uuid = raw.uuid || '00000000-0000-0000-0000-000000000000'
-    const security = raw.tls ? (raw['reality-opts'] ? 'reality' : 'tls') : (raw.security || 'none')
-    const sni = raw.servername || raw.sni || ''
-    const flow = raw.flow || ''
-    const network = raw.network || 'tcp'
-    const pbk = raw['reality-opts']?.['public-key'] || ''
-    const sid = raw['reality-opts']?.['short-id'] || ''
-    const fp = raw['client-fingerprint'] || 'chrome'
+  if (proto === 'vless' || rawType === 'vless') {
+    const uuid = asStr(raw.uuid) || '00000000-0000-0000-0000-000000000000'
+    const realityOpts = asObj(raw['reality-opts'])
+    const wsOpts = asObj(raw['ws-opts'])
+    const wsHeaders = asObj(wsOpts?.headers)
+    const grpcOpts = asObj(raw['grpc-opts'])
+    const security = raw.tls ? (realityOpts ? 'reality' : 'tls') : (asStr(raw.security) || 'none')
+    const sni = asStr(raw.servername) || asStr(raw.sni)
+    const flow = asStr(raw.flow)
+    const network = asStr(raw.network) || 'tcp'
+    const pbk = asStr(realityOpts?.['public-key'])
+    const sid = asStr(realityOpts?.['short-id'])
+    const fp = asStr(raw['client-fingerprint']) || 'chrome'
 
     let query = `security=${security}&type=${network}`
     if (sni) query += `&sni=${encodeURIComponent(sni)}`
@@ -527,65 +615,66 @@ export function exportServerToLink(server: {
     if (sid) query += `&sid=${encodeURIComponent(sid)}`
     if (fp) query += `&fp=${encodeURIComponent(fp)}`
 
-    if (network === 'ws' || raw['ws-opts']) {
-      const wsPath = raw['ws-opts']?.path || ''
-      const wsHost = raw['ws-opts']?.headers?.Host || raw['ws-opts']?.headers?.host || raw['ws-opts']?.host || ''
+    if (network === 'ws' || wsOpts) {
+      const wsPath = asStr(wsOpts?.path)
+      const wsHost = asStr(wsHeaders?.Host) || asStr(wsHeaders?.host) || asStr(wsOpts?.host)
       if (wsPath) query += `&path=${encodeURIComponent(wsPath)}`
       if (wsHost) query += `&host=${encodeURIComponent(wsHost)}`
-    } else if (network === 'grpc' || raw['grpc-opts']) {
-      const grpcServiceName = raw['grpc-opts']?.['grpc-service-name'] || raw['grpc-opts']?.serviceName || ''
+    } else if (network === 'grpc' || grpcOpts) {
+      const grpcServiceName = asStr(grpcOpts?.['grpc-service-name']) || asStr(grpcOpts?.serviceName)
       if (grpcServiceName) query += `&serviceName=${encodeURIComponent(grpcServiceName)}`
     }
 
     return `vless://${uuid}@${host}:${port}?${query}#${name}`
   }
 
-  if (proto === 'vmess' || raw.type?.toLowerCase() === 'vmess') {
+  if (proto === 'vmess' || rawType === 'vmess') {
+    const wsOpts = asObj(raw['ws-opts'])
     const vmessObj = {
       v: '2',
       ps: server.name,
       add: host,
       port: port,
-      id: raw.uuid || '00000000-0000-0000-0000-000000000000',
-      aid: raw.alterId || '0',
-      net: raw.network || 'tcp',
+      id: asStr(raw.uuid) || '00000000-0000-0000-0000-000000000000',
+      aid: raw.alterId !== undefined && raw.alterId !== null ? raw.alterId : '0',
+      net: asStr(raw.network) || 'tcp',
       type: 'none',
-      host: raw.servername || raw.sni || '',
-      path: raw['ws-opts']?.path || '',
+      host: asStr(raw.servername) || asStr(raw.sni),
+      path: asStr(wsOpts?.path),
       tls: raw.tls ? 'tls' : '',
     }
-    return `vmess://${btoa(unescape(encodeURIComponent(JSON.stringify(vmessObj))))}`
+    return `vmess://${encodeUtf8Base64(JSON.stringify(vmessObj))}`
   }
 
-  if (proto === 'shadowsocks' || proto === 'ss' || raw.type?.toLowerCase() === 'ss') {
-    const cipher = raw.cipher || 'chacha20-ietf-poly1305'
-    const password = raw.password || 'password'
-    const userinfo = btoa(unescape(encodeURIComponent(`${cipher}:${password}`)))
+  if (proto === 'shadowsocks' || proto === 'ss' || rawType === 'ss') {
+    const cipher = asStr(raw.cipher) || 'chacha20-ietf-poly1305'
+    const password = asStr(raw.password) || 'password'
+    const userinfo = encodeUtf8Base64(`${cipher}:${password}`)
     return `ss://${userinfo}@${host}:${port}#${name}`
   }
 
-  if (proto === 'trojan' || raw.type?.toLowerCase() === 'trojan') {
-    const password = raw.password || 'password'
-    const sni = raw.servername || raw.sni || ''
-    return `trojan://${encodeURIComponent(String(password))}@${host}:${port}?security=tls&sni=${encodeURIComponent(sni)}#${name}`
+  if (proto === 'trojan' || rawType === 'trojan') {
+    const password = asStr(raw.password) || 'password'
+    const sni = asStr(raw.servername) || asStr(raw.sni)
+    return `trojan://${encodeURIComponent(password)}@${host}:${port}?security=tls&sni=${encodeURIComponent(sni)}#${name}`
   }
 
-  if (proto === 'hysteria2' || proto === 'hy2' || raw.type?.toLowerCase() === 'hysteria2') {
-    const auth = raw.password || raw.auth || ''
-    const sni = raw.servername || raw.sni || ''
+  if (proto === 'hysteria2' || proto === 'hy2' || rawType === 'hysteria2') {
+    const auth = asStr(raw.password) || asStr(raw.auth)
+    const sni = asStr(raw.servername) || asStr(raw.sni)
     const params = new URLSearchParams()
     if (sni) params.set('sni', sni)
-    if (raw.obfs) params.set('obfs', String(raw.obfs))
-    if (raw['obfs-password']) params.set('obfs-password', String(raw['obfs-password']))
-    return `hysteria2://${encodeURIComponent(String(auth))}@${host}:${port}?${params.toString()}#${name}`
+    if (raw.obfs) params.set('obfs', asStr(raw.obfs))
+    if (raw['obfs-password']) params.set('obfs-password', asStr(raw['obfs-password']))
+    return `hysteria2://${encodeURIComponent(auth)}@${host}:${port}?${params.toString()}#${name}`
   }
 
-  if (proto === 'tuic' || raw.type?.toLowerCase() === 'tuic') {
-    const uuid = raw.uuid || ''
-    const password = raw.password || ''
-    const sni = raw.servername || raw.sni || ''
-    const congestion = raw['congestion-controller'] || raw.congestion_control || 'bbr'
-    const alpn = Array.isArray(raw.alpn) ? raw.alpn.join(',') : (raw.alpn || '')
+  if (proto === 'tuic' || rawType === 'tuic') {
+    const uuid = asStr(raw.uuid)
+    const password = asStr(raw.password)
+    const sni = asStr(raw.servername) || asStr(raw.sni)
+    const congestion = asStr(raw['congestion-controller']) || asStr(raw.congestion_control) || 'bbr'
+    const alpn = Array.isArray(raw.alpn) ? raw.alpn.map((a) => asStr(a)).join(',') : asStr(raw.alpn)
     const userinfo = password ? `${encodeURIComponent(uuid)}:${encodeURIComponent(password)}` : encodeURIComponent(uuid)
     const params = new URLSearchParams()
     if (congestion) params.set('congestion_control', congestion)

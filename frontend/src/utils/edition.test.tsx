@@ -60,12 +60,20 @@ function makeLiteStatus(zapretInstalled = false): StatusInfo {
 
 describe('Lite edition UI', () => {
   let container: HTMLDivElement | null = null
+  let root: ReturnType<typeof createRoot> | null = null
 
-  afterEach(() => {
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root!.unmount()
+      })
+      root = null
+    }
     if (container) {
       container.remove()
       container = null
     }
+    vi.useRealTimers()
   })
 
   it('detects lite edition from status fields', () => {
@@ -78,9 +86,9 @@ describe('Lite edition UI', () => {
   it('renders LITE badge in Header and hides uninstalled Zapret pill', async () => {
     container = document.createElement('div')
     document.body.appendChild(container)
-    const root = createRoot(container)
+    root = createRoot(container)
     await act(async () => {
-      root.render(
+      root!.render(
         <Header
           status={makeLiteStatus(false)}
           notify={vi.fn()}
@@ -92,15 +100,14 @@ describe('Lite edition UI', () => {
 
     expect(container.querySelector('[data-testid="header-lite-badge"]')?.textContent).toBe('LITE')
     expect(container.querySelector('[data-testid="header-zapret-pill"]')).toBeNull()
-    act(() => root.unmount())
   })
 
   it('hides AdGuard button and Swap banner on Dashboard in Lite mode', async () => {
     container = document.createElement('div')
     document.body.appendChild(container)
-    const root = createRoot(container)
+    root = createRoot(container)
     await act(async () => {
-      root.render(
+      root!.render(
         <Dashboard
           status={makeLiteStatus(false)}
           notify={vi.fn()}
@@ -110,6 +117,5 @@ describe('Lite edition UI', () => {
 
     expect(container.querySelector('[data-testid="dashboard-adguard-btn"]')).toBeNull()
     expect(container.querySelector('[data-testid="swap-recommendation-banner"]')).toBeNull()
-    act(() => root.unmount())
   })
 })

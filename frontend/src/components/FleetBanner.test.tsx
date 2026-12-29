@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import FleetBanner from './FleetBanner'
 import FleetSettingsCard from './settings/FleetSettingsCard'
+import * as api from '../api'
 import type { FleetStatus } from '../types'
 
 const baseStatus: FleetStatus = {
@@ -102,6 +103,44 @@ describe('FleetBanner', () => {
       }
     } finally {
       globalThis.fetch = origFetch
+    }
+  })
+
+  it('prevents overlapping fleet/status polls, respects document.hidden, and aborts on unmount', async () => {
+    vi.useFakeTimers()
+    const hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    const signals: AbortSignal[] = []
+    const getSpy = vi.spyOn(api, 'apiGet').mockImplementation((_path: string, signal?: AbortSignal) => {
+      if (signal) signals.push(signal)
+      return new Promise(() => {})
+    })
+
+    try {
+      await act(async () => {
+        root.render(<FleetBanner />)
+      })
+      expect(getSpy).not.toHaveBeenCalled()
+
+      hiddenSpy.mockReturnValue(false)
+      await act(async () => {
+        vi.advanceTimersByTime(60_000)
+      })
+      expect(getSpy).toHaveBeenCalledTimes(1)
+
+      // Повторный интервал при незавершённом запросе не должен создавать дубль
+      await act(async () => {
+        vi.advanceTimersByTime(60_000)
+      })
+      expect(getSpy).toHaveBeenCalledTimes(1)
+      expect(signals[0]?.aborted).toBe(false)
+
+      act(() => {
+        root.unmount()
+      })
+      expect(signals[0]?.aborted).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      vi.restoreAllMocks()
     }
   })
 })

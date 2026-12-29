@@ -52,16 +52,19 @@ impl FailoverLog {
 /// для низких порогов (<= 100 мс) порог возврата = 80% от порога (минимум 1 мс),
 /// чтобы при threshold=50 мс гистерезис был 40 мс, а не 0 мс (что ломало автовозврат).
 pub fn calc_hysteresis(threshold: i64) -> i64 {
-    if threshold > 100 {
-        (threshold - 50).max(1)
+    // BUG-136: защита от переполнения при threshold <= 0 / i64::MIN
+    let t = threshold.max(0);
+    if t > 100 {
+        t.saturating_sub(50).max(1)
     } else {
-        ((threshold * 8) / 10).max(1)
+        (t.saturating_mul(8) / 10).max(1)
     }
 }
 
 /// Таймаут для проверки пинга с учётом заданного порога.
 pub fn calc_ping_timeout(threshold: i64) -> u64 {
-    (threshold as u64 + 1000).clamp(2000, 6000)
+    // BUG-136: .max(0) и saturating_add — без wrap/panic на отрицательном пороге
+    (threshold.max(0) as u64).saturating_add(1000).clamp(2000, 6000)
 }
 
 /// Находит список кандидатов с более высоким приоритетом для автовозврата.
@@ -80,4 +83,20 @@ pub fn get_higher_priority_candidates<'a, T: AsRef<str>>(
 
 pub(crate) async fn record_switch(target_id: &str) {
     record_switch_target(target_id).await;
+}
+
+#[cfg(test)]
+mod wave2_history_tests {
+    use super::*;
+
+    #[test]
+    fn regression_bug_136_calc_ping_timeout_and_hysteresis_no_overflow() {
+        assert_eq!(calc_ping_timeout(-1), 2000);
+        assert_eq!(calc_ping_timeout(i64::MIN), 2000);
+        assert_eq!(calc_ping_timeout(i64::MAX), 6000);
+        assert_eq!(calc_hysteresis(i64::MIN), 1);
+        assert_eq!(calc_hysteresis(-50), 1);
+        assert_eq!(calc_hysteresis(50), 40);
+        assert_eq!(calc_hysteresis(300), 250);
+    }
 }

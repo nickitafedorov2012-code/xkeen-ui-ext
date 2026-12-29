@@ -175,17 +175,15 @@ pub async fn set_ignore(State(state): State<AppState>, Json(req): Json<IgnoreReq
     }
     tx.stage_json(current_cfg);
 
-    let reload_res = tx.commit_and_reload().await;
+    // Atomicity #10: при ошибке commit_and_reload ConfigTx уже откатил config.json и config.yaml —
+    // не обманываем клиента ответом api_ok и не дёргаем провайдеров.
+    if let Err(err) = tx.commit_and_reload().await {
+        return api_err(format!("Не удалось применить игнор-лист (выполнен откат): {err}"));
+    }
+    drop(tx);
+
     let cfg = state.config.read().await.clone();
     let updated = mihomo::force_update_all_providers(&state.http, &cfg).await;
-
-    if let Err(err) = reload_res {
-        return api_ok(json!({
-            "applied": servers.len(),
-            "providers_updated": updated,
-            "warning": format!("Игнор-лист сохранён, но reload Mihomo вернул ошибку: {err}")
-        }));
-    }
     api_ok(json!({ "applied": servers.len(), "providers_updated": updated }))
 }
 
@@ -349,6 +347,9 @@ pub async fn set_device_routing(State(state): State<AppState>, Json(req): Json<D
     if let Err(e) = tx.commit_and_reload().await {
         return api_err(e);
     }
+    // BUG-164: освобождаем config_lock + routing_lock ДО sleep и HTTP-вызовов в Mihomo
+    let cfg = tx.config().clone();
+    drop(tx);
 
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
 
@@ -356,12 +357,12 @@ pub async fn set_device_routing(State(state): State<AppState>, Json(req): Json<D
     let mut reselected = false;
     if let Some(primary) = servers.first() {
         let gname = routing::group_name_for(&ip, &req.name);
-        if mihomo::switch_group_scoped(&state.http, tx.config(), &gname, primary).await.is_ok() {
+        if mihomo::switch_group_scoped(&state.http, &cfg, &gname, primary).await.is_ok() {
             reselected = true;
         }
     }
 
-    let active_id = mihomo::get_active_server(&state.http, tx.config()).await.ok().flatten().map(|s| s.id).unwrap_or_default();
+    let active_id = mihomo::get_active_server(&state.http, &cfg).await.ok().flatten().map(|s| s.id).unwrap_or_default();
     if !active_id.is_empty() {
         let _ = sync_whitelist_mode_tunnel(&state, &active_id).await;
     }
@@ -542,22 +543,29 @@ pub async fn apply_routing(State(state): State<AppState>, Json(req): Json<Routin
         return api_err(e);
     }
 
-    if let Err(e) = tx.commit_and_reload().await {
+    if let Err(e) = tx.apply_and_reload().await {
         return api_err(format!("Ошибка применения конфигурации маршрутов: {e}"));
     }
 
+    // Atomicity #5: синхронизируем iptables ДО tx.commit(), откатывая ConfigTx при сбое
     if updated_gaming {
         let ports = routing::redir_ports(&new_yaml);
         let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
-        let cfg_guard = state.cfg_snapshot().await;
-        let dns_port = resolve_active_dns_port(&cfg_guard);
-        if let Err(e) = sync_full_tunnel_modes(&cfg_guard, redir_port, tproxy_port, dns_port).await {
-            return api_err(format!("Маршруты устройств сохранены, но не удалось применить iptables: {e}"));
+        let dns_port = resolve_active_dns_port(tx.config());
+        if let Err(e) = sync_full_tunnel_modes(tx.config(), redir_port, tproxy_port, dns_port).await {
+            let _ = tx.rollback().await;
+            return api_err(format!("Не удалось применить правила iptables (выполнен откат): {e}"));
         }
     }
 
+    if let Err(e) = tx.commit().await {
+        return api_err(format!("Ошибка сохранения config.json: {e}"));
+    }
+    let cfg = tx.config().clone();
+    // Освобождаем config_lock + routing_lock ДО sleep и best-effort HTTP-вызовов в Mihomo
+    drop(tx);
+
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    let cfg = state.config.read().await.clone();
     let mut reselected = 0usize;
     for a in &assignments {
         if let Some(server) = &a.server {
@@ -774,6 +782,9 @@ pub fn validate_schedules(schedules: &[config::DeviceSchedule]) -> Result<(), St
         if !seen_ids.insert(id.to_string()) {
             return Err(format!("Повторяющийся id расписания: '{id}'"));
         }
+        if !crate::config::is_valid_ip_or_cidr(s.ip.trim()) {
+            return Err(format!("Расписание '{id}': некорректный IP-адрес или CIDR"));
+        }
         if !is_valid_hhmm(s.time_start.trim()) || !is_valid_hhmm(s.time_end.trim()) {
             return Err(format!(
                 "Расписание '{id}': некорректное время (ожидается HH:MM 00:00–23:59)"
@@ -957,6 +968,95 @@ mod schedule_validation_tests {
         assert!(validate_schedules(&[bad_action]).is_err());
 
         assert!(validate_schedules(&[sample_sched("dup"), sample_sched("dup")]).is_err());
+    }
+
+    #[test]
+    fn regression_bug_117_validate_schedules_rejects_invalid_ip() {
+        for bad in ["bad", "", "1.2.3.4\n- MATCH,DIRECT", "1.2.3.4,DIRECT\n  - MATCH,DIRECT"] {
+            let mut s = sample_sched("ip1");
+            s.ip = bad.into();
+            assert!(validate_schedules(&[s]).is_err(), "ip {bad:?} must be rejected");
+        }
+        let mut cidr = sample_sched("ip2");
+        cidr.ip = "192.168.1.0/24".into();
+        assert!(validate_schedules(&[cidr]).is_ok());
+    }
+
+    #[test]
+    fn regression_bug_164_set_device_routing_drops_tx_before_network_calls() {
+        let src = include_str!("devices.rs");
+        let start = src.find("pub async fn set_device_routing").expect("set_device_routing");
+        let end = src[start..].find("pub(super) fn device_providers_for").map(|i| start + i).unwrap();
+        let body = &src[start..end];
+        let drop_pos = body.find("drop(tx);").expect("drop(tx)");
+        assert!(drop_pos < body.find("from_millis(800)").unwrap());
+        assert!(drop_pos < body.find("switch_group_scoped").unwrap());
+    }
+
+    #[tokio::test]
+    async fn regression_atomicity_10_set_ignore_returns_error_when_reload_rolls_back() {
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(format!("xkeen-atomicity10-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let yaml_path = root.join("config.yaml");
+        let json_path = root.join("config.json");
+        std::fs::write(
+            &yaml_path,
+            "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT, NodeA]\nrules:\n  - MATCH,PROXY\n",
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(|| async {
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "{\"message\":\"bad yaml\"}")
+        });
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".into();
+        cfg.mihomo.port = port;
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        crate::config::save(&json_path, &cfg).await.unwrap();
+
+        let cfg_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let state = crate::AppState {
+            config: cfg_arc.clone(),
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: Arc::new(crate::antigravity::AntigravityManager::new(cfg_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let resp = super::set_ignore(
+            axum::extract::State(state.clone()),
+            axum::Json(super::IgnoreReq {
+                servers: vec!["NodeA".into()],
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), 16384).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            val.get("success").and_then(|v| v.as_bool()),
+            Some(false),
+            "set_ignore must return api_err (success: false) when ConfigTx rolled back reload: {val}"
+        );
+        assert!(
+            state.cfg_snapshot().await.ignore_servers.is_empty(),
+            "ignore_servers must remain rolled back in AppState"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

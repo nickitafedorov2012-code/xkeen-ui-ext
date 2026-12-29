@@ -702,7 +702,7 @@ impl WorkerRecoveryPolicy {
             return RecoveryAction::None;
         }
         // Частичная деградация: активных потоков меньше половины целевого/пикового уровня.
-        if active * 2 < floor {
+        if active.saturating_mul(2) < floor {
             let since = *self.degraded_since.get_or_insert(now);
             let elapsed = now.saturating_duration_since(since);
             if elapsed >= std::time::Duration::from_secs(PARTIAL_DEGRADATION_RESTART_SECS) {
@@ -727,6 +727,12 @@ impl WorkerRecoveryPolicy {
         *self = Self::default();
     }
 }
+
+/// Текст лицензии ядра CSQTT (PolyForm Noncommercial 1.0.0) и обязательные уведомления (BUG-227).
+#[allow(dead_code)]
+pub const CSQTTR_LICENSE_TEXT: &str = include_str!("assets/LICENSE-csqttr.md");
+#[allow(dead_code)]
+pub const CSQTTR_REQUIRED_NOTICE: &str = "Required Notice: Copyright 2026 amurcanov.\nRequired Notice: Commercial use of CSQTT requires a separate written license from the licensor.\nRequired Notice: Redistributions and derivative works must retain attribution to the original CSQTT project and these notices.";
 
 /// Политика проверки сети VK при ACTIVE_ZERO / NETWORK_SUSPECT.
 pub struct VkNetworkProbePolicy;

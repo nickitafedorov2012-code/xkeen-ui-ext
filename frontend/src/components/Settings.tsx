@@ -24,6 +24,7 @@ import { SystemSettingsCards, type GeoInfo } from './settings/SystemSettingsCard
 import { SecurityCard } from './settings/SecurityCard'
 import FleetSettingsCard from './settings/FleetSettingsCard'
 import { isLiteEdition } from '../utils/edition'
+import { getErrorMessage } from '../utils/errorMessage'
 
 export { cleanServerDisplayName, formatActiveServerStatus } from './settings/settingsHelpers'
 interface Props {
@@ -130,8 +131,8 @@ export default function Settings({ notify, status, refresh }: Props) {
         proxy_bytes: res.proxy_bytes !== undefined ? res.proxy_bytes : (target === 'all' || target === 'vps' ? 0 : prev.proxy_bytes),
         whitelist_bytes: res.whitelist_bytes !== undefined ? res.whitelist_bytes : (target === 'all' || target === 'whitelist' ? 0 : prev.whitelist_bytes),
       }))
-    } catch (e: any) {
-      notify(`Ошибка сброса: ${e?.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Ошибка сброса: ${getErrorMessage(e)}`, true)
     }
   }
 
@@ -225,7 +226,6 @@ export default function Settings({ notify, status, refresh }: Props) {
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null)
   const [newPresetName, setNewPresetName] = useState('')
   const [showNewPresetInput, setShowNewPresetInput] = useState(false)
-  const [priorityTab, setPriorityTab] = useState<'vps' | 'bs' | 'providers'>('vps')
 
   // --- AdBlock ---
   const [adblockEnabled, setAdblockEnabled] = useState(false)
@@ -272,8 +272,8 @@ export default function Settings({ notify, status, refresh }: Props) {
       setAdblockEnabled(res.enabled)
       notify(res.enabled ? 'Блокировка рекламы на роутере включена' : 'Блокировка рекламы отключена')
       if (refresh) refresh()
-    } catch (e: any) {
-      notify('Ошибка: ' + e.message, true)
+    } catch (e: unknown) {
+      notify('Ошибка: ' + getErrorMessage(e), true)
     } finally {
       setAdblockBusy(false)
     }
@@ -285,8 +285,8 @@ export default function Settings({ notify, status, refresh }: Props) {
       await apiPost<{ success: boolean }>('system/geo-update')
       notify('Базы GeoIP и GeoSite успешно обновлены')
       loadQuickWins()
-    } catch (e: any) {
-      notify('Ошибка обновления баз: ' + e.message, true)
+    } catch (e: unknown) {
+      notify('Ошибка обновления баз: ' + getErrorMessage(e), true)
     } finally {
       setGeoUpdating(false)
     }
@@ -377,7 +377,10 @@ export default function Settings({ notify, status, refresh }: Props) {
   // Ускоренный поллинг статуса (1.8с) во вкладке Настройки / Failover
   useEffect(() => {
     if (!refresh) return
-    const interval = setInterval(refresh, 1800)
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      refresh()
+    }, 1800)
     return () => clearInterval(interval)
   }, [refresh])
 
@@ -397,6 +400,9 @@ export default function Settings({ notify, status, refresh }: Props) {
   }, [loadBackups, liteMode])
 
   const failoverJson = settings ? JSON.stringify(settings.failover) : ''
+  const latestFailoverJsonRef = useRef<string>('')
+  const hasPendingAutoSaveRef = useRef<boolean>(false)
+  latestFailoverJsonRef.current = failoverJson
 
   useEffect(() => {
     if (!settings) return
@@ -409,6 +415,7 @@ export default function Settings({ notify, status, refresh }: Props) {
 
     // Если настройки failover не менялись, ничего не сохраняем
     if (failoverJson === initialFailoverRef.current) {
+      hasPendingAutoSaveRef.current = false
       return
     }
 
@@ -416,10 +423,12 @@ export default function Settings({ notify, status, refresh }: Props) {
       clearTimeout(autoSaveTimerRef.current)
     }
 
+    hasPendingAutoSaveRef.current = true
     setAutoSaveStatus('saving')
 
     autoSaveTimerRef.current = setTimeout(async () => {
       autoSaveTimerRef.current = null
+      hasPendingAutoSaveRef.current = false
       try {
         const currentFailover = JSON.parse(failoverJson)
         const savedFailover = initialFailoverRef.current ? JSON.parse(initialFailoverRef.current) : {}
@@ -445,24 +454,46 @@ export default function Settings({ notify, status, refresh }: Props) {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current)
         autoSaveTimerRef.current = null
-        // M-19: не теряем ожидающие правки Failover при переключении вкладки
-        try {
-          const currentFailover = JSON.parse(failoverJson)
-          const savedFailover = initialFailoverRef.current ? JSON.parse(initialFailoverRef.current) : {}
-          const changed = diffSettings(savedFailover, currentFailover)
-          if (changed !== undefined) {
-            initialFailoverRef.current = failoverJson
-            void enqueueFailoverPut(changed).catch(() => {})
-          }
-        } catch {
-          // ignore invalid snapshot on unmount
-        }
-      }
-      if (savedTimerRef.current) {
-        clearTimeout(savedTimerRef.current)
       }
     }
   }, [failoverJson, refresh, notify])
+
+  // M-19: flush pending debounced failover edits strictly on unmount (without breaking 400ms debounce)
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current) {
+        clearTimeout(savedTimerRef.current)
+        savedTimerRef.current = null
+      }
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current)
+        autoSaveTimerRef.current = null
+      }
+      if (hasPendingAutoSaveRef.current) {
+        hasPendingAutoSaveRef.current = false
+        const latest = latestFailoverJsonRef.current
+        if (latest && initialFailoverRef.current !== null && latest !== initialFailoverRef.current) {
+          try {
+            const currentFailover = JSON.parse(latest)
+            const savedFailover = JSON.parse(initialFailoverRef.current)
+            const changed = diffSettings(savedFailover, currentFailover)
+            if (changed !== undefined) {
+              void enqueueFailoverPut(changed)
+                .then(() => {
+                  initialFailoverRef.current = latest
+                  if (loadedSettingsRef.current) {
+                    loadedSettingsRef.current.failover = currentFailover
+                  }
+                })
+                .catch(() => {})
+            }
+          } catch {
+            // ignore invalid snapshot on unmount
+          }
+        }
+      }
+    }
+  }, [])
 
   if (!settings) return <section className="card"><p className="muted">Загрузка…</p></section>
 
@@ -540,20 +571,6 @@ export default function Settings({ notify, status, refresh }: Props) {
 
   // --- Глобальная цепочка приоритетов (VPS) ---
   const chain = settings?.failover.priority_chain ?? (settings?.failover.priority_server ? [settings.failover.priority_server] : [])
-
-  // --- Цепочка приоритетов серверов Белых списков (БС) ---
-  const bsChain = settings?.failover.bs_priority_chain ?? []
-
-  const bsChainMove = (idx: number, dir: -1 | 1) => {
-    const next = [...bsChain]
-    const j = idx + dir
-    if (j < 0 || j >= next.length) return
-    ;[next[idx], next[j]] = [next[j], next[idx]]
-    patch((s) => (s.failover.bs_priority_chain = next))
-  }
-  void priorityTab
-  void setPriorityTab
-  void bsChainMove
 
   const activePresets = settings?.failover?.presets && settings.failover.presets.length > 0
     ? settings.failover.presets
@@ -1041,6 +1058,11 @@ export default function Settings({ notify, status, refresh }: Props) {
             restoreBackup={restoreBackup}
             deleteBackup={deleteBackup}
             notify={notify}
+            onRoutingPresetsSaved={(presets) => {
+              if (loadedSettingsRef.current) {
+                loadedSettingsRef.current.routing_presets = JSON.parse(JSON.stringify(presets))
+              }
+            }}
           />
       </div>
 
@@ -1059,6 +1081,32 @@ export default function Settings({ notify, status, refresh }: Props) {
         handleSaveAuth={handleSaveAuth}
         notify={notify}
         refresh={refresh}
+        onAuthStateUpdated={(enabled) => {
+          setSettings((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  auth: {
+                    password_hash: prev.auth?.password_hash ?? '',
+                    salt: prev.auth?.salt ?? '',
+                    session_secret: prev.auth?.session_secret ?? '',
+                    ...prev.auth,
+                    enabled,
+                  },
+                }
+              : prev
+          )
+          if (loadedSettingsRef.current) {
+            const prevAuth = loadedSettingsRef.current.auth
+            loadedSettingsRef.current.auth = {
+              password_hash: prevAuth?.password_hash ?? '',
+              salt: prevAuth?.salt ?? '',
+              session_secret: prevAuth?.session_secret ?? '',
+              ...prevAuth,
+              enabled,
+            }
+          }
+        }}
       />
 
       {/* УПРАВЛЕНИЕ ПАРКОМ (FLEET) */}

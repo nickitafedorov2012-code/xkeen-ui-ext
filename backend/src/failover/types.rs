@@ -80,12 +80,22 @@ pub async fn perform_canary_download_detailed(
         return Err(format!("Неверный HTTP-статус Canary: {} (ожидался 200 OK)", status.as_u16()));
     }
 
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return Err(format!("Сбой чтения данных полезной нагрузки Canary: {e}")),
-    };
+    let mut resp = resp;
+    let mut bytes_len: u64 = 0;
+    while bytes_len < chunk_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                bytes_len = bytes_len.saturating_add(chunk.len() as u64);
+                if bytes_len >= chunk_bytes {
+                    bytes_len = chunk_bytes;
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("Сбой чтения данных полезной нагрузки Canary: {e}")),
+        }
+    }
 
-    let bytes_len = bytes.len() as u64;
     let duration_ms = start.elapsed().as_millis().max(1) as u64;
     let duration_secs = duration_ms as f64 / 1000.0;
     let speed_kbps = ((bytes_len as f64 * 8.0) / duration_secs) / 1000.0;
@@ -159,31 +169,31 @@ pub fn select_scouting_window(
         return (servers.to_vec(), 0);
     }
 
-    // Разделяем на ранее успешные (ping > 0) и остальные
-    let mut successful: Vec<Server> = Vec::new();
+    // Разделяем на ранее успешные (ping > 0) и остальные (кэшируем ping до сортировки для стабильного Ord, BUG-198)
+    let mut successful: Vec<(Server, i64)> = Vec::new();
     let mut others: Vec<Server> = Vec::new();
 
     for s in servers {
         let p = crate::mihomo::cached_ping(&s.id).unwrap_or(s.ping_ms);
         if p > 0 {
-            successful.push(s.clone());
+            successful.push((s.clone(), p));
         } else {
             others.push(s.clone());
         }
     }
-    successful.sort_by_key(|s| crate::mihomo::cached_ping(&s.id).unwrap_or(s.ping_ms));
+    successful.sort_by_key(|(_, p)| *p);
 
     let mut result = Vec::with_capacity(window_size);
 
     // До половины окна (до window_size / 2) берем из ранее успешных нод
     let max_success = (window_size / 2).min(successful.len());
-    for s in successful.iter().take(max_success) {
+    for (s, _) in successful.iter().take(max_success) {
         result.push(s.clone());
     }
 
     // Оставшиеся ноды: собираем список кандидатов для round-robin
     let mut rr_candidates = Vec::new();
-    for s in successful.iter().skip(max_success) {
+    for (s, _) in successful.iter().skip(max_success) {
         rr_candidates.push(s.clone());
     }
     for s in &others {

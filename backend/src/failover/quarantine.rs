@@ -148,9 +148,28 @@ pub async fn save_quarantine_to_file(
 
 static QUARANTINE_SAVE_SEQ: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
-/// Асинхронное фоновое сохранение снимка карантина (M-09: строгий порядок поколений)
-pub fn spawn_quarantine_save(snapshot: std::collections::HashMap<String, PersistentQuarantineEntry>) {
-    let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+/// BUG-169: безопасный расчёт оставшегося времени карантина.
+/// При холодном старте без NTP (`now < 1_700_000_000`) или если `quarantined_at > now + 300`,
+/// ограничиваем `remaining_secs <= duration_secs`, чтобы не блокировать узел на 56 лет.
+fn effective_remaining_secs(entry: &PersistentQuarantineEntry, now: u64) -> Option<u64> {
+    let until = entry.quarantined_at.saturating_add(entry.duration_secs);
+    if now >= until {
+        return None;
+    }
+    let raw_rem = until.saturating_sub(now);
+    let capped = if now < 1_700_000_000 || entry.quarantined_at > now.saturating_add(300) {
+        raw_rem.min(entry.duration_secs)
+    } else {
+        raw_rem
+    };
+    if capped == 0 { None } else { Some(capped) }
+}
+
+/// Асинхронное фоновое сохранение снимка карантина (M-09 / BUG-169: seq выделяется под SERVER_QUARANTINE.lock).
+pub fn spawn_quarantine_save_with_seq(
+    seq: u64,
+    snapshot: std::collections::HashMap<String, PersistentQuarantineEntry>,
+) {
     let path = get_quarantine_path();
     tokio::spawn(async move {
         let _file_guard = QUARANTINE_SAVE_LOCK.lock().await;
@@ -166,6 +185,12 @@ pub fn spawn_quarantine_save(snapshot: std::collections::HashMap<String, Persist
     });
 }
 
+#[allow(dead_code)]
+pub fn spawn_quarantine_save(snapshot: std::collections::HashMap<String, PersistentQuarantineEntry>) {
+    let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    spawn_quarantine_save_with_seq(seq, snapshot);
+}
+
 /// Инициализация подсистемы карантина при старте сервиса
 pub async fn init_quarantine_from_disk() -> Result<(), String> {
     let path = get_quarantine_path();
@@ -173,7 +198,7 @@ pub async fn init_quarantine_from_disk() -> Result<(), String> {
         Ok(entries) => {
             let total = entries.len();
             let now = current_unix_timestamp();
-            let active = entries.values().filter(|e| now < e.quarantined_at + e.duration_secs).count();
+            let active = entries.values().filter(|e| now < e.quarantined_at.saturating_add(e.duration_secs)).count();
             let mut q = SERVER_QUARANTINE.lock().await;
             *q = entries;
             crate::log_i!(
@@ -195,50 +220,62 @@ pub async fn init_quarantine_from_disk() -> Result<(), String> {
 }
 
 pub async fn is_quarantined(server_id: &str) -> bool {
-    let mut q = SERVER_QUARANTINE.lock().await;
-    let now = current_unix_timestamp();
-    if let Some(entry) = q.get(server_id) {
-        if now < entry.quarantined_at + entry.duration_secs {
-            true
-        } else {
-            // Не удаляем сразу fail_count, чтобы сохранялась история для прогрессивного бана.
-            // Полная амнистия наступает только через 12 часов непрерывной стабильности.
-            if now.saturating_sub(entry.quarantined_at) > QUARANTINE_AMNESTY_SECS {
+    let (res, evicted_snapshot) = {
+        let mut q = SERVER_QUARANTINE.lock().await;
+        let now = current_unix_timestamp();
+        if let Some(entry) = q.get(server_id) {
+            if effective_remaining_secs(entry, now).is_some() {
+                (true, None)
+            } else if now.saturating_sub(entry.quarantined_at) > QUARANTINE_AMNESTY_SECS {
                 q.remove(server_id);
+                let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                (false, Some((seq, q.clone())))
+            } else {
+                (false, None)
             }
-            false
+        } else {
+            (false, None)
         }
-    } else {
-        false
+    };
+    if let Some((seq, snap)) = evicted_snapshot {
+        spawn_quarantine_save_with_seq(seq, snap);
     }
+    res
 }
 
 pub async fn get_quarantine_remaining(server_id: &str) -> Option<u64> {
-    let mut q = SERVER_QUARANTINE.lock().await;
-    let now = current_unix_timestamp();
-    if let Some(entry) = q.get(server_id) {
-        if now < entry.quarantined_at + entry.duration_secs {
-            Some((entry.quarantined_at + entry.duration_secs) - now)
-        } else {
-            if now.saturating_sub(entry.quarantined_at) > QUARANTINE_AMNESTY_SECS {
+    let (res, evicted_snapshot) = {
+        let mut q = SERVER_QUARANTINE.lock().await;
+        let now = current_unix_timestamp();
+        if let Some(entry) = q.get(server_id) {
+            if let Some(rem) = effective_remaining_secs(entry, now) {
+                (Some(rem), None)
+            } else if now.saturating_sub(entry.quarantined_at) > QUARANTINE_AMNESTY_SECS {
                 q.remove(server_id);
+                let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                (None, Some((seq, q.clone())))
+            } else {
+                (None, None)
             }
-            None
+        } else {
+            (None, None)
         }
-    } else {
-        None
+    };
+    if let Some((seq, snap)) = evicted_snapshot {
+        spawn_quarantine_save_with_seq(seq, snap);
     }
+    res
 }
 
 pub async fn add_quarantine(server_id: &str, server_name: &str, reason: &str) -> u64 {
     let now = current_unix_timestamp();
-    let (duration_secs, snapshot) = {
+    let (duration_secs, seq, snapshot) = {
         let mut q = SERVER_QUARANTINE.lock().await;
         let prev_count = q.get(server_id)
             .filter(|e| now.saturating_sub(e.quarantined_at) <= QUARANTINE_AMNESTY_SECS)
             .map(|e| e.fail_count)
             .unwrap_or(0);
-        let fail_count = prev_count + 1;
+        let fail_count = prev_count.saturating_add(1);
         // Эскалация: 1-й сбой: 15 мин (900с), 2-й: 30 мин (1800с), 3-й+: максимум 1 час (3600с)
         // Строго по указанию пользователя: "больше часа не надо бана"
         let duration_secs = match fail_count {
@@ -253,9 +290,10 @@ pub async fn add_quarantine(server_id: &str, server_name: &str, reason: &str) ->
             duration_secs,
             reason: reason.to_string(),
         });
-        (duration_secs, q.clone())
+        let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        (duration_secs, seq, q.clone())
     };
-    spawn_quarantine_save(snapshot);
+    spawn_quarantine_save_with_seq(seq, snapshot);
     duration_secs
 }
 
@@ -267,13 +305,13 @@ pub async fn add_quarantine_with_duration(
 ) -> u64 {
     let now = current_unix_timestamp();
     let capped_duration = std::cmp::min(duration_secs, 3600);
-    let (duration, snapshot) = {
+    let (duration, seq, snapshot) = {
         let mut q = SERVER_QUARANTINE.lock().await;
         let prev_count = q.get(server_id)
             .filter(|e| now.saturating_sub(e.quarantined_at) <= QUARANTINE_AMNESTY_SECS)
             .map(|e| e.fail_count)
             .unwrap_or(0);
-        let fail_count = prev_count + 1;
+        let fail_count = prev_count.saturating_add(1);
         q.insert(server_id.to_string(), PersistentQuarantineEntry {
             server_name: server_name.to_string(),
             quarantined_at: now,
@@ -281,10 +319,34 @@ pub async fn add_quarantine_with_duration(
             duration_secs: capped_duration,
             reason: reason.to_string(),
         });
-        (capped_duration, q.clone())
+        let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        (capped_duration, seq, q.clone())
     };
-    spawn_quarantine_save(snapshot);
+    spawn_quarantine_save_with_seq(seq, snapshot);
     duration
+}
+
+pub(crate) fn active_quarantined_ids_at(
+    q: &std::collections::HashMap<String, PersistentQuarantineEntry>,
+    now: u64,
+    quarantine_enabled: bool,
+) -> std::collections::HashSet<String> {
+    if !quarantine_enabled {
+        return std::collections::HashSet::new();
+    }
+    q.iter()
+        .filter(|(_, v)| now < v.quarantined_at.saturating_add(v.duration_secs))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+pub async fn active_quarantined_ids(quarantine_enabled: bool) -> std::collections::HashSet<String> {
+    if !quarantine_enabled {
+        return std::collections::HashSet::new();
+    }
+    let q = SERVER_QUARANTINE.lock().await;
+    let now = current_unix_timestamp();
+    active_quarantined_ids_at(&q, now, true)
 }
 
 pub async fn get_zombie_servers() -> Vec<String> {
@@ -292,7 +354,7 @@ pub async fn get_zombie_servers() -> Vec<String> {
     let now = current_unix_timestamp();
     q.iter()
         .filter(|(_, v)| {
-            if now >= v.quarantined_at + v.duration_secs {
+            if now >= v.quarantined_at.saturating_add(v.duration_secs) {
                 return false;
             }
             let r = v.reason.to_lowercase();
@@ -305,35 +367,52 @@ pub async fn get_zombie_servers() -> Vec<String> {
 }
 
 pub async fn clear_quarantine(server_id: &str) {
-    let snapshot = {
+    let save = {
         let mut q = SERVER_QUARANTINE.lock().await;
-        q.remove(server_id);
-        q.clone()
+        // BUG-169: не пишем на flash, если записи не было.
+        if q.remove(server_id).is_some() {
+            let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Some((seq, q.clone()))
+        } else {
+            None
+        }
     };
-    spawn_quarantine_save(snapshot);
+    if let Some((seq, snapshot)) = save {
+        spawn_quarantine_save_with_seq(seq, snapshot);
+    }
 }
 
 pub async fn clear_all_quarantine() {
-    let snapshot = {
+    let save = {
         let mut q = SERVER_QUARANTINE.lock().await;
-        q.clear();
-        q.clone()
+        // BUG-169: не пишем на flash, если карантин уже пуст.
+        if !q.is_empty() {
+            q.clear();
+            let seq = QUARANTINE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Some((seq, q.clone()))
+        } else {
+            None
+        }
     };
-    spawn_quarantine_save(snapshot);
+    if let Some((seq, snapshot)) = save {
+        spawn_quarantine_save_with_seq(seq, snapshot);
+    }
 }
 
 pub async fn quarantine_status() -> Vec<QuarantineInfo> {
     let mut q = SERVER_QUARANTINE.lock().await;
     let now = current_unix_timestamp();
-    q.retain(|_, v| now < v.quarantined_at + v.duration_secs || now.saturating_sub(v.quarantined_at) <= QUARANTINE_AMNESTY_SECS);
+    q.retain(|_, v| effective_remaining_secs(v, now).is_some() || now.saturating_sub(v.quarantined_at) <= QUARANTINE_AMNESTY_SECS);
     let mut res: Vec<QuarantineInfo> = q.iter()
-        .filter(|(_, v)| now < v.quarantined_at + v.duration_secs)
-        .map(|(id, v)| QuarantineInfo {
-            server_id: id.clone(),
-            server_name: if v.server_name.is_empty() { id.clone() } else { v.server_name.clone() },
-            fail_count: v.fail_count,
-            remaining_secs: (v.quarantined_at + v.duration_secs).saturating_sub(now),
-            reason: v.reason.clone(),
+        .filter_map(|(id, v)| {
+            let remaining_secs = effective_remaining_secs(v, now)?;
+            Some(QuarantineInfo {
+                server_id: id.clone(),
+                server_name: if v.server_name.is_empty() { id.clone() } else { v.server_name.clone() },
+                fail_count: v.fail_count,
+                remaining_secs,
+                reason: v.reason.clone(),
+            })
         })
         .collect();
     res.sort_by_key(|a| a.remaining_secs);
@@ -374,5 +453,101 @@ mod quarantine_test_helpers {
             q.clone()
         };
         save_quarantine_to_file(&path, &snapshot).await
+    }
+}
+
+#[cfg(test)]
+mod wave1_quarantine_tests {
+    use super::*;
+
+    #[test]
+    fn regression_bug_032_active_quarantined_ids_excludes_amnesty_and_disabled() {
+        let mut map = std::collections::HashMap::new();
+        let now = 10_000u64;
+        // Активный карантин
+        map.insert(
+            "active_node".to_string(),
+            PersistentQuarantineEntry {
+                server_name: "Active".to_string(),
+                quarantined_at: now - 100,
+                fail_count: 1,
+                duration_secs: 900,
+                reason: "timeout".to_string(),
+            },
+        );
+        // Истёкший карантин, находящийся в 12-часовой амнистии
+        map.insert(
+            "amnesty_node".to_string(),
+            PersistentQuarantineEntry {
+                server_name: "Amnesty".to_string(),
+                quarantined_at: now - 1000,
+                fail_count: 1,
+                duration_secs: 900,
+                reason: "timeout".to_string(),
+            },
+        );
+
+        let enabled = active_quarantined_ids_at(&map, now, true);
+        assert!(enabled.contains("active_node"));
+        assert!(!enabled.contains("amnesty_node"));
+
+        let disabled = active_quarantined_ids_at(&map, now, false);
+        assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn regression_bug_169_clock_skew_caps_remaining_to_duration() {
+        let e = PersistentQuarantineEntry {
+            server_name: "S1".into(),
+            quarantined_at: 1_780_000_000,
+            fail_count: 1,
+            duration_secs: 900,
+            reason: "timeout".into(),
+        };
+        // Холодный старт роутера без NTP (1970 год) — не 56 лет, а <= duration_secs.
+        assert_eq!(effective_remaining_secs(&e, 120), Some(900));
+        // Часы отстали на час относительно quarantined_at.
+        assert_eq!(effective_remaining_secs(&e, 1_780_000_000 - 3600), Some(900));
+        // Нормальный ход времени.
+        assert_eq!(effective_remaining_secs(&e, 1_780_000_100), Some(800));
+        assert_eq!(effective_remaining_secs(&e, 1_780_000_900), None);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_169_noop_clear_does_not_bump_save_seq() {
+        let before = QUARANTINE_SAVE_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        clear_quarantine("__bug_169_nonexistent_server__").await;
+        let after = QUARANTINE_SAVE_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(before, after, "no-op clear_quarantine must not bump QUARANTINE_SAVE_SEQ");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_034_quarantine_saturating_add_no_overflow() {
+        let key = "__bug_034_overflow_test_node__";
+        {
+            let mut q = SERVER_QUARANTINE.lock().await;
+            q.insert(
+                key.to_string(),
+                PersistentQuarantineEntry {
+                    server_name: "OverflowNode".to_string(),
+                    quarantined_at: u64::MAX - 10,
+                    fail_count: u32::MAX,
+                    duration_secs: 900,
+                    reason: "zombie blackhole".to_string(),
+                },
+            );
+        }
+
+        let zombies = get_zombie_servers().await;
+        assert!(zombies.iter().any(|id| id == key));
+
+        let status = quarantine_status().await;
+        let info = status.iter().find(|i| i.server_id == key).expect("entry must be present");
+        assert!(info.remaining_secs > 0);
+
+        {
+            let mut q = SERVER_QUARANTINE.lock().await;
+            q.remove(key);
+        }
     }
 }

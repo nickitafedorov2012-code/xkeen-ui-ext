@@ -4,6 +4,26 @@ use std::time::{Duration, Instant};
 use crate::config::VkTurnConfig;
 use super::*;
 
+/// Лимиты размеров runtime-коллекций для защиты от раздувания RAM потоком событий (BUG-201).
+pub const MAX_WAN_STREAMS: usize = 32;
+pub const MAX_DTLS_TRACKED_WORKERS: usize = (MAX_WORKERS as usize) * 2;
+
+/// Единый источник актуального `peer` с приоритетом `active_profile(cfg)` над legacy `cfg.peer` (BUG-206).
+pub fn effective_peer(cfg: &VkTurnConfig) -> &str {
+    active_profile(cfg)
+        .map(|p| p.peer.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.peer.trim())
+}
+
+/// Единый источник актуального `password` с приоритетом `active_profile(cfg)` над legacy `cfg.password` (BUG-206).
+pub fn effective_password(cfg: &VkTurnConfig) -> &str {
+    active_profile(cfg)
+        .map(|p| p.password.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.password.as_str())
+}
+
 /// Аргументы передаются МАССИВОМ, без shell — никакой подстановки команд. Пароля здесь нет:
 /// он уходит в `CSQTT_PASSWORD` (см. client_env).
 pub fn build_client_args_with_hashes(cfg: &VkTurnConfig, hashes: &[String]) -> Vec<String> {
@@ -36,29 +56,8 @@ pub fn build_client_args_for_uds_with_transport_and_salt(
     salt: &str,
 ) -> Vec<String> {
     let tr = if transport.eq_ignore_ascii_case("tcp") { "tcp" } else { "udp" };
-    let (auth_mode, hash_mode) = if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "vk_teams" {
-        ("vk_teams", "manual")
-    } else if cfg.auth_mode == "manual" {
-        let hm = normalize_vk_hash_mode(&cfg.vk_hash_mode);
-        let am = normalize_vk_auth_mode(&cfg.vk_auth_mode);
-        if hm == "auto_js" {
-            ("vkcalls", "manual")
-        } else {
-            (if am == "auto_js" { "vkcalls" } else { am }, hm)
-        }
-    } else {
-        let am = normalize_vk_auth_mode(&cfg.vk_auth_mode);
-        let hm = if am == "auto_js" {
-            "auto_js"
-        } else {
-            normalize_vk_hash_mode(&cfg.vk_hash_mode)
-        };
-        (am, hm)
-    };
-    let peer = active_profile(cfg)
-        .map(|p| p.peer.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.peer.trim());
+    let (auth_mode, hash_mode) = resolve_effective_auth_modes(cfg);
+    let peer = effective_peer(cfg);
     let mut args = vec![
         "-peer".into(),
         peer.to_string(),
@@ -178,7 +177,7 @@ pub fn build_client_args(cfg: &VkTurnConfig) -> Vec<String> {
 pub fn client_env_with_hashes(cfg: &VkTurnConfig, _hashes: &[String], _salt: &str) -> Vec<(&'static str, String)> {
     vec![
         ("CSQTT_EVENTS", "1".into()),
-        ("CSQTT_PASSWORD", cfg.password.clone()),
+        ("CSQTT_PASSWORD", effective_password(cfg).to_string()),
         ("CSQTT_TRAFFIC_DIAGNOSTICS", "1".into()),
     ]
 }
@@ -483,7 +482,7 @@ pub fn should_fallback_to_tcp(
     if elapsed < Duration::from_secs(25) {
         return false;
     }
-    (dtls_fallback >= 2 && dtls_ok == 0) || (dtls_fallback >= 3 && dtls_ok * 2 < dtls_fallback)
+    (dtls_fallback >= 2 && dtls_ok == 0) || (dtls_fallback >= 3 && dtls_ok.saturating_mul(2) < dtls_fallback)
 }
 
 fn set_connected(rt: &mut VkTurnRuntime) {
@@ -690,7 +689,7 @@ pub fn apply_log_line_with_source(
     LineEffect::None
 }
 
-fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now: Instant) -> LineEffect {
+pub(super) fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now: Instant) -> LineEffect {
     match kind {
         "READY" => {
             rt.connected_streams = rt.connected_streams.max(1);
@@ -726,13 +725,17 @@ fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now
                 || lower.contains("established")
                 || lower.contains("success");
             if is_fail {
-                if !rt.dtls_ok_workers.contains(&worker) {
+                if !rt.dtls_ok_workers.contains(&worker)
+                    && rt.dtls_fallback_workers.len() < MAX_DTLS_TRACKED_WORKERS
+                {
                     rt.dtls_fallback_workers.insert(worker);
                     rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
                 }
             } else if is_ok {
                 rt.dtls_fallback_workers.remove(&worker);
-                rt.dtls_ok_workers.insert(worker);
+                if rt.dtls_ok_workers.len() < MAX_DTLS_TRACKED_WORKERS {
+                    rt.dtls_ok_workers.insert(worker);
+                }
                 rt.dtls_ok_streams = rt.dtls_ok_workers.len() as u32;
                 rt.dtls_fallback_streams = rt.dtls_fallback_workers.len() as u32;
             }
@@ -750,14 +753,16 @@ fn apply_event(rt: &mut VkTurnRuntime, kind: &str, json: &serde_json::Value, now
             if let Some(ws) = json.get("wan_streams").and_then(|v| v.as_object()) {
                 rt.wan_streams = ws
                     .iter()
+                    .take(MAX_WAN_STREAMS)
                     .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n as i32)))
                     .collect();
             }
             // Не сбрасываем connected_streams в 0 при битом JSON (без поля active).
+            // BUG-058: НЕ вызываем rt.worker_recovery.observe() здесь (иначе 1-секундные STATS
+            // поглощают RestartDegraded и выставляют 300с кулдаун до 10-секундного тика supervise).
             if let Some(active_raw) = json.get("active").and_then(|v| v.as_i64()) {
                 let active = active_raw.max(0) as u32;
                 rt.connected_streams = active;
-                rt.worker_recovery.observe(active, rt.target_workers, now);
                 if active > 0 {
                     rt.network_suspect = false;
                     set_connected(rt);
@@ -938,6 +943,8 @@ pub fn redact_line(line: &str) -> String {
     static RE_KV_SEC: OnceLock<regex_lite::Regex> = OnceLock::new();
     static RE_HASHES: OnceLock<regex_lite::Regex> = OnceLock::new();
     static RE_IPV4: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_CSQTT: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_BEARER: OnceLock<regex_lite::Regex> = OnceLock::new();
 
     let links = RE_LINKS.get_or_init(|| regex_lite::Regex::new(r"(call/join/)([A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]*").unwrap());
     let vk1a = RE_VK1A.get_or_init(|| regex_lite::Regex::new(r"vk1\.a\.[A-Za-z0-9_\-\.]+").unwrap());
@@ -952,6 +959,10 @@ pub fn redact_line(line: &str) -> String {
     let ipv4 = RE_IPV4.get_or_init(|| regex_lite::Regex::new(r"\b(\d{1,3}\.\d{1,3})\.(\d{1,3}\.\d{1,3})\b").unwrap());
 
     let out = links.replace_all(line, "$1$2…");
+    let csqtt = RE_CSQTT.get_or_init(|| regex_lite::Regex::new(r#"(?i)csqtt://[^\s\]\)"']+"#).unwrap());
+    let bearer = RE_BEARER.get_or_init(|| regex_lite::Regex::new(r"(?i)(\bBearer\s+)[A-Za-z0-9_\-\.~\+/=]+").unwrap());
+    let out = csqtt.replace_all(&out, "csqtt://<скрыто>");
+    let out = bearer.replace_all(&out, "${1}[REDACTED]");
     let out = vk1a.replace_all(&out, "vk1.a.***");
     let out = bootstrap.replace_all(&out, "VK_JS_BOOTSTRAP:<скрыто>");
     let out = json_sec.replace_all(&out, "${1}[REDACTED]${3}");
@@ -1294,27 +1305,10 @@ pub fn remove_rules(yaml: &str) -> String {
 
 pub const IPT_COMMENT: &str = "xkeen-route-vkturn";
 
-fn ipv4_in_cidr(ip: Ipv4Addr, cidr: &str) -> bool {
-    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
-        return false;
-    };
-    let (Ok(net), Ok(prefix)) = (net_str.parse::<Ipv4Addr>(), prefix_str.parse::<u32>()) else {
-        return false;
-    };
-    if prefix == 0 {
-        return true;
-    }
-    if prefix > 32 {
-        return false;
-    }
-    let mask = !0u32 << (32 - prefix);
-    (u32::from(ip) & mask) == (u32::from(net) & mask)
-}
-
 /// Адреса, к которым клиент подключается сам. Только константы и разобранные Ipv4Addr — без инъекций.
 pub fn exempt_destinations(peer_ipv4: Option<Ipv4Addr>, turn_ips: &BTreeSet<Ipv4Addr>) -> Vec<String> {
     let mut v: Vec<String> = VK_NETWORK_CIDRS.iter().map(|c| c.to_string()).collect();
-    let in_vk_subnet = |ip: &Ipv4Addr| VK_NETWORK_CIDRS.iter().any(|cidr| ipv4_in_cidr(*ip, cidr));
+    let in_vk_subnet = |ip: &Ipv4Addr| VK_NETWORK_CIDRS.iter().any(|cidr| super::ipv4_in_cidr(*ip, cidr));
     for ip in turn_ips.iter().filter(|ip| !in_vk_subnet(ip)) {
         v.push(format!("{ip}/32"));
     }
@@ -1394,7 +1388,10 @@ done"#
 async fn run_sh(script: &str) {
     #[cfg(target_os = "linux")]
     {
-        let _ = tokio::process::Command::new("sh").arg("-c").arg(script).output().await;
+        // BUG-085: kill_on_drop(true) + 10s timeout, чтобы зависший iptables -w не вешал stop()/restart()
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(script).kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1636,14 +1633,28 @@ mod tun_sys {
         let mut payload = [1u8];
         let mut iov = libc::iovec { iov_base: payload.as_mut_ptr().cast(), iov_len: 1 };
         let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-        let mut control = vec![0u8; space];
+        // Выровненный по libc::cmsghdr буфер (защита от UB на aarch64/mips — BUG-207).
+        #[repr(C)]
+        union CmsgBuf {
+            _align: libc::cmsghdr,
+            buf: [u8; 64],
+        }
+        if space > std::mem::size_of::<CmsgBuf>() {
+            return Err(std::io::Error::other(format!(
+                "CMSG_SPACE ({space}) превышает размер CmsgBuf"
+            )));
+        }
+        let mut control = CmsgBuf { buf: [0u8; 64] };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_control = unsafe { control.buf.as_mut_ptr().cast() };
         msg.msg_controllen = space as _;
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(std::io::Error::other("CMSG_FIRSTHDR вернул null"));
+            }
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
@@ -1883,14 +1894,25 @@ mod vk_teams_tests {
     use super::*;
 
     #[test]
+    fn regression_bug_122_redact_line_masks_csqtt_link_and_bearer() {
+        let a = redact_line("profile csqtt://SecretPw@95.164.10.20:46000 applied");
+        assert!(!a.contains("SecretPw") && !a.contains("95.164"), "{a}");
+        assert!(a.contains("csqtt://<скрыто>"), "{a}");
+        let b = redact_line("Authorization: Bearer abc.DEF-123_xyz");
+        assert!(!b.contains("abc.DEF-123_xyz") && b.contains("Bearer [REDACTED]"), "{b}");
+    }
+
+    #[test]
     fn vk_teams_validation_and_client_args_do_not_require_token_or_links() {
-        let mut cfg = VkTurnConfig::default();
-        cfg.vk_auth_mode = "vk_teams".to_string();
-        cfg.vk_hash_mode = "auto_js".to_string();
-        cfg.vk_token = None;
-        cfg.vk_js_bootstrap.clear();
-        cfg.links.clear();
-        cfg.peer = "144.31.78.99:46100".to_string();
+        let cfg = VkTurnConfig {
+            vk_auth_mode: "vk_teams".to_string(),
+            vk_hash_mode: "auto_js".to_string(),
+            vk_token: None,
+            vk_js_bootstrap: String::new(),
+            links: Vec::new(),
+            peer: "144.31.78.99:46100".to_string(),
+            ..VkTurnConfig::default()
+        };
 
         assert!(validate_auth_source(&cfg).is_ok());
         assert!(format_vk_js_bootstrap_stdin_line(&cfg).is_none());
@@ -1908,6 +1930,23 @@ mod vk_teams_tests {
         let auth_idx = args.iter().position(|a| a == "-vk-auth-mode").expect("-vk-auth-mode missing");
         assert_eq!(args.get(auth_idx + 1).map(String::as_str), Some("vk_teams"));
         assert!(!args.iter().any(|a| a == "-vk"), "vk_teams must not pass -vk hashes");
+    }
+
+    #[test]
+    fn regression_bug_212_tunnel_reuses_single_ipv4_in_cidr() {
+        let src = include_str!("tunnel.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(
+            !prod.contains("fn ipv4_in_cidr("),
+            "tunnel.rs must reuse super::ipv4_in_cidr instead of duplicating it"
+        );
+        let mut turn_ips = BTreeSet::new();
+        turn_ips.insert(Ipv4Addr::new(87, 240, 128, 10)); // inside VK CIDR
+        turn_ips.insert(Ipv4Addr::new(1, 2, 3, 4)); // outside VK CIDR
+        let exempt = exempt_destinations(Some(Ipv4Addr::new(9, 8, 7, 6)), &turn_ips);
+        assert!(!exempt.iter().any(|e| e == "87.240.128.10/32"));
+        assert!(exempt.iter().any(|e| e == "1.2.3.4/32"));
+        assert!(exempt.iter().any(|e| e == "9.8.7.6/32"));
     }
 }
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
 import { ToggleSwitch } from './ui/ToggleSwitch'
 import { IconRefresh } from './ui/Icons'
@@ -67,41 +67,82 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated, cu
   const [showAlpha, setShowAlpha] = useState(false)
   const [withoutGvisor, setWithoutGvisor] = useState(false)
   const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({})
+  const mountedRef = useRef(true)
+  const installResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const loadControllerRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (installResetTimerRef.current) {
+        clearTimeout(installResetTimerRef.current)
+        installResetTimerRef.current = null
+      }
+      if (loadControllerRef.current) {
+        loadControllerRef.current.abort()
+        loadControllerRef.current = null
+      }
+    }
+  }, [])
 
   const loadReleases = useCallback(async () => {
+    if (loadControllerRef.current) {
+      loadControllerRef.current.abort()
+    }
+    const controller = new AbortController()
+    loadControllerRef.current = controller
     setLoading(true)
     setFetchError(null)
     try {
-      const res = await apiGet<MihomoReleasesResponse>('mihomo/releases')
+      const res = await apiGet<MihomoReleasesResponse>('mihomo/releases', controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) return
       setData(res)
       if (!res?.current_version && !currentVersion) {
         try {
-          const st = await apiGet<{ mihomo_version?: string | null }>('status')
-          if (st?.mihomo_version) setFallbackVersion(st.mihomo_version)
+          const st = await apiGet<{ mihomo_version?: string | null }>('status', controller.signal)
+          if (mountedRef.current && !controller.signal.aborted && st?.mihomo_version) {
+            setFallbackVersion(st.mihomo_version)
+          }
         } catch {
           /* ignore secondary status error */
         }
       }
     } catch (e) {
+      if (!mountedRef.current || controller.signal.aborted) return
       const msg = e instanceof Error ? e.message : 'Ошибка загрузки релизов Mihomo'
       setFetchError(msg)
       notify(msg, true)
       if (!currentVersion) {
         try {
-          const st = await apiGet<{ mihomo_version?: string | null }>('status')
-          if (st?.mihomo_version) setFallbackVersion(st.mihomo_version)
+          const st = await apiGet<{ mihomo_version?: string | null }>('status', controller.signal)
+          if (mountedRef.current && !controller.signal.aborted && st?.mihomo_version) {
+            setFallbackVersion(st.mihomo_version)
+          }
         } catch {
           /* ignore secondary status error */
         }
       }
     } finally {
-      setLoading(false)
+      if (mountedRef.current && !controller.signal.aborted) {
+        setLoading(false)
+      }
     }
   }, [notify, currentVersion])
 
   useEffect(() => {
-    if (!isOpen) return
-    loadReleases()
+    if (!isOpen) {
+      if (installResetTimerRef.current) {
+        clearTimeout(installResetTimerRef.current)
+        installResetTimerRef.current = null
+      }
+      if (loadControllerRef.current) {
+        loadControllerRef.current.abort()
+        loadControllerRef.current = null
+      }
+      return
+    }
+    void loadReleases()
   }, [isOpen, loadReleases])
 
   useEffect(() => {
@@ -129,15 +170,22 @@ export default function MihomoCoreModal({ isOpen, onClose, notify, onUpdated, cu
         without_gvisor: withoutGvisor && !data?.tun_enabled,
       })
 
+      if (!mountedRef.current) return
       setStage(`Ядро Mihomo ${res.version || tag} успешно установлено!`)
       notify(res.message || `Ядро Mihomo обновлено до ${tag}`)
       if (onUpdated) onUpdated()
       await loadReleases()
-      setTimeout(() => {
-        setInstallingTag(null)
-        setStage('')
+      if (!mountedRef.current) return
+      if (installResetTimerRef.current) clearTimeout(installResetTimerRef.current)
+      installResetTimerRef.current = setTimeout(() => {
+        installResetTimerRef.current = null
+        if (mountedRef.current) {
+          setInstallingTag(null)
+          setStage('')
+        }
       }, 1800)
     } catch (e) {
+      if (!mountedRef.current) return
       notify(e instanceof Error ? e.message : 'Ошибка установки ядра Mihomo', true)
       setInstallingTag(null)
       setStage('')

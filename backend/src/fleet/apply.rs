@@ -32,17 +32,20 @@ pub fn apply_profile_to_config(
     let mut routing_changed = false;
     let mut vkturn_runtime_changed = false;
 
-    // 1. Ротация доверенных ключей (если заданы в подписанном манифесте)
+    // 1. Ротация доверенных ключей (если заданы и валидны в подписанном манифесте)
     if let Some(ref new_keys) = manifest.trusted_keys {
-        if !new_keys.is_empty() && cfg.fleet.trusted_keys != *new_keys {
+        if crate::fleet::manifest::validate_trusted_keys_map(new_keys).is_ok()
+            && cfg.fleet.trusted_keys != *new_keys
+        {
             cfg.fleet.trusted_keys = new_keys.clone();
             changed.push("fleet.trusted_keys".into());
         }
     }
 
     // 2. Подписки Mihomo (мобильные/RU-облачные провайдеры)
-    if !effective.profile.mihomo_subscriptions.is_empty() {
+    if !effective.profile.mihomo_subscriptions.is_empty() || !cfg.fleet.managed_providers.is_empty() {
         let mut sub_changed = false;
+        let old_managed = cfg.fleet.managed_providers.clone();
         let mut managed_ids = Vec::new();
         for sub in &effective.profile.mihomo_subscriptions {
             let pid = sub.id.trim();
@@ -86,6 +89,20 @@ pub fn apply_profile_to_config(
         }
         managed_ids.sort();
         managed_ids.dedup();
+        // Удаляем снятые с управления Fleet-провайдеры из mobile_provider_urls/hwids/mirrors
+        for old_pid in &old_managed {
+            if !managed_ids.iter().any(|m| m == old_pid) {
+                if cfg.mobile_provider_urls.remove(old_pid).is_some() {
+                    sub_changed = true;
+                }
+                if cfg.mobile_provider_hwids.remove(old_pid).is_some() {
+                    sub_changed = true;
+                }
+                if cfg.fleet.managed_provider_mirrors.remove(old_pid).is_some() {
+                    sub_changed = true;
+                }
+            }
+        }
         let before_mirrors_len = cfg.fleet.managed_provider_mirrors.len();
         cfg.fleet
             .managed_provider_mirrors
@@ -105,6 +122,7 @@ pub fn apply_profile_to_config(
     // 3. VK-туннель: подписки и параметры профиля
     if let Some(ref vk) = effective.profile.vkturn {
         let mut vk_sub_changed = false;
+        let old_managed_vk = cfg.fleet.managed_vkturn_subscriptions.clone();
         let mut managed_urls = Vec::new();
         for raw_url in &vk.subscriptions {
             let url = raw_url.trim();
@@ -126,6 +144,18 @@ pub fn apply_profile_to_config(
         }
         managed_urls.sort();
         managed_urls.dedup();
+        // Удаляем снятые с управления Fleet VK-подписки из cfg.vkturn.subscriptions
+        for old_url in &old_managed_vk {
+            if !managed_urls.iter().any(|u| u == old_url) {
+                let before = cfg.vkturn.subscriptions.len();
+                cfg.vkturn
+                    .subscriptions
+                    .retain(|s| s.url.trim() != old_url.trim());
+                if cfg.vkturn.subscriptions.len() != before {
+                    vk_sub_changed = true;
+                }
+            }
+        }
         if cfg.fleet.managed_vkturn_subscriptions != managed_urls {
             cfg.fleet.managed_vkturn_subscriptions = managed_urls;
             vk_sub_changed = true;
@@ -400,19 +430,6 @@ pub async fn apply_manifest(
     let (changed_sections, routing_changed, vkturn_runtime_changed) =
         apply_profile_to_config(tx.config_mut(), manifest, &effective);
 
-    // Обновляем метаданные FleetState
-    fleet_state.last_version = manifest.manifest_version;
-    fleet_state.last_payload_sha256 = verified.payload_sha256.clone();
-    fleet_state.last_issued_at = manifest.issued_at;
-    fleet_state.last_ok_at = current_unix_secs();
-    fleet_state.last_error = None;
-    fleet_state.client_status = effective.status;
-    fleet_state.client_message = effective.message.clone();
-    fleet_state.support_phone = effective.profile.support_phone.clone();
-    fleet_state.mirrors = manifest.mirrors.clone();
-    fleet_state.poll_min_minutes = manifest.poll.min_minutes;
-    fleet_state.poll_max_minutes = manifest.poll.max_minutes;
-
     // Для каждого управляемого провайдера без файла providers/{pid}.yaml готовим заглушку
     let mut stub_added = false;
     let prov_dir = std::path::Path::new(&tx.config().mihomo.config_path)
@@ -428,14 +445,39 @@ pub async fn apply_manifest(
     }
 
     let (ensured_yaml_opt, yaml_changed) = if let Some(ref yb) = yaml_before {
-        let (ensured, chg) = ensure_fleet_providers_in_yaml(yb, tx.config());
+        let (mut ensured, mut chg) = ensure_fleet_providers_in_yaml(yb, tx.config());
+        for old_pid in &snapshot_before.fleet.managed_providers {
+            if !tx.config().fleet.managed_providers.iter().any(|m| m == old_pid) {
+                if let Ok(cleaned) = crate::routing::delete_provider_from_yaml(&ensured, old_pid) {
+                    if cleaned != ensured {
+                        ensured = cleaned;
+                        chg = true;
+                    }
+                }
+            }
+        }
         (Some(ensured), chg)
     } else {
         (None, false)
     };
 
+    let update_fleet_state_success = |fs: &mut FleetState| {
+        fs.last_version = manifest.manifest_version;
+        fs.last_payload_sha256 = verified.payload_sha256.clone();
+        fs.last_issued_at = manifest.issued_at;
+        fs.last_ok_at = current_unix_secs();
+        fs.last_error = None;
+        fs.client_status = effective.status;
+        fs.client_message = effective.message.clone();
+        fs.support_phone = effective.profile.support_phone.clone();
+        fs.mirrors = manifest.mirrors.clone();
+        fs.poll_min_minutes = manifest.poll.min_minutes;
+        fs.poll_max_minutes = manifest.poll.max_minutes;
+    };
+
     if changed_sections.is_empty() && !yaml_changed && !stub_added {
         drop(tx);
+        update_fleet_state_success(fleet_state);
         return Ok(ApplyReport {
             manifest_version: manifest.manifest_version,
             changed_sections: Vec::new(),
@@ -463,6 +505,9 @@ pub async fn apply_manifest(
         tx.commit_without_reload().await?;
     }
 
+    // Мутируем fleet_state строго ПОСЛЕ успешного tx.commit_* (BUG-102).
+    update_fleet_state_success(fleet_state);
+
     if vkturn_runtime_changed {
         if vk_cfg_after.enabled {
             state.vkturn.restart(vk_cfg_after.clone(), state.clone()).await;
@@ -473,7 +518,10 @@ pub async fn apply_manifest(
     }
 
     // Отложенная проверка здоровья через 3 минуты (INV-3): если канал работал до, а после лёг — откат и bad_versions.
-    if was_healthy && (routing_changed || yaml_changed || vkturn_runtime_changed) {
+    let subs_changed = changed_sections
+        .iter()
+        .any(|s| s == "mihomo_subscriptions" || s == "vkturn.subscriptions");
+    if was_healthy && (routing_changed || yaml_changed || vkturn_runtime_changed || subs_changed) {
         let st_clone = state.clone();
         let bad_ver = manifest.manifest_version;
         let check_vk_after = vk_cfg_after.enabled;
@@ -746,6 +794,95 @@ mod tests {
         assert!(fs_state.last_error.as_deref().unwrap_or("").contains("v42"));
 
         mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_bug_046_apply_profile_removes_revoked_managed_subscriptions() {
+        let m1 = sample_manifest();
+        let eff1 = m1.resolve_for_client("cid-1");
+        let mut cfg = AppConfig::default();
+        let (chg1, _, _) = apply_profile_to_config(&mut cfg, &m1, &eff1);
+        assert!(chg1.contains(&"mihomo_subscriptions".to_string()));
+        assert!(chg1.contains(&"vkturn.subscriptions".to_string()));
+        assert!(cfg.mobile_provider_urls.contains_key("sub_a"));
+        assert!(cfg.vkturn.subscriptions.iter().any(|s| s.url == "https://disk.yandex.ru/i/vksub"));
+
+        // v2 replaces sub_a with sub_b and removes vksub
+        let mut m2 = sample_manifest();
+        m2.manifest_version = 6;
+        m2.defaults.mihomo_subscriptions = vec![FleetMihomoSub {
+            id: "sub_b".into(),
+            urls: vec!["https://disk.yandex.ru/i/def".into()],
+            send_hwid: false,
+        }];
+        m2.defaults.vkturn = Some(FleetVkTurnProfile {
+            subscriptions: vec![],
+            profile: None,
+        });
+        let eff2 = m2.resolve_for_client("cid-1");
+        let (chg2, _, _) = apply_profile_to_config(&mut cfg, &m2, &eff2);
+        assert!(chg2.contains(&"mihomo_subscriptions".to_string()));
+        assert!(chg2.contains(&"vkturn.subscriptions".to_string()));
+        assert!(!cfg.mobile_provider_urls.contains_key("sub_a"), "revoked sub_a must be removed");
+        assert!(cfg.mobile_provider_urls.contains_key("sub_b"));
+        assert!(cfg.vkturn.subscriptions.is_empty(), "revoked vksub must be removed");
+
+        // v3 revokes all mihomo_subscriptions (empty list)
+        let mut m3 = m2.clone();
+        m3.manifest_version = 7;
+        m3.defaults.mihomo_subscriptions.clear();
+        let eff3 = m3.resolve_for_client("cid-1");
+        let (chg3, _, _) = apply_profile_to_config(&mut cfg, &m3, &eff3);
+        assert!(chg3.contains(&"mihomo_subscriptions".to_string()));
+        assert!(!cfg.mobile_provider_urls.contains_key("sub_b"), "all managed subs must be removed");
+        assert!(cfg.fleet.managed_providers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn regression_bug_102_failed_commit_does_not_advance_fleet_state_last_version() {
+        let dir = std::env::temp_dir().join(format!("xr-fleet-bug102-{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+
+        let mut cfg = AppConfig::default();
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.mihomo.host = "127.0.0.1".into();
+        // Closed port so commit_and_reload fails
+        cfg.mihomo.port = 1;
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        std::fs::write(&yaml_path, "mixed-port: 7892\nproxy-providers:\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+        let config_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cfg)));
+        let state = AppState {
+            config: config_arc.clone(),
+            config_path: std::sync::Arc::new(cfg_path.clone()),
+            http: reqwest::Client::builder().timeout(Duration::from_millis(300)).build().unwrap(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(config_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let mut fs_state = FleetState {
+            last_version: 4,
+            ..Default::default()
+        };
+        let verified = VerifiedManifest {
+            key_id: "k1".into(),
+            payload_sha256: "a".repeat(64),
+            manifest: sample_manifest(), // manifest_version = 5
+        };
+
+        let res = apply_manifest(&state, &verified, "cid-1", &mut fs_state).await;
+        assert!(res.is_err(), "commit_and_reload must fail against closed Mihomo port");
+        assert_eq!(fs_state.last_version, 4, "last_version must NOT advance on failed commit");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

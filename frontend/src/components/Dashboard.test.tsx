@@ -4,42 +4,9 @@ import { createRoot } from 'react-dom/client'
 import Dashboard from './Dashboard'
 import * as api from '../api'
 import type { StatusInfo } from '../types'
+import { makeStatusInfo } from '../test/fixtures'
 
-// @ts-ignore
-globalThis.IS_REACT_ACT_ENVIRONMENT = true
-
-const baseStatus: any = {
-  version: '1.2.0',
-  uptime_seconds: 3600,
-  mihomo_running: true,
-  refresh_interval_sec: 10,
-  active_server: {
-    id: 'srv_main_vps',
-    name: 'Main VPS Node',
-    protocol: 'vless',
-    host: '1.2.3.4',
-    port: 443,
-    ping_ms: 45,
-  },
-  router: {
-    model: 'Keenetic Hero 4G+',
-    version: '4.2.1',
-    memory_free_mb: 120,
-    memory_total_mb: 256,
-  },
-  failover: {
-    enabled: true,
-    ping_threshold_ms: 300,
-    priority_server: 'srv_main_vps',
-    priority_chain: ['srv_main_vps', 'srv_backup_bs'],
-    auto_restore_priority: true,
-    interval_secs: 15,
-    active_tier: 1,
-    smart_failover_enabled: true,
-    whitelist_episode_bytes: 0,
-    zombie_servers: [],
-  },
-}
+const baseStatus: StatusInfo = makeStatusInfo()
 
 describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernization', () => {
   let container: HTMLDivElement | null = null
@@ -88,10 +55,10 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
   })
 
   it('renders Active Server Tier 2 (БС) badge with warning styling when on backup node', async () => {
-    const tier2Status: any = {
+    const tier2Status: StatusInfo = {
       ...baseStatus,
       failover: {
-        ...baseStatus.failover!,
+        ...baseStatus.failover,
         active_tier: 2,
         whitelist_episode_bytes: 14500000,
       },
@@ -133,10 +100,10 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
   })
 
   it('eradicates generic reserves counter and fake (10 мин) zombie counter', async () => {
-    const zombieStatus: any = {
+    const zombieStatus: StatusInfo = {
       ...baseStatus,
       failover: {
-        ...baseStatus.failover!,
+        ...baseStatus.failover,
         zombie_servers: ['srv_zombie_1', 'srv_zombie_2'],
       },
     }
@@ -170,10 +137,10 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
   })
 
   it('renders Whitelist Detector widget with honest cards, 1-click toggle, manual check and classifier modal', async () => {
-    const detectorStatus: any = {
+    const detectorStatus: StatusInfo = {
       ...baseStatus,
       failover: {
-        ...baseStatus.failover!,
+        ...baseStatus.failover,
         whitelist_detector: {
           enabled: true,
           monitored_provider: 'Geodema',
@@ -186,6 +153,7 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
           exit_offline_count: 48,
           check_interval_mins: 10,
           auto_restore_vps: true,
+          exclude_ru_nodes: false,
         },
         whitelist_detector_status: {
           state: 'Normal',
@@ -229,12 +197,12 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
     expect(healthCard?.textContent).toContain('45 из 50 онлайн (10% оффлайн')
 
     // 4b. When monitored_total_nodes > total_nodes, verifies slice format
-    const detectorWithSlice: any = {
+    const detectorWithSlice: StatusInfo = {
       ...detectorStatus,
       failover: {
         ...detectorStatus.failover,
         whitelist_detector_status: {
-          ...detectorStatus.failover.whitelist_detector_status,
+          ...detectorStatus.failover.whitelist_detector_status!,
           total_nodes: 24,
           monitored_total_nodes: 95,
           online_nodes: 22,
@@ -278,7 +246,7 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
 
     await act(async () => {
       root!.render(
-        <Dashboard status={{ ...baseStatus, adblock: false }} notify={notifyMock} refresh={refreshMock} />,
+        <Dashboard status={{ ...baseStatus, adblock_enabled: false }} notify={notifyMock} refresh={refreshMock} />,
       )
     })
 
@@ -297,10 +265,10 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
   })
 
   it('shows monitoring-paused banner in Failover events log when failover.enabled is false (never green active banner)', async () => {
-    const disabledFailoverStatus: any = {
+    const disabledFailoverStatus: StatusInfo = {
       ...baseStatus,
       failover: {
-        ...baseStatus.failover!,
+        ...baseStatus.failover,
         enabled: false,
       },
     }
@@ -318,7 +286,7 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
 
   it('renders CTA buttons in empty active server card and omits RCI from top info strip', async () => {
     const switchTabMock = vi.fn()
-    const emptyServerStatus: any = {
+    const emptyServerStatus: StatusInfo = {
       ...baseStatus,
       active_server: null,
       rci: { host: '127.0.0.1', port: 79 },
@@ -379,5 +347,86 @@ describe('Dashboard Component — Failover Card 10-Point Audit & Tier Modernizat
       { ms: 42, ok: true },
       { ms: 55, ok: true },
     ])
+  })
+
+  it('keeps smart failover toggle disabled until refresh resolves to prevent rapid-click stale race', async () => {
+    let resolvePut!: (v: unknown) => void
+    let resolveRefresh!: () => void
+    const putSpy = vi.spyOn(api, 'apiPut').mockImplementation(
+      () => new Promise((resolve) => { resolvePut = resolve }),
+    )
+    const pendingRefresh = vi.fn(
+      () => new Promise<void>((resolve) => { resolveRefresh = resolve }),
+    )
+
+    await act(async () => {
+      root!.render(<Dashboard status={baseStatus} notify={notifyMock} refresh={pendingRefresh} />)
+    })
+
+    const toggle = container?.querySelector('[data-testid="dashboard-smart-failover-toggle"]') as HTMLButtonElement
+    expect(toggle.disabled).toBe(false)
+
+    // Первый клик запускает apiPut; повторный быстрый клик не должен отправлять второй запрос
+    await act(async () => {
+      toggle.click()
+      toggle.click()
+    })
+    expect(putSpy).toHaveBeenCalledTimes(1)
+    expect(toggle.disabled).toBe(true)
+
+    await act(async () => {
+      resolvePut({ success: true })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Пока refresh() не завершился, переключатель остаётся заблокированным
+    expect(pendingRefresh).toHaveBeenCalledTimes(1)
+    expect(toggle.disabled).toBe(true)
+
+    await act(async () => {
+      resolveRefresh()
+      await Promise.resolve()
+    })
+    expect(toggle.disabled).toBe(false)
+  })
+
+  it('does not show false-green AdGuard active state when /adguard/diagnostics fails', async () => {
+    vi.spyOn(api, 'apiGet').mockImplementation(async (path: string) => {
+      if (path === 'failover/events') return { events: [] }
+      if (path === 'devices') return { devices: [] }
+      if (path === '/adguard/status') return { running: true, protection_enabled: true }
+      if (path === '/adguard/diagnostics') return Promise.reject(new Error('504 Gateway Timeout'))
+      return {}
+    })
+
+    await act(async () => {
+      root!.render(<Dashboard status={{ ...baseStatus, adblock_enabled: true }} notify={notifyMock} refresh={refreshMock} />)
+    })
+
+    const aghBtn = container?.querySelector('[data-testid="dashboard-adguard-btn"]') as HTMLButtonElement
+    expect(aghBtn).toBeTruthy()
+    expect(aghBtn.getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('aborts in-flight dashboard polling AbortSignals on unmount', async () => {
+    const signals: AbortSignal[] = []
+    vi.spyOn(api, 'apiGet').mockImplementation((_path: string, signal?: AbortSignal) => {
+      if (signal) signals.push(signal)
+      return new Promise(() => {})
+    })
+
+    await act(async () => {
+      root!.render(<Dashboard status={baseStatus} notify={notifyMock} refresh={refreshMock} />)
+    })
+
+    expect(signals.length).toBeGreaterThan(0)
+    expect(signals.every((s) => !s.aborted)).toBe(true)
+
+    await act(async () => {
+      root!.unmount()
+    })
+    root = null
+    expect(signals.every((s) => s.aborted)).toBe(true)
   })
 })

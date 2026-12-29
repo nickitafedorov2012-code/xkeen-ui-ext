@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { apiGet, apiPost, validateEndpointData } from './api'
+import { apiDelete, apiGet, apiPost, apiPut, enqueueApiMutation, validateEndpointData } from './api'
 
 describe('api.ts hardening', () => {
   afterEach(() => {
@@ -106,5 +106,71 @@ describe('api.ts hardening', () => {
     await expect(pA).rejects.toMatchObject({ name: 'AbortError' })
     await expect(pB).resolves.toEqual({ ok: true, id: 2 })
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('serializes rapid toggles via enqueueApiMutation in click order even when earlier calls reject', async () => {
+    const order: string[] = []
+    let releaseFirst!: () => void
+
+    const p1 = enqueueApiMutation('toggle:key', () => {
+      order.push('start:1')
+      return new Promise<string>((resolve) => {
+        releaseFirst = () => {
+          order.push('end:1')
+          resolve('first')
+        }
+      })
+    })
+    const p2 = enqueueApiMutation('toggle:key', async () => {
+      order.push('run:2:fail')
+      throw new Error('boom')
+    })
+    const p3 = enqueueApiMutation('toggle:key', async () => {
+      order.push('run:3:ok')
+      return 'third'
+    })
+
+    await Promise.resolve()
+    // Вторая и третья мутации не должны запускаться до завершения первой
+    expect(order).toEqual(['start:1'])
+
+    releaseFirst()
+    await expect(p1).resolves.toBe('first')
+    await expect(p2).rejects.toThrow('boom')
+    await expect(p3).resolves.toBe('third')
+    expect(order).toEqual(['start:1', 'end:1', 'run:2:fail', 'run:3:ok'])
+  })
+
+  it('supports signal and timeoutMs on apiGet, apiPut, and apiDelete', async () => {
+    vi.useFakeTimers()
+    const signals: Array<AbortSignal | null | undefined> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        signals.push(init?.signal)
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted', 'AbortError'))
+          })
+        })
+      }),
+    )
+
+    const externalController = new AbortController()
+    const getP = apiGet('status', externalController.signal, 2500)
+    const putP = apiPut('settings', { ok: true }, undefined, 1500)
+    const delP = apiDelete('servers/1', undefined, undefined, 1000)
+
+    expect(signals).toHaveLength(3)
+    expect(signals.every((s) => s instanceof AbortSignal)).toBe(true)
+
+    vi.advanceTimersByTime(1000)
+    await expect(delP).rejects.toThrow('Роутер не ответил за 1 сек. Результат запроса пока неизвестен.')
+
+    vi.advanceTimersByTime(500)
+    await expect(putP).rejects.toThrow('Роутер не ответил за 2 сек. Результат запроса пока неизвестен.')
+
+    externalController.abort()
+    await expect(getP).rejects.toMatchObject({ name: 'AbortError' })
   })
 })

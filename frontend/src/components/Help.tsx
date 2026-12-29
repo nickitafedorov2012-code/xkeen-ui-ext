@@ -127,7 +127,7 @@ export default function Help({ status }: Props) {
             </h1>
             <P>
               Понятная инструкция по всем возможностям панели без сложного технического жаргона.
-              Установленная версия: <K>{status?.version || '1.17.2'}</K>.
+              Установленная версия: <K>{status?.version || '—'}</K>.
             </P>
           </div>
           <div style={{ minWidth: 240, flex: 1, maxWidth: 360 }}>

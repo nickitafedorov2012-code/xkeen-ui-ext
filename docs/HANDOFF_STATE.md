@@ -1,18 +1,21 @@
 # HANDOFF_STATE
 
-## [DONE] Fix 5 bugs from v1.18.1-beta.8 testing on 192.168.1.1
-
-### Completed:
-1. Bug 1: `backend/src/mihomo.rs`, `backend/src/main.rs`, `backend/src/mihomo_tests.rs` — auto-select `📞 VK-туннель [БС]` in `PROXY` & `🛡️ Whitelist` on startup/reload when `whitelist.enabled && vkturn.enabled`, plus `resolve_active_leaf` fallback to `🛡️ Whitelist`. Verified live on 192.168.1.1.
-2. Bug 2: `backend/src/api/routing/gaming.rs` — fixed `061-xkeen-bs.sh` to load `xt_comment`/`xt_connmark`, check real `xkeen-portfwd` signature (`xkeen-portfwd.conf` / `151:` / `0x5151`), and invoke `/opt/etc/ndm/netfilter.d/080-xkeen-portfwd.sh`. Verified live on 192.168.1.1.
-3. Bug 3: `backend/src/api/status.rs`, `backend/src/api/tests.rs`, `frontend/src/components/Header.tsx`, `frontend/src/components/Header.test.ts` — unified `resolve_effective_zapret_engine` across `/api/status`, `/api/zapret/status`, `/api/system/diagnostics`; disabled green highlight on Zapret header pill when `installed == false || running == false`. Verified live on 192.168.1.1.
-4. Bug 4: `backend/src/system.rs`, `backend/src/main.rs`, `backend/src/watchdog.rs`, `backend/src/api/system_ssh.rs` — log exit code + stderr on core start/restart failure; direct `mihomo` fallback when `/opt/etc/init.d/S05xkeen` is absent (no silent `/opt/sbin/xkeen -start/-restart`).
-5. Bug 5: `backend/src/multiwan/routing.rs`, `backend/src/direct_traffic.rs`, `backend/src/multiwan/tests.rs` — direct iptables restore in `070-xkeen-multiwan.sh` netfilter.d hook (no broken `curl` SIGILL), BusyBox `wget` in ifstatechanged.d, and new `075-xkeen-direct.sh` netfilter.d hook + commentless fallback.
-
-### Tests:
-- Frontend: `npm test` (59 files, 447/447 passed), `npm run build` (0 errors).
-- Backend on hermes-pc: `cargo test --offline` (1082/1082 passed), `aarch64-unknown-linux-musl` release built & deployed to 192.168.1.1 (backup `xr-20261225-230051-719`).
+## [DONE] Autonomous Overnight Full Stress-Test, Chaos Audit, Architectural Hardening & Live Verification
+- Completed: 2026-12-29T13:15+03:00
+- Full report: `docs/STRESS_TEST_MORNING_REPORT.md`
+- Verification Summary (100% GREEN, `192.168.2.1` completely untouched, NO git commit/push performed):
+  - **Frontend**: `npm test` **63/63 files, 493/493 tests passed**; `npm run build` (`tsc && vite build`) **0 errors, 0 warnings** (`index-C2-iuoJg.js`, `index-D7KqYDD9.css`).
+  - **Backend**: `cargo test -j 2 --offline -- --test-threads=4` **1262 passed; 0 failed; 0 ignored; 0 warnings**; `cargo clippy --all-targets` **EXIT 0**.
+  - **Cross-compile**: `cargo zigbuild --release --target aarch64-unknown-linux-musl` **EXIT 0** (`14,872,344` bytes / `14.18 MB`, SHA256 `6d9a7ed7e72666c1dc9752478764d138fa47c74ade70d1cd5a224be82ffc8d38`).
+  - **Test Router `192.168.1.1` Beta Deploy**:
+    - Panel backup created & verified: `xr-20261229-100738-901` (`/opt/backups/xkeen-route/xr-20261229-100738-901`), binary backup `/opt/sbin/xkeen-route.pre-beta.bak`.
+    - PID `29914` stable >120s, 0 panics, 0 unexpected shutdowns, RAM `9.6 MB`, FD `38`.
+    - Live 40-parallel API stress test: `1,235 ms`, **0 HTTP 5xx, 0 timeouts, 0 deadlocks**, **Flash Protection verified** (`config.json` mtime & SHA256 100% unchanged after 40 GETs).
+  - **Live Browser Visual & Layout Audit (`http://192.168.1.1:1001`, 1440x900)**:
+    - 0 console errors, 0 HTTP 4xx/5xx, `maxShiftPxOver2s = 0` (0 px layout shift), 0 `undefined`/`NaN`, strict 2-channel traffic (`Direct` + `БС`), truthful `Zapret`/`AdGuard` header pills.
 
 ## [NEXT]
-- Complete visual screenshot inspection of Zapret badge and 2+ min Multi-WAN log check on 192.168.1.1.
-- Wait for user version confirmation before any commit/release.
+- Present `docs/STRESS_TEST_MORNING_REPORT.md` to user and ask confirmation for commit & next beta tag (`v1.18.1-beta.15`).
+- Optional follow-up polish noted during live KN-3811 (`4.9-ndm-5`) router observation:
+  1. Make Multi-WAN `xt_dscp` rule (`-m dscp --dscp 0x3e`) optional/probed in `backend/src/multiwan/routing.rs` so kernels without `xt_dscp` do not log `[ERROR] [MULTI-WAN]` every 4s.
+  2. Align `SelfDiagnosticsCard.tsx` Zapret badge (`ГОТОВ` -> `НЕ УСТАНОВЛЕН` when `!installed`).

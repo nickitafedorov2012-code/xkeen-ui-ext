@@ -284,34 +284,86 @@ pub fn build_ipset_sync_commands(
     cmds
 }
 
+/// Формирует batch-скрипт для `ipset restore -!` (BUG-080: без N форков ipset).
+#[cfg(any(target_os = "linux", test))]
+pub fn build_ipset_restore_batch(
+    plan: &PolicyIsolationPlan,
+    existing_sets: &[&str],
+    excluded_cfg_ips: &[String],
+) -> String {
+    let cmds = build_ipset_sync_commands(plan, existing_sets, excluded_cfg_ips);
+    let mut lines = Vec::with_capacity(cmds.len());
+    for (args, _) in cmds {
+        lines.push(args.join(" "));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn sync_ipsets_linux(plan: &PolicyIsolationPlan, excluded_cfg_ips: &[String]) {
-    let Ok(out) = tokio::process::Command::new("ipset")
-        .args(["list", "-n"])
-        .output()
-        .await
-    else {
-        return;
+    use tokio::io::AsyncWriteExt;
+    const IPSET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let _nf_guard = crate::system::acquire_netfilter_lock().await;
+    let mut list_cmd = tokio::process::Command::new("ipset");
+    list_cmd.args(["list", "-n"]).kill_on_drop(true);
+    let out = match tokio::time::timeout(IPSET_TIMEOUT, list_cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            crate::log_w!("[POLICY-ISOLATION] ipset list -n ошибка запуска: {}", e);
+            return;
+        }
+        Err(_) => {
+            crate::log_w!("[POLICY-ISOLATION] ipset list -n таймаут ({:?})", IPSET_TIMEOUT);
+            return;
+        }
     };
     if !out.status.success() {
+        crate::log_w!(
+            "[POLICY-ISOLATION] ipset list -n завершился с ошибкой: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
         return;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let existing_sets: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let cmds = build_ipset_sync_commands(plan, &existing_sets, excluded_cfg_ips);
-    for (args, ignore_err) in cmds {
-        let res = tokio::process::Command::new("ipset")
-            .args(&args)
-            .output()
-            .await;
-        if !ignore_err {
-            if let Ok(o) = res {
-                if !o.status.success() {
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    crate::log_w!("[POLICY-ISOLATION] ipset {:?} ошибка: {}", args, err.trim());
-                }
-            }
+    let batch = build_ipset_restore_batch(plan, &existing_sets, excluded_cfg_ips);
+    if batch.is_empty() {
+        return;
+    }
+
+    let mut restore_cmd = tokio::process::Command::new("ipset");
+    restore_cmd
+        .args(["restore", "-!"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let Ok(mut child) = restore_cmd.spawn() else {
+        crate::log_w!("[POLICY-ISOLATION] не удалось запустить ipset restore -!");
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(batch.as_bytes()).await;
+    }
+    match tokio::time::timeout(IPSET_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(o)) if !o.status.success() => {
+            crate::log_w!(
+                "[POLICY-ISOLATION] ipset restore -! ошибка: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
         }
+        Ok(Err(e)) => {
+            crate::log_w!("[POLICY-ISOLATION] ipset restore -! ошибка ожидания: {}", e);
+        }
+        Err(_) => {
+            crate::log_w!("[POLICY-ISOLATION] ipset restore -! таймаут ({:?})", IPSET_TIMEOUT);
+        }
+        _ => {}
     }
 }
 
@@ -326,12 +378,18 @@ pub async fn sync_default_policy_isolation_with_data(
     devices: &[Device],
 ) {
     let Some(plan) = build_policy_isolation_plan(policies, devices) else {
-        let changed = set_cached_default_policy_ips(Vec::new());
-        if changed
-            && cfg.whitelist.enabled
-            && cfg.whitelist.strategy == crate::config::WhitelistStrategy::StrictXKeen
-        {
-            rebuild_and_reload_mihomo(state, cfg).await;
+        let prev = get_cached_default_policy_ips();
+        if !prev.is_empty() {
+            if cfg.whitelist.enabled
+                && cfg.whitelist.strategy == crate::config::WhitelistStrategy::StrictXKeen
+            {
+                // BUG-100: обновляем DEFAULT_POLICY_IPS только при успешном rebuild_and_reload_mihomo
+                if rebuild_and_reload_mihomo_with_ips(state, cfg, &[]).await.is_ok() {
+                    let _ = set_cached_default_policy_ips(Vec::new());
+                }
+            } else {
+                let _ = set_cached_default_policy_ips(Vec::new());
+            }
         }
         return;
     };
@@ -339,12 +397,22 @@ pub async fn sync_default_policy_isolation_with_data(
     let excluded_cfg_ips = crate::routing::resolve_excluded_whitelist_ips(cfg);
     sync_ipsets_linux(&plan, &excluded_cfg_ips).await;
 
-    let ips_changed = set_cached_default_policy_ips(plan.default_ips);
-    if ips_changed
-        && cfg.whitelist.enabled
-        && cfg.whitelist.strategy == crate::config::WhitelistStrategy::StrictXKeen
-    {
-        rebuild_and_reload_mihomo(state, cfg).await;
+    let mut normalized = plan.default_ips.clone();
+    normalized.sort();
+    normalized.dedup();
+    let prev = get_cached_default_policy_ips();
+    let ips_changed = prev != normalized;
+    if ips_changed {
+        if cfg.whitelist.enabled
+            && cfg.whitelist.strategy == crate::config::WhitelistStrategy::StrictXKeen
+        {
+            // BUG-100: фиксируем кэш только после Ok(()) от rebuild_and_reload_mihomo
+            if rebuild_and_reload_mihomo_with_ips(state, cfg, &normalized).await.is_ok() {
+                let _ = set_cached_default_policy_ips(normalized);
+            }
+        } else {
+            let _ = set_cached_default_policy_ips(normalized);
+        }
     }
 }
 
@@ -360,33 +428,46 @@ pub async fn sync_default_policy_isolation(state: &crate::AppState) {
     sync_default_policy_isolation_with_data(state, &cfg, &policies, &devices).await;
 }
 
-async fn rebuild_and_reload_mihomo(state: &crate::AppState, _cfg: &AppConfig) {
-    let Ok(mut tx) = crate::transaction::ConfigTx::begin(state).await else {
-        return;
-    };
+#[cfg(test)]
+async fn rebuild_and_reload_mihomo(state: &crate::AppState, cfg: &AppConfig) {
+    let cur = get_cached_default_policy_ips();
+    let _ = rebuild_and_reload_mihomo_with_ips(state, cfg, &cur).await;
+}
+
+async fn rebuild_and_reload_mihomo_with_ips(
+    state: &crate::AppState,
+    _cfg: &AppConfig,
+    default_ips: &[String],
+) -> Result<(), String> {
+    let mut tx = crate::transaction::ConfigTx::begin(state)
+        .await
+        .map_err(|e| e.to_string())?;
     if !(tx.config().whitelist.enabled
         && tx.config().whitelist.strategy == crate::config::WhitelistStrategy::StrictXKeen)
     {
-        return;
+        return Ok(());
     }
-    let Ok(raw_yaml) = tx.read_yaml().await else {
-        return;
-    };
-    let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) else {
-        return;
-    };
+    let raw_yaml = tx.read_yaml().await.map_err(|e| e.to_string())?;
+    let mut filters = tx.config().provider_filters.clone();
+    let (new_yaml, _) = crate::routing::apply_routing_with_filters_and_default_ips(
+        &raw_yaml,
+        tx.config(),
+        &mut filters,
+        default_ips,
+    )?;
     if new_yaml == raw_yaml {
-        return;
+        return Ok(());
     }
     if let Err(e) = tx.set_yaml(new_yaml) {
         crate::log_w!("[POLICY-ISOLATION] Сгенерированный YAML не прошёл валидацию, пропуск: {e}");
-        return;
+        return Err(e);
     }
     if let Err(e) = tx.commit_and_reload().await {
         crate::log_w!("[POLICY-ISOLATION] Ошибка commit_and_reload Mihomo: {e}");
-    } else {
-        crate::log_i!("[POLICY-ISOLATION] Правила изоляции default-политики обновлены в Mihomo");
+        return Err(e);
     }
+    crate::log_i!("[POLICY-ISOLATION] Правила изоляции default-политики обновлены в Mihomo");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -599,5 +680,100 @@ mod tests {
         assert_eq!(summary_ok.active_default_count, 0);
         assert!(!summary_ok.current_device_in_default);
         assert!(summary_ok.default_active_macs.is_empty());
+    }
+
+    #[test]
+    fn regression_bug_080_build_ipset_restore_batch_generates_single_stream() {
+        let policies = vec![
+            mk_policy("default", "Default", true),
+            mk_policy("xkeen", "xkeen", false),
+        ];
+        let devices = vec![
+            mk_device("aa:bb:cc:dd:ee:01", "192.168.1.10", "default"),
+            mk_device("aa:bb:cc:dd:ee:02", "192.168.1.20", "xkeen"),
+        ];
+        let plan = build_policy_isolation_plan(&policies, &devices).expect("plan");
+        let batch = build_ipset_restore_batch(&plan, &["user_exclude"], &[]);
+        assert!(batch.contains("add user_exclude 192.168.1.10 -exist\n"));
+        assert!(batch.contains("del user_exclude 192.168.1.20\n"));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_100_default_policy_cache_not_updated_when_mihomo_reload_fails() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = set_cached_default_policy_ips(Vec::new());
+        let dir = std::env::temp_dir().join(format!("xkeen-bug100-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml_path = dir.join("config.yaml");
+        let json_path = dir.join("config.json");
+        let base_yaml = "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,PROXY\n";
+        std::fs::write(&yaml_path, base_yaml).unwrap();
+
+        // Первый запуск: порт 1 (Mihomo недоступен) -> commit_and_reload падает -> кэш не обновляется
+        let mut cfg = AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".to_string();
+        cfg.mihomo.port = 1;
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.whitelist.enabled = true;
+        cfg.whitelist.strategy = crate::config::WhitelistStrategy::StrictXKeen;
+        crate::config::save(&json_path, &cfg).await.unwrap();
+
+        let config_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg.clone())));
+        let ag = Arc::new(crate::antigravity::AntigravityManager::new(config_arc.clone()));
+        let state = crate::AppState {
+            config: config_arc.clone(),
+            config_path: Arc::new(json_path.clone()),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let policies = vec![
+            mk_policy("default", "Default", true),
+            mk_policy("xkeen", "xkeen", false),
+        ];
+        let devices = vec![mk_device("aa:bb:cc:dd:ee:01", "192.168.1.55", "default")];
+
+        sync_default_policy_isolation_with_data(&state, &cfg, &policies, &devices).await;
+        assert!(
+            get_cached_default_policy_ips().is_empty(),
+            "кэш DEFAULT_POLICY_IPS не должен обновляться при сбое reload Mihomo"
+        );
+
+        // Второй запуск: поднимаем mock Mihomo (204 No Content) -> повторная синхронизация должна пройти и обновить кэш
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        cfg.mihomo.port = port;
+        crate::config::save(&json_path, &cfg).await.unwrap();
+        *config_arc.write().await = Arc::new(cfg.clone());
+
+        sync_default_policy_isolation_with_data(&state, &cfg, &policies, &devices).await;
+        assert_eq!(
+            get_cached_default_policy_ips(),
+            vec!["192.168.1.55".to_string()],
+            "после успешного reload кэш DEFAULT_POLICY_IPS обязан обновиться"
+        );
+
+        srv.abort();
+        let _ = set_cached_default_policy_ips(Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

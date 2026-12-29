@@ -12,7 +12,7 @@ describe('nodeParser', () => {
     expect(parsed?.raw.server).toBe('example.com')
     expect(parsed?.raw.port).toBe(443)
     expect(parsed?.raw.uuid).toBe('11111111-2222-3333-4444-555555555555')
-    expect(parsed?.raw['reality-opts']['public-key']).toBe('pubkey123')
+    expect(parsed?.raw['reality-opts']?.['public-key']).toBe('pubkey123')
     expect(parsed?.yaml).toContain('type: "vless"')
   })
 
@@ -61,8 +61,8 @@ describe('nodeParser', () => {
     const link = 'vless://uuid-ws@example.com:443?security=tls&type=ws&path=%2Fcustom&host=cdn.example.com#VlessWS'
     const parsed = parseProxyLink(link)
     expect(parsed).not.toBeNull()
-    expect(parsed?.raw['ws-opts'].path).toBe('/custom')
-    expect(parsed?.raw['ws-opts'].headers.Host).toBe('cdn.example.com')
+    expect(parsed?.raw['ws-opts']?.path).toBe('/custom')
+    expect(parsed?.raw['ws-opts']?.headers?.Host).toBe('cdn.example.com')
 
     const exported = exportServerToLink({
       name: parsed!.name,
@@ -75,15 +75,15 @@ describe('nodeParser', () => {
     expect(exported).toContain('host=cdn.example.com')
 
     const reparsed = parseProxyLink(exported)
-    expect(reparsed?.raw['ws-opts'].path).toBe('/custom')
-    expect(reparsed?.raw['ws-opts'].headers.Host).toBe('cdn.example.com')
+    expect(reparsed?.raw['ws-opts']?.path).toBe('/custom')
+    expect(reparsed?.raw['ws-opts']?.headers?.Host).toBe('cdn.example.com')
   })
 
   it('exports and roundtrips VLESS gRPC serviceName', () => {
     const link = 'vless://uuid-grpc@example.com:443?security=tls&type=grpc&serviceName=my-grpc-service#VlessGrpc'
     const parsed = parseProxyLink(link)
     expect(parsed).not.toBeNull()
-    expect(parsed?.raw['grpc-opts']['grpc-service-name']).toBe('my-grpc-service')
+    expect(parsed?.raw['grpc-opts']?.['grpc-service-name']).toBe('my-grpc-service')
 
     const exported = exportServerToLink({
       name: parsed!.name,
@@ -95,7 +95,7 @@ describe('nodeParser', () => {
     expect(exported).toContain('serviceName=my-grpc-service')
 
     const reparsed = parseProxyLink(exported)
-    expect(reparsed?.raw['grpc-opts']['grpc-service-name']).toBe('my-grpc-service')
+    expect(reparsed?.raw['grpc-opts']?.['grpc-service-name']).toBe('my-grpc-service')
   })
 
   it('parses and exports TUIC link', () => {
@@ -202,8 +202,8 @@ trojan://pass2@node2.com:443#Node2
     const parsedWs = parseProxyLink(vlessWsLink)
     expect(parsedWs).not.toBeNull()
     expect(parsedWs?.raw.network).toBe('ws')
-    expect(parsedWs?.raw['ws-opts'].path).toBe('/custom/ws')
-    expect(parsedWs?.raw['ws-opts'].headers.Host).toBe('cdn.myhost.com')
+    expect(parsedWs?.raw['ws-opts']?.path).toBe('/custom/ws')
+    expect(parsedWs?.raw['ws-opts']?.headers?.Host).toBe('cdn.myhost.com')
 
     const exportedWs = exportServerToLink({
       name: parsedWs!.name,
@@ -216,15 +216,15 @@ trojan://pass2@node2.com:443#Node2
     expect(exportedWs).toContain('path=%2Fcustom%2Fws')
     expect(exportedWs).toContain('host=cdn.myhost.com')
     const reparsedWs = parseProxyLink(exportedWs)
-    expect(reparsedWs?.raw['ws-opts'].path).toBe('/custom/ws')
-    expect(reparsedWs?.raw['ws-opts'].headers.Host).toBe('cdn.myhost.com')
+    expect(reparsedWs?.raw['ws-opts']?.path).toBe('/custom/ws')
+    expect(reparsedWs?.raw['ws-opts']?.headers?.Host).toBe('cdn.myhost.com')
 
     // 2. VLESS gRPC
     const vlessGrpcLink = 'vless://a1b2c3d4-e5f6-7890-abcd-ef1234567890@grpc.example.com:443?security=tls&type=grpc&serviceName=my-grpc-service&fp=chrome#VlessGrpcTest'
     const parsedGrpc = parseProxyLink(vlessGrpcLink)
     expect(parsedGrpc).not.toBeNull()
     expect(parsedGrpc?.raw.network).toBe('grpc')
-    expect(parsedGrpc?.raw['grpc-opts']['grpc-service-name']).toBe('my-grpc-service')
+    expect(parsedGrpc?.raw['grpc-opts']?.['grpc-service-name']).toBe('my-grpc-service')
 
     const exportedGrpc = exportServerToLink({
       name: parsedGrpc!.name,
@@ -236,7 +236,7 @@ trojan://pass2@node2.com:443#Node2
     expect(exportedGrpc).toContain('type=grpc')
     expect(exportedGrpc).toContain('serviceName=my-grpc-service')
     const reparsedGrpc = parseProxyLink(exportedGrpc)
-    expect(reparsedGrpc?.raw['grpc-opts']['grpc-service-name']).toBe('my-grpc-service')
+    expect(reparsedGrpc?.raw['grpc-opts']?.['grpc-service-name']).toBe('my-grpc-service')
 
     // 3. TUIC
     const tuicLink = 'tuic://uuid-user-1234:secret%40pass%23extra@tuic.example.com:8443?alpn=h3&congestion_control=bbr&sni=sni.tuic.com#TuicTest'
@@ -343,13 +343,14 @@ trojan://pass2@node2.com:443#Node2
   it('anti-regression (AUD-39): logs only scheme and error code in console.warn without leaking raw proxy URI', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
-      const secretUri = 'vless://secret-uuid-token-xyz123@example.com:443#%ZZ'
+      // Malformed JSON inside base64 triggers JSON.parse SyntaxError in parseVmess
+      const secretUri = 'vmess://bm90LWpzb24tc2VjcmV0LXRva2VuLXh5ejEyMw=='
       const result = parseProxyLink(secretUri)
       expect(result).toBeNull()
       expect(warnSpy).toHaveBeenCalledTimes(1)
       const loggedMsg = String(warnSpy.mock.calls[0][0])
-      expect(loggedMsg).toContain('scheme=vless')
-      expect(loggedMsg).not.toContain('secret-uuid-token-xyz123')
+      expect(loggedMsg).toContain('scheme=vmess')
+      expect(loggedMsg).not.toContain('bm90LWpzb24tc2VjcmV0LXRva2VuLXh5ejEyMw==')
       expect(loggedMsg).not.toContain(secretUri)
     } finally {
       warnSpy.mockRestore()

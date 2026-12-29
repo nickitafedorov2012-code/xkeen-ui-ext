@@ -34,10 +34,20 @@ export default function Antigravity({ notify }: Props) {
 
   const loadInFlightRef = useRef(false)
   const mountedRef = useRef(true)
+  const copyProxyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copyEnvTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (copyProxyTimerRef.current) {
+        clearTimeout(copyProxyTimerRef.current)
+        copyProxyTimerRef.current = null
+      }
+      if (copyEnvTimerRef.current) {
+        clearTimeout(copyEnvTimerRef.current)
+        copyEnvTimerRef.current = null
+      }
     }
   }, [])
 
@@ -134,13 +144,26 @@ export default function Antigravity({ notify }: Props) {
   }
 
   const copyToClipboard = async (text: string, id: string) => {
-    await doCopy(text)
+    const ok = await doCopy(text)
+    if (!mountedRef.current) return
+    if (!ok) {
+      notify('Не удалось скопировать в буфер обмена', true)
+      return
+    }
     if (id === 'proxy') {
       setCopiedProxy(true)
-      setTimeout(() => setCopiedProxy(false), 2000)
+      if (copyProxyTimerRef.current) clearTimeout(copyProxyTimerRef.current)
+      copyProxyTimerRef.current = setTimeout(() => {
+        copyProxyTimerRef.current = null
+        if (mountedRef.current) setCopiedProxy(false)
+      }, 2000)
     } else {
       setCopiedEnv(id)
-      setTimeout(() => setCopiedEnv(null), 2000)
+      if (copyEnvTimerRef.current) clearTimeout(copyEnvTimerRef.current)
+      copyEnvTimerRef.current = setTimeout(() => {
+        copyEnvTimerRef.current = null
+        if (mountedRef.current) setCopiedEnv(null)
+      }, 2000)
     }
     notify('Скопировано в буфер обмена')
   }

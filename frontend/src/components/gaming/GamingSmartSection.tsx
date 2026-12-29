@@ -7,6 +7,8 @@ export interface GamingSmartSectionProps {
   status: GamingStatus | null
   handleToggleSmartMode: (enabled: boolean) => void
   handleToggleIgnoreConn: (target: string, currentlyIgnored: boolean) => void
+  togglingSmartMode?: boolean
+  togglingIgnoreTargets?: Set<string>
   loadData: () => void
 }
 
@@ -16,6 +18,8 @@ export function GamingSmartSection({
   status,
   handleToggleSmartMode,
   handleToggleIgnoreConn,
+  togglingSmartMode = false,
+  togglingIgnoreTargets,
   loadData,
 }: GamingSmartSectionProps) {
   return (
@@ -63,6 +67,7 @@ export function GamingSmartSection({
           <input
             type="checkbox"
             checked={cfg.smart_mode ?? false}
+            disabled={togglingSmartMode}
             onChange={(e) => handleToggleSmartMode(e.target.checked)}
           />
           <span className="slider" />
@@ -160,6 +165,7 @@ export function GamingSmartSection({
                       <button
                         type="button"
                         className="btn sm"
+                        disabled={togglingIgnoreTargets?.has(target) ?? false}
                         onClick={() => handleToggleIgnoreConn(target, !!conn.ignored)}
                         style={{
                           fontSize: 11,

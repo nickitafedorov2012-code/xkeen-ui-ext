@@ -21,9 +21,88 @@ function parsePort(value: string): number | null {
   return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
 }
 
+function isValidIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  return parts.every((p) => /^(?:0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255);
+}
+
+function isValidIpv6(host: string): boolean {
+  // Strip optional zone ID? Reject zone IDs in URLs; only hex groups, ':' and optional IPv4 tail.
+  if (!host.includes(':') || /:::/.test(host)) return false;
+  const doubleColonParts = host.split('::');
+  if (doubleColonParts.length > 2) return false;
+
+  const parseGroups = (segment: string, allowIpv4Tail: boolean): number | null => {
+    if (segment === '') return 0;
+    const parts = segment.split(':');
+    let count = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (allowIpv4Tail && i === parts.length - 1 && part.includes('.')) {
+        if (!isValidIpv4(part)) return null;
+        count += 2;
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const leftCount = parseGroups(doubleColonParts[0], false);
+    const rightCount = parseGroups(doubleColonParts[1], true);
+    if (leftCount === null || rightCount === null) return false;
+    return leftCount + rightCount <= 7;
+  }
+
+  const totalCount = parseGroups(host, true);
+  return totalCount === 8;
+}
+
+function isLoopbackOrUnspecifiedIpv6(host: string): boolean {
+  const lower = host.toLowerCase();
+  // Reject IPv4-mapped loopback or unspecified (e.g. ::ffff:127.0.0.1, ::ffff:0.0.0.0)
+  const mappedMatch = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
+  if (mappedMatch) {
+    const ip = mappedMatch[1];
+    return ip === '0.0.0.0' || ip.startsWith('127.');
+  }
+  // Expand compressed IPv6 to 8 16-bit numbers (only when pure hex)
+  if (lower.includes('.')) return false;
+  const [leftRaw, rightRaw] = lower.split('::');
+  const left = leftRaw ? leftRaw.split(':') : [];
+  const right = rightRaw !== undefined ? (rightRaw ? rightRaw.split(':') : []) : [];
+  const missing = rightRaw !== undefined ? 8 - left.length - right.length : 0;
+  if (missing < 0) return true;
+  const full = [...left, ...Array(missing).fill('0'), ...right].map((g) => parseInt(g, 16));
+  if (full.length !== 8 || full.some((n) => Number.isNaN(n))) return true;
+  const allZero = full.every((n) => n === 0);
+  const isLoopback = full.slice(0, 7).every((n) => n === 0) && full[7] === 1;
+  return allZero || isLoopback;
+}
+
 function isUsableHost(host: string): boolean {
-  if (['localhost', '127.0.0.1', '0.0.0.0', '::1'].includes(host.toLowerCase())) return false;
-  return /^[a-z0-9.-]{1,253}$/i.test(host) || /^[a-f0-9:]+$/i.test(host) && host.includes(':');
+  const lower = host.toLowerCase();
+  if (!lower || lower === 'localhost' || lower.endsWith('.localhost')) return false;
+
+  if (lower.includes(':')) {
+    if (!isValidIpv6(lower)) return false;
+    if (isLoopbackOrUnspecifiedIpv6(lower)) return false;
+    return true;
+  }
+
+  if (/^\d+(?:\.\d+)*$/.test(lower)) {
+    if (!isValidIpv4(lower)) return false;
+    if (lower === '0.0.0.0' || lower.startsWith('127.')) return false;
+    return true;
+  }
+
+  if (lower.length > 253 || lower.startsWith('.') || lower.endsWith('.') || lower.includes('..')) {
+    return false;
+  }
+  return /^[a-z0-9.-]{1,253}$/i.test(lower);
 }
 
 export function parseCsqttLink(raw: string): ParsedCsqttProfile | null {

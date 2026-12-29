@@ -30,6 +30,84 @@ pub fn server_callback_key(id: &str) -> String {
     out
 }
 
+/// Кэш коротких callback-токенов для длинных доменов (> 64 байт лимит Telegram callback_data, BUG-128).
+static DOMAIN_CALLBACK_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const DOMAIN_CALLBACK_TTL_SECS: u64 = 3600;
+const DOMAIN_CALLBACK_MAX_ENTRIES: usize = 512;
+
+/// Формирует `callback_data` <= 64 байт для операций с доменом (`add_force:`, `add_direct:`, `del_rule:`).
+pub fn domain_callback_key(prefix: &str, domain: &str) -> String {
+    let direct = format!("{prefix}:{domain}");
+    if direct.len() <= 64 {
+        return direct;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(domain.as_bytes());
+    let mut tok = String::with_capacity(18);
+    tok.push('#');
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut tok, "{b:02x}");
+    }
+    let now = std::time::Instant::now();
+    if let Ok(mut guard) = DOMAIN_CALLBACK_CACHE.lock() {
+        guard.retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < DOMAIN_CALLBACK_TTL_SECS);
+        if guard.len() >= DOMAIN_CALLBACK_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(tok.clone(), (domain.to_string(), now));
+    }
+    format!("{prefix}:{tok}")
+}
+
+/// Разрешает аргумент из `add_force:`/`add_direct:`/`del_rule:` обратно в домен (или сырой домен).
+pub fn resolve_domain_callback_arg(arg: &str) -> Option<String> {
+    if !arg.starts_with('#') {
+        return Some(arg.to_string());
+    }
+    let now = std::time::Instant::now();
+    let guard = DOMAIN_CALLBACK_CACHE.lock().ok()?;
+    guard
+        .get(arg)
+        .filter(|(_, ts)| now.duration_since(*ts).as_secs() < DOMAIN_CALLBACK_TTL_SECS)
+        .map(|(dom, _)| dom.clone())
+}
+
+/// Построение inline-кнопок анализа домена с гарантией `callback_data.len() <= 64` (BUG-128).
+pub fn build_domain_analysis_buttons(
+    domain: &str,
+    is_force: bool,
+    is_direct: bool,
+) -> Vec<Vec<InlineKeyboardButton>> {
+    let mut buttons = Vec::new();
+    if !is_force {
+        buttons.push(vec![InlineKeyboardButton {
+            text: "➕ Добавить в Force-Proxy".into(),
+            callback_data: domain_callback_key("add_force", domain),
+        }]);
+    }
+    if !is_direct {
+        buttons.push(vec![InlineKeyboardButton {
+            text: "🚫 Добавить в Direct".into(),
+            callback_data: domain_callback_key("add_direct", domain),
+        }]);
+    }
+    if is_force || is_direct {
+        buttons.push(vec![InlineKeyboardButton {
+            text: "🗑️ Удалить из правил".into(),
+            callback_data: domain_callback_key("del_rule", domain),
+        }]);
+    }
+    buttons.push(vec![InlineKeyboardButton {
+        text: "◀️ В меню".into(),
+        callback_data: "cb:menu".into(),
+    }]);
+    buttons
+}
+
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct TelegramUser {
@@ -65,9 +143,9 @@ pub struct TelegramCallbackQuery {
 }
 
 #[derive(Serialize)]
-struct InlineKeyboardButton {
-    text: String,
-    callback_data: String,
+pub struct InlineKeyboardButton {
+    pub text: String,
+    pub callback_data: String,
 }
 
 #[derive(Serialize)]
@@ -108,12 +186,29 @@ async fn is_zapret_running() -> bool {
     crate::zapret::find_our_zapret_pid().await.is_some()
 }
 
+/// WAN-08: экспоненциальный backoff при сетевых сбоях Telegram Bot API (4 -> 8 -> 16 -> 30 -> 60 с).
+pub fn bot_error_backoff_secs(consecutive_errors: u32) -> u64 {
+    match consecutive_errors {
+        0 | 1 => 4,
+        2 => 8,
+        3 => 16,
+        4 => 30,
+        _ => 60,
+    }
+}
+
 /// Основной цикл Long Polling
 async fn run_bot_loop(state: AppState) {
     let mut offset: i64 = 0;
     let mut commands_registered = false;
+    let mut cached_client: Option<(String, reqwest::Client)> = None;
+    let mut consecutive_net_errors: u32 = 0;
+    let mut offline_logged = false;
+    let mut wan_recovery_rx = crate::failover::scoring::subscribe_wan_recovery();
 
     let stop = crate::shutdown::global();
+    // BUG-166: ограничитель конкурентности для параллельной обработки апдейтов
+    let update_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
     log_i!("[BOT] Демон Telegram-бота инициализирован");
 
     loop {
@@ -133,18 +228,68 @@ async fn run_bot_loop(state: AppState) {
 
         if !enabled || token.is_empty() || target_chat_id.is_empty() {
             // Бот не настроен или выключен в настройках — ждём перед повторной проверкой
+            consecutive_net_errors = 0;
+            offline_logged = false;
             tokio::select! {
                 _ = stop.cancelled() => break,
                 _ = sleep(Duration::from_secs(10)) => continue,
             }
         }
+        if crate::notifications::validate_telegram_bot_token(&token).is_err() {
+            log_w!("[BOT] Некорректный формат токена бота — ожидание исправления в настройках");
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = sleep(Duration::from_secs(30)) => continue,
+            }
+        }
 
-        let http = match get_bot_client(&proxy_url).await {
-            Some(c) => c,
-            None => {
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    _ = sleep(Duration::from_secs(5)) => continue,
+        // WAN-08: не устраиваем retry-шторм при остановленной службе или падении физического WAN
+        if crate::watchdog::is_service_stopped() || !crate::failover::scoring::is_wan_online_cached() {
+            consecutive_net_errors = consecutive_net_errors.saturating_add(1);
+            let wait = bot_error_backoff_secs(consecutive_net_errors).max(15);
+            if !offline_logged {
+                log_i!("[BOT] Ожидание восстановления WAN / службы XKeen — опрос Telegram приостановлен");
+                offline_logged = true;
+            }
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = wan_recovery_rx.recv() => {
+                    consecutive_net_errors = 0;
+                    offline_logged = false;
+                    continue;
+                }
+                _ = sleep(Duration::from_secs(wait)) => continue,
+            }
+        }
+
+        let http = if let Some((ref key, ref c)) = cached_client {
+            if key == &proxy_url {
+                c.clone()
+            } else {
+                match get_bot_client(&proxy_url).await {
+                    Some(nc) => {
+                        cached_client = Some((proxy_url.clone(), nc.clone()));
+                        nc
+                    }
+                    None => {
+                        tokio::select! {
+                            _ = stop.cancelled() => break,
+                            _ = sleep(Duration::from_secs(5)) => continue,
+                        }
+                    }
+                }
+            }
+        } else {
+            match get_bot_client(&proxy_url).await {
+                Some(nc) => {
+                    cached_client = Some((proxy_url.clone(), nc.clone()));
+                    nc
+                }
+                None => {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = sleep(Duration::from_secs(5)) => continue,
+                    }
                 }
             }
         };
@@ -172,6 +317,11 @@ async fn run_bot_loop(state: AppState) {
         match res {
             Ok(resp) => {
                 if resp.status().is_success() {
+                    consecutive_net_errors = 0;
+                    if offline_logged {
+                        log_i!("[BOT] Связь с Telegram API восстановлена");
+                        offline_logged = false;
+                    }
                     if let Ok(body) = resp.json::<Value>().await {
                         if let Some(list) = body.get("result").and_then(|r| r.as_array()) {
                             for item in list {
@@ -179,7 +329,17 @@ async fn run_bot_loop(state: AppState) {
                                     if update.update_id >= offset {
                                         offset = update.update_id + 1;
                                     }
-                                    handle_update(&state, &http, &token, &target_chat_id, update).await;
+                                    // BUG-166: выполняем handle_update в отдельной задаче с Semaphore(4),
+                                    // чтобы долгий /speedtest или /ping не блокировал /emergency и /status.
+                                    let permit = update_sem.clone().acquire_owned().await;
+                                    let st = state.clone();
+                                    let hc = http.clone();
+                                    let tk = token.clone();
+                                    let cid = target_chat_id.clone();
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        handle_update(&st, &hc, &tk, &cid, update).await;
+                                    });
                                 }
                             }
                         }
@@ -187,22 +347,41 @@ async fn run_bot_loop(state: AppState) {
                 } else {
                     let st = resp.status();
                     let wait = if st == reqwest::StatusCode::UNAUTHORIZED {
-                        log_w!("[BOT] Неверный токен бота (401 Unauthorized)");
+                        if !offline_logged {
+                            log_w!("[BOT] Неверный токен бота (401 Unauthorized)");
+                            offline_logged = true;
+                        }
                         30
                     } else {
-                        5
+                        consecutive_net_errors = consecutive_net_errors.saturating_add(1);
+                        bot_error_backoff_secs(consecutive_net_errors)
                     };
                     tokio::select! {
                         _ = stop.cancelled() => break,
+                        _ = wan_recovery_rx.recv() => {
+                            consecutive_net_errors = 0;
+                        }
                         _ = sleep(Duration::from_secs(wait)) => {}
                     }
                 }
             }
             Err(e) => {
-                log_w!("[BOT] Ошибка соединения с Telegram API: {}. Повтор...", e.without_url());
+                consecutive_net_errors = consecutive_net_errors.saturating_add(1);
+                let wait = bot_error_backoff_secs(consecutive_net_errors);
+                if !offline_logged {
+                    log_w!(
+                        "[BOT] Ошибка соединения с Telegram API: {}. Повтор с backoff ({} с)...",
+                        e.without_url(),
+                        wait
+                    );
+                    offline_logged = true;
+                }
                 tokio::select! {
                     _ = stop.cancelled() => break,
-                    _ = sleep(Duration::from_secs(4)) => {}
+                    _ = wan_recovery_rx.recv() => {
+                        consecutive_net_errors = 0;
+                    }
+                    _ = sleep(Duration::from_secs(wait)) => {}
                 }
             }
         }
@@ -314,11 +493,6 @@ pub fn is_authorized_sender(from_id: Option<i64>, _chat_id: i64, target_id_str: 
         }
     }
     false
-}
-
-/// Проверка совпадения Chat ID с доверенным
-pub fn is_authorized(chat_id: &str, target_chat_id: &str) -> bool {
-    chat_id.trim() == target_chat_id.trim()
 }
 
 /// Обработчик текстовых команд
@@ -614,8 +788,7 @@ async fn handle_callback(
         // а не прямой вызов скрипта — иначе watchdog откатывает действие бота.
         let res = crate::api::zapret_set_enabled_core(state, enable).await;
         match res {
-            Ok(msg) => {
-                let _ = answer_callback(http, token, cb_id, Some(&msg)).await;
+            Ok(_msg) => {
                 send_zapret_menu(state, http, token, &chat_id, Some(msg_id)).await;
             }
             Err(e) => {
@@ -648,8 +821,7 @@ async fn handle_callback(
     if data == "cb:adblock_toggle" {
         let _ = answer_callback(http, token, cb_id, Some("Переключение AdBlock...")).await;
         match bot_toggle_adblock(state).await {
-            Ok(new_val) => {
-                let _ = answer_callback(http, token, cb_id, Some(if new_val { "AdBlock включен" } else { "AdBlock выключен" })).await;
+            Ok(_new_val) => {
                 send_dashboard(state, http, token, &chat_id, Some(msg_id)).await;
             }
             Err(e) => {
@@ -735,8 +907,11 @@ async fn handle_callback(
         return;
     }
 
-    if let Some(domain) = data.strip_prefix("add_force:") {
-        let domain_str = domain.to_string();
+    if let Some(domain_arg) = data.strip_prefix("add_force:") {
+        let Some(domain_str) = resolve_domain_callback_arg(domain_arg) else {
+            let _ = answer_callback(http, token, cb_id, Some("Срок действия кнопки истёк, отправьте домен снова")).await;
+            return;
+        };
         let _ = answer_callback(http, token, cb_id, Some("Добавление в Force-Proxy...")).await;
         match bot_add_force_domain(state, &domain_str).await {
             Ok(_) => {
@@ -745,21 +920,24 @@ async fn handle_callback(
                     token,
                     &chat_id,
                     msg_id,
-                    &format!("✅ Домен <code>{}</code> успешно добавлен в <b>Force-Proxy</b> и направлен в тоннель!", domain_str),
+                    &format!("✅ Домен <code>{}</code> успешно добавлен в <b>Force-Proxy</b> и направлен в тоннель!", escape_html(&domain_str)),
                     Some(json!({
                         "inline_keyboard": [[InlineKeyboardButton { text: "◀️ В меню".into(), callback_data: "cb:menu".into() }]]
                     })),
                 ).await;
             }
             Err(e) => {
-                let _ = send_msg(http, token, &chat_id, &format!("❌ Ошибка добавления домена: {e}"), None).await;
+                let _ = send_msg(http, token, &chat_id, &format!("❌ Ошибка добавления домена: {}", escape_html(&e)), None).await;
             }
         }
         return;
     }
 
-    if let Some(domain) = data.strip_prefix("add_direct:") {
-        let domain_str = domain.to_string();
+    if let Some(domain_arg) = data.strip_prefix("add_direct:") {
+        let Some(domain_str) = resolve_domain_callback_arg(domain_arg) else {
+            let _ = answer_callback(http, token, cb_id, Some("Срок действия кнопки истёк, отправьте домен снова")).await;
+            return;
+        };
         let _ = answer_callback(http, token, cb_id, Some("Добавление в Direct...")).await;
         match bot_add_direct_domain(state, &domain_str).await {
             Ok(_) => {
@@ -768,21 +946,24 @@ async fn handle_callback(
                     token,
                     &chat_id,
                     msg_id,
-                    &format!("✅ Домен <code>{}</code> успешно добавлен в <b>Direct</b> (напрямую без VPN)!", domain_str),
+                    &format!("✅ Домен <code>{}</code> успешно добавлен в <b>Direct</b> (напрямую без VPN)!", escape_html(&domain_str)),
                     Some(json!({
                         "inline_keyboard": [[InlineKeyboardButton { text: "◀️ В меню".into(), callback_data: "cb:menu".into() }]]
                     })),
                 ).await;
             }
             Err(e) => {
-                let _ = send_msg(http, token, &chat_id, &format!("❌ Ошибка добавления в Direct: {e}"), None).await;
+                let _ = send_msg(http, token, &chat_id, &format!("❌ Ошибка добавления в Direct: {}", escape_html(&e)), None).await;
             }
         }
         return;
     }
 
-    if let Some(domain) = data.strip_prefix("del_rule:") {
-        let domain_str = domain.to_string();
+    if let Some(domain_arg) = data.strip_prefix("del_rule:") {
+        let Some(domain_str) = resolve_domain_callback_arg(domain_arg) else {
+            let _ = answer_callback(http, token, cb_id, Some("Срок действия кнопки истёк, отправьте домен снова")).await;
+            return;
+        };
         let _ = answer_callback(http, token, cb_id, Some("Удаление из правил...")).await;
         match bot_remove_domain_rules(state, &domain_str).await {
             Ok(_) => {
@@ -791,14 +972,14 @@ async fn handle_callback(
                     token,
                     &chat_id,
                     msg_id,
-                    &format!("🗑️ Домен <code>{}</code> удалён из пользовательских правил.", domain_str),
+                    &format!("🗑️ Домен <code>{}</code> удалён из пользовательских правил.", escape_html(&domain_str)),
                     Some(json!({
                         "inline_keyboard": [[InlineKeyboardButton { text: "◀️ В меню".into(), callback_data: "cb:menu".into() }]]
                     })),
                 ).await;
             }
             Err(e) => {
-                let _ = send_msg(http, token, &chat_id, &format!("❌ Ошибка удаления домена: {e}"), None).await;
+                let _ = send_msg(http, token, &chat_id, &format!("❌ Ошибка удаления домена: {}", escape_html(&e)), None).await;
             }
         }
         return;
@@ -840,11 +1021,11 @@ async fn send_dashboard(
         🛑 <b>AdBlock:</b> {}\n\
         ⚙️ <b>Версия:</b> <code>{}</code>\n\n\
         <i>Выберите действие кнопками ниже или отправьте домен для анализа маршрута:</i>",
-        model,
-        active_server_name,
+        escape_html(model),
+        escape_html(&active_server_name),
         if zapret_running { "🟢 Активен" } else { "🔴 Выключен" },
         if cfg.adblock_enabled { "🟢 Включен" } else { "⚪ Отключен" },
-        crate::VERSION,
+        escape_html(crate::VERSION),
     );
 
     let kb = InlineKeyboardMarkup {
@@ -923,13 +1104,13 @@ async fn generate_status_report(state: &AppState) -> String {
         🛡️ <b>Zapret DPI:</b> {}\n\
         🛑 <b>AdBlock:</b> {}\n\
         🔄 <b>Failover:</b> {}",
-        model,
+        escape_html(model),
         cpu_temp,
         cpu_pct,
         mem_used,
         mem_total,
         core_mem,
-        act_name,
+        escape_html(&act_name),
         if ping_ms > 0 { format!("{ping_ms}") } else { "—".into() },
         if zapret_running { "🟢 Работает" } else { "🔴 Остановлен" },
         if cfg.adblock_enabled { "🟢 Включен" } else { "⚪ Отключен" },
@@ -942,7 +1123,7 @@ async fn generate_devices_report(state: &AppState) -> String {
     let cfg = state.config.read().await.clone();
     let devices = match crate::rci::get_devices(&state.http, &cfg, &Vec::new(), "").await {
         Ok(d) => d,
-        Err(e) => return format!("❌ Ошибка получения списка устройств Keenetic RCI: {e}"),
+        Err(e) => return format!("❌ Ошибка получения списка устройств Keenetic RCI: {}", escape_html(&e)),
     };
 
     format_devices_report_str(&devices)
@@ -964,7 +1145,10 @@ pub fn format_devices_report_str(devices: &[crate::rci::Device]) -> String {
         let ip_str = if d.ip.is_empty() { "—" } else { &d.ip };
         out.push_str(&format!(
             "{} <b>{}</b>\n   └ IP: <code>{}</code> | MAC: <code>{}</code>\n",
-            icon, d.name, ip_str, d.mac
+            icon,
+            escape_html(&d.name),
+            escape_html(ip_str),
+            escape_html(&d.mac)
         ));
     }
 
@@ -994,7 +1178,7 @@ async fn generate_speedtest_report(state: &AppState) -> String {
 
     match crate::speedtest::run_speedtest(&state.http, &cfg, &srv.id).await {
         Ok(res) => format_speedtest_report_str(&srv.name, &res),
-        Err(e) => format!("❌ Ошибка замера скорости: {e}"),
+        Err(e) => format!("❌ Ошибка замера скорости: {}", escape_html(&e)),
     }
 }
 
@@ -1006,7 +1190,7 @@ pub fn format_speedtest_report_str(server_name: &str, res: &crate::speedtest::Sp
         ⚡ <b>Скорость загрузки:</b> <b>{:.1} Мбит/с</b>\n\
         ⏱️ <b>Задержка (Ping):</b> {} мс\n\
         📦 <b>Скачано:</b> {:.1} МБ за {:.1} сек",
-        server_name,
+        escape_html(server_name),
         res.speed_mbps,
         res.latency_ms,
         mb_downloaded,
@@ -1027,7 +1211,7 @@ async fn send_servers_menu(
     let all_servers = match servers_res {
         Ok(res) => res,
         Err(e) => {
-            let err_text = format!("❌ Не удалось получить список серверов: {e}");
+            let err_text = format!("❌ Не удалось получить список серверов: {}", escape_html(&e));
             if let Some(mid) = edit_id {
                 let _ = edit_msg(http, token, chat_id, mid, &err_text, None).await;
             } else {
@@ -1100,7 +1284,11 @@ async fn generate_ping_report(state: &AppState) -> String {
             "🟠"
         };
         let p_str = if p > 0 { format!("{p} мс") } else { "Таймаут".to_string() };
-        report.push_str(&format!("{status_emoji} <b>{}</b>: <code>{}</code>\n", s.name, p_str));
+        report.push_str(&format!(
+            "{status_emoji} <b>{}</b>: <code>{}</code>\n",
+            escape_html(&s.name),
+            p_str
+        ));
     }
 
     report
@@ -1253,7 +1441,12 @@ pub fn format_history_report_str(events: &[crate::failover::FailoverEvent]) -> S
     let mut out = String::from("📜 <b>Журнал переключений Failover (последние события):</b>\n\n");
     for ev in events.iter().take(8) {
         let icon = if ev.switched { "⚠️" } else { "ℹ️" };
-        out.push_str(&format!("{} [<code>{}</code>] {}\n", icon, ev.time, ev.message));
+        out.push_str(&format!(
+            "{} [<code>{}</code>] {}\n",
+            icon,
+            escape_html(&ev.time),
+            escape_html(&ev.message)
+        ));
     }
     out
 }
@@ -1271,7 +1464,7 @@ async fn send_update_menu(
     let text = if update_available {
         let mut notes_text = String::new();
         for n in notes.into_iter().take(5) {
-            notes_text.push_str(&format!("• {}\n", n));
+            notes_text.push_str(&format!("• {}\n", escape_html(&n)));
         }
         format!(
             "⚡ <b>Доступно обновление XKeen Route!</b> 🚀\n\n\
@@ -1279,8 +1472,8 @@ async fn send_update_menu(
             🆕 Новая версия: <code>{}</code>\n\n\
             <b>Что нового:</b>\n{}\n\
             <i>Нажмите кнопку ниже для автоматического обновления роутера в 1 клик:</i>",
-            current,
-            latest,
+            escape_html(&current),
+            escape_html(&latest),
             if notes_text.is_empty() { "• Улучшения стабильности и новые функции\n".into() } else { notes_text }
         )
     } else {
@@ -1288,7 +1481,7 @@ async fn send_update_menu(
             "✅ <b>У вас установлена актуальная версия!</b>\n\n\
             📟 Версия: <code>{}</code>\n\
             Панель управления XKeen Route работает штатно и не требует обновлений.",
-            current
+            escape_html(&current)
         )
     };
 
@@ -1336,33 +1529,10 @@ async fn handle_domain_analysis(
         "🌐 <b>Маршрутизация домена:</b> <code>{}</code>\n\n\
         • Статус: {}\n\n\
         <i>Выберите действие для изменения маршрутизации трафика:</i>",
-        domain, status_str
+        escape_html(domain), status_str
     );
 
-    let mut buttons = Vec::new();
-    if !is_force {
-        buttons.push(vec![InlineKeyboardButton {
-            text: "➕ Добавить в Force-Proxy".into(),
-            callback_data: format!("add_force:{}", domain),
-        }]);
-    }
-    if !is_direct {
-        buttons.push(vec![InlineKeyboardButton {
-            text: "🚫 Добавить в Direct".into(),
-            callback_data: format!("add_direct:{}", domain),
-        }]);
-    }
-    if is_force || is_direct {
-        buttons.push(vec![InlineKeyboardButton {
-            text: "🗑️ Удалить из правил".into(),
-            callback_data: format!("del_rule:{}", domain),
-        }]);
-    }
-    buttons.push(vec![InlineKeyboardButton {
-        text: "◀️ В меню".into(),
-        callback_data: "cb:menu".into(),
-    }]);
-
+    let buttons = build_domain_analysis_buttons(domain, is_force, is_direct);
     let kb = InlineKeyboardMarkup { inline_keyboard: buttons };
     let _ = send_msg(http, token, chat_id, &text, Some(json!(kb))).await;
 }
@@ -1392,7 +1562,7 @@ async fn handle_backup_request(
             let sanitized_bytes = match sanitize_config_for_backup(&bytes) {
                 Ok(b) => b,
                 Err(e) => {
-                    let _ = send_msg(http, token, chat_id, &format!("❌ Ошибка санитизации бэкапа: {e}"), None).await;
+                    let _ = send_msg(http, token, chat_id, &format!("❌ Ошибка санитизации бэкапа: {}", escape_html(&e)), None).await;
                     return;
                 }
             };
@@ -1402,16 +1572,16 @@ async fn handle_backup_request(
                 📁 Файл: <code>{}</code>\n\
                 📦 Размер: {} байт\n\
                 ⏰ Создано: {}",
-                filename,
+                escape_html(&filename),
                 sanitized_bytes.len(),
                 chrono::Local::now().format("%d.%m.%Y %H:%M:%S")
             );
             if let Err(e) = send_doc(http, token, chat_id, &filename, sanitized_bytes, &caption).await {
-                let _ = send_msg(http, token, chat_id, &format!("❌ Не удалось отправить документ: {e}"), None).await;
+                let _ = send_msg(http, token, chat_id, &format!("❌ Не удалось отправить документ: {}", escape_html(&e)), None).await;
             }
         }
         Err(e) => {
-            let _ = send_msg(http, token, chat_id, &format!("❌ Не удалось прочитать config.json: {e}"), None).await;
+            let _ = send_msg(http, token, chat_id, &format!("❌ Не удалось прочитать config.json: {}", escape_html(&e.to_string())), None).await;
         }
     }
 }
@@ -1572,12 +1742,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_authorized() {
-        assert!(is_authorized("123456789", "123456789"));
-        assert!(is_authorized(" 123456789 ", "123456789"));
-        assert!(!is_authorized("999999999", "123456789"));
-        assert!(!is_authorized("", "123456789"));
-        assert!(!is_authorized("123456789", ""));
+    fn test_is_authorized_sender_basic() {
+        assert!(is_authorized_sender(Some(123456789), 123456789, "123456789"));
+        assert!(is_authorized_sender(Some(123456789), 123456789, " 123456789 "));
+        assert!(!is_authorized_sender(Some(999999999), 999999999, "123456789"));
+        assert!(!is_authorized_sender(None, 123456789, "123456789"));
+        assert!(!is_authorized_sender(Some(123456789), 123456789, ""));
     }
 
     #[test]
@@ -1916,5 +2086,116 @@ mod tests {
                 "{fn_name} must not block on inline override_sync::sync_from_config"
             );
         }
+    }
+
+    #[test]
+    fn regression_wan08_bot_exponential_backoff_and_wan_guard() {
+        assert_eq!(bot_error_backoff_secs(0), 4);
+        assert_eq!(bot_error_backoff_secs(1), 4);
+        assert_eq!(bot_error_backoff_secs(2), 8);
+        assert_eq!(bot_error_backoff_secs(3), 16);
+        assert_eq!(bot_error_backoff_secs(4), 30);
+        assert_eq!(bot_error_backoff_secs(5), 60);
+        assert_eq!(bot_error_backoff_secs(50), 60);
+
+        let src = include_str!("bot.rs");
+        let body = src
+            .split("async fn run_bot_loop(")
+            .nth(1)
+            .and_then(|s| s.split("async fn register_commands(").next())
+            .expect("run_bot_loop must exist");
+        assert!(body.contains("is_wan_online_cached()"), "run_bot_loop must check cached WAN state");
+        assert!(body.contains("is_service_stopped()"), "run_bot_loop must check service_stopped");
+        assert!(body.contains("subscribe_wan_recovery()"), "run_bot_loop must wake up on WAN recovery");
+        assert!(body.contains("bot_error_backoff_secs("), "run_bot_loop must use exponential backoff");
+    }
+
+    #[test]
+    fn regression_bug_118_bot_html_formatters_escape_dynamic_strings() {
+        let dev = crate::rci::Device {
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            name: "PC <script>&\"1\"".into(),
+            ip: "192.168.1.10".into(),
+            policy: String::new(),
+            policy_name: String::new(),
+            online: true,
+            interface: String::new(),
+            is_current_device: false,
+            rxbytes: 0,
+            txbytes: 0,
+            speed_limit_kbps: 0,
+            ipv6: vec![],
+        };
+        let d_out = format_devices_report_str(&[dev]);
+        assert!(d_out.contains("PC &lt;script&gt;&amp;&quot;1&quot;"));
+        assert!(!d_out.contains("<script>"));
+
+        let st = crate::speedtest::SpeedtestResponse {
+            server_id: "s1".into(),
+            latency_ms: 25,
+            speed_mbps: 120.0,
+            bytes_downloaded: 1024 * 1024,
+            duration_secs: 1.0,
+            verified: true,
+        };
+        let s_out = format_speedtest_report_str("Node <1> & Test", &st);
+        assert!(s_out.contains("Node &lt;1&gt; &amp; Test"));
+        assert!(!s_out.contains("Node <1>"));
+
+        let ev = crate::failover::FailoverEvent {
+            time: "12:00".into(),
+            message: "Switch <A> & \"B\"".into(),
+            switched: true,
+        };
+        let h_out = format_history_report_str(&[ev]);
+        assert!(h_out.contains("Switch &lt;A&gt; &amp; &quot;B&quot;"));
+    }
+
+    #[test]
+    fn regression_bug_128_domain_analysis_buttons_respect_64_byte_limit() {
+        let long_domain = "a.very.long.subdomain.cloudfront.amazonaws.example-service-with-extra-labels.com";
+        assert!(long_domain.len() > 64);
+        let buttons = build_domain_analysis_buttons(long_domain, false, false);
+        for row in &buttons {
+            for btn in row {
+                assert!(
+                    btn.callback_data.len() <= 64,
+                    "callback_data exceeds 64 bytes ({}): {}",
+                    btn.callback_data.len(),
+                    btn.callback_data
+                );
+                if let Some(arg) = btn.callback_data.strip_prefix("add_force:") {
+                    assert_eq!(resolve_domain_callback_arg(arg).as_deref(), Some(long_domain));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_bug_166_bot_update_loop_spawns_updates_concurrently() {
+        let src = include_str!("bot.rs");
+        let loop_body = src
+            .split("async fn run_bot_loop(")
+            .nth(1)
+            .and_then(|s| s.split("async fn register_commands(").next())
+            .expect("run_bot_loop");
+        assert!(loop_body.contains("Semaphore::new("), "must bound concurrent update tasks");
+        assert!(loop_body.contains("tokio::spawn(async move"), "must spawn handle_update without blocking loop");
+
+        // Verify Semaphore(4) allows a fast update to complete while a slow update is in-flight
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let p1 = sem.clone().acquire_owned().await.unwrap();
+        let slow = tokio::spawn(async move {
+            let _p = p1;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        let t0 = std::time::Instant::now();
+        let p2 = sem.clone().acquire_owned().await.unwrap();
+        let fast = tokio::spawn(async move {
+            let _p = p2;
+        });
+        fast.await.unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+        slow.abort();
     }
 }

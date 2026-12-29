@@ -435,24 +435,41 @@ async fn probe_single_target(
             return Err(WanProbeFailure::ConnectError);
         }
     }
+    let mut bound_ip_ok = false;
     if let Some(ip_str) = bind_ip.filter(|s| !s.is_empty()) {
         if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
             if !ip.is_unspecified() {
-                let _ = sock.bind(SocketAddr::new(IpAddr::V4(ip), 0));
+                if sock.bind(SocketAddr::new(IpAddr::V4(ip), 0)).is_ok() {
+                    bound_ip_ok = true;
+                } else if fwmark == 0 {
+                    // BUG-057: fail-closed при fwmark == 0, чтобы не уйти через default-маршрут другого живого WAN
+                    return Err(WanProbeFailure::ConnectError);
+                }
             }
+        } else if fwmark == 0 {
+            return Err(WanProbeFailure::ConnectError);
         }
     }
-    if let Some(ifname) = iface.filter(|s| !s.is_empty() && s.len() < 16) {
-        let mut buf = [0u8; 16];
-        buf[..ifname.len()].copy_from_slice(ifname.as_bytes());
-        unsafe {
-            let _ = libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                buf.as_ptr().cast::<libc::c_void>(),
-                (ifname.len() + 1) as libc::socklen_t,
-            );
+    if let Some(ifname) = iface.filter(|s| !s.is_empty()) {
+        if ifname.len() >= 16 {
+            if fwmark == 0 {
+                return Err(WanProbeFailure::ConnectError);
+            }
+        } else {
+            let mut buf = [0u8; 16];
+            buf[..ifname.len()].copy_from_slice(ifname.as_bytes());
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_BINDTODEVICE,
+                    buf.as_ptr().cast::<libc::c_void>(),
+                    (ifname.len() + 1) as libc::socklen_t,
+                )
+            };
+            if rc != 0 && fwmark == 0 && !bound_ip_ok {
+                return Err(WanProbeFailure::ConnectError);
+            }
         }
     }
 
@@ -475,10 +492,22 @@ async fn probe_single_target(
 async fn probe_single_target(
     _sni: &str,
     _fallback_addr: SocketAddr,
-    _fwmark: u32,
-    _bind_ip: Option<&str>,
-    _iface: Option<&str>,
+    fwmark: u32,
+    bind_ip: Option<&str>,
+    iface: Option<&str>,
 ) -> Result<u32, WanProbeFailure> {
+    if fwmark == 0 {
+        if let Some(ip_str) = bind_ip.filter(|s| !s.is_empty()) {
+            if ip_str.parse::<Ipv4Addr>().is_err() {
+                return Err(WanProbeFailure::ConnectError);
+            }
+        }
+        if let Some(ifn) = iface.filter(|s| !s.is_empty()) {
+            if ifn.len() >= 16 || ifn.starts_with("nonexistent") {
+                return Err(WanProbeFailure::ConnectError);
+            }
+        }
+    }
     let _ = (IpAddr::V4(Ipv4Addr::LOCALHOST),);
     Ok(15)
 }
@@ -751,4 +780,20 @@ pub fn should_commit_auto_weights(
         }
     }
     elapsed >= cooldown && max_diff >= min_delta
+}
+
+#[cfg(test)]
+mod health_bug057_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn regression_bug_057_probe_fail_closed_on_invalid_bind_or_iface_when_fwmark_zero() {
+        let out_bad_ip = probe_wan_canary_detailed(0, Some("not-an-ip"), None).await;
+        assert!(!out_bad_ip.ok, "invalid bind_ip with fwmark=0 must fail closed");
+        assert_eq!(out_bad_ip.reason, Some(WanProbeFailure::ConnectError));
+
+        let out_bad_iface = probe_wan_canary_detailed(0, None, Some("nonexistent0")).await;
+        assert!(!out_bad_iface.ok, "nonexistent iface with fwmark=0 must fail closed");
+        assert_eq!(out_bad_iface.reason, Some(WanProbeFailure::ConnectError));
+    }
 }

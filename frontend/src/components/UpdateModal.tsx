@@ -4,6 +4,7 @@ import { useUpdateCheck, type UpdateChannel } from '../hooks/useUpdateCheck'
 import { compareVersions } from '../utils/version'
 import { SegmentedControl } from './ui/SegmentedControl'
 import { IconAlert, IconRefresh, IconSparkles } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface UpdateModalProps {
   isOpen: boolean
@@ -32,23 +33,41 @@ export default function UpdateModal({
   const [lastAllowDowngrade, setLastAllowDowngrade] = useState(false)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pollControllerRef = useRef<AbortController | null>(null)
+  const mountedRef = useRef(true)
   const channelRef = useRef<UpdateChannel | undefined>(sharedInfo?.channel)
   channelRef.current = sharedInfo?.channel
 
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current)
-      if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current)
+  const stopPolling = useCallback(() => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current)
+      timerRef.current = null
+    }
+    if (pollTimeoutRef.current) {
+      clearTimeout(pollTimeoutRef.current)
+      pollTimeoutRef.current = null
+    }
+    if (pollControllerRef.current) {
+      pollControllerRef.current.abort()
+      pollControllerRef.current = null
     }
   }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      stopPolling()
+    }
+  }, [stopPolling])
 
   const checkUpdates = useCallback(async (force = true) => {
     setChecking(true)
     setInstallError(null)
     try {
       await refresh({ channel: channelRef.current, force })
-    } catch (e: any) {
-      notify('Ошибка проверки обновлений: ' + (e?.message || e), true)
+    } catch (e: unknown) {
+      notify('Ошибка проверки обновлений: ' + getErrorMessage(e), true)
     } finally {
       setChecking(false)
     }
@@ -91,43 +110,60 @@ export default function UpdateModal({
     setInstallError(null)
     try {
       await setChannel(next)
-    } catch (e: any) {
-      notify('Не удалось переключить канал обновлений: ' + (e?.message || e), true)
+    } catch (e: unknown) {
+      notify('Не удалось переключить канал обновлений: ' + getErrorMessage(e), true)
     } finally {
       setChecking(false)
     }
   }
 
   const startStatusPolling = () => {
-    if (timerRef.current) clearInterval(timerRef.current)
-    if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current)
+    stopPolling()
+    const controller = new AbortController()
+    pollControllerRef.current = controller
 
     let elapsed = 0
     let sawRestart = false
     setCountdown(30)
     timerRef.current = setInterval(() => {
+      if (!mountedRef.current || controller.signal.aborted) {
+        stopPolling()
+        return
+      }
       elapsed += 1
       setCountdown((prev) => (prev !== null && prev > 0 ? prev - 1 : 0))
       if (elapsed >= 30) {
-        if (timerRef.current) clearInterval(timerRef.current)
+        stopPolling()
         window.location.reload()
       }
     }, 1000)
 
     const poll = async () => {
+      pollTimeoutRef.current = null
+      if (!mountedRef.current || controller.signal.aborted) return
       try {
-        const res = await apiGet<{ version?: string }>('status')
+        const res = await apiGet<{ version?: string }>('status', controller.signal)
+        if (!mountedRef.current || controller.signal.aborted) return
         const newVer = (res?.version || '').replace(/^v/, '')
         const oldVer = curVer.replace(/^v/, '')
-        if (sawRestart || elapsed >= 6 || (newVer && newVer !== oldVer)) {
-          if (timerRef.current) clearInterval(timerRef.current)
+        if (newVer && newVer !== oldVer) {
+          stopPolling()
           window.location.reload()
           return
         }
+        if (sawRestart) {
+          stopPolling()
+          setInstalling(false)
+          setStage('')
+          setCountdown(null)
+          setInstallError(`Панель перезапустилась, но версия осталась ${curVer}. Вероятно, сработал защитный откат.`)
+          return
+        }
       } catch {
+        if (!mountedRef.current || controller.signal.aborted) return
         sawRestart = true
       }
-      if (elapsed < 30) {
+      if (mountedRef.current && !controller.signal.aborted && elapsed < 30) {
         pollTimeoutRef.current = setTimeout(poll, 1500)
       }
     }
@@ -135,6 +171,11 @@ export default function UpdateModal({
   }
 
   const handleInstall = async (allowDowngrade = false) => {
+    if (!assetReady) {
+      notify('Артефакт для этой архитектуры ещё собирается', true)
+      return
+    }
+    stopPolling()
     setLastAllowDowngrade(allowDowngrade)
     setInstalling(true)
     setInstallError(null)
@@ -149,15 +190,17 @@ export default function UpdateModal({
           allow_downgrade: allowDowngrade,
         },
         undefined,
-        300_000,
+        660_000,
       )
+      if (!mountedRef.current) return
       setStage(`Версия ${latVer} успешно установлена! Ожидание запуска службы…`)
       notify(`Обновление ${latVer} установлено. Служба перезапускается.`)
       startStatusPolling()
-    } catch (err: any) {
+    } catch (err: unknown) {
+      if (!mountedRef.current) return
       setInstalling(false)
       setStage('')
-      const errMsg = err?.message || 'Ошибка при установке обновления'
+      const errMsg = err instanceof Error ? err.message : 'Ошибка при установке обновления'
       setInstallError(errMsg)
       notify(errMsg, true)
     }
@@ -321,6 +364,7 @@ export default function UpdateModal({
             <button
               type="button"
               className="btn sm"
+              disabled={!assetReady || installing}
               onClick={() => handleInstall(lastAllowDowngrade)}
               style={{ borderColor: '#f87171', color: '#f87171', flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 5 }}
             >

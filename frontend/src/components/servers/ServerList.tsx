@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../../api'
 import { pingClass, type FreeSubMode, type FreeSubStatus, type ServerInfo, type SpeedtestResult, type StatusInfo } from '../../types'
 import { Sparkline, isPoolServer } from './serversHelpers'
@@ -29,6 +29,8 @@ export interface ServerListProps {
   saveAlias: (id: string) => void
   saveAliasWithVal: (id: string, val: string) => void
   activate: (s: ServerInfo) => Promise<void> | void
+  switchingId?: string | null
+  whitelistBusyIds?: Set<string>
   runSpeedtest: (s: ServerInfo) => void
   toggleWhitelist: (id: string) => void
   makeServerNormal: (id: string) => void
@@ -61,6 +63,8 @@ export function ServerList({
   saveAlias,
   saveAliasWithVal,
   activate,
+  switchingId,
+  whitelistBusyIds,
   runSpeedtest,
   toggleWhitelist,
   makeServerNormal,
@@ -73,42 +77,25 @@ export function ServerList({
   const [freeSubBusyId, setFreeSubBusyId] = useState<string | null>(null)
   const [freeSubStatus, setFreeSubStatus] = useState<FreeSubStatus | null>(null)
   const [freeSubStatuses, setFreeSubStatuses] = useState<Partial<Record<FreeSubMode, FreeSubStatus>>>({})
+  const prevRunningRef = useRef<Partial<Record<FreeSubMode, boolean>>>({})
+  const pollInFlightRef = useRef(false)
 
   const hasFreeSubCards = filtered.some((s) => s.protocol === 'FREE-VPN' || s.protocol === 'FREE-WL')
   const anyFreeSubRunning =
     Boolean(freeSubStatus?.running) || Object.values(freeSubStatuses).some((st) => Boolean(st?.running))
 
-  const applyFreeSubPayload = (res?: {
+  const applyFreeSubPayload = useCallback((res?: {
     status?: FreeSubStatus
     statuses?: Partial<Record<FreeSubMode, FreeSubStatus>>
   } | null) => {
     if (!res) return
     if (res.statuses) {
-      setFreeSubStatuses((prev) => {
-        for (const m of ['vpn', 'whitelist'] as FreeSubMode[]) {
-          const prevSt = prev[m]
-          const nextSt = res.statuses?.[m]
-          if (prevSt?.running && nextSt && !nextSt.running) {
-            if (nextSt.stage === 'connected') {
-              notify?.(`Подключено: ${nextSt.active_node ?? 'рабочий узел'}`)
-              onFreeSubChanged?.()
-            } else if (nextSt.stage === 'error' && nextSt.error) {
-              notify?.(nextSt.error, true)
-            }
-          }
-        }
-        return { ...prev, ...res.statuses }
-      })
-      if (res.status) {
-        setFreeSubStatus(res.status)
-      }
-      return
-    }
-    if (res.status) {
-      const nextSt = res.status
-      setFreeSubStatuses((prev) => ({ ...prev, [nextSt.mode]: nextSt }))
-      setFreeSubStatus((prev) => {
-        if (prev?.running && !nextSt.running && prev.mode === nextSt.mode) {
+      for (const m of ['vpn', 'whitelist'] as FreeSubMode[]) {
+        const nextSt = res.statuses[m]
+        if (!nextSt) continue
+        const wasRunning = Boolean(prevRunningRef.current[m])
+        prevRunningRef.current[m] = Boolean(nextSt.running)
+        if (wasRunning && !nextSt.running) {
           if (nextSt.stage === 'connected') {
             notify?.(`Подключено: ${nextSt.active_node ?? 'рабочий узел'}`)
             onFreeSubChanged?.()
@@ -116,46 +103,74 @@ export function ServerList({
             notify?.(nextSt.error, true)
           }
         }
-        return nextSt
-      })
+      }
+      setFreeSubStatuses((prev) => ({ ...prev, ...res.statuses }))
+      if (res.status) {
+        setFreeSubStatus(res.status)
+      }
+      return
     }
-  }
+    if (res.status) {
+      const nextSt = res.status
+      const wasRunning = Boolean(prevRunningRef.current[nextSt.mode])
+      prevRunningRef.current[nextSt.mode] = Boolean(nextSt.running)
+      if (wasRunning && !nextSt.running) {
+        if (nextSt.stage === 'connected') {
+          notify?.(`Подключено: ${nextSt.active_node ?? 'рабочий узел'}`)
+          onFreeSubChanged?.()
+        } else if (nextSt.stage === 'error' && nextSt.error) {
+          notify?.(nextSt.error, true)
+        }
+      }
+      setFreeSubStatuses((prev) => ({ ...prev, [nextSt.mode]: nextSt }))
+      setFreeSubStatus(nextSt)
+    }
+  }, [notify, onFreeSubChanged])
 
-  const refreshFreeSubStatus = async () => {
+  const refreshFreeSubStatus = useCallback(async (signal?: AbortSignal) => {
+    if (pollInFlightRef.current) return
+    pollInFlightRef.current = true
     try {
       const res = await apiGet<{
         status: FreeSubStatus
         statuses?: Partial<Record<FreeSubMode, FreeSubStatus>>
-      }>('providers/free-sub/status')
-      applyFreeSubPayload(res)
+      }>('providers/free-sub/status', signal)
+      if (!signal?.aborted) {
+        applyFreeSubPayload(res)
+      }
     } catch {
       // ignore transient poll errors
+    } finally {
+      pollInFlightRef.current = false
     }
-  }
+  }, [applyFreeSubPayload])
 
   useEffect(() => {
     if (!hasFreeSubCards) return
-    void refreshFreeSubStatus()
-  }, [hasFreeSubCards])
+    const controller = new AbortController()
+    void refreshFreeSubStatus(controller.signal)
+    return () => {
+      controller.abort()
+      pollInFlightRef.current = false
+    }
+  }, [hasFreeSubCards, refreshFreeSubStatus])
 
   useEffect(() => {
     if (!hasFreeSubCards) return
+    const controller = new AbortController()
     const intervalMs = anyFreeSubRunning ? 600 : 2500
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await apiGet<{
-          status: FreeSubStatus
-          statuses?: Partial<Record<FreeSubMode, FreeSubStatus>>
-        }>('providers/free-sub/status')
-        applyFreeSubPayload(res)
-      } catch {
-        // ignore transient poll errors
-      }
+    const timer = window.setInterval(() => {
+      if (document.hidden || pollInFlightRef.current) return
+      void refreshFreeSubStatus(controller.signal)
     }, intervalMs)
-    return () => window.clearInterval(timer)
-  }, [hasFreeSubCards, anyFreeSubRunning, notify, onFreeSubChanged])
+    return () => {
+      window.clearInterval(timer)
+      controller.abort()
+    }
+  }, [hasFreeSubCards, anyFreeSubRunning, refreshFreeSubStatus])
 
   const startOptimisticFreeSub = (mode: FreeSubMode, label: string) => {
+    prevRunningRef.current[mode] = true
     const optimistic: FreeSubStatus = {
       running: true,
       mode,
@@ -341,7 +356,10 @@ export function ServerList({
                       ⚡ {speedResults[s.id].speed_mbps.toFixed(1)} М
                     </span>
                   )}
-                  <span className={'ping ' + pingClass(s.ping_ms)}>
+                  <span
+                    className={'ping tabular-nums ' + pingClass(s.ping_ms)}
+                    style={{ minWidth: 50, textAlign: 'right', display: 'inline-block', whiteSpace: 'nowrap' }}
+                  >
                     {s.ping_ms > 0 ? `${s.ping_ms} мс` : '—'}
                   </span>
                   <Sparkline ping={s.ping_ms} />
@@ -461,16 +479,20 @@ export function ServerList({
                         ? (freeSubStatuses[mode] ?? (freeSubStatus?.mode === mode ? freeSubStatus : null))
                         : null
                       const modeRunning = isFreeSub && Boolean(modeStatus?.running)
+                      const isSwitchingThis = !isFreeSub && switchingId === s.id
+                      const isSwitchingAny = !isFreeSub && Boolean(switchingId)
                       return (
                         <button
                           type="button"
                           className="btn sm btn-connect"
                           onClick={() => (isFreeSub ? void handleFreeSubConnect(s) : activate(s))}
-                          disabled={modeRunning}
+                          disabled={modeRunning || isSwitchingAny}
                           title="Сделать этот сервер активным"
                         >
-                          <span>{modeRunning ? '⏳' : '🔌'}</span>
-                          <span className="btn-label-optional">{modeRunning ? 'Поиск…' : 'Подключить'}</span>
+                          <span>{modeRunning || isSwitchingThis ? '⏳' : '🔌'}</span>
+                          <span className="btn-label-optional">
+                            {modeRunning ? 'Поиск…' : isSwitchingThis ? 'Подключение…' : 'Подключить'}
+                          </span>
                         </button>
                       )
                     })()
@@ -578,6 +600,7 @@ export function ServerList({
                     type="button"
                     className={`btn sm btn-whitelist ${s.is_whitelist ? 'is-whitelist' : 'ghost'}`}
                     onClick={() => toggleWhitelist(s.id)}
+                    disabled={whitelistBusyIds?.has(s.id)}
                     title={s.is_whitelist ? 'Удалить из белого списка (аварийный туннель)' : 'Включить в белый список (аварийный 100% туннель)'}
                   >
                     <span style={{ fontSize: 11 }}>{s.is_whitelist ? '🟣' : '⚪'}</span>
@@ -589,6 +612,7 @@ export function ServerList({
                       type="button"
                       className="btn sm ghost"
                       onClick={() => makeServerNormal(s.id)}
+                      disabled={whitelistBusyIds?.has(s.id)}
                       title="Сделать узел обычным: перекрыть тег БС и убрать из аварийного туннеля"
                     >
                       <span className="btn-label-full">Сделать обычным</span>
@@ -743,8 +767,8 @@ export function ServerList({
                 </span>
               )}
               <span
-                className={'ping ' + pingClass(s.ping_ms)}
-                style={{ minWidth: 44, textAlign: 'right', whiteSpace: 'nowrap' }}
+                className={'ping tabular-nums ' + pingClass(s.ping_ms)}
+                style={{ minWidth: 50, textAlign: 'right', whiteSpace: 'nowrap' }}
               >
                 {s.ping_ms > 0 ? `${s.ping_ms} мс` : '—'}
               </span>
@@ -800,7 +824,7 @@ export function ServerList({
                 ) : (
                   <button
                     className="btn sm btn-connect"
-                    disabled={isFreeSub && (freeSubBusyId === s.id || compactRunning)}
+                    disabled={isFreeSub ? (freeSubBusyId === s.id || compactRunning) : Boolean(switchingId)}
                     onClick={() => {
                       if (isFreeSub) {
                         void handleFreeSubConnect(s)
@@ -810,7 +834,7 @@ export function ServerList({
                     }}
                     style={{ padding: '3px 8px' }}
                   >
-                    {compactRunning ? '⏳' : '🔌'}
+                    {compactRunning || (!isFreeSub && switchingId === s.id) ? '⏳' : '🔌'}
                   </button>
                 )}
                 {isFreeSub ? (
@@ -877,6 +901,7 @@ export function ServerList({
                   type="button"
                   className={`btn sm btn-whitelist ${s.is_whitelist ? 'is-whitelist' : 'ghost'}`}
                   onClick={() => toggleWhitelist(s.id)}
+                  disabled={whitelistBusyIds?.has(s.id)}
                   style={{ padding: '3px 8px' }}
                   title={s.is_whitelist ? 'Удалить из белого списка' : 'В белый список (аварийный туннель)'}
                 >
@@ -888,6 +913,7 @@ export function ServerList({
                     type="button"
                     className="btn sm ghost"
                     onClick={() => makeServerNormal(s.id)}
+                    disabled={whitelistBusyIds?.has(s.id)}
                     style={{ padding: '3px 8px' }}
                     title="Сделать узел обычным: перекрыть тег БС и убрать из аварийного туннеля"
                   >

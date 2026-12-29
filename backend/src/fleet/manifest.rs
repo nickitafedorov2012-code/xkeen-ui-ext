@@ -246,7 +246,95 @@ impl FleetManifest {
     }
 }
 
+/// Типизированная ошибка проверки подписанного манифеста Fleet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestVerifyError {
+    /// Версия манифеста точно совпадает с уже применённой (`manifest_version == last_version`).
+    AlreadyCurrent(u64),
+    /// Попытка отката на устаревшую версию (`manifest_version < last_version` или `0`).
+    Replay { version: u64, current: u64 },
+    /// Любая криптографическая, структурная или политическая ошибка.
+    Invalid(String),
+}
+
+impl std::fmt::Display for ManifestVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyCurrent(v) => write!(
+                f,
+                "Replay-защита: manifest_version={v} не больше текущей версии {v}"
+            ),
+            Self::Replay { version, current } => write!(
+                f,
+                "Replay-защита: manifest_version={version} не больше текущей версии {current}"
+            ),
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Валидирует карту доверенных публичных ключей Ed25519 (для ротации `trusted_keys`).
+pub fn validate_trusted_keys_map(keys: &BTreeMap<String, String>) -> Result<(), String> {
+    if keys.is_empty() {
+        return Err("Поле trusted_keys не может быть пустым".into());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    for (raw_id, raw_b64) in keys {
+        let id = raw_id.trim();
+        if id.is_empty() || id != raw_id {
+            return Err(format!("Некорректный key_id в trusted_keys: '{raw_id}'"));
+        }
+        let decoded = b64
+            .decode(raw_b64.trim())
+            .map_err(|e| format!("Некорректный base64 ключа '{id}' в trusted_keys: {e}"))?;
+        if decoded.len() != 32 {
+            return Err(format!(
+                "Некорректная длина ключа '{id}' в trusted_keys ({}, ожидалось 32)",
+                decoded.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_fleet_subscription_url(url: &str) -> Result<(), String> {
+    let parsed = crate::safe_http::validate_public_url(url)?;
+    if parsed.scheme() != "https" {
+        return Err(format!("URL подписки должен использовать https:// ({url})"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Учётные данные в URL подписки запрещены".into());
+    }
+    Ok(())
+}
+
+fn validate_profile_subscription_urls(profile: &FleetProfile) -> Result<(), String> {
+    for sub in &profile.mihomo_subscriptions {
+        for u in &sub.urls {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            validate_fleet_subscription_url(trimmed).map_err(|e| {
+                format!("Недопустимый URL подписки Mihomo '{}' ({trimmed}): {e}", sub.id)
+            })?;
+        }
+    }
+    if let Some(ref vk) = profile.vkturn {
+        for u in &vk.subscriptions {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            validate_fleet_subscription_url(trimmed)
+                .map_err(|e| format!("Недопустимый URL подписки VK-туннеля ({trimmed}): {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Объединяет вшитые ключи (`XKEEN_FLEET_PUBKEYS`) и доверенные ключи из `cfg.fleet.trusted_keys`.
+/// Вшитые ключи сборки имеют приоритет и не могут быть перезаписаны через `cfg.fleet.trusted_keys` с тем же `key_id`.
 pub fn merged_trusted_keys(cfg_keys: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut keys = BTreeMap::new();
     if let Some(raw) = EMBEDDED_PUBKEYS_ENV {
@@ -261,8 +349,10 @@ pub fn merged_trusted_keys(cfg_keys: &BTreeMap<String, String>) -> BTreeMap<Stri
         }
     }
     for (k, v) in cfg_keys {
-        if !k.trim().is_empty() && !v.trim().is_empty() {
-            keys.insert(k.trim().to_string(), v.trim().to_string());
+        let k = k.trim();
+        let v = v.trim();
+        if !k.is_empty() && !v.is_empty() {
+            keys.entry(k.to_string()).or_insert_with(|| v.to_string());
         }
     }
     keys
@@ -279,67 +369,67 @@ pub fn agent_meets_min_version(current_version: &str, min_agent_version: &str) -
     cur_t >= min_t
 }
 
-/// Полная криптографическая и структурная проверка конверта манифеста.
-pub fn verify_and_parse_manifest(
+/// Полная криптографическая и структурная проверка конверта манифеста (с типизированной ошибкой).
+pub fn verify_and_parse_manifest_typed(
     raw_bytes: &[u8],
     cfg_trusted_keys: &BTreeMap<String, String>,
     last_version: u64,
     last_issued_at: u64,
     now_epoch: u64,
     current_agent_version: &str,
-) -> Result<VerifiedManifest, String> {
+) -> Result<VerifiedManifest, ManifestVerifyError> {
     if raw_bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(format!(
+        return Err(ManifestVerifyError::Invalid(format!(
             "Размер манифеста ({} байт) превышает лимит {} байт",
             raw_bytes.len(),
             MAX_MANIFEST_BYTES
-        ));
+        )));
     }
 
     let envelope: FleetEnvelope = serde_json::from_slice(raw_bytes)
-        .map_err(|e| format!("Некорректный JSON конверта манифеста: {e}"))?;
+        .map_err(|e| ManifestVerifyError::Invalid(format!("Некорректный JSON конверта манифеста: {e}")))?;
 
     if envelope.format != ENVELOPE_FORMAT {
-        return Err(format!(
+        return Err(ManifestVerifyError::Invalid(format!(
             "Неподдерживаемый формат конверта: {} (ожидался {ENVELOPE_FORMAT})",
             envelope.format
-        ));
+        )));
     }
 
     let keys = merged_trusted_keys(cfg_trusted_keys);
     let pubkey_b64 = keys
         .get(&envelope.key_id)
-        .ok_or_else(|| format!("Неизвестный key_id подписи: {}", envelope.key_id))?;
+        .ok_or_else(|| ManifestVerifyError::Invalid(format!("Неизвестный key_id подписи: {}", envelope.key_id)))?;
 
     let b64 = base64::engine::general_purpose::STANDARD;
     let pubkey_bytes = b64
         .decode(pubkey_b64.trim())
-        .map_err(|e| format!("Некорректный base64 публичного ключа {}: {e}", envelope.key_id))?;
+        .map_err(|e| ManifestVerifyError::Invalid(format!("Некорректный base64 публичного ключа {}: {e}", envelope.key_id)))?;
     if pubkey_bytes.len() != 32 {
-        return Err(format!(
+        return Err(ManifestVerifyError::Invalid(format!(
             "Некорректная длина публичного ключа Ed25519 ({}, ожидалось 32)",
             pubkey_bytes.len()
-        ));
+        )));
     }
 
     let payload_bytes = b64
         .decode(envelope.payload.trim())
-        .map_err(|e| format!("Некорректный base64 payload: {e}"))?;
+        .map_err(|e| ManifestVerifyError::Invalid(format!("Некорректный base64 payload: {e}")))?;
     if payload_bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(format!(
+        return Err(ManifestVerifyError::Invalid(format!(
             "Размер декодированного payload ({} байт) превышает лимит {MAX_MANIFEST_BYTES} байт",
             payload_bytes.len()
-        ));
+        )));
     }
 
     let sig_bytes = b64
         .decode(envelope.sig.trim())
-        .map_err(|e| format!("Некорректный base64 подписи: {e}"))?;
+        .map_err(|e| ManifestVerifyError::Invalid(format!("Некорректный base64 подписи: {e}")))?;
     if sig_bytes.len() != 64 {
-        return Err(format!(
+        return Err(ManifestVerifyError::Invalid(format!(
             "Некорректная длина Ed25519 подписи ({}, ожидалось 64)",
             sig_bytes.len()
-        ));
+        )));
     }
 
     let mut signed_msg = Vec::with_capacity(SIGNATURE_DOMAIN_PREFIX.len() + payload_bytes.len());
@@ -349,75 +439,108 @@ pub fn verify_and_parse_manifest(
     let public_key = signature::UnparsedPublicKey::new(&signature::ED25519, &pubkey_bytes);
     public_key
         .verify(&signed_msg, &sig_bytes)
-        .map_err(|_| "Недействительная Ed25519-подпись манифеста".to_string())?;
+        .map_err(|_| ManifestVerifyError::Invalid("Недействительная Ed25519-подпись манифеста".to_string()))?;
 
     let payload_sha256 = hex::encode(Sha256::digest(&payload_bytes));
 
     let manifest: FleetManifest = serde_json::from_slice(&payload_bytes)
-        .map_err(|e| format!("Ошибка разбора payload манифеста: {e}"))?;
+        .map_err(|e| ManifestVerifyError::Invalid(format!("Ошибка разбора payload манифеста: {e}")))?;
 
     if manifest.schema != MANIFEST_SCHEMA_VERSION {
-        return Err(format!(
+        return Err(ManifestVerifyError::Invalid(format!(
             "Неподдерживаемая версия схемы манифеста: {} (ожидалась {MANIFEST_SCHEMA_VERSION})",
             manifest.schema
-        ));
+        )));
     }
     if manifest.fleet_id.trim().is_empty() {
-        return Err("Поле fleet_id не может быть пустым".into());
-    }
-    if manifest.manifest_version <= last_version {
-        return Err(format!(
-            "Replay-защита: manifest_version={} не больше текущей версии {}",
-            manifest.manifest_version, last_version
-        ));
-    }
-    if !agent_meets_min_version(current_agent_version, &manifest.min_agent_version) {
-        return Err(format!(
-            "Требуется версия агента >= {}, текущая: {}",
-            manifest.min_agent_version, current_agent_version
-        ));
+        return Err(ManifestVerifyError::Invalid("Поле fleet_id не может быть пустым".into()));
     }
 
-    // Проверка expires_at выполняется только если системные часы правдоподобны.
+    // Проверка expires_at выполняется ДО replay-проверки (если системные часы правдоподобны),
+    // чтобы просроченный манифест на зеркале не принимался за актуальный AlreadyCurrent.
     let clock_plausible = now_epoch >= BUILD_EPOCH_SECS && now_epoch >= last_issued_at;
     if clock_plausible && manifest.expires_at > 0 && now_epoch > manifest.expires_at {
-        return Err(format!(
+        return Err(ManifestVerifyError::Invalid(format!(
             "Срок действия манифеста истёк (expires_at={}, now={})",
             manifest.expires_at, now_epoch
-        ));
+        )));
+    }
+
+    if manifest.manifest_version <= last_version {
+        if last_version > 0 && manifest.manifest_version == last_version {
+            return Err(ManifestVerifyError::AlreadyCurrent(last_version));
+        }
+        return Err(ManifestVerifyError::Replay {
+            version: manifest.manifest_version,
+            current: last_version,
+        });
+    }
+    if !agent_meets_min_version(current_agent_version, &manifest.min_agent_version) {
+        return Err(ManifestVerifyError::Invalid(format!(
+            "Требуется версия агента >= {}, текущая: {}",
+            manifest.min_agent_version, current_agent_version
+        )));
     }
 
     if manifest.poll.min_minutes == 0 || manifest.poll.min_minutes > manifest.poll.max_minutes {
-        return Err("Некорректный интервал опроса poll.min_minutes / poll.max_minutes".into());
+        return Err(ManifestVerifyError::Invalid(
+            "Некорректный интервал опроса poll.min_minutes / poll.max_minutes".into(),
+        ));
+    }
+
+    if let Some(ref new_keys) = manifest.trusted_keys {
+        validate_trusted_keys_map(new_keys).map_err(ManifestVerifyError::Invalid)?;
     }
 
     for mirror in &manifest.mirrors {
         crate::ru_cloud::validate_ru_cloud_https_url(mirror)
-            .map_err(|e| format!("Недопустимое зеркало в манифесте ({mirror}): {e}"))?;
+            .map_err(|e| ManifestVerifyError::Invalid(format!("Недопустимое зеркало в манифесте ({mirror}): {e}")))?;
+    }
+
+    validate_profile_subscription_urls(&manifest.defaults).map_err(ManifestVerifyError::Invalid)?;
+    for (cid, ov) in &manifest.clients {
+        if let Some(ref cp) = ov.overrides {
+            validate_profile_subscription_urls(cp).map_err(|e| {
+                ManifestVerifyError::Invalid(format!("Недопустимый URL в overrides клиента '{cid}': {e}"))
+            })?;
+        }
     }
 
     for bin in &manifest.binaries {
         if !matches!(bin.arch.as_str(), "aarch64" | "mipsel") {
-            return Err(format!("Недопустимая архитектура бинарника: {}", bin.arch));
+            return Err(ManifestVerifyError::Invalid(format!(
+                "Недопустимая архитектура бинарника: {}",
+                bin.arch
+            )));
         }
         if !matches!(bin.variant.as_str(), "full" | "lite") {
-            return Err(format!("Недопустимый вариант бинарника: {}", bin.variant));
+            return Err(ManifestVerifyError::Invalid(format!(
+                "Недопустимый вариант бинарника: {}",
+                bin.variant
+            )));
         }
         if bin.size == 0 || bin.size > MAX_BINARY_BYTES {
-            return Err(format!(
+            return Err(ManifestVerifyError::Invalid(format!(
                 "Недопустимый размер бинарника {}: {} байт",
                 bin.version, bin.size
-            ));
+            )));
         }
         if bin.sha256.len() != 64 || !bin.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(format!("Некорректный sha256 бинарника {}", bin.version));
+            return Err(ManifestVerifyError::Invalid(format!(
+                "Некорректный sha256 бинарника {}",
+                bin.version
+            )));
         }
         if bin.urls.is_empty() {
-            return Err(format!("У бинарника {} не указаны URL", bin.version));
+            return Err(ManifestVerifyError::Invalid(format!(
+                "У бинарника {} не указаны URL",
+                bin.version
+            )));
         }
         for u in &bin.urls {
-            crate::ru_cloud::validate_ru_cloud_https_url(u)
-                .map_err(|e| format!("Недопустимый URL бинарника ({u}): {e}"))?;
+            crate::ru_cloud::validate_ru_cloud_https_url(u).map_err(|e| {
+                ManifestVerifyError::Invalid(format!("Недопустимый URL бинарника ({u}): {e}"))
+            })?;
         }
     }
 
@@ -426,6 +549,26 @@ pub fn verify_and_parse_manifest(
         payload_sha256,
         manifest,
     })
+}
+
+/// Полная криптографическая и структурная проверка конверта манифеста.
+pub fn verify_and_parse_manifest(
+    raw_bytes: &[u8],
+    cfg_trusted_keys: &BTreeMap<String, String>,
+    last_version: u64,
+    last_issued_at: u64,
+    now_epoch: u64,
+    current_agent_version: &str,
+) -> Result<VerifiedManifest, String> {
+    verify_and_parse_manifest_typed(
+        raw_bytes,
+        cfg_trusted_keys,
+        last_version,
+        last_issued_at,
+        now_epoch,
+        current_agent_version,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -640,5 +783,83 @@ mod tests {
             assert_eq!(verified.manifest.fleet_id, "golden-fleet");
             assert_eq!(verified.manifest.manifest_version, 1);
         }
+    }
+
+    #[test]
+    fn regression_bug_016_rejects_invalid_trusted_keys_rotation() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".into(), pub_b64.clone());
+
+        // 1. Empty trusted_keys map
+        let p_empty = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "fleet_id": "f", "manifest_version": 2,
+            "issued_at": 1_765_000_000u64, "expires_at": 1_900_000_000u64,
+            "min_agent_version": "1.18.1-beta.3", "trusted_keys": {}
+        })).unwrap();
+        assert!(verify_and_parse_manifest(&sign_payload(&kp, "k1", &p_empty), &keys, 1, 0, 1_765_500_000, "v1.18.1-beta.4").is_err());
+
+        // 2. Broken base64
+        let p_bad_b64 = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "fleet_id": "f", "manifest_version": 2,
+            "issued_at": 1_765_000_000u64, "expires_at": 1_900_000_000u64,
+            "min_agent_version": "1.18.1-beta.3", "trusted_keys": { "k2": "not-valid-base64!!!" }
+        })).unwrap();
+        assert!(verify_and_parse_manifest(&sign_payload(&kp, "k1", &p_bad_b64), &keys, 1, 0, 1_765_500_000, "v1.18.1-beta.4").is_err());
+
+        // 3. Wrong key length (16 bytes instead of 32)
+        let short_b64 = base64::engine::general_purpose::STANDARD.encode([7u8; 16]);
+        let p_short = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "fleet_id": "f", "manifest_version": 2,
+            "issued_at": 1_765_000_000u64, "expires_at": 1_900_000_000u64,
+            "min_agent_version": "1.18.1-beta.3", "trusted_keys": { "k2": short_b64 }
+        })).unwrap();
+        assert!(verify_and_parse_manifest(&sign_payload(&kp, "k1", &p_short), &keys, 1, 0, 1_765_500_000, "v1.18.1-beta.4").is_err());
+
+        // 4. Valid 32-byte key succeeds
+        let p_ok = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "fleet_id": "f", "manifest_version": 2,
+            "issued_at": 1_765_000_000u64, "expires_at": 1_900_000_000u64,
+            "min_agent_version": "1.18.1-beta.3", "trusted_keys": { "k2": pub_b64 }
+        })).unwrap();
+        assert!(verify_and_parse_manifest(&sign_payload(&kp, "k1", &p_ok), &keys, 1, 0, 1_765_500_000, "v1.18.1-beta.4").is_ok());
+    }
+
+    #[test]
+    fn regression_bug_046_validates_subscription_urls_in_manifest() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".into(), base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref()));
+
+        let bad_mihomo = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "fleet_id": "f", "manifest_version": 2,
+            "issued_at": 1_765_000_000u64, "expires_at": 1_900_000_000u64,
+            "min_agent_version": "1.18.1-beta.3",
+            "defaults": {
+                "mihomo_subscriptions": [
+                    { "id": "sub1", "urls": ["http://127.0.0.1:9090/configs"], "send_hwid": false }
+                ]
+            }
+        })).unwrap();
+        assert!(verify_and_parse_manifest(&sign_payload(&kp, "k1", &bad_mihomo), &keys, 1, 0, 1_765_500_000, "v1.18.1-beta.4").is_err());
+
+        let bad_vk = serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "fleet_id": "f", "manifest_version": 2,
+            "issued_at": 1_765_000_000u64, "expires_at": 1_900_000_000u64,
+            "min_agent_version": "1.18.1-beta.3",
+            "clients": {
+                "c1": {
+                    "overrides": {
+                        "vkturn": { "subscriptions": ["file:///etc/passwd"] }
+                    }
+                }
+            }
+        })).unwrap();
+        assert!(verify_and_parse_manifest(&sign_payload(&kp, "k1", &bad_vk), &keys, 1, 0, 1_765_500_000, "v1.18.1-beta.4").is_err());
     }
 }

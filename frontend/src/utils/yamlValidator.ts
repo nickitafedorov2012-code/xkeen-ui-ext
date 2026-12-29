@@ -25,16 +25,6 @@ export function validateYaml(content: string): YamlValidationResult {
   for (let i = 0; i < lines.length; i++) {
     const lineNum = i + 1
     const rawLine = lines[i]
-
-    // 1. Проверка табуляций
-    if (rawLine.includes('\t')) {
-      return {
-        valid: false,
-        error: `Строка ${lineNum}: табуляция (\\t) недопустима в YAML, используйте пробелы`,
-        line: lineNum,
-      }
-    }
-
     const trimmed = rawLine.trim()
     if (!trimmed || trimmed.startsWith('#')) {
       continue
@@ -42,25 +32,29 @@ export function validateYaml(content: string): YamlValidationResult {
 
     const currentIndent = rawLine.search(/\S/)
 
-    // Выход из многострочного блока (| или >)
+    // Выход из многострочного блока (|, > с опциональными chomping/indent индикаторами)
     if (inMultilineBlock) {
-      if (currentIndent <= multilineIndent && !trimmed.startsWith('#')) {
+      if (currentIndent <= multilineIndent) {
         inMultilineBlock = false
       } else {
         continue
       }
     }
 
-    if (trimmed.endsWith('|') || trimmed.endsWith('>')) {
-      inMultilineBlock = true
-      multilineIndent = currentIndent
-      continue
+    // 1. Проверка табуляций в отступе (вне комментариев и блочных скаляров)
+    if (rawLine.slice(0, currentIndent).includes('\t')) {
+      return {
+        valid: false,
+        error: `Строка ${lineNum}: табуляция (\\t) недопустима в YAML, используйте пробелы`,
+        line: lineNum,
+      }
     }
 
-    // 2. Баланс кавычек в строке (учитывая экранирование)
+    // 2. Баланс кавычек, скобок и проверка табуляций вне кавычек/комментариев
     let inSingleQuote = false
     let inDoubleQuote = false
     let isEscaped = false
+    let commentStartIdx = rawLine.length
 
     for (let c = 0; c < rawLine.length; c++) {
       const ch = rawLine[c]
@@ -86,7 +80,15 @@ export function validateYaml(content: string): YamlValidationResult {
       } else if (!inSingleQuote && !inDoubleQuote) {
         if (ch === '#' && (c === 0 || rawLine[c - 1] === ' ')) {
           // Начало комментария
+          commentStartIdx = c
           break
+        }
+        if (ch === '\t') {
+          return {
+            valid: false,
+            error: `Строка ${lineNum}: табуляция (\\t) недопустима в YAML, используйте пробелы`,
+            line: lineNum,
+          }
         }
         if (ch === '[' || ch === '{') {
           bracketStack.push({ char: ch, line: lineNum })
@@ -127,14 +129,23 @@ export function validateYaml(content: string): YamlValidationResult {
       }
     }
 
+    const trimmedNoComment = rawLine.slice(0, commentStartIdx).trim()
+    if (/(?:^|[:\s-])[|>][+-]?\d*$/.test(trimmedNoComment)) {
+      inMultilineBlock = true
+      multilineIndent = currentIndent
+      continue
+    }
+
     // 3. Проверка двоеточия вне кавычек и комментариев:
     // после ключа 'key:' обязан следовать пробел или конец строки,
-    // но скалярные элементы списка (host:port, IPv4:port, [IPv6]:port, URL) и значения после 'key: ' валидны.
+    // но скалярные элементы списка (host:port, IPv4:port, [IPv6]:port, URL) и JSON/flow-mapping {"a":1} валидны.
     let colonIdx = -1
+    let flowDepthAtColon = bracketStack.length
     {
       let sq = false
       let dq = false
       let esc = false
+      let localFlowDepth = 0
       for (let c = 0; c < rawLine.length; c++) {
         const ch = rawLine[c]
         if (esc) {
@@ -157,8 +168,13 @@ export function validateYaml(content: string): YamlValidationResult {
           if (ch === '#' && (c === 0 || rawLine[c - 1] === ' ')) {
             break
           }
-          if (ch === ':') {
+          if (ch === '{' || ch === '[') {
+            localFlowDepth++
+          } else if (ch === '}' || ch === ']') {
+            localFlowDepth = Math.max(0, localFlowDepth - 1)
+          } else if (ch === ':') {
             colonIdx = c
+            flowDepthAtColon = bracketStack.length + localFlowDepth
             break
           }
         }
@@ -167,9 +183,19 @@ export function validateYaml(content: string): YamlValidationResult {
 
     if (colonIdx !== -1) {
       const after = rawLine.slice(colonIdx + 1)
+      const isQuotedFlowKey =
+        flowDepthAtColon > 0 &&
+        colonIdx > 0 &&
+        (rawLine[colonIdx - 1] === '"' || rawLine[colonIdx - 1] === "'")
       // Если сразу после первого двоеточия идёт пробел или конец строки — это валидная пара `key: value`
       // (последующие двоеточия в значении, например `listen: 127.0.0.1:5354`, допустимы)
-      if (after.length > 0 && !after.startsWith(' ') && !after.startsWith('\r') && !after.startsWith('/')) {
+      if (
+        !isQuotedFlowKey &&
+        after.length > 0 &&
+        !after.startsWith(' ') &&
+        !after.startsWith('\r') &&
+        !after.startsWith('/')
+      ) {
         const before = rawLine.slice(0, colonIdx).trim()
         const isListItem = /^-\s+/.test(trimmed)
         const keyPart = before.replace(/^-\s*/, '').trim()

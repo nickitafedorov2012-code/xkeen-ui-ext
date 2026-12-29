@@ -67,7 +67,7 @@ pub fn sync_atomic_write_or_remove(path: &Path, content: Option<&str>) -> std::i
                 #[cfg(unix)]
                 {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if name == "config.json" || name.starts_with("config.json.") || name == "AdGuardHome.yaml" || name.ends_with(".bak") {
+                    if name == "config.json" || name.starts_with("config.json.") || name == "AdGuardHome.yaml" || name == "revoked_tokens.json" || name.ends_with(".bak") {
                         use std::os::unix::fs::OpenOptionsExt;
                         opts.mode(0o600);
                     }
@@ -80,7 +80,7 @@ pub fn sync_atomic_write_or_remove(path: &Path, content: Option<&str>) -> std::i
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(e);
             }
-            crate::api::sync_parent_dir(path);
+            crate::fs_atomic::sync_parent_dir(path);
             Ok(())
         }
         None => match std::fs::remove_file(path) {
@@ -473,8 +473,6 @@ pub struct ConfigTx {
 
     original_yaml_hash: Option<String>,
     original_json_hash: Option<String>,
-    original_yaml_mtime: Option<std::time::SystemTime>,
-    original_json_mtime: Option<std::time::SystemTime>,
 
     staged_yaml: Option<String>,
     staged_json: bool,
@@ -514,14 +512,12 @@ impl ConfigTx {
         let yaml_path = PathBuf::from(&initial_config.mihomo.config_path);
         let json_path = (*state.config_path).clone();
 
-        // 3. Снимок файлов на диске (config.yaml и config.json) с сохранением хешей и mtime
+        // 3. Снимок файлов на диске (config.yaml и config.json) с сохранением хешей
         let original_yaml = read_optional_snapshot(&yaml_path).await?;
         let original_json = read_optional_snapshot(&json_path).await?;
 
         let original_yaml_hash = original_yaml.as_deref().map(compute_content_hash);
         let original_json_hash = original_json.as_deref().map(compute_content_hash);
-        let original_yaml_mtime = get_file_mtime(&yaml_path).await;
-        let original_json_mtime = get_file_mtime(&json_path).await;
 
         Ok(Self {
             state: state.clone(),
@@ -535,8 +531,6 @@ impl ConfigTx {
             original_json,
             original_yaml_hash,
             original_json_hash,
-            original_yaml_mtime,
-            original_json_mtime,
             staged_yaml: None,
             staged_json: false,
             staged_raw_json: None,
@@ -634,16 +628,9 @@ impl ConfigTx {
     pub async fn check_external_collisions(&self) -> Result<(), String> {
         // Проверяем config.yaml, если он подготовлен к записи
         if self.staged_yaml.is_some() {
-            let current_mtime = get_file_mtime(&self.yaml_path).await;
             let current = read_optional_snapshot(&self.yaml_path).await?;
             let current_hash = current.as_deref().map(compute_content_hash);
             if current_hash != self.original_yaml_hash {
-                return Err(format!(
-                    "Обнаружен конфликт параллельного изменения: файл {} был изменён внешним процессом в обход транзакции",
-                    self.yaml_path.display()
-                ));
-            }
-            if self.original_yaml_mtime.is_some() && current_mtime != self.original_yaml_mtime && current_hash != self.original_yaml_hash {
                 return Err(format!(
                     "Обнаружен конфликт параллельного изменения: файл {} был изменён внешним процессом в обход транзакции",
                     self.yaml_path.display()
@@ -653,16 +640,9 @@ impl ConfigTx {
 
         // Проверяем extra_files
         for extra in &self.extra_files {
-            let current_mtime = get_file_mtime(&extra.path).await;
             let current = read_optional_snapshot(&extra.path).await?;
             let current_hash = current.as_deref().map(compute_content_hash);
             if current_hash != extra.original_hash {
-                return Err(format!(
-                    "Обнаружен конфликт параллельного изменения: файл {} был изменён внешним процессом в обход транзакции",
-                    extra.path.display()
-                ));
-            }
-            if extra.original_mtime.is_some() && current_mtime != extra.original_mtime && current_hash != extra.original_hash {
                 return Err(format!(
                     "Обнаружен конфликт параллельного изменения: файл {} был изменён внешним процессом в обход транзакции",
                     extra.path.display()
@@ -672,16 +652,9 @@ impl ConfigTx {
 
         // Проверяем config.json, если он подготовлен к записи
         if self.staged_json {
-            let current_mtime = get_file_mtime(&self.json_path).await;
             let current = read_optional_snapshot(&self.json_path).await?;
             let current_hash = current.as_deref().map(compute_content_hash);
             if current_hash != self.original_json_hash {
-                return Err(format!(
-                    "Обнаружен конфликт параллельного изменения: файл {} был изменён внешним процессом в обход транзакции",
-                    self.json_path.display()
-                ));
-            }
-            if self.original_json_mtime.is_some() && current_mtime != self.original_json_mtime && current_hash != self.original_json_hash {
                 return Err(format!(
                     "Обнаружен конфликт параллельного изменения: файл {} был изменён внешним процессом в обход транзакции",
                     self.json_path.display()
@@ -705,9 +678,14 @@ impl ConfigTx {
         // 1. Проверка внешних изменений перед началом записи (Collision Check)
         self.check_external_collisions().await?;
 
-        // 2. Предварительная валидация перед дисковыми операциями (включая пломбу fleet.sealed)
+        // 2. Предварительная валидация перед дисковыми операциями (включая пломбу fleet.sealed,
+        // защиту auth/секретов и валидацию system paths — строго ДО записи yaml/extra_files на диск).
         if self.staged_json {
-            validate_seal_policy(&self.initial_config, &self.current_config, self.write_source)?;
+            validate_and_sanitize_config_with_source(
+                &self.initial_config,
+                &mut self.current_config,
+                self.write_source,
+            )?;
         }
         if let Some(ref yaml) = self.staged_yaml {
             validate_yaml_syntax(yaml)?;
@@ -720,7 +698,7 @@ impl ConfigTx {
 
         // 3. Атомарная запись staged_yaml
         if let Some(ref yaml) = self.staged_yaml {
-            if let Err(e) = crate::api::atomic_write_file(&self.yaml_path, yaml).await {
+            if let Err(e) = crate::fs_atomic::atomic_write_file(&self.yaml_path, yaml).await {
                 let r_res = self.rollback_disk_files().await;
                 if let Err(ref r_errs) = r_res {
                     log_e!("Сбой при откате после ошибки записи {}: {:?}", self.yaml_path.display(), r_errs);
@@ -746,7 +724,7 @@ impl ConfigTx {
             .map(|e| (e.path.clone(), e.staged_content.clone()))
             .collect();
         for (extra_path, extra_content) in extra_items {
-            if let Err(e) = crate::api::atomic_write_file(&extra_path, &extra_content).await {
+            if let Err(e) = crate::fs_atomic::atomic_write_file(&extra_path, &extra_content).await {
                 let r_res = self.rollback_disk_files().await;
                 if let Err(ref r_errs) = r_res {
                     log_e!("Сбой при откате после ошибки записи {}: {:?}", extra_path.display(), r_errs);
@@ -764,15 +742,10 @@ impl ConfigTx {
             self.files_applied = true;
         }
 
-        // 5. Атомарная запись config.json (AUD-06: централизованная защита auth, секретов и system paths)
+        // 5. Атомарная запись config.json (валидация и санитизация уже выполнены в шаге 2 до любых записей)
         if self.staged_json {
-            validate_and_sanitize_config_with_source(
-                &self.initial_config,
-                &mut self.current_config,
-                self.write_source,
-            )?;
             let res = if let Some(ref raw_json) = self.staged_raw_json {
-                crate::api::atomic_write_file(&self.json_path, raw_json).await
+                crate::fs_atomic::atomic_write_file(&self.json_path, raw_json).await
             } else {
                 config::save(&self.json_path, &self.current_config).await
             };
@@ -905,7 +878,7 @@ impl ConfigTx {
 
             let res = match snapshot {
                 Some(content) => {
-                    let wr = crate::api::atomic_write_file(path, content).await;
+                    let wr = crate::fs_atomic::atomic_write_file(path, content).await;
                     if wr.is_ok() && path == &self.yaml_path {
                         crate::watchdog::record_own_yaml_write(&compute_content_hash(content));
                     }
@@ -1024,6 +997,11 @@ impl Drop for ConfigTx {
                     let err = format!("Drop: не удалось надёжно восстановить {}: {e}", path.display());
                     log_e!("{err}");
                     failed_files.push(err);
+                } else if path == &self.yaml_path {
+                    // BUG-096: фиксируем хэш откатанного config.yaml, чтобы watchdog не принял откат за внешнюю перезапись
+                    if let Some(yaml_content) = snapshot {
+                        crate::watchdog::record_own_yaml_write(&compute_content_hash(yaml_content));
+                    }
                 }
             }
 
@@ -1134,19 +1112,35 @@ pub fn three_way_merge_json(original: &serde_json::Value, applied: &serde_json::
     }
 }
 
-/// Слияние YAML при откате (баг 131): если текущий файл на диске не менялся после транзакции
-/// (`current == applied`), восстанавливаем из снимка `original`; если другой писатель изменил `config.yaml`
-/// за время окна подтверждения (`current != applied`), пересобираем авто-блоки поверх ТЕКУЩЕГО файла,
-/// сохраняя сторонние правки.
+/// Слияние YAML при откате (баг 131, BUG-030):
+/// - Если текущий файл на диске не менялся после транзакции (`current == applied`) и `config.json`
+///   не получал сторонних правок (`json_changed_by_others == false`), возвращаем `original` напрямую
+///   без прогона через `apply_routing` (сохраняя точные ручные правки YAML).
+/// - Иначе пересобираем авто-блоки поверх `base` под `final_cfg`.
 pub fn three_way_merge_yaml(
     original: &str,
     applied: Option<&str>,
     current: Option<&str>,
     final_cfg: &config::AppConfig,
 ) -> String {
-    let base = match (current, applied) {
-        (Some(cur), Some(app)) if cur != app => cur,
-        _ => original,
+    three_way_merge_yaml_with_json_changed(original, applied, current, final_cfg, false)
+}
+
+fn three_way_merge_yaml_with_json_changed(
+    original: &str,
+    applied: Option<&str>,
+    current: Option<&str>,
+    final_cfg: &config::AppConfig,
+    json_changed_by_others: bool,
+) -> String {
+    let has_foreign_yaml_edit = matches!((current, applied), (Some(cur), Some(app)) if cur != app);
+    if !has_foreign_yaml_edit && !json_changed_by_others {
+        return original.to_string();
+    }
+    let base = if has_foreign_yaml_edit {
+        current.unwrap_or(original)
+    } else {
+        original
     };
     match crate::routing::apply_routing(base, final_cfg) {
         Ok((y, _)) if validate_yaml_syntax(&y).is_ok() => y,
@@ -1172,12 +1166,18 @@ where
     let json_path = (*state.config_path).clone();
 
     let mut final_cfg = (**state.config.read().await).clone();
+    let mut json_changed_by_others = false;
     if let Some(ref orig_raw) = p.json_snapshot {
         let original: serde_json::Value = serde_json::from_str(orig_raw).map_err(|e| format!("Снимок config.json повреждён: {e}"))?;
         let merged = match (p.applied_json.as_deref(), tokio::fs::read_to_string(&json_path).await) {
             (Some(applied_raw), Ok(current_raw)) => {
                 match (serde_json::from_str::<serde_json::Value>(applied_raw), serde_json::from_str::<serde_json::Value>(&current_raw)) {
-                    (Ok(applied), Ok(current)) => three_way_merge_json(&original, &applied, &current),
+                    (Ok(applied), Ok(current)) => {
+                        if current != applied {
+                            json_changed_by_others = true;
+                        }
+                        three_way_merge_json(&original, &applied, &current)
+                    }
                     _ => original.clone(),
                 }
             }
@@ -1194,13 +1194,14 @@ where
     if let Some(ref orig_yaml) = p.yaml_snapshot {
         // Перечитываем текущий config.yaml под блокировкой и сохраняем правки других писателей
         let current_yaml = tokio::fs::read_to_string(&p.yaml_path).await.ok();
-        let rebuilt = three_way_merge_yaml(
+        let rebuilt = three_way_merge_yaml_with_json_changed(
             orig_yaml,
             p.applied_yaml.as_deref(),
             current_yaml.as_deref(),
             &final_cfg,
+            json_changed_by_others,
         );
-        crate::api::atomic_write_file(&p.yaml_path, &rebuilt).await?;
+        crate::fs_atomic::atomic_write_file(&p.yaml_path, &rebuilt).await?;
         on_yaml_written(&compute_content_hash(&rebuilt));
         final_yaml = Some(rebuilt);
     }
@@ -1212,8 +1213,8 @@ where
     };
     let ports = crate::routing::redir_ports(&yaml_now);
     let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
-    let dns_port = crate::api::resolve_active_dns_port(&final_cfg);
-    if let Err(e) = crate::api::sync_full_tunnel_modes(&final_cfg, redir_port, tproxy_port, dns_port).await {
+    let dns_port = crate::shared_utils::resolve_active_dns_port(&final_cfg);
+    if let Err(e) = crate::shared_utils::sync_full_tunnel_modes(&final_cfg, redir_port, tproxy_port, dns_port).await {
         log_w!("[TX] Предупреждение синхронизации iptables при откате/коммите: {}", e);
     }
     let _ = tokio::fs::remove_file(pending_commit_file(&json_path)).await;
@@ -1303,22 +1304,24 @@ pub async fn apply_with_confirmation(
     tx.commit_and_reload().await?;
     let yaml_path = tx.yaml_path.clone();
     let json_path = tx.json_path.clone();
-    // M-03: снимаем фактический applied-снимок ДО освобождения блокировки ConfigTx
+    // M-03 + BUG-096: снимаем фактический applied-снимок, записываем PersistedPendingCommit
+    // и обновляем PENDING_COMMIT строго ДО освобождения блокировок ConfigTx (`drop(tx)`),
+    // исключая гонку между параллельными `apply_with_confirmation`.
     let applied_yaml = tokio::fs::read_to_string(&yaml_path).await.ok();
     let applied_json = tokio::fs::read_to_string(&json_path).await.ok();
-    drop(tx);
 
     if rollback_seconds == 0 {
         // AUDIT-027: при немедленной фиксации отменяем предыдущий PendingCommit и удаляем его маркер
         if let Ok(mut g) = pending_commit_store().lock() {
             if let Some(mut prev) = g.take() {
-                if let Some(tx) = prev.cancel_tx.take() {
-                    let _ = tx.send(());
+                if let Some(prev_cancel) = prev.cancel_tx.take() {
+                    let _ = prev_cancel.send(());
                 }
             }
         }
         let persist_path = pending_commit_file(&json_path);
         let _ = tokio::task::spawn_blocking(move || sync_atomic_write_or_remove(&persist_path, None)).await;
+        drop(tx);
         return Ok(tx_id);
     }
 
@@ -1341,14 +1344,14 @@ pub async fn apply_with_confirmation(
     let now = Instant::now();
     let expires_at = now + Duration::from_secs(rollback_seconds);
 
-    // Сохраняем pending commit
+    // Сохраняем pending commit ДО drop(tx)
     {
         let mut g = pending_commit_store()
             .lock()
             .map_err(|e| format!("Lock error: {e}"))?;
         if let Some(mut prev) = g.take() {
-            if let Some(tx) = prev.cancel_tx.take() {
-                let _ = tx.send(());
+            if let Some(prev_cancel) = prev.cancel_tx.take() {
+                let _ = prev_cancel.send(());
             }
         }
         *g = Some(PendingCommit {
@@ -1364,6 +1367,8 @@ pub async fn apply_with_confirmation(
             persist_path: Some(persist_path.clone()),
         });
     }
+
+    drop(tx);
 
     // Фоновый таймер отката
     let state_clone = state.clone();
@@ -2257,5 +2262,83 @@ rules:
 
         mock_server.abort();
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn regression_bug_030_three_way_merge_yaml_returns_exact_original_when_unchanged() {
+        let orig_yaml = "# Custom user header comment\nmode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,PROXY\n";
+        let applied_yaml = "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,edited.example,DIRECT\n  - MATCH,PROXY\n";
+        // Even if config has routing features enabled, when current == applied and config.json did not change externally,
+        // rollback must restore exact original YAML verbatim without re-running apply_routing.
+        let cfg = config::AppConfig {
+            force_domains: vec!["youtube.com".to_string()],
+            ..Default::default()
+        };
+
+        let merged = three_way_merge_yaml(orig_yaml, Some(applied_yaml), Some(applied_yaml), &cfg);
+        assert_eq!(
+            merged, orig_yaml,
+            "three_way_merge_yaml must return original verbatim when current == applied"
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_bug_096_drop_records_own_yaml_write_and_persists_before_unlock() {
+        let _commit_lock = COMMIT_TEST_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!("xkeen-bug096-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let (state, yaml_path, _json_path) = create_test_state(&root);
+
+        let orig_yaml = "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,PROXY\n";
+        let staged_yaml = "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,staged.example,DIRECT\n  - MATCH,PROXY\n";
+        std::fs::write(&yaml_path, orig_yaml).unwrap();
+
+        // Simulate a ConfigTx that wrote staged_yaml to disk and was dropped without commit
+        {
+            let mut tx = ConfigTx::begin(&state).await.unwrap();
+            tx.set_yaml(staged_yaml.to_string()).unwrap();
+            tx.apply_disk_files().await.unwrap();
+            // Drop without commit -> rolls back yaml_path to orig_yaml and must record own YAML write
+        }
+
+        let restored = std::fs::read_to_string(&yaml_path).unwrap();
+        assert_eq!(restored, orig_yaml);
+        assert!(
+            crate::watchdog::is_own_yaml_write(&restored),
+            "ConfigTx::drop must call watchdog::record_own_yaml_write on restored config.yaml"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn regression_atomicity_09_apply_disk_files_validates_config_before_writing_yaml_or_extra() {
+        let _commit_lock = COMMIT_TEST_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!("xkeen-atomicity09-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let (state, yaml_path, _json_path) = create_test_state(&root);
+        let extra_path = root.join("extra.conf");
+
+        let orig_yaml = "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,PROXY\n";
+        let staged_yaml = "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,dirty.example,DIRECT\n  - MATCH,PROXY\n";
+        std::fs::write(&yaml_path, orig_yaml).unwrap();
+        std::fs::write(&extra_path, "ORIGINAL_EXTRA").unwrap();
+
+        let mut tx = ConfigTx::begin(&state).await.unwrap();
+        tx.set_yaml(staged_yaml.to_string()).unwrap();
+        tx.set_extra_file(&extra_path, "DIRTY_EXTRA".to_string(), false).await.unwrap();
+        // Инъекция недопустимого пути в system.xkeen_init -> validate_and_sanitize_config_with_source обязан упасть ДО записи файлов
+        tx.config_mut().system.xkeen_init = "/tmp/evil; rm -rf /".into();
+
+        let err = tx.apply_disk_files().await.expect_err("invalid system path must fail apply_disk_files");
+        assert!(err.contains("xkeen_init"), "unexpected error: {err}");
+        assert!(
+            !tx.files_applied && tx.applied_files.is_empty(),
+            "no disk files may be written before config validation succeeds"
+        );
+        assert_eq!(std::fs::read_to_string(&yaml_path).unwrap(), orig_yaml);
+        assert_eq!(std::fs::read_to_string(&extra_path).unwrap(), "ORIGINAL_EXTRA");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

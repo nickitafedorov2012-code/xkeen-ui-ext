@@ -4,9 +4,39 @@ use tokio::time::{sleep, Duration};
 use crate::{config, log_i, log_w, mihomo, override_sync, rci, routing, AppState};
 
 pub static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHUTDOWN_NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
 pub static SERVICE_MANUALLY_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static MIHOMO_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static ADGUARD_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn shutdown_notify() -> &'static tokio::sync::Notify {
+    SHUTDOWN_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Прерываемый сон с мгновенным выходом при сигнале `notify`/`flag` (BUG-075).
+async fn sleep_or_notify(
+    dur: Duration,
+    flag: &std::sync::atomic::AtomicBool,
+    notify: &tokio::sync::Notify,
+) -> bool {
+    if flag.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    if flag.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    tokio::select! {
+        _ = &mut notified => true,
+        _ = sleep(dur) => flag.load(std::sync::atomic::Ordering::Acquire),
+    }
+}
+
+/// Прерываемый сон с мгновенным выходом при сигнале `watchdog::shutdown()` (BUG-075).
+async fn sleep_or_shutdown(dur: Duration) -> bool {
+    sleep_or_notify(dur, &SHUTDOWN, shutdown_notify()).await
+}
 
 pub fn is_mihomo_down() -> bool {
     MIHOMO_DOWN.load(std::sync::atomic::Ordering::Acquire)
@@ -26,6 +56,7 @@ pub fn set_adguard_down(down: bool) {
 
 pub fn shutdown() {
     SHUTDOWN.store(true, std::sync::atomic::Ordering::Release);
+    shutdown_notify().notify_waiters();
 }
 
 pub fn is_shutdown() -> bool {
@@ -60,9 +91,9 @@ pub fn load_service_stopped_flag(path: &std::path::Path) -> bool {
 
 pub fn persist_service_stopped_flag(path: &std::path::Path, stopped: bool) {
     if stopped {
-        let _ = std::fs::write(path, b"stopped\n");
+        let _ = crate::transaction::sync_atomic_write_or_remove(path, Some("stopped\n"));
     } else {
-        let _ = std::fs::remove_file(path);
+        let _ = crate::transaction::sync_atomic_write_or_remove(path, None);
     }
 }
 
@@ -193,28 +224,14 @@ pub fn spawn(state: AppState) {
 
         let mut last_mtime: Option<std::time::SystemTime> = None;
         let mut last_len: usize = 0;
-        let mut reload_pending = false;
 
         loop {
-            for _ in 0..4 {
-                if SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) {
-                    return;
-                }
-                sleep(Duration::from_secs(1)).await;
+            if sleep_or_shutdown(Duration::from_secs(4)).await {
+                return;
             }
 
             if is_service_stopped() {
                 continue;
-            }
-
-            // RT-04: Если предыдущий reload завершился сбоем, повторяем попытку
-            if reload_pending {
-                log_i!("[WATCHDOG] 🔄 Повторная попытка отложенного reload Mihomo (RT-04)...");
-                let cfg = state.config.read().await.clone();
-                if mihomo::reload_config(&state.http, &cfg).await.is_ok() {
-                    log_i!("[WATCHDOG] ✓ Отложенный reload Mihomo успешно подтвержден");
-                    reload_pending = false;
-                }
             }
 
             let (config_path_str, force_domains, direct_domains, device_routing, ignore_servers, device_domains, adblock_enabled, flow_server, zapret_cfg, gaming_cfg, schedules, whitelist_cfg) = {
@@ -349,16 +366,22 @@ pub fn spawn(state: AppState) {
                         continue;
                     }
 
-                    // Перезагрузка ядра Mihomo (RT-04) с откатом при сбое
-                    if let Err(e) = tx.apply_and_reload().await {
+                    // Перезагрузка ядра Mihomo (RT-04, BUG-075) с откатом при сбое:
+                    // при сбое apply_and_reload транзакция откатывает config.yaml, поэтому
+                    // НЕ перегружаем старый YAML отдельно — сбрасываем last_mtime = None,
+                    // чтобы на следующем тике полностью пересобрать и заново применить правила.
+                    let restored_ok = if let Err(e) = tx.apply_and_reload().await {
                         log_w!("[WATCHDOG] Ошибка перезагрузки Mihomo: {}", e);
-                        reload_pending = true;
-                        last_mtime = None; // Сброс для обязательного повтора
+                        last_mtime = None; // Сброс для обязательной полной пересборки на следующем тике
+                        false
+                    } else if let Err(e) = tx.commit().await {
+                        log_w!("[WATCHDOG] Ошибка фиксации транзакции восстановления: {}", e);
+                        last_mtime = None;
+                        false
                     } else {
-                        let _ = tx.commit().await;
                         log_i!("[WATCHDOG] ✓ Правила маршрутизации успешно восстановлены и применены в ядре");
-                        reload_pending = false;
-                    }
+                        true
+                    };
 
                     let cfg_snap = tx.config().clone();
                     drop(tx);
@@ -366,8 +389,8 @@ pub fn spawn(state: AppState) {
                     // Синхронизация ipset geo_override (быстрые статические бандлы без сетевой нагрузки)
                     let _ = override_sync::sync_from_config(&cfg_snap, &[]).await;
 
-                    // RT-04: Обновляем зафиксированные метаданные только если reload успешен
-                    if !reload_pending {
+                    // RT-04: Обновляем зафиксированные метаданные только если reload и commit успешны
+                    if restored_ok {
                         if let Ok(new_meta) = tokio::fs::metadata(path).await {
                             last_mtime = new_meta.modified().ok();
                             last_len = new_meta.len() as usize;
@@ -451,9 +474,20 @@ pub fn compute_effective_group_targets(
         .collect()
 }
 
+pub fn active_schedules_state_path_for(config_path: &std::path::Path, flash_safe: bool) -> std::path::PathBuf {
+    if flash_safe {
+        let dir = crate::system::runtime_tmp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("xkeen-route.active_schedules.json")
+    } else {
+        let parent = config_path.parent().unwrap_or_else(|| std::path::Path::new("/opt/etc"));
+        parent.join("xkeen-route.active_schedules.json")
+    }
+}
+
 fn active_schedules_state_path(config_path: &std::path::Path) -> std::path::PathBuf {
-    let parent = config_path.parent().unwrap_or_else(|| std::path::Path::new("/opt/etc"));
-    parent.join("xkeen-route.active_schedules.json")
+    let flash_safe = !cfg!(test) && crate::system::is_flash_protected_storage();
+    active_schedules_state_path_for(config_path, flash_safe)
 }
 
 fn load_active_schedules_state(path: &std::path::Path) -> std::collections::HashMap<String, ActiveGroupSchedule> {
@@ -918,7 +952,7 @@ pub(crate) fn zapret_excluded_device_ip_changed(
 
 /// Планирует фоновый `S51zapret reload-fw` через общий debounced runner (баги 32 и 33).
 pub(crate) fn schedule_zapret_reload_fw_default() {
-    crate::api::zapret::diagnostics::schedule_zapret_reload_fw_with_runner(150, || async {
+    crate::shared_utils::schedule_zapret_reload_fw_with_runner(150, || async {
         if let Err(e) = tokio::process::Command::new("/opt/etc/init.d/S51zapret")
             .arg("reload-fw")
             .output()
@@ -934,7 +968,7 @@ pub(crate) async fn sync_zapret_and_reload_fw(
     cfg: &config::AppConfig,
     config_path: &std::path::Path,
 ) {
-    if let Err(e) = crate::api::sync_zapret_files_with_config_path(&cfg.zapret, config_path).await {
+    if let Err(e) = crate::shared_utils::sync_zapret_files_with_config_path(&cfg.zapret, config_path).await {
         log_w!("[DHCP-WATCHDOG] Ошибка синхронизации файлов Zapret: {e}");
         return;
     }
@@ -958,7 +992,7 @@ pub(crate) async fn sync_zapret_for_gaming_if_needed(
     if !should_sync_zapret_for_gaming(cfg) {
         return;
     }
-    if let Err(e) = crate::api::sync_zapret_files_with_config_path(&cfg.zapret, config_path).await {
+    if let Err(e) = crate::shared_utils::sync_zapret_files_with_config_path(&cfg.zapret, config_path).await {
         log_w!("[ZAPRET] Ошибка синхронизации файлов Zapret после изменения игрового режима: {e}");
         return;
     }
@@ -1148,8 +1182,8 @@ pub fn spawn_dhcp_device_monitor(state: AppState) {
                     let cfg_now = (**state.config.read().await).clone();
                     let ports = routing::redir_ports(&new_yaml);
                     let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
-                    let dns_port = crate::api::resolve_active_dns_port(&cfg_now);
-                    if let Err(e) = crate::api::sync_full_tunnel_modes(&cfg_now, redir_port, tproxy_port, dns_port).await {
+                    let dns_port = crate::shared_utils::resolve_active_dns_port(&cfg_now);
+                    if let Err(e) = crate::shared_utils::sync_full_tunnel_modes(&cfg_now, redir_port, tproxy_port, dns_port).await {
                         log_w!("[DHCP-WATCHDOG] Ошибка синхронизации полного перехвата: {}", e);
                     }
                     if zapret_excl_changed || !cfg_now.zapret.excluded_devices.is_empty() {
@@ -1227,9 +1261,17 @@ pub fn spawn_zapret_monitor(state: AppState) {
 
             if !zapret_enabled {
                 restart_failures = 0;
-                // Z-03/Z-05: служба выключена в конфигурации — гасим осиротевший процесс и
-                // остаточные правила здесь (watchdog), а не в GET /api/zapret/status.
-                // Маркер не трогаем: он означает «выключено пользователем» и ставится UI/ботом.
+                // Z-03/Z-05 + Atomicity #13: не конфликтуем с активной операцией запуска/настройки Zapret
+                if crate::zapret::get_current_operation_state() != crate::zapret::ZapretOperationState::Idle {
+                    continue;
+                }
+                let Ok(_zapret_guard) = state.zapret_lock.try_lock() else {
+                    continue;
+                };
+                if state.config.read().await.zapret.enabled {
+                    continue;
+                }
+                // Служба выключена в конфигурации — гасим осиротевший процесс и остаточные правила
                 let orphan_running = crate::zapret::find_our_zapret_pid().await.is_some();
                 if orphan_running {
                     log_w!("[WATCHDOG] ⚠️ Zapret выключен в настройках, но nfqws ещё запущен — остановка осиротевшего процесса...");
@@ -1266,7 +1308,7 @@ pub fn spawn_zapret_monitor(state: AppState) {
 
             let init_script = "/opt/etc/init.d/S51zapret";
             if !Path::new(init_script).exists()
-                || (!crate::api::is_nfqws1_available() && !crate::api::is_nfqws2_available())
+                || (!crate::shared_utils::is_nfqws1_available() && !crate::shared_utils::is_nfqws2_available())
             {
                 restart_failures = 0;
                 continue;
@@ -1355,12 +1397,16 @@ pub fn spawn_zapret_monitor(state: AppState) {
                     restart_failures += 1;
                 } else if restart_failures == 5 {
                     log_w!("[WATCHDOG] ❌ Не удалось запустить службу Zapret после 5 попыток. Приостановка автозапуска.");
+                    // Atomicity #1: отпускаем _zapret_guard ДО ConfigTx (порядок I3: config_lock -> routing_lock -> zapret_lock),
+                    // исключая ABBA-deadlock с API-обработчиками.
+                    drop(_zapret_guard);
                     // Баг 28: выключение — транзакцией с пересборкой правил Mihomo, иначе YouTube/Discord
                     // остаются в DIRECT без DPI-обхода. Баг 95: запись идёт под config_lock (через ConfigTx).
                     if let Err(e) = disable_zapret_after_failed_starts(&state).await {
                         log_w!("[WATCHDOG] Не удалось выключить Zapret и пересобрать правила: {e}");
                     }
                     // Z-03: маркер предотвращает перезапуск S51zapret (автозапуск Entware) до явного включения пользователем
+                    let _z_stop_guard = state.zapret_lock.try_lock();
                     crate::zapret::set_zapret_disabled_marker();
                     let _ = run_cmd_bounded(init_script, &["stop-fw"], 30).await;
                     restart_failures += 1;
@@ -1374,7 +1420,7 @@ pub fn spawn_zapret_monitor(state: AppState) {
 /// Mihomo в одной транзакции. Если ядро не принимает reload, файлы всё равно приводятся в согласованное
 /// состояние (без DPI-правил), чтобы следующий старт Mihomo не вернул YouTube/Discord в DIRECT.
 pub async fn disable_zapret_after_failed_starts(state: &AppState) -> Result<(), String> {
-    crate::api::persist_zapret_enabled_with_routing(state, false).await
+    crate::shared_utils::persist_zapret_enabled_with_routing(state, false).await
 }
 
 /// Фоновое автообновление списков доменов Community Hostlists (каждые 24 часа).
@@ -1424,7 +1470,7 @@ pub fn spawn_community_hostlist_updater(state: AppState) {
 
             if should_update {
                 log_i!("[COMMUNITY-HOSTS] Запуск планового автообновления community hostlist (24ч)...");
-                match crate::api::do_sync_community_hostlist(&state, None).await {
+                match crate::shared_utils::do_sync_community_hostlist(&state, None).await {
                     Ok((count, dt)) => {
                         log_i!("[COMMUNITY-HOSTS] ✓ Автообновление успешно: {} доменов ({})", count, dt);
                     }
@@ -1453,9 +1499,9 @@ pub fn spawn_zapret_update_checker(state: AppState) {
             };
 
             let now = chrono::Local::now();
-            if crate::api::is_zapret_5am_due(last_check.as_deref(), now) {
+            if crate::shared_utils::is_zapret_5am_due(last_check.as_deref(), now) {
                 log_i!("[ZAPRET-UPDATER] Наступило 5:00 утра — плановая проверка обновлений Zapret...");
-                if let Err(e) = crate::api::check_zapret_update_core(&state, false).await {
+                if let Err(e) = crate::shared_utils::check_zapret_update_core(&state, false).await {
                     log_w!("[ZAPRET-UPDATER] Ошибка проверки обновлений Zapret: {}", e);
                 }
             }
@@ -1511,6 +1557,11 @@ pub fn spawn_adguard_monitor(state: AppState) {
         let mut iptables_temporarily_suspended = false;
         let mut last_restart_at: Option<std::time::Instant> = None;
         let mut restart_attempts: u32 = 0;
+        let mut last_yaml_sync_fail_at: Option<std::time::Instant> = None;
+        let mut yaml_sync_fail_attempts: u32 = 0;
+        let mut was_agh_running = false;
+        let mut last_agh_heal_mode: Option<bool> = None;
+        let mut agh_heal_ticks_since: u32 = 0;
 
         loop {
             for _ in 0..6 {
@@ -1523,6 +1574,11 @@ pub fn spawn_adguard_monitor(state: AppState) {
             if is_service_stopped() {
                 continue;
             }
+
+            // Atomicity #4/#13: сериализуем тик сторожа с API-переключателями AdGuard через adguard_lock
+            let Ok(_adguard_guard) = state.adguard_lock().try_lock() else {
+                continue;
+            };
 
             // Защита от каскадного сбоя: пока Mihomo упал, AdGuard iptables НЕ восстанавливаются
             // (порядок восстановления: сначала Mihomo -> затем AdGuard). Но защитное СНЯТИЕ
@@ -1563,16 +1619,28 @@ pub fn spawn_adguard_monitor(state: AppState) {
                 }
             }
 
-            // Автономное устранение петель (1053) через live API
+            // Desync #9 (Flash Protection): запускаем heal_adguard_live_config_for_mode (читает AdGuardHome.yaml)
+            // только при старте/восстановлении AdGuard, смене режима БС или редкой сверке раз в ~5 мин (50 тиков), а не каждые 6с.
             if agh_status.running {
                 let is_wl_bs = crate::failover::is_whitelist_mode_or_bs_server(state.cfg_snapshot().await.as_ref());
-                let _ = crate::adguard::heal_adguard_live_config_for_mode(
-                    &state.http,
-                    &adguard_cfg,
-                    Some(&router_ip),
-                    is_wl_bs,
-                )
-                .await;
+                agh_heal_ticks_since = agh_heal_ticks_since.saturating_add(1);
+                let should_heal = !was_agh_running
+                    || last_agh_heal_mode != Some(is_wl_bs)
+                    || agh_heal_ticks_since >= 50;
+                if should_heal {
+                    let _ = crate::adguard::heal_adguard_live_config_for_mode(
+                        &state.http,
+                        &adguard_cfg,
+                        Some(&router_ip),
+                        is_wl_bs,
+                    )
+                    .await;
+                    last_agh_heal_mode = Some(is_wl_bs);
+                    agh_heal_ticks_since = 0;
+                }
+                was_agh_running = true;
+            } else {
+                was_agh_running = false;
             }
 
             // G-02: десятки синхронных iptables-вызовов внутри is_adguard_iptables_active
@@ -1612,12 +1680,19 @@ pub fn spawn_adguard_monitor(state: AppState) {
                     let _ = crate::adguard::service_action("stop").await;
                 }
                 if !mihomo_down {
-                    if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&state).await {
-                        if let Ok(raw_yaml) = tx.read_yaml().await {
-                            if raw_yaml.contains("AUTO-ADGUARD-DNS-BEGIN") {
-                                if let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) {
-                                    if tx.set_yaml(new_yaml).is_ok() {
-                                        let _ = tx.commit_and_reload().await;
+                    // Atomicity #13: проверяем маркер AGH_DNS_BEGIN до захвата ConfigTx/config_lock/routing_lock
+                    let has_agh_block = tokio::fs::read_to_string(&mihomo_config_path)
+                        .await
+                        .map(|s| s.contains(crate::routing::AGH_DNS_BEGIN))
+                        .unwrap_or(false);
+                    if has_agh_block {
+                        if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&state).await {
+                            if let Ok(raw_yaml) = tx.read_yaml().await {
+                                if raw_yaml.contains(crate::routing::AGH_DNS_BEGIN) {
+                                    if let Ok((new_yaml, _)) = crate::routing::apply_routing(&raw_yaml, tx.config()) {
+                                        if tx.set_yaml(new_yaml).is_ok() {
+                                            let _ = tx.commit_and_reload().await;
+                                        }
                                     }
                                 }
                             }
@@ -1680,7 +1755,14 @@ pub fn spawn_adguard_monitor(state: AppState) {
             set_adguard_down(adguard_down);
 
             // Синхронизация Mihomo config.yaml: не оставляем мёртвый 127.0.0.1:<agh_port> в dns.nameserver
-            if adguard_down && !mihomo_down {
+            // BUG-075: при сбое commit_and_reload применяем backoff, чтобы не спамить транзакции каждые 6 сек.
+            let now_sync = std::time::Instant::now();
+            let yaml_sync_allowed = can_attempt_adguard_restart(
+                last_yaml_sync_fail_at,
+                now_sync,
+                yaml_sync_fail_attempts,
+            );
+            if yaml_sync_allowed && adguard_down && !mihomo_down {
                 if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&state).await {
                     if let Ok(yaml) = tx.read_yaml().await {
                         if yaml.contains(crate::routing::AGH_DNS_BEGIN) {
@@ -1692,14 +1774,22 @@ pub fn spawn_adguard_monitor(state: AppState) {
                                     "[WATCHDOG] ⚠️ Удалён недоступный AdGuard DNS (127.0.0.1:{}) из Mihomo config.yaml, перезагружаем Mihomo...",
                                     dns_port
                                 );
-                                if let Err(e) = tx.commit_and_reload().await {
-                                    log_w!("[WATCHDOG] Не удалось атомарно удалить AdGuard DNS из config.yaml: {}", e);
+                                match tx.commit_and_reload().await {
+                                    Ok(()) => {
+                                        last_yaml_sync_fail_at = None;
+                                        yaml_sync_fail_attempts = 0;
+                                    }
+                                    Err(e) => {
+                                        last_yaml_sync_fail_at = Some(now_sync);
+                                        yaml_sync_fail_attempts = yaml_sync_fail_attempts.saturating_add(1);
+                                        log_w!("[WATCHDOG] Не удалось атомарно удалить AdGuard DNS из config.yaml: {}", e);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            } else if !adguard_down && enabled && listener_ok && !mihomo_down {
+            } else if yaml_sync_allowed && !adguard_down && enabled && listener_ok && !mihomo_down {
                 if let Ok(mut tx) = crate::transaction::ConfigTx::begin(&state).await {
                     if let Ok(yaml) = tx.read_yaml().await {
                         if !yaml.contains(crate::routing::AGH_DNS_BEGIN) {
@@ -1710,8 +1800,16 @@ pub fn spawn_adguard_monitor(state: AppState) {
                                         "[WATCHDOG] ✓ AdGuard DNS (127.0.0.1:{}) восстановлен в Mihomo config.yaml, перезагружаем Mihomo...",
                                         dns_port
                                     );
-                                    if let Err(e) = tx.commit_and_reload().await {
-                                        log_w!("[WATCHDOG] Не удалось атомарно восстановить AdGuard DNS в config.yaml: {}", e);
+                                    match tx.commit_and_reload().await {
+                                        Ok(()) => {
+                                            last_yaml_sync_fail_at = None;
+                                            yaml_sync_fail_attempts = 0;
+                                        }
+                                        Err(e) => {
+                                            last_yaml_sync_fail_at = Some(now_sync);
+                                            yaml_sync_fail_attempts = yaml_sync_fail_attempts.saturating_add(1);
+                                            log_w!("[WATCHDOG] Не удалось атомарно восстановить AdGuard DNS в config.yaml: {}", e);
+                                        }
                                     }
                                 }
                             }
@@ -1722,14 +1820,23 @@ pub fn spawn_adguard_monitor(state: AppState) {
 
             if iptables_active || iptables_temporarily_suspended {
                 if !listener_ok && iptables_active {
-                    // AdGuard Home упал или завис при активных правилах перенаправления!
-                    log_w!(
-                        "[WATCHDOG] ⚠️ AdGuard Home DNS-listener на {}:{} не отвечает! Временное отключение XKEEN_ADGUARD iptables для защиты от DNS-блэкаута...",
-                        host,
-                        dns_port
-                    );
-                    let _ = crate::adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
-                    iptables_temporarily_suspended = true;
+                    // WAN-14: при оффлайне WAN внешний/кастомный AdGuard без локального rewrite probe.test
+                    // может дать таймаут upstream, оставаясь живым — не снимаем XKEEN_ADGUARD, если процесс и HTTP API живы.
+                    let wan_offline = !crate::failover::scoring::is_wan_online_cached();
+                    if wan_offline && process_running && agh_status.running {
+                        log_i!(
+                            "[WATCHDOG] WAN оффлайн, но процесс и HTTP API AdGuard Home живы — сохраняем XKEEN_ADGUARD iptables"
+                        );
+                    } else {
+                        // AdGuard Home упал или завис при активных правилах перенаправления!
+                        log_w!(
+                            "[WATCHDOG] ⚠️ AdGuard Home DNS-listener на {}:{} не отвечает! Временное отключение XKEEN_ADGUARD iptables для защиты от DNS-блэкаута...",
+                            host,
+                            dns_port
+                        );
+                        let _ = crate::adguard::remove_adguard_iptables_async(Some(mihomo_restore_port)).await;
+                        iptables_temporarily_suspended = true;
+                    }
                 } else if iptables_temporarily_suspended && can_restore_adguard_iptables(mihomo_down, listener_ok) {
                     // AdGuard Home восстановился (и Mihomo жив — каскадная защита)
                     log_i!(
@@ -1811,9 +1918,16 @@ pub fn spawn_mihomo_health_monitor(state: AppState) {
 
                 // a & b) Экстренное снятие цепочек XKEEN_BS / XKEEN_GAMING
                 // c) Удаление NDM-хуков
-                crate::api::emergency_cleanup_full_tunnel_rules().await;
+                crate::shared_utils::emergency_cleanup_full_tunnel_rules().await;
 
-                // d) Попытаться автоматически перезапустить Mihomo с защитой от шторма (cooldown + backoff)
+                // e) Установить флаг MIHOMO_DOWN = true
+                set_mihomo_down(true);
+                iptables_cleaned = true;
+            }
+
+            // WAN-03: отделяем одноразовое снятие iptables от повторяющихся попыток рестарта Mihomo
+            // с экспоненциальным backoff (60/120/240/300с) — раньше при неудаче 1-й попытки рестарт больше не вызывался.
+            if consecutive_failures >= 3 && !is_healthy {
                 let now = std::time::Instant::now();
                 if can_attempt_mihomo_restart(last_restart_at, now, restart_attempts) {
                     last_restart_at = Some(now);
@@ -1836,10 +1950,6 @@ pub fn spawn_mihomo_health_monitor(state: AppState) {
                 } else {
                     log_i!("[WATCHDOG] Перезапуск Mihomo отложен (активен cooldown/backoff)");
                 }
-
-                // e) Установить флаг MIHOMO_DOWN = true
-                set_mihomo_down(true);
-                iptables_cleaned = true;
             } else if should_restore || (is_healthy && is_mihomo_down()) {
                 log_i!("[WATCHDOG] ✓ Mihomo восстановил работу! Повторное применение iptables-правил.");
 
@@ -1854,16 +1964,44 @@ pub fn spawn_mihomo_health_monitor(state: AppState) {
 
                 if bs_active || gaming_active {
                     let (redir_port, tproxy_port) = if let Ok(yaml) = tokio::fs::read_to_string(&cfg.mihomo.config_path).await {
-                        (
-                            routing::redir_ports(&yaml).redir,
-                            routing::redir_ports(&yaml).tproxy,
-                        )
+                        let ports = routing::redir_ports(&yaml);
+                        (ports.redir, ports.tproxy)
                     } else {
                         (5000, 5001)
                     };
-                    let dns_port = crate::api::resolve_active_dns_port(&cfg);
-                    if let Err(e) = crate::api::sync_full_tunnel_modes(&cfg, redir_port, tproxy_port, dns_port).await {
+                    let dns_port = crate::shared_utils::resolve_active_dns_port(&cfg);
+                    if let Err(e) = crate::shared_utils::sync_full_tunnel_modes(&cfg, redir_port, tproxy_port, dns_port).await {
                         log_w!("[WATCHDOG] Ошибка восстановления полного перехвата: {}", e);
+                    }
+                }
+            } else if is_healthy && !is_mihomo_down() {
+                // Desync #2: даже если Mihomo API жив, KeeneticOS ndm может сбросить XKEEN_BS / XKEEN_GAMING в iptables.
+                // Проверяем наличие активного jump в nat PREROUTING и восстанавливаем правила автоматически.
+                let bs_active = cfg.whitelist.enabled;
+                let gaming_active = cfg.gaming.enabled && cfg.gaming.mode == config::GamingMode::Compatibility;
+                if bs_active || gaming_active {
+                    let expected_chain = if bs_active { "XKEEN_BS" } else { "XKEEN_GAMING" };
+                    let ipt = crate::system::iptables_cmd_str();
+                    let check_cmd = format!("{ipt} -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j {expected_chain}'");
+                    let chain_present = run_cmd_bounded("sh", &["-c", &check_cmd], 10)
+                        .await
+                        .map(|o| o.status.success())
+                        .unwrap_or(true);
+                    if !chain_present {
+                        log_w!(
+                            "[WATCHDOG] ⚠️ Цепочка {} отсутствует в iptables PREROUTING при живом Mihomo — авто-восстановление...",
+                            expected_chain
+                        );
+                        let (redir_port, tproxy_port) = if let Ok(yaml) = tokio::fs::read_to_string(&cfg.mihomo.config_path).await {
+                            let ports = routing::redir_ports(&yaml);
+                            (ports.redir, ports.tproxy)
+                        } else {
+                            (5000, 5001)
+                        };
+                        let dns_port = crate::shared_utils::resolve_active_dns_port(&cfg);
+                        if let Err(e) = crate::shared_utils::sync_full_tunnel_modes(&cfg, redir_port, tproxy_port, dns_port).await {
+                            log_w!("[WATCHDOG] Ошибка авто-восстановления {}: {}", expected_chain, e);
+                        }
                     }
                 }
             }
@@ -2262,7 +2400,7 @@ pub async fn apply_smart_gaming_toggle(state: &AppState, enable: bool) -> Result
             return Err(crate::failover::GAMING_BLOCKED_BY_BS.to_string());
         }
     }
-    let (new_cfg, new_yaml) = crate::api::commit_config_with_routing(state, |c| apply_smart_gaming_flags(c, enable)).await?;
+    let (new_cfg, new_yaml) = crate::shared_utils::commit_config_with_routing(state, |c| apply_smart_gaming_flags(c, enable)).await?;
     if enable {
         let target_srv = if new_cfg.gaming.target_server.trim().is_empty() {
             "Fastest"
@@ -2274,8 +2412,8 @@ pub async fn apply_smart_gaming_toggle(state: &AppState, enable: bool) -> Result
     }
     let ports = routing::redir_ports(&new_yaml);
     let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
-    let dns_port = crate::api::resolve_active_dns_port(&new_cfg);
-    let _ = crate::api::sync_full_tunnel_modes(&new_cfg, redir_port, tproxy_port, dns_port).await;
+    let dns_port = crate::shared_utils::resolve_active_dns_port(&new_cfg);
+    let _ = crate::shared_utils::sync_full_tunnel_modes(&new_cfg, redir_port, tproxy_port, dns_port).await;
     // Баг 33: при активном Zapret + Discord Voice UDP обновляем RETURN-правила UDP 50000:65535
     sync_zapret_for_gaming_if_needed(&new_cfg, state.config_path.as_ref()).await;
     Ok(new_cfg)
@@ -2394,13 +2532,17 @@ pub async fn run_flow_auto_select_tick(state: &AppState) {
 /// Запуск фонового цикла автоподбора сервера Google AI (раз в `FLOW_AUTO_SELECT_INTERVAL_SECS`).
 pub fn spawn_flow_auto_select_loop(state: AppState) {
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        if sleep_or_shutdown(Duration::from_secs(45)).await {
+            return;
+        }
         loop {
             if is_shutdown() {
                 break;
             }
             run_flow_auto_select_tick(&state).await;
-            tokio::time::sleep(std::time::Duration::from_secs(FLOW_AUTO_SELECT_INTERVAL_SECS)).await;
+            if sleep_or_shutdown(Duration::from_secs(FLOW_AUTO_SELECT_INTERVAL_SECS)).await {
+                break;
+            }
         }
     });
 }
@@ -2409,11 +2551,18 @@ pub fn spawn_flow_auto_select_loop(state: AppState) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_watchdog_shutdown_flag() {
-        assert!(!is_shutdown());
-        shutdown();
-        assert!(is_shutdown());
+    #[tokio::test]
+    async fn test_watchdog_shutdown_flag() {
+        // BUG-215: не мутируем глобальный SHUTDOWN (иначе ломаем параллельные тесты),
+        // тестируем реальный production-примитив sleep_or_notify на локальном AtomicBool.
+        let local_flag = std::sync::atomic::AtomicBool::new(false);
+        let local_notify = tokio::sync::Notify::new();
+        assert!(!local_flag.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!sleep_or_notify(Duration::from_millis(5), &local_flag, &local_notify).await);
+        local_flag.store(true, std::sync::atomic::Ordering::Release);
+        local_notify.notify_waiters();
+        assert!(sleep_or_notify(Duration::from_secs(10), &local_flag, &local_notify).await);
+        assert!(!is_shutdown(), "global watchdog SHUTDOWN must remain clean during parallel tests");
     }
 
     #[test]
@@ -2813,12 +2962,12 @@ mod tests {
             multiwan: crate::multiwan::MultiWanManager::new(),
         };
 
-        crate::api::persist_zapret_enabled_with_routing(&state, true).await.unwrap();
+        crate::shared_utils::persist_zapret_enabled_with_routing(&state, true).await.unwrap();
         let on = std::fs::read_to_string(&yaml_path).unwrap();
         assert!(on.contains(crate::routing::ZAPRET_HYBRID_BEGIN), "включение добавляет правила Zapret:\n{on}");
         assert!(state.config.read().await.zapret.enabled);
 
-        crate::api::persist_zapret_enabled_with_routing(&state, false).await.unwrap();
+        crate::shared_utils::persist_zapret_enabled_with_routing(&state, false).await.unwrap();
         let off = std::fs::read_to_string(&yaml_path).unwrap();
         assert!(!off.contains(crate::routing::ZAPRET_HYBRID_BEGIN), "выключение убирает правила Zapret");
         let j: crate::config::AppConfig = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
@@ -3118,7 +3267,7 @@ mod structural_regression_tests {
         cfg.adguard.enabled = true;
         cfg.adguard.dns_port = 5353;
 
-        let resolved = crate::api::resolve_active_dns_port_with_health(&cfg, false);
+        let resolved = crate::shared_utils::resolve_active_dns_port_with_health(&cfg, false);
         let restore_resolved = crate::adguard::resolve_adguard_restore_port(None, &cfg.mihomo.config_path);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(resolved, 7853, "При падении AdGuard порт возврата должен браться из dns.listen Mihomo (7853), не 1053");
@@ -3782,5 +3931,69 @@ mod structural_regression_tests {
         assert!(cfg.adguard.integration_choice_locked, "auto-integration must lock choice to run once");
         assert_eq!(cfg.adguard.dns_port, 5353, "auto-integration must update detected dns_port");
         assert!(!cfg.adblock_enabled, "Bug 116: auto-integration must NOT silently set adblock_enabled = true");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_075_sleep_or_shutdown_wakes_immediately_and_no_stale_reload_pending() {
+        // 1. sleep_or_notify wakes immediately on notify without mutating global SHUTDOWN
+        let local_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let f_clone = local_flag.clone();
+        let n_clone = local_notify.clone();
+        let sleeper = tokio::spawn(async move {
+            super::sleep_or_notify(std::time::Duration::from_secs(900), &f_clone, &n_clone).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        local_flag.store(true, std::sync::atomic::Ordering::Release);
+        local_notify.notify_waiters();
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(1), sleeper)
+            .await
+            .expect("sleep_or_notify must wake immediately on shutdown signal")
+            .expect("sleeper task must not panic");
+        assert!(woke, "sleep_or_notify must return true when woken by shutdown");
+
+        // 2. watchdog::spawn must not use stale reload_pending that reloads reverted YAML
+        let src = include_str!("watchdog.rs");
+        let spawn_start = src.find("pub fn spawn(state: AppState)").expect("spawn exists");
+        let spawn_end = src[spawn_start..]
+            .find("pub fn is_schedule_active(")
+            .map(|o| spawn_start + o)
+            .unwrap_or(src.len());
+        let spawn_body = &src[spawn_start..spawn_end];
+        assert!(
+            !spawn_body.contains("reload_pending"),
+            "watchdog::spawn must rely on last_mtime = None for full rebuild instead of stale reload_pending"
+        );
+    }
+
+    #[test]
+    fn regression_phase2_watchdog_flash_safe_deadlock_and_wan03_invariants() {
+        // Desync #5: active_schedules_state_path_for respects flash_safe
+        let cfg_p = std::path::Path::new("/opt/etc/xkeen-route/config.json");
+        let tmp_p = super::active_schedules_state_path_for(cfg_p, true);
+        let disk_p = super::active_schedules_state_path_for(cfg_p, false);
+        assert_ne!(tmp_p, disk_p);
+        assert!(tmp_p.to_string_lossy().contains("xkeen-route.active_schedules.json"));
+
+        // Atomicity #1: _zapret_guard must be dropped BEFORE disable_zapret_after_failed_starts
+        let src = include_str!("watchdog.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let fail5 = src.find("restart_failures == 5").expect("restart_failures == 5 branch");
+        let tail5 = &src[fail5..];
+        let drop_pos = tail5.find("drop(_zapret_guard)").expect("drop(_zapret_guard)");
+        let disable_pos = tail5.find("disable_zapret_after_failed_starts").expect("disable_zapret_after_failed_starts");
+        assert!(drop_pos < disable_pos, "_zapret_guard must drop before ConfigTx (I3 lock order)");
+
+        // WAN-03: can_attempt_mihomo_restart must be outside `if should_cleanup`
+        let mh_start = src.find("pub fn spawn_mihomo_health_monitor").expect("mihomo health monitor");
+        let mh_tail = &src[mh_start..];
+        let retry_branch = mh_tail.find("if consecutive_failures >= 3 && !is_healthy").expect("WAN-03 decoupled retry");
+        let can_restart = mh_tail[retry_branch..].find("can_attempt_mihomo_restart(").expect("backoff check");
+        assert!(can_restart < 300);
+
+        // Desync #2: healthy branch checks XKEEN_BS / XKEEN_GAMING presence
+        assert!(mh_tail.contains("XKEEN_BS") && mh_tail.contains("XKEEN_GAMING"));
     }
 }

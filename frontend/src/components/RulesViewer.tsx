@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../api'
 import { HelpTip } from './ui/HelpTip'
 import {
@@ -30,49 +30,78 @@ interface RulesViewerProps {
   notify: (msg: string, error?: boolean) => void
 }
 
+const RULES_PAGE = 100
+
 export default function RulesViewer({ notify }: RulesViewerProps) {
   const [rules, setRules] = useState<RuleItem[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [filterType, setFilterType] = useState('all')
+  const [limit, setLimit] = useState(RULES_PAGE)
 
   // Симулятор «Куда пойдёт?»
   const [testDomain, setTestDomain] = useState('youtube.com')
   const [testIp, setTestIp] = useState('')
+  const [testedIp, setTestedIp] = useState('')
   const [testResult, setTestResult] = useState<RuleTestResult | null>(null)
   const [testing, setTesting] = useState(false)
 
-  const loadRules = async () => {
+  const mountedRef = useRef(true)
+  const loadControllerRef = useRef<AbortController | null>(null)
+
+  const loadRules = useCallback(async () => {
+    loadControllerRef.current?.abort()
+    const controller = new AbortController()
+    loadControllerRef.current = controller
     setLoading(true)
     try {
-      const res = await apiGet<{ rules: RuleItem[] }>('rules')
+      const res = await apiGet<{ rules: RuleItem[] }>('rules', controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) return
       setRules(res.rules || [])
-    } catch (e: any) {
-      notify('Ошибка загрузки правил: ' + e.message, true)
+    } catch (e: unknown) {
+      if (!mountedRef.current || controller.signal.aborted) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка загрузки правил: ' + msg, true)
     } finally {
-      setLoading(false)
+      if (mountedRef.current && !controller.signal.aborted) {
+        setLoading(false)
+      }
     }
-  }
+  }, [notify])
 
   useEffect(() => {
-    loadRules()
-  }, [])
+    mountedRef.current = true
+    void loadRules()
+    return () => {
+      mountedRef.current = false
+      loadControllerRef.current?.abort()
+    }
+  }, [loadRules])
+
+  useEffect(() => {
+    setLimit(RULES_PAGE)
+  }, [search, filterType])
 
   const runDomainTest = async (domainToTest: string, ipToTest?: string) => {
     const d = domainToTest.trim()
     if (!d) return
+    const effectiveIp = (ipToTest !== undefined ? ipToTest : testIp).trim()
     setTestDomain(d)
     setTesting(true)
     try {
       const res = await apiPost<RuleTestResult>('rules/test', {
         domain: d,
-        source_ip: (ipToTest !== undefined ? ipToTest : testIp).trim() || undefined,
+        source_ip: effectiveIp || undefined,
       })
+      if (!mountedRef.current) return
+      setTestedIp(effectiveIp)
       setTestResult(res)
-    } catch (e: any) {
-      notify('Ошибка тестирования: ' + e.message, true)
+    } catch (e: unknown) {
+      if (!mountedRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка тестирования: ' + msg, true)
     } finally {
-      setTesting(false)
+      if (mountedRef.current) setTesting(false)
     }
   }
 
@@ -91,17 +120,22 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
     { label: 'GitHub', domain: 'github.com' },
   ]
 
-  // Фильтрация правил
-  const filtered = rules.filter((r) => {
-    if (filterType !== 'all' && r.type.toLowerCase() !== filterType.toLowerCase()) return false
-    if (!search.trim()) return true
-    const q = search.toLowerCase()
-    return (
-      (r.payload || '').toLowerCase().includes(q) ||
-      (r.proxy || '').toLowerCase().includes(q) ||
-      (r.type || '').toLowerCase().includes(q)
-    )
-  })
+  // Фильтрация правил (мемоизирована)
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    const ft = filterType.toLowerCase()
+    return rules.filter((r) => {
+      if (ft !== 'all' && r.type.toLowerCase() !== ft) return false
+      if (!q) return true
+      return (
+        (r.payload || '').toLowerCase().includes(q) ||
+        (r.proxy || '').toLowerCase().includes(q) ||
+        (r.type || '').toLowerCase().includes(q)
+      )
+    })
+  }, [rules, search, filterType])
+
+  const visibleRules = useMemo(() => filtered.slice(0, limit), [filtered, limit])
 
   return (
     <div className="rules-view">
@@ -251,7 +285,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
                   Клиент
                 </span>
                 <span style={{ fontSize: 13, fontWeight: 600, fontFamily: 'Consolas, monospace', color: 'var(--text)' }}>
-                  {testIp ? testIp : 'Любое устройство'}
+                  {testedIp ? testedIp : 'Любое устройство'}
                 </span>
               </div>
 
@@ -464,7 +498,7 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((r, i) => {
+                {visibleRules.map((r, i) => {
                   const isQuicReject =
                     r.proxy === 'REJECT' &&
                     ((r.payload || '').toLowerCase().includes('udp') && (r.payload || '').includes('443'))
@@ -498,6 +532,18 @@ export default function RulesViewer({ notify }: RulesViewerProps) {
               </tbody>
             </table>
           </div>
+          {filtered.length > limit && (
+            <div style={{ padding: '10px 12px', textAlign: 'center', borderTop: '1px solid var(--separator, rgba(255,255,255,0.06))' }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                data-testid="rules-show-more-btn"
+                onClick={() => setLimit((prev) => prev + RULES_PAGE)}
+              >
+                Показать ещё {Math.min(RULES_PAGE, filtered.length - limit)} (осталось {filtered.length - limit})
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

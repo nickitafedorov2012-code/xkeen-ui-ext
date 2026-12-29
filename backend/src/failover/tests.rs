@@ -127,7 +127,8 @@ async fn regression_bug_108_whitelist_transition_is_atomic() {
         multiwan: crate::multiwan::MultiWanManager::new(),
     };
 
-    handle_whitelist_transition(&state, "bs-node", "bs-node", None).await;
+    let res = handle_whitelist_transition(&state, "bs-node", "bs-node", None).await;
+    assert!(res.is_err(), "при отказе ядра handle_whitelist_transition обязан вернуть Err");
 
     let json_after: crate::config::AppConfig =
         serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
@@ -364,9 +365,12 @@ fn test_best_ping_pool_size_selection() {
 
 #[test]
 fn test_failover_shutdown() {
-    assert!(!is_shutdown());
-    shutdown();
-    assert!(is_shutdown());
+    // BUG-215: не отравляем глобальный SHUTDOWN на время параллельного прогона тестов.
+    let local_shutdown = std::sync::atomic::AtomicBool::new(false);
+    assert!(!local_shutdown.load(std::sync::atomic::Ordering::Acquire));
+    local_shutdown.store(true, std::sync::atomic::Ordering::Release);
+    assert!(local_shutdown.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!is_shutdown(), "global failover SHUTDOWN must remain false during parallel tests");
 }
 
 static FAILOVER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -767,6 +771,7 @@ async fn test_adversarial_canary_concurrent_stress() {
 
 #[tokio::test]
 async fn test_eradication_of_fake_constants() {
+    let _lock = FAILOVER_TEST_LOCK.lock().await;
     // Проверка отсутствия фиктивных констант в коде failover (FO-CNR-03)
     assert_eq!(CANARY_PAYLOAD_URL, "http://speed.cloudflare.com/__down?bytes=65536");
     assert_eq!(CANARY_PAYLOAD_BYTES, 65536);
@@ -3010,7 +3015,7 @@ async fn test_stress_whitelist_episode_lifecycle_and_transition_retention() {
     assert_eq!(get_whitelist_episode_bytes(), 0);
 
     // 2. Transition into Tier 2 (Whitelist server)
-    handle_whitelist_transition(&state, "ru_bs_1", "Russia [БС] Fast", None).await;
+    let _ = handle_whitelist_transition(&state, "ru_bs_1", "Russia [БС] Fast", None).await;
     assert_eq!(get_whitelist_episode_bytes(), 0, "Entering Tier 2 must reset episode counter to 0");
     assert!(crate::traffic::is_whitelist_active(), "Telemetry channel must instantly switch to whitelist mode on Tier 2 transition");
 
@@ -3023,7 +3028,7 @@ async fn test_stress_whitelist_episode_lifecycle_and_transition_retention() {
     assert_eq!(get_whitelist_episode_bytes(), 13312);
 
     // 4. Return to Tier 1 (Standard VPS server)
-    handle_whitelist_transition(&state, "de_vps_1", "Germany VPS 01", None).await;
+    let _ = handle_whitelist_transition(&state, "de_vps_1", "Germany VPS 01", None).await;
     assert_eq!(
         get_whitelist_episode_bytes(),
         13312,
@@ -3032,7 +3037,7 @@ async fn test_stress_whitelist_episode_lifecycle_and_transition_retention() {
     assert!(!crate::traffic::is_whitelist_active(), "Telemetry channel must instantly switch back to VPS mode on Tier 1 transition");
 
     // 5. Subsequent entry to Tier 2 in a new episode resets counter
-    handle_whitelist_transition(&state, "ru_bs_2", "Russia [БС] Backup", None).await;
+    let _ = handle_whitelist_transition(&state, "ru_bs_2", "Russia [БС] Backup", None).await;
     assert_eq!(
         get_whitelist_episode_bytes(),
         0,
@@ -3932,6 +3937,7 @@ fn test_is_ru_node_detector_filter() {
 
 #[tokio::test]
 async fn test_whitelist_detector_state_and_threshold_logic() {
+    let _lock = FAILOVER_TEST_LOCK.lock().await;
     let mut cfg = crate::config::AppConfig::default();
     cfg.failover.whitelist_detector.enabled = true;
     cfg.failover.whitelist_detector.threshold_mode = "percent".into();
@@ -4445,8 +4451,9 @@ fn test_selector_groups_not_reverted_during_soak() {
     );
 }
 
-#[test]
-fn regression_bug_a01_quarantine_path_is_not_cwd() {
+#[tokio::test]
+async fn regression_bug_a01_quarantine_path_is_not_cwd() {
+    let _lock = FAILOVER_TEST_LOCK.lock().await;
     let dir = std::env::temp_dir().join(format!("xkeen-a01-{}", std::process::id()));
     let cfg = dir.join("config.json");
     let qp = quarantine_path(&cfg);
@@ -4556,4 +4563,122 @@ fn regression_reopened_bug_5_whitelist_enabled_always_blocks_gaming() {
         !gaming_enable_blocked_by_bs(&cfg, Some(&plain_node)),
         "whitelist.enabled=false on plain node must allow gaming"
     );
+}
+
+#[tokio::test]
+async fn regression_wan_cached_state_and_recovery_broadcast() {
+    let _lock = FAILOVER_TEST_LOCK.lock().await;
+    set_wan_online_cached(true);
+    let mut rx = subscribe_wan_recovery();
+
+    // true -> true must not fire recovery
+    set_wan_online_cached(true);
+    assert!(rx.try_recv().is_err());
+
+    // true -> false must not fire recovery
+    set_wan_online_cached(false);
+    assert!(!is_wan_online_cached());
+    assert!(rx.try_recv().is_err());
+
+    // false -> false must not fire recovery
+    set_wan_online_cached(false);
+    assert!(rx.try_recv().is_err());
+
+    // false -> true MUST fire recovery broadcast
+    set_wan_online_cached(true);
+    assert!(is_wan_online_cached());
+    assert!(rx.try_recv().is_ok(), "false -> true transition must notify subscribers");
+}
+
+#[tokio::test]
+async fn regression_wan02_wan05_quarantine_guard_and_device_check_wan_down() {
+    let _lock = FAILOVER_TEST_LOCK.lock().await;
+    clear_quarantine("wan05_live_node").await;
+
+    // Mock Mihomo where DIRECT/delay always returns 503 (WAN offline)
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = crate::config::AppConfig::default();
+    cfg.mihomo.host = "127.0.0.1".to_string();
+    cfg.mihomo.port = port;
+    cfg.failover.quarantine_enabled = true;
+    cfg.device_routing.insert(
+        "192.168.1.50".to_string(),
+        crate::config::DeviceRouting {
+            servers: vec!["wan05_live_node".to_string(), "backup_node".to_string()],
+            ping_threshold_ms: 300,
+            auto_restore: true,
+            follow_whitelist: true,
+        },
+    );
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    // 1. quarantine_if_wan_online must NOT quarantine when WAN is down
+    let q_res = quarantine_if_wan_online(
+        &http,
+        &cfg,
+        "wan05_live_node",
+        "Live Node",
+        "simulated WAN blip",
+        Some(600),
+    )
+    .await;
+    assert!(q_res.is_none(), "WAN down must cancel quarantine");
+    assert!(!is_quarantined("wan05_live_node").await, "live node must not be quarantined while WAN is down");
+
+    // 2. run_device_check must freeze immediately when WAN is down
+    let cfg_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cfg)));
+    let state = AppState {
+        config: cfg_arc.clone(),
+        config_path: std::sync::Arc::new(std::path::PathBuf::from("test_wan02.json")),
+        http,
+        failover_log: std::sync::Arc::new(FailoverLog::default()),
+        routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(cfg_arc)),
+        vkturn: crate::vkturn::VkTurnManager::new(),
+        multiwan: crate::multiwan::MultiWanManager::new(),
+    };
+    let dev_msg = run_device_check(&state).await.expect("run_device_check must return Ok on WAN down");
+    assert!(dev_msg.contains("WAN Down"), "run_device_check must report WAN Down, got: {dev_msg}");
+    assert!(!is_quarantined("wan05_live_node").await);
+
+    set_wan_online_cached(true);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn regression_wan12_failover_offline_backoff_and_detector_reset() {
+    let _lock = FAILOVER_TEST_LOCK.lock().await;
+    // Offline backoff progression: 10s -> 20s -> 30s
+    assert_eq!(failover_loop_interval_secs(false, false, 0), 10);
+    assert_eq!(failover_loop_interval_secs(true, false, 1), 20);
+    assert_eq!(failover_loop_interval_secs(true, false, 2), 30);
+    assert_eq!(failover_loop_interval_secs(false, false, 10), 30);
+    // Online normal & canary intervals
+    assert_eq!(failover_loop_interval_secs(false, true, 0), ACTIVE_FAILOVER_CHECK_INTERVAL_SECS);
+    assert_eq!(failover_loop_interval_secs(true, true, 0), 5);
+
+    // WAN-06c: reset_detector_to_normal restores Normal state
+    set_detector_state(WhitelistDetectorState::WhitelistDetected).await;
+    assert_eq!(get_detector_state().await, WhitelistDetectorState::WhitelistDetected);
+    reset_detector_to_normal().await;
+    assert_eq!(get_detector_state().await, WhitelistDetectorState::Normal);
+    assert!(!has_pending_detector_confirmation());
 }

@@ -23,58 +23,60 @@ pub async fn serve(uri: Uri) -> Response {
     serve_with_disk_dir(uri, Path::new("/opt/share/xkeen-route/dist")).await
 }
 
+fn static_response(
+    mime: &str,
+    cache_control: &'static str,
+    body: impl IntoResponse,
+) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, cache_control),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn error_response(status: StatusCode, msg: &'static str) -> Response {
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, CACHE_NO_CACHE),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        msg,
+    )
+        .into_response()
+}
+
 async fn serve_with_disk_dir(uri: Uri, disk_dist: &Path) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
 
     // 0. Защита от path traversal и некорректных путей
     if path.contains("..") || path.contains('\\') || path.contains('\0') {
-        return (
-            StatusCode::BAD_REQUEST,
-            [(header::CACHE_CONTROL, CACHE_NO_CACHE)],
-            "Invalid path",
-        )
-            .into_response();
+        return error_response(StatusCode::BAD_REQUEST, "Invalid path");
     }
 
     // 1. AUDIT-021: приоритет встроенных Assets бинарника над /opt/share/xkeen-route/dist
     if let Some(content) = Assets::get(path) {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
-        return (
-            [
-                (header::CONTENT_TYPE, mime.as_ref()),
-                (header::CACHE_CONTROL, cache_control_for(path)),
-            ],
-            content.data,
-        )
-            .into_response();
+        return static_response(mime.as_ref(), cache_control_for(path), content.data);
     }
 
     // 2. Если запрос был к /assets/..., но файл лежит в корне dist (или наоборот) — всё ещё до диска
     if let Some(rest) = path.strip_prefix("assets/") {
         if let Some(content) = Assets::get(rest) {
             let mime = mime_guess::from_path(rest).first_or_octet_stream();
-            return (
-                [
-                    (header::CONTENT_TYPE, mime.as_ref()),
-                    (header::CACHE_CONTROL, CACHE_IMMUTABLE),
-                ],
-                content.data,
-            )
-                .into_response();
+            return static_response(mime.as_ref(), CACHE_IMMUTABLE, content.data);
         }
     } else {
         let with_assets = format!("assets/{path}");
         if let Some(content) = Assets::get(&with_assets) {
             let mime = mime_guess::from_path(&with_assets).first_or_octet_stream();
-            return (
-                [
-                    (header::CONTENT_TYPE, mime.as_ref()),
-                    (header::CACHE_CONTROL, CACHE_IMMUTABLE),
-                ],
-                content.data,
-            )
-                .into_response();
+            return static_response(mime.as_ref(), CACHE_IMMUTABLE, content.data);
         }
     }
 
@@ -101,14 +103,7 @@ async fn serve_with_disk_dir(uri: Uri, disk_dist: &Path) -> Response {
     if let Some(canon_candidate) = resolved_disk_file {
         if let Ok(data) = tokio::fs::read(&canon_candidate).await {
             let mime = mime_guess::from_path(&canon_candidate).first_or_octet_stream();
-            return (
-                [
-                    (header::CONTENT_TYPE, mime.as_ref()),
-                    (header::CACHE_CONTROL, cache_control_for(path)),
-                ],
-                data,
-            )
-                .into_response();
+            return static_response(mime.as_ref(), cache_control_for(path), data);
         }
     }
 
@@ -116,42 +111,35 @@ async fn serve_with_disk_dir(uri: Uri, disk_dist: &Path) -> Response {
     // Возврат text/html на запрос .js ломает ES module loader браузера и приводит к чёрному экрану.
     let is_asset = path.contains('.') && !path.ends_with(".html");
     if is_asset {
-        return (
-            StatusCode::NOT_FOUND,
-            [(header::CACHE_CONTROL, CACHE_NO_CACHE)],
-            "Asset not found",
-        )
-            .into_response();
+        return error_response(StatusCode::NOT_FOUND, "Asset not found");
     }
 
     // 5. Fallback на index.html для SPA клиентского роутинга (приоритет Assets::get)
     match Assets::get("index.html") {
-        Some(content) => (
-            [
-                (header::CONTENT_TYPE, "text/html"),
-                (header::CACHE_CONTROL, CACHE_NO_CACHE),
-            ],
-            content.data,
-        )
-            .into_response(),
+        Some(content) => static_response("text/html", CACHE_NO_CACHE, content.data),
         None => {
-            let idx = disk_dist.join("index.html");
-            if let Ok(data) = tokio::fs::read(&idx).await {
-                return (
-                    [
-                        (header::CONTENT_TYPE, "text/html"),
-                        (header::CACHE_CONTROL, CACHE_NO_CACHE),
-                    ],
-                    data,
-                )
-                    .into_response();
+            let disk_dist_owned = disk_dist.to_path_buf();
+            let resolved_idx = tokio::task::spawn_blocking(move || -> Option<std::path::PathBuf> {
+                let canon_dist = disk_dist_owned.canonicalize().ok()?;
+                let canon_idx = disk_dist_owned.join("index.html").canonicalize().ok()?;
+                if canon_idx.starts_with(&canon_dist) && canon_idx.is_file() {
+                    Some(canon_idx)
+                } else {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(idx) = resolved_idx {
+                if let Ok(data) = tokio::fs::read(&idx).await {
+                    return static_response("text/html", CACHE_NO_CACHE, data);
+                }
             }
-            (
+            error_response(
                 StatusCode::NOT_FOUND,
-                [(header::CACHE_CONTROL, CACHE_NO_CACHE)],
                 "Фронтенд не собран: выполните `npm run build` в frontend/",
             )
-                .into_response()
         }
     }
 }
@@ -266,5 +254,51 @@ mod tests {
         assert_eq!(disk_body.as_ref(), b"DISK_FALLBACK_OK");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_218_serve_frontend_nosniff_all_branches() {
+        let check_nosniff = |res: &Response, label: &str| {
+            assert_eq!(
+                res.headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "BUG-218: missing X-Content-Type-Options: nosniff on branch '{label}'"
+            );
+        };
+
+        // Branch 0: bad path
+        let bad = serve("/../etc/passwd".parse::<Uri>().unwrap()).await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        check_nosniff(&bad, "bad_request");
+
+        // Branch 1: direct embedded asset
+        let root = serve("/".parse::<Uri>().unwrap()).await;
+        assert_eq!(root.status(), StatusCode::OK);
+        check_nosniff(&root, "root");
+
+        // Branch 2a: /assets/<root_file> fallback (strip_prefix("assets/"))
+        let stripped = serve("/assets/index.html".parse::<Uri>().unwrap()).await;
+        assert_eq!(stripped.status(), StatusCode::OK);
+        check_nosniff(&stripped, "assets_strip_prefix_fallback");
+
+        // Branch 2b: /<bare_asset_name> fallback (format!("assets/{path}"))
+        if let Some(first_asset) = Assets::iter().find(|p| p.starts_with("assets/")) {
+            let bare_name = first_asset.strip_prefix("assets/").unwrap();
+            let bare_res = serve(format!("/{bare_name}").parse::<Uri>().unwrap()).await;
+            assert_eq!(bare_res.status(), StatusCode::OK);
+            check_nosniff(&bare_res, "assets_prefix_fallback");
+        }
+
+        // Branch 4: missing static asset 404
+        let missing = serve("/assets/definitely-missing-bug218.js".parse::<Uri>().unwrap()).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        check_nosniff(&missing, "missing_asset_404");
+
+        // Branch 5: SPA route fallback
+        let spa = serve("/settings".parse::<Uri>().unwrap()).await;
+        assert_eq!(spa.status(), StatusCode::OK);
+        check_nosniff(&spa, "spa_fallback");
     }
 }

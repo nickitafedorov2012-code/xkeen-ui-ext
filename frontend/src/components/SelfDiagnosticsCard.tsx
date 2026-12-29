@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../api'
 import type { SystemDiagnostics } from '../types'
 import PolicyRoutingWarningBanner from './PolicyRoutingWarningBanner'
@@ -24,34 +24,57 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
   const [lastCheck, setLastCheck] = useState<Date | null>(null)
   const [healing, setHealing] = useState(false)
 
+  const mountedRef = useRef(true)
+  const diagControllerRef = useRef<AbortController | null>(null)
+  const startRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   const runDiagnostics = useCallback(async () => {
+    diagControllerRef.current?.abort()
+    const controller = new AbortController()
+    diagControllerRef.current = controller
     setLoading(true)
     try {
-      const res = await apiGet<SystemDiagnostics>('system/diagnostics')
+      const res = await apiGet<SystemDiagnostics>('system/diagnostics', controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) return
       setDiag(res)
       setLastCheck(new Date())
-    } catch (e: any) {
+    } catch (e: unknown) {
+      if (!mountedRef.current || controller.signal.aborted) return
       console.warn('Ошибка глубокой диагностики:', e)
     } finally {
-      setLoading(false)
+      if (mountedRef.current && !controller.signal.aborted) {
+        setLoading(false)
+      }
     }
   }, [])
 
   useEffect(() => {
-    runDiagnostics()
+    mountedRef.current = true
+    void runDiagnostics()
+    return () => {
+      mountedRef.current = false
+      diagControllerRef.current?.abort()
+      if (startRefreshTimerRef.current) {
+        clearTimeout(startRefreshTimerRef.current)
+        startRefreshTimerRef.current = null
+      }
+    }
   }, [runDiagnostics])
 
   const handleFixDns = async () => {
     setHealing(true)
     try {
       await apiPost('adguard/sync-firewall')
+      if (!mountedRef.current) return
       notify('Сетевые правила DNS переприменены')
-      runDiagnostics()
+      void runDiagnostics()
       refresh?.()
-    } catch (e: any) {
-      notify('Ошибка восстановления DNS: ' + (e.message || e), true)
+    } catch (e: unknown) {
+      if (!mountedRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка восстановления DNS: ' + msg, true)
     } finally {
-      setHealing(false)
+      if (mountedRef.current) setHealing(false)
     }
   }
 
@@ -60,13 +83,20 @@ export default function SelfDiagnosticsCard({ notify, onSwitchTab, refresh }: Pr
     try {
       // Маршрут бэкенда — /api/xkeen/service (несуществующий service/start всегда падал)
       await apiPost('xkeen/service', { action: 'start' })
+      if (!mountedRef.current) return
       notify('Команда запуска ядра Mihomo отправлена')
-      setTimeout(runDiagnostics, 2000)
+      if (startRefreshTimerRef.current) clearTimeout(startRefreshTimerRef.current)
+      startRefreshTimerRef.current = setTimeout(() => {
+        startRefreshTimerRef.current = null
+        if (mountedRef.current) void runDiagnostics()
+      }, 2000)
       refresh?.()
-    } catch (e: any) {
-      notify('Ошибка запуска ядра: ' + (e.message || e), true)
+    } catch (e: unknown) {
+      if (!mountedRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка запуска ядра: ' + msg, true)
     } finally {
-      setHealing(false)
+      if (mountedRef.current) setHealing(false)
     }
   }
 

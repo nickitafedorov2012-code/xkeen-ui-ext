@@ -2,29 +2,78 @@ use std::path::PathBuf;
 use crate::config::AdGuardConfig;
 use super::{agh_request, DEFAULT_ADGUARD_PORT, FALLBACK_UPSTREAMS};
 
+/// Структурный парсер host и опционального порта из строки upstream/bootstrap DNS AdGuard Home.
+/// Поддерживает форматы `ip`, `ip:port`, `[ipv6]:port`, `scheme://host:port/path`, `[/domain/]ip:port`.
+fn parse_upstream_host_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let mut s = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    // Domain-scoped AGH upstream syntax: [/example.com/]127.0.0.1:53
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end_idx) = rest.find(']') {
+            let after = rest[end_idx + 1..].trim();
+            // Если после `]` идёт реальный адрес (а не `:port` для IPv6), снимаем префикс
+            if !after.is_empty() && !after.starts_with(':') && !after.starts_with('/') {
+                s = after;
+            }
+        }
+    }
+    let low = s.to_ascii_lowercase();
+    let stripped = low
+        .strip_prefix("https://")
+        .or_else(|| low.strip_prefix("http://"))
+        .or_else(|| low.strip_prefix("tls://"))
+        .or_else(|| low.strip_prefix("quic://"))
+        .or_else(|| low.strip_prefix("h3://"))
+        .or_else(|| low.strip_prefix("udp://"))
+        .or_else(|| low.strip_prefix("tcp://"))
+        .or_else(|| low.strip_prefix("sdns://"))
+        .unwrap_or(&low);
+    let authority = stripped.split('/').next().unwrap_or(stripped).trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok());
+        Some((host.to_string(), port))
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            Some((host.to_string(), Some(port)))
+        } else {
+            // Bare IPv6 without brackets
+            Some((authority.to_string(), None))
+        }
+    } else {
+        Some((authority.to_string(), None))
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
 /// Проверка риска циклической пересылки DNS (Loop Risk)
 pub fn detect_agh_loop_risk(
     upstreams: &[String],
     router_ip: Option<&str>,
     local_dns_port: u16,
 ) -> (bool, Option<String>) {
-    let local_port_str = format!(":{}", local_dns_port);
     let r_ip = router_ip.map(str::trim).filter(|s| !s.is_empty());
 
     for upstream in upstreams {
         let u = upstream.trim();
-        if u.is_empty() || u.starts_with('#') {
+        let Some((host, port)) = parse_upstream_host_port(u) else {
             continue;
-        }
+        };
 
-        // Проверка loopback
-        let loop_ip = format!("127.0.0.1:{local_dns_port}");
-        let loop_host = format!("localhost:{local_dns_port}");
-        if u.contains("127.0.0.1:53")
-            || u.contains("localhost:53")
-            || u.contains(&loop_ip)
-            || u.contains(&loop_host)
-            || u.contains("127.0.0.1:7874")
+        // Проверка loopback (строго по хосту и точному порту, без подстрочного матча 53 в 5335)
+        if is_loopback_host(&host)
+            && matches!(port, None | Some(53) | Some(7874))
+                || (is_loopback_host(&host) && port == Some(local_dns_port))
         {
             return (
                 true,
@@ -34,10 +83,10 @@ pub fn detect_agh_loop_risk(
             );
         }
 
-        // Проверка IP роутера на стандартных портах
+        // Проверка IP роутера на стандартных портах (строгое совпадение host, чтобы 192.168.1.10 != 192.168.1.1)
         if let Some(rip) = r_ip {
-            if (u.starts_with(rip) || u.contains(&format!("//{rip}")))
-                && (u.ends_with(":53") || u.ends_with(&local_port_str) || !u.contains(':'))
+            if host.eq_ignore_ascii_case(rip)
+                && (port.is_none() || port == Some(53) || port == Some(local_dns_port))
             {
                 return (
                     true,
@@ -118,9 +167,6 @@ pub fn clean_adguard_upstreams_with_mode_and_mihomo_path(
     let mut modified = false;
 
     let mihomo_port = crate::routing::mihomo_dns_port_from_path(mihomo_config_path);
-    let loop_ip = format!("127.0.0.1:{mihomo_port}");
-    let loop_host = format!("localhost:{mihomo_port}");
-    let loop_suffix = format!(":{mihomo_port}");
     let mut cleaned: Vec<String> = upstreams
         .iter()
         .map(|s| s.trim().to_string())
@@ -128,21 +174,23 @@ pub fn clean_adguard_upstreams_with_mode_and_mihomo_path(
             if s.is_empty() {
                 return false;
             }
-            if s.contains(&loop_ip)
-                || s.contains(&loop_host)
-                || s.contains("127.0.0.1:53")
-                || s.contains("localhost:53")
-                || s.contains("127.0.0.1:7874")
-            {
-                modified = true;
-                return false;
-            }
-            if let Some(rip) = r_ip {
-                if (s.starts_with(rip) || s.contains(&format!("//{rip}")))
-                    && (s.ends_with(":53") || s.ends_with(&loop_suffix) || !s.contains(':'))
+            if let Some((host, port)) = parse_upstream_host_port(s) {
+                if is_loopback_host(&host)
+                    && (port.is_none()
+                        || port == Some(53)
+                        || port == Some(mihomo_port)
+                        || port == Some(7874))
                 {
                     modified = true;
                     return false;
+                }
+                if let Some(rip) = r_ip {
+                    if host.eq_ignore_ascii_case(rip)
+                        && (port.is_none() || port == Some(53) || port == Some(mihomo_port))
+                    {
+                        modified = true;
+                        return false;
+                    }
                 }
             }
             if whitelist_mode && is_whitelist_blocked_upstream(s) {
@@ -183,14 +231,16 @@ pub fn clean_adguard_bootstrap_dns_with_mode(
             if s.is_empty() {
                 return false;
             }
-            if s.contains("127.0.0.1") || s.contains("localhost") {
-                modified = true;
-                return false;
-            }
-            if let Some(rip) = r_ip {
-                if s.starts_with(rip) || s.contains(&format!("//{rip}")) {
+            if let Some((host, _port)) = parse_upstream_host_port(s) {
+                if is_loopback_host(&host) {
                     modified = true;
                     return false;
+                }
+                if let Some(rip) = r_ip {
+                    if host.eq_ignore_ascii_case(rip) {
+                        modified = true;
+                        return false;
+                    }
                 }
             }
             if whitelist_mode && is_whitelist_blocked_upstream(s) {
@@ -394,9 +444,15 @@ pub fn parse_adguard_dns_port_from_yaml(yaml: &str) -> Option<u16> {
                 break;
             }
             if trimmed.starts_with("port:") {
-                let parts: Vec<&str> = trimmed.split(':').collect();
-                if parts.len() >= 2 {
-                    if let Ok(port) = parts[1].trim().parse::<u16>() {
+                if let Some((_, rhs)) = trimmed.split_once(':') {
+                    let val = rhs
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'');
+                    if let Ok(port) = val.parse::<u16>() {
                         if port > 0 {
                             return Some(port);
                         }
@@ -517,7 +573,7 @@ clients:
 log_compress: false
 log_localtime: false
 log_max_backups: 0
-log_max_size: 100
+log_max_size: 2
 log_max_age: 3
 log_file: /opt/var/log/adguardhome.log
 verbose: false
@@ -594,10 +650,25 @@ pub fn sanitize_and_heal_adguard_yaml_with_mode_and_mihomo_path(
     let mut changed = false;
     let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
 
-    // 1. Проверяем и правим порт если он 5353 или 53 (когда 53 занят)
+    // 1. Проверяем и правим порт если он 5353 или 53 (когда 53 занят) — СТРОГО внутри секции `dns:` (BUG-051)
+    let mut in_dns_port_sec = false;
     for line in &mut lines {
         let trimmed = line.trim();
-        if trimmed == "port: 5353" || (target_port != 53 && trimmed == "port: 53") {
+        if trimmed == "dns:" {
+            in_dns_port_sec = true;
+            continue;
+        }
+        if in_dns_port_sec
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+        {
+            in_dns_port_sec = false;
+        }
+        if in_dns_port_sec
+            && (trimmed == "port: 5353" || (target_port != 53 && trimmed == "port: 53"))
+        {
             *line = format!("  port: {}", target_port);
             changed = true;
         }
@@ -678,15 +749,19 @@ pub fn sanitize_and_heal_adguard_yaml_with_mode_and_mihomo_path(
         }
     }
     if !has_http_proxy {
-        lines.insert(0, proxy_line);
+        // Не ломаем YAML document start marker `---` в начале файла (BUG-051)
+        let insert_idx = if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
+            1
+        } else {
+            0
+        };
+        lines.insert(insert_idx, proxy_line);
         changed = true;
     }
 
     // 4. Устранение циклического DNS-лупа (Mihomo nameserver <-> AdGuard upstream)
     // и вычищение недоступных за БС апстримов (1.1.1.1 / 8.8.8.8 / dns.google) при whitelist_mode.
     let mihomo_port = crate::routing::mihomo_dns_port_from_path(mihomo_config_path);
-    let loop_ip_line = format!("- 127.0.0.1:{mihomo_port}");
-    let loop_host_line = format!("- localhost:{mihomo_port}");
     let mut in_dns_block = false;
     let mut current_subkey = "";
     lines.retain(|l| {
@@ -701,23 +776,31 @@ pub fn sanitize_and_heal_adguard_yaml_with_mode_and_mihomo_path(
             current_subkey = "";
         }
         if in_dns_block {
-            if t == "upstream_dns:" {
+            if t == "upstream_dns:" || t == "upstream_dns: []" {
                 current_subkey = "upstream_dns";
-            } else if t == "bootstrap_dns:" {
+            } else if t == "bootstrap_dns:" || t == "bootstrap_dns: []" {
                 current_subkey = "bootstrap_dns";
-            } else if t == "fallback_dns:" {
+            } else if t == "fallback_dns:" || t == "fallback_dns: []" {
                 current_subkey = "fallback_dns";
             } else if !t.starts_with('-') && !t.is_empty() && !t.starts_with('#') && t.contains(':') {
                 current_subkey = "";
             }
         }
-        if t == loop_ip_line || t == "- 127.0.0.1:53" || t == loop_host_line || t == "- localhost:53" {
-            changed = true;
-            return false;
-        }
-        if whitelist_mode && matches!(current_subkey, "upstream_dns" | "bootstrap_dns" | "fallback_dns") {
-            if let Some(entry) = t.strip_prefix("- ") {
-                if is_whitelist_blocked_upstream(entry.trim_matches('"').trim_matches('\'')) {
+        if in_dns_block && matches!(current_subkey, "upstream_dns" | "bootstrap_dns" | "fallback_dns") {
+            if let Some(raw_entry) = t.strip_prefix("- ") {
+                let unquoted = raw_entry.trim().trim_matches('"').trim_matches('\'');
+                if let Some((host, port)) = parse_upstream_host_port(unquoted) {
+                    if is_loopback_host(&host)
+                        && (port.is_none()
+                            || port == Some(53)
+                            || port == Some(mihomo_port)
+                            || port == Some(7874))
+                    {
+                        changed = true;
+                        return false;
+                    }
+                }
+                if whitelist_mode && is_whitelist_blocked_upstream(unquoted) {
                     changed = true;
                     return false;
                 }
@@ -726,13 +809,24 @@ pub fn sanitize_and_heal_adguard_yaml_with_mode_and_mihomo_path(
         true
     });
 
-    // Баг 114: запасные резолверы вставляются, только если блок upstream_dns (или bootstrap_dns) остался пустым.
-    for section in ["upstream_dns:", "bootstrap_dns:"] {
-        if let Some(pos) = lines.iter().position(|l| l.trim() == section) {
-            let has_entries = lines[pos + 1..]
-                .iter()
-                .take_while(|l| l.trim().is_empty() || l.trim().starts_with("- ") || l.trim().starts_with('#'))
-                .any(|l| l.trim().starts_with("- "));
+    // Баг 114 + BUG-051: запасные резолверы вставляются, если блок upstream_dns / bootstrap_dns пуст (включая inline `[]`).
+    for section_key in ["upstream_dns", "bootstrap_dns"] {
+        let section_colon = format!("{section_key}:");
+        let section_empty = format!("{section_key}: []");
+        if let Some(pos) = lines.iter().position(|l| {
+            let t = l.trim();
+            t == section_colon || t == section_empty
+        }) {
+            let was_inline_empty = lines[pos].trim() == section_empty;
+            if was_inline_empty {
+                let indent: String = lines[pos].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                lines[pos] = format!("{indent}{section_colon}");
+            }
+            let has_entries = !was_inline_empty
+                && lines[pos + 1..]
+                    .iter()
+                    .take_while(|l| l.trim().is_empty() || l.trim().starts_with("- ") || l.trim().starts_with('#'))
+                    .any(|l| l.trim().starts_with("- "));
             if !has_entries {
                 for (i, up) in FALLBACK_UPSTREAMS.iter().enumerate() {
                     lines.insert(pos + 1 + i, format!("    - {up}"));
@@ -907,5 +1001,53 @@ mod flash_safety_tests {
         let yaml = generate_default_adguard_yaml(5353, 8080);
         assert!(yaml.contains("querylog_enabled: true"));
         assert!(yaml.contains("querylog_file_enabled: false"));
+        assert!(yaml.contains("log_max_size: 2"), "log_max_size must be bounded to <= 5 MB for flash safety (BUG-112)");
+        assert!(!yaml.contains("log_max_size: 100"));
+    }
+
+    #[test]
+    fn regression_bug_051_sanitize_yaml_doc_marker_section_port_quoted_loop_and_empty_array() {
+        let input = "\
+---
+http:
+  port: 5353
+dns:
+  port: 5353
+  upstream_dns: []
+  bootstrap_dns:
+    - \"127.0.0.1:1053\"
+    - '127.0.0.1:7874'
+";
+        let (healed, changed) = sanitize_and_heal_adguard_yaml(input, 5354);
+        assert!(changed);
+        // --- must remain on line 0
+        assert_eq!(healed.lines().next(), Some("---"), "http_proxy must not be inserted before ---: {healed}");
+        // http.port must NOT be modified, dns.port MUST be modified
+        assert!(healed.contains("http:\n  port: 5353"), "non-dns port: 5353 must remain untouched:\n{healed}");
+        assert!(healed.contains("dns:\n  upstream_mode: parallel\n  port: 5354") || healed.contains("dns:\n  port: 5354"), "dns.port must be updated to 5354:\n{healed}");
+        // Quoted loopback upstreams must be removed
+        assert!(!healed.contains("127.0.0.1:1053"), "quoted 127.0.0.1:1053 must be removed:\n{healed}");
+        assert!(!healed.contains("127.0.0.1:7874"), "quoted 127.0.0.1:7874 must be removed:\n{healed}");
+        // upstream_dns: [] must be expanded with fallback upstreams
+        assert!(!healed.contains("upstream_dns: []"), "inline empty upstream_dns: [] must be replaced:\n{healed}");
+        assert!(healed.contains("upstream_dns:\n    - 77.88.8.8"), "fallback upstreams must populate empty upstream_dns:\n{healed}");
+    }
+
+    #[test]
+    fn regression_bug_052_structural_upstream_and_bootstrap_matching() {
+        let upstreams = vec![
+            "192.168.1.10".to_string(),
+            "127.0.0.1:5335".to_string(),
+        ];
+        let (risk, _) = detect_agh_loop_risk(&upstreams, Some("192.168.1.1"), 1053);
+        assert!(!risk, "192.168.1.10 and 127.0.0.1:5335 must NOT trigger false loop risk");
+
+        let (cleaned, modified) = clean_adguard_upstreams(&upstreams, Some("192.168.1.1"));
+        assert!(!modified, "valid LAN/local upstreams must not be stripped");
+        assert_eq!(cleaned, upstreams);
+
+        let (boot, bmod) = clean_adguard_bootstrap_dns(&["192.168.1.10".to_string()], Some("192.168.1.1"));
+        assert!(!bmod, "192.168.1.10 must not match router_ip 192.168.1.1");
+        assert_eq!(boot, vec!["192.168.1.10".to_string()]);
     }
 }

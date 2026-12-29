@@ -11,6 +11,8 @@ frontend/dist/
 
 # Локальные конфиги и логи
 *.log
+*.quarantine.json
+backend/test.json
 xkeen-route.config.json
 config.json
 xkeen-route-*

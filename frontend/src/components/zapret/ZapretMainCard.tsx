@@ -108,7 +108,7 @@ export function ZapretMainCard({
                 color: isRunning ? '#22c55e' : 'var(--muted)',
                 fontSize: 26,
                 boxShadow: isRunning ? '0 0 20px rgba(34, 197, 94, 0.25)' : 'none',
-                transition: 'all 0.3s ease',
+                transition: 'background-color 0.3s ease, opacity 0.3s ease, transform 0.3s ease',
               }}
             >
               🛡️
@@ -163,7 +163,7 @@ export function ZapretMainCard({
                         ? 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)'
                         : 'rgba(255, 255, 255, 0.15)',
                       position: 'relative',
-                      transition: 'all 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
+                      transition: 'background-color 0.25s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
                       padding: 3,
                       boxShadow: isRunning ? '0 0 16px rgba(34, 197, 94, 0.4)' : 'none',
                     }}
@@ -340,7 +340,7 @@ export function ZapretMainCard({
                   cursor: busy ? 'wait' : 'pointer',
                   background: activeEngine === 'v1' ? 'rgba(234, 179, 8, 0.22)' : 'transparent',
                   color: activeEngine === 'v1' ? '#facc15' : 'var(--muted)',
-                  transition: 'all 0.2s ease',
+                  transition: 'background-color 0.2s ease, color 0.2s ease, opacity 0.2s ease',
                 }}
                 title="Переключить на классический движок Legacy 1.x (nfqws)"
               >
@@ -363,7 +363,7 @@ export function ZapretMainCard({
                       ? 'linear-gradient(135deg, rgba(56, 189, 248, 0.25) 0%, rgba(168, 85, 247, 0.25) 100%)'
                       : 'transparent',
                   color: activeEngine === 'v2' ? '#38bdf8' : 'var(--muted)',
-                  transition: 'all 0.2s ease',
+                  transition: 'background-color 0.2s ease, color 0.2s ease, opacity 0.2s ease',
                 }}
                 title="Переключить на современный движок Modern 2.0 (nfqws2 + Lua)"
               >

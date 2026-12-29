@@ -298,11 +298,15 @@ pub(super) async fn apply_and_verify_gaming(
     }
 
     // Синхронизация сетевого фильтра ядра (iptables) для режима полной совместимости:
-    // пакеты устройств в Compat-режиме направляются в REDIRECT (TCP) и TPROXY (UDP) минуя geo_exclude RETURN
+    // пакеты устройств в Compat-режиме направляются в REDIRECT (TCP) и TPROXY (UDP) минуя geo_exclude RETURN.
+    // При ошибке iptables явно откатываем ConfigTx до возврата ошибки (Atomicity #5).
     let ports = routing::redir_ports(&new_yaml);
     let (redir_port, tproxy_port) = (ports.redir, ports.tproxy);
     let dns_port = resolve_active_dns_port(tx.config());
-    sync_full_tunnel_modes(tx.config(), redir_port, tproxy_port, dns_port).await?;
+    if let Err(e) = sync_full_tunnel_modes(tx.config(), redir_port, tproxy_port, dns_port).await {
+        let _ = tx.rollback().await;
+        return Err(format!("Не удалось применить правила iptables (выполнен откат): {e}"));
+    }
 
     Ok(())
 }
@@ -325,6 +329,7 @@ if [ ! -f /tmp/xkeen_rp_filter.saved ]; then printf '%s %s\\n' \"$cur_all\" \"$c
 
 /// Баг 112: восстанавливает сохранённые значения rp_filter из /tmp/xkeen_rp_filter.saved (или 1 по умолчанию)
 /// и удаляет файл сохранения.
+#[cfg(any(target_os = "linux", test))]
 pub fn rp_filter_restore_script() -> String {
     "if [ -f /tmp/xkeen_rp_filter.saved ]; then \
 read -r saved_all saved_def < /tmp/xkeen_rp_filter.saved 2>/dev/null || true; \
@@ -525,40 +530,66 @@ ip -6 route flush table 115 2>/dev/null || true".to_string();
     (cleanup_cmd, setup_cmds, conntrack_cmds)
 }
 
-pub async fn sync_gaming_full_tunnel(cfg: &config::GamingConfig, redir_port: u16, tproxy_port: u16, dns_port: u16) -> Result<(), String> {
+/// Проверяет результат выполнения shell-скрипта netfilter (Atomicity #5: не глотаем сбои iptables/ipset).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn check_netfilter_sh_result(tag: &str, exit_ok: bool, stderr: &str) -> Result<(), String> {
+    if exit_ok {
+        return Ok(());
+    }
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        Err(format!("[{tag}] Команда netfilter завершилась с ненулевым кодом"))
+    } else {
+        Err(format!("[{tag}] Ошибка применения правил netfilter: {trimmed}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_netfilter_sh(tag: &str, script: &str) -> Result<(), String> {
+    const NETFILTER_SH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(script).kill_on_drop(true);
+    let out = tokio::time::timeout(NETFILTER_SH_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("[{tag}] Таймаут ({:?}) выполнения правил netfilter", NETFILTER_SH_TIMEOUT))?
+        .map_err(|e| format!("[{tag}] Не удалось запустить sh для настройки правил: {e}"))?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    check_netfilter_sh_result(tag, out.status.success(), &err)
+}
+
+#[cfg(target_os = "linux")]
+async fn run_adguard_netfilter_hook_unlocked() {
+    if std::path::Path::new("/opt/etc/ndm/netfilter.d/040-adguard.sh").exists() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("table=nat /opt/etc/ndm/netfilter.d/040-adguard.sh 2>/dev/null || true")
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await;
+    }
+}
+
+/// Внутренняя реализация sync_gaming_full_tunnel: вызывается при уже захваченном `netfilter_lock`.
+async fn sync_gaming_full_tunnel_locked(
+    cfg: &config::GamingConfig,
+    redir_port: u16,
+    tproxy_port: u16,
+    dns_port: u16,
+) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let _nf_lock = crate::system::acquire_netfilter_lock().await;
         let (cleanup_cmd, setup_cmds, conntrack_cmds) = build_gaming_full_tunnel_commands(cfg, redir_port, tproxy_port, dns_port);
         let script = format!("{}\n{}", cleanup_cmd, setup_cmds.join("\n"));
-        let out = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .await;
-        match out {
-            Ok(o) => {
-                if !o.status.success() {
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    if !err.trim().is_empty() {
-                        log_w!("[GAMING_TUNNEL] Предупреждение при настройке правил: {}", err.trim());
-                    }
-                }
-            }
-            Err(e) => {
-                log_w!("[GAMING_TUNNEL] Не удалось запустить sh для настройки правил: {}", e);
-            }
+        if let Err(e) = run_netfilter_sh("GAMING_TUNNEL", &script).await {
+            log_w!("{e}");
+            return Err(e);
         }
 
         if !conntrack_cmds.is_empty() {
             let conntrack_script = conntrack_cmds.join("\n");
-            let ct_out = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(&conntrack_script)
-                .output()
-                .await;
-            match ct_out {
-                Ok(o) => {
+            let mut ct_cmd = tokio::process::Command::new("sh");
+            ct_cmd.arg("-c").arg(&conntrack_script).kill_on_drop(true);
+            match tokio::time::timeout(std::time::Duration::from_secs(10), ct_cmd.output()).await {
+                Ok(Ok(o)) => {
                     if !o.status.success() {
                         let err = String::from_utf8_lossy(&o.stderr);
                         if !err.trim().is_empty() {
@@ -566,47 +597,44 @@ pub async fn sync_gaming_full_tunnel(cfg: &config::GamingConfig, redir_port: u16
                         }
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     log_w!("[GAMING_TUNNEL] Не удалось запустить sh для conntrack: {}", e);
+                }
+                Err(_) => {
+                    log_w!("[GAMING_TUNNEL] Таймаут сброса conntrack");
                 }
             }
         }
 
-        // BUG-10: NDM netfilter hook для автоматического восстановления правил при перезагрузке фаервола роутером
-        let hook_path = std::path::Path::new("/opt/etc/ndm/netfilter.d/060-xkeen-gaming.sh");
+        // BUG-10 / NR-07: NDM netfilter hook для автоматического восстановления правил при перезагрузке фаервола роутером
+        let hook_path = std::path::PathBuf::from("/opt/etc/ndm/netfilter.d/060-xkeen-gaming.sh");
         if cfg.enabled && cfg.mode == config::GamingMode::Compatibility && !setup_cmds.is_empty() {
-            if let Some(parent) = hook_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let mut hook_content = format!(
-                "#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n{}\n",
-                crate::system::NDM_NETFILTER_LOCK_SNIPPET
-            );
-            hook_content.push_str(&cleanup_cmd);
-            hook_content.push('\n');
-            for cmd in &setup_cmds {
-                hook_content.push_str(cmd);
-                hook_content.push('\n');
-            }
-            if let Ok(()) = tokio::fs::write(hook_path, hook_content).await {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = tokio::fs::set_permissions(hook_path, std::fs::Permissions::from_mode(0o755)).await;
+            let hook_content = build_ndm_netfilter_hook_content(&cleanup_cmd, &setup_cmds);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(parent) = hook_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
                 }
-            }
+                if crate::transaction::sync_atomic_write_or_remove(&hook_path, Some(&hook_content)).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755));
+                    }
+                }
+            })
+            .await;
         } else {
-            let _ = tokio::fs::remove_file(hook_path).await;
+            let _ = tokio::fs::remove_file(&hook_path).await;
         }
 
         // Диагностика состояния маршрутизации и таблицы 115 для системного журнала
         if cfg.enabled && cfg.mode == config::GamingMode::Compatibility {
-            let diag = tokio::process::Command::new("sh")
+            let mut diag_cmd = tokio::process::Command::new("sh");
+            diag_cmd
                 .arg("-c")
                 .arg("ip rule show; echo '--- table 115:'; ip route show table 115; echo '--- PREROUTING mangle:'; iptables -w -t mangle -S PREROUTING | grep -E 'compat|XKEEN_GAMING' || true; echo '--- PREROUTING nat:'; iptables -w -t nat -S PREROUTING | grep -E 'compat|XKEEN_GAMING' || true; echo '--- XKEEN_GAMING mangle:'; iptables -w -t mangle -S XKEEN_GAMING 2>/dev/null || true; echo '--- XKEEN_GAMING nat:'; iptables -w -t nat -S XKEEN_GAMING 2>/dev/null || true")
-                .output()
-                .await;
-            if let Ok(d) = diag {
+                .kill_on_drop(true);
+            if let Ok(Ok(d)) = tokio::time::timeout(std::time::Duration::from_secs(5), diag_cmd.output()).await {
                 let txt = String::from_utf8_lossy(&d.stdout);
                 log_i!("[GAMING_TUNNEL] Диагностика policy routing и PREROUTING:\n{}", txt.trim());
             }
@@ -617,6 +645,13 @@ pub async fn sync_gaming_full_tunnel(cfg: &config::GamingConfig, redir_port: u16
         let _ = (cfg, redir_port, tproxy_port, dns_port);
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub async fn sync_gaming_full_tunnel(cfg: &config::GamingConfig, redir_port: u16, tproxy_port: u16, dns_port: u16) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let _nf_lock = crate::system::acquire_netfilter_lock().await;
+    sync_gaming_full_tunnel_locked(cfg, redir_port, tproxy_port, dns_port).await
 }
 
 /// Генерация полного перехвата для обеих стратегий режима белых списков.
@@ -865,33 +900,26 @@ pub fn resolve_excluded_whitelist_ips_pub(cfg: &config::AppConfig) -> Vec<String
     crate::routing::resolve_excluded_whitelist_ips(cfg)
 }
 
-/// BS-FIX: применение/снятие полного перехвата режима БС + NDM-хук автовосстановления.
-pub async fn sync_whitelist_full_tunnel(cfg: &config::AppConfig, redir_port: u16, tproxy_port: u16, dns_port: u16) -> Result<(), String> {
+/// Внутренняя реализация синка БС-перехвата: вызывается из `sync_full_tunnel_modes` при уже захваченном `netfilter_lock`.
+/// Возвращает `Ok(true)`, если после освобождения `_nf_lock` нужно вызвать `040-adguard.sh` (Atomicity #2:
+/// запуск `040-adguard.sh` под `_nf_lock` вызывал 10-секундный self-deadlock на flock `/tmp/xkeen-netfilter.lock`).
+async fn sync_whitelist_full_tunnel_locked(
+    cfg: &config::AppConfig,
+    redir_port: u16,
+    tproxy_port: u16,
+    dns_port: u16,
+) -> Result<bool, String> {
     #[cfg(target_os = "linux")]
-    {
-        let _nf_lock = crate::system::acquire_netfilter_lock().await;
+    let needs_adguard_hook = {
         let (cleanup_cmd, setup_cmds) = build_whitelist_full_tunnel_commands(cfg, redir_port, tproxy_port, dns_port);
         let script = format!("{}\n{}", cleanup_cmd, setup_cmds.join("\n"));
-        let out = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .await;
-        match out {
-            Ok(o) => {
-                if !o.status.success() {
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    if !err.trim().is_empty() {
-                        log_w!("[BS_TUNNEL] Предупреждение при настройке правил: {}", err.trim());
-                    }
-                }
-            }
-            Err(e) => {
-                log_w!("[BS_TUNNEL] Не удалось запустить sh для настройки правил: {}", e);
-            }
+        if let Err(e) = run_netfilter_sh("BS_TUNNEL", &script).await {
+            log_w!("{e}");
+            return Err(e);
         }
 
-        // AUD-31: выборочный сброс conntrack-сессий при включении XKEEN_BS + согласование порядка с 040-adguard.sh
+        // AUD-31: выборочный сброс conntrack-сессий при включении XKEEN_BS
+        let mut need_hook = false;
         if cfg.whitelist.enabled {
             let mut ct_cmds = Vec::new();
             if cfg.whitelist.enabled_by == config::WhitelistEnabledBy::Devices {
@@ -908,60 +936,50 @@ pub async fn sync_whitelist_full_tunnel(cfg: &config::AppConfig, redir_port: u16
                 ct_cmds.push("conntrack -D -p udp --dport 443 2>/dev/null || true".to_string());
             }
             if !ct_cmds.is_empty() {
-                let _ = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(ct_cmds.join("; "))
-                    .output()
-                    .await;
+                let mut ct_cmd = tokio::process::Command::new("sh");
+                ct_cmd.arg("-c").arg(ct_cmds.join("; ")).kill_on_drop(true);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), ct_cmd.output()).await;
             }
-            if std::path::Path::new("/opt/etc/ndm/netfilter.d/040-adguard.sh").exists() {
-                let _ = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg("table=nat /opt/etc/ndm/netfilter.d/040-adguard.sh 2>/dev/null || true")
-                    .output()
-                    .await;
-            }
+            need_hook = true;
         }
 
-        // NDM-хук: восстановление правил после перезагрузки фаервола KeeneticOS
-        let hook_path = std::path::Path::new("/opt/etc/ndm/netfilter.d/061-xkeen-bs.sh");
+        // NDM-хук / NR-07: восстановление правил после перезагрузки фаервола KeeneticOS (атомарно + ip6tables guard)
+        let hook_path = std::path::PathBuf::from("/opt/etc/ndm/netfilter.d/061-xkeen-bs.sh");
         let active = cfg.whitelist.enabled;
         if active && !setup_cmds.is_empty() {
-            if let Some(parent) = hook_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let mut hook_content = format!(
-                "#!/bin/sh\n[ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n{}\n",
-                crate::system::NDM_NETFILTER_LOCK_SNIPPET
-            );
-            hook_content.push_str(&cleanup_cmd);
-            hook_content.push('\n');
-            for cmd in &setup_cmds {
-                hook_content.push_str(cmd);
-                hook_content.push('\n');
-            }
-            if let Ok(()) = tokio::fs::write(hook_path, hook_content).await {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = tokio::fs::set_permissions(hook_path, std::fs::Permissions::from_mode(0o755)).await;
+            let hook_content = build_ndm_netfilter_hook_content(&cleanup_cmd, &setup_cmds);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(parent) = hook_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
                 }
-            }
+                if crate::transaction::sync_atomic_write_or_remove(&hook_path, Some(&hook_content)).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755));
+                    }
+                }
+            })
+            .await;
         } else {
-            let _ = tokio::fs::remove_file(hook_path).await;
+            let _ = tokio::fs::remove_file(&hook_path).await;
         }
-    }
+        need_hook
+    };
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (cfg, redir_port, tproxy_port, dns_port);
-    }
-    Ok(())
+    let needs_adguard_hook = {
+        let _ = (redir_port, tproxy_port, dns_port);
+        cfg.whitelist.enabled
+    };
+    Ok(needs_adguard_hook)
 }
 
 /// Экстренная очистка цепочек полного перехвата XKEEN_BS и XKEEN_GAMING, а также удаление NDM-хуков
 pub async fn emergency_cleanup_full_tunnel_rules() {
     #[cfg(target_os = "linux")]
     {
+        // Atomicity #5: сериализуем экстренную очистку через netfilter_lock
+        let _nf_lock = crate::system::acquire_netfilter_lock().await;
         // 1. Команды очистки XKEEN_BS и XKEEN_GAMING
         let dummy_cfg = config::AppConfig::default();
         let mihomo_dns_port = crate::routing::mihomo_dns_port(&dummy_cfg);
@@ -970,11 +988,9 @@ pub async fn emergency_cleanup_full_tunnel_rules() {
         let (gaming_cleanup, _, _) = build_gaming_full_tunnel_commands(&dummy_gaming, 5000, 5001, mihomo_dns_port);
 
         let cleanup_script = format!("{}\n{}", wl_cleanup, gaming_cleanup);
-        let _ = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(&cleanup_script)
-            .output()
-            .await;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(&cleanup_script).kill_on_drop(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await;
 
         // 2. Удаление NDM-хуков, чтобы netfilter.d не восстановил правила при падении
         let _ = tokio::fs::remove_file("/opt/etc/ndm/netfilter.d/060-xkeen-gaming.sh").await;
@@ -1033,50 +1049,80 @@ pub async fn sync_full_tunnel_modes(
     let mihomo_down = crate::watchdog::is_mihomo_down() || crate::watchdog::is_service_stopped();
     let (bs_active, gaming_active) = effective_full_tunnel_flags(want_bs, want_gaming, mihomo_down);
     let mut errs = Vec::new();
-    if mihomo_down && (want_bs || want_gaming) {
-        log_w!("[TUNNEL] Mihomo недоступен — полный перехват не устанавливается до восстановления ядра (защита от блэкаута)");
-        let mut off = cfg.clone();
-        off.whitelist.enabled = false;
-        off.gaming.enabled = false;
-        if let Err(e) = sync_gaming_full_tunnel(&off.gaming, redir_port, tproxy_port, dns_port).await {
+    let mut needs_adguard_hook = false;
+
+    // Atomicity #5: держим ОДИН netfilter_lock на всю пару (gaming + whitelist + rp_filter),
+    // чтобы параллельные синки не могли перемешать взаимоисключающие цепочки.
+    {
+        #[cfg(target_os = "linux")]
+        let _nf_lock = crate::system::acquire_netfilter_lock().await;
+
+        if mihomo_down && (want_bs || want_gaming) {
+            log_w!("[TUNNEL] Mihomo недоступен — полный перехват не устанавливается до восстановления ядра (защита от блэкаута)");
+            let mut off = cfg.clone();
+            off.whitelist.enabled = false;
+            off.gaming.enabled = false;
+            if let Err(e) = sync_gaming_full_tunnel_locked(&off.gaming, redir_port, tproxy_port, dns_port).await {
+                errs.push(format!("gaming: {e}"));
+            }
+            if let Err(e) = sync_whitelist_full_tunnel_locked(&off, redir_port, tproxy_port, dns_port).await {
+                errs.push(format!("whitelist: {e}"));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mut rp_cmd = tokio::process::Command::new("sh");
+                rp_cmd.arg("-c").arg(rp_filter_restore_script()).kill_on_drop(true);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rp_cmd.output()).await;
+            }
+            return if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) };
+        }
+
+        // Игровой синк: при активном БС принудительно в режим очистки (мьютекс правил)
+        let gaming_cfg = if bs_active {
+            let mut g = cfg.gaming.clone();
+            g.enabled = false;
+            g
+        } else {
+            cfg.gaming.clone()
+        };
+        if let Err(e) = sync_gaming_full_tunnel_locked(&gaming_cfg, redir_port, tproxy_port, dns_port).await {
             errs.push(format!("gaming: {e}"));
         }
-        if let Err(e) = sync_whitelist_full_tunnel(&off, redir_port, tproxy_port, dns_port).await {
-            errs.push(format!("whitelist: {e}"));
+
+        // Синк БС: при активном игровом режиме принудительно в режим очистки
+        let wl_cfg = if gaming_active && !bs_active {
+            let mut w = cfg.clone();
+            w.whitelist.enabled = false;
+            w
+        } else {
+            cfg.clone()
+        };
+        match sync_whitelist_full_tunnel_locked(&wl_cfg, redir_port, tproxy_port, dns_port).await {
+            Ok(need_hook) => needs_adguard_hook = need_hook,
+            Err(e) => errs.push(format!("whitelist: {e}")),
         }
-        let _ = tokio::process::Command::new("sh").arg("-c").arg(rp_filter_restore_script()).output().await;
-        return if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) };
-    }
 
-    // Игровой синк: при активном БС принудительно в режим очистки (мьютекс правил)
-    let gaming_cfg = if bs_active {
-        let mut g = cfg.gaming.clone();
-        g.enabled = false;
-        g
-    } else {
-        cfg.gaming.clone()
-    };
-    if let Err(e) = sync_gaming_full_tunnel(&gaming_cfg, redir_port, tproxy_port, dns_port).await {
-        errs.push(format!("gaming: {e}"));
-    }
+        if rp_filter_restore_needed(gaming_active, bs_active) {
+            #[cfg(target_os = "linux")]
+            {
+                let mut rp_cmd = tokio::process::Command::new("sh");
+                rp_cmd.arg("-c").arg(rp_filter_restore_script()).kill_on_drop(true);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rp_cmd.output()).await;
+            }
+        }
+    } // _nf_lock освобождён ДО запуска 040-adguard.sh (Atomicity #2) и sync_tproxy_p2p_udp_bypass (берет собственный netfilter_lock)
 
-    // Синк БС: при активном игровом режиме принудительно в режим очистки
-    let wl_cfg = if gaming_active && !bs_active {
-        let mut w = cfg.clone();
-        w.whitelist.enabled = false;
-        w
-    } else {
-        cfg.clone()
-    };
-    if let Err(e) = sync_whitelist_full_tunnel(&wl_cfg, redir_port, tproxy_port, dns_port).await {
-        errs.push(format!("whitelist: {e}"));
+    #[cfg(target_os = "linux")]
+    if needs_adguard_hook {
+        run_adguard_netfilter_hook_unlocked().await;
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = needs_adguard_hook;
+
     if let Err(e) = crate::routing::sync_tproxy_p2p_udp_bypass(cfg).await {
         errs.push(format!("p2p_bypass: {e}"));
     }
-    if rp_filter_restore_needed(gaming_active, bs_active) {
-        let _ = tokio::process::Command::new("sh").arg("-c").arg(rp_filter_restore_script()).output().await;
-    }
+
     if errs.is_empty() {
         Ok(())
     } else {
@@ -1607,8 +1653,28 @@ pub async fn toggle_gaming(
     api_ok(json!({ "enabled": effective_enabled, "saved": true }))
 }
 
-/// POST /api/gaming/ping — замер реальной сетевой задержки (TCP 443) до популярных игровых серверов
-pub async fn ping_gaming_targets(State(_state): State<AppState>) -> Response {
+/// POST /api/gaming/ping — замер реальной сетевой задержки до популярных игровых серверов.
+/// При доступном прокси Mihomo сначала пробует проксированную пробу (учитывая режим белых списков),
+/// иначе откатывается на прямой TCP 443 с явным полем `via` (`"proxy"` | `"direct"`).
+pub async fn ping_gaming_targets(State(state): State<AppState>) -> Response {
+    let proxy_url = {
+        let cfg = state.config.read().await;
+        cfg.mihomo_proxy_url()
+    };
+    let proxy_client = if !proxy_url.is_empty() {
+        reqwest::Proxy::all(&proxy_url).ok().and_then(|p| {
+            reqwest::Client::builder()
+                .proxy(p)
+                .connect_timeout(std::time::Duration::from_millis(2000))
+                .timeout(std::time::Duration::from_millis(2500))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+    } else {
+        None
+    };
+
     let targets = [
         ("Steam", "steamcommunity.com"),
         ("Discord", "discord.com"),
@@ -1623,25 +1689,35 @@ pub async fn ping_gaming_targets(State(_state): State<AppState>) -> Response {
     for (name, host) in targets {
         let h = host.to_string();
         let n = name.to_string();
+        let pclient = proxy_client.clone();
         set.spawn(async move {
+            if let Some(client) = pclient {
+                let start = tokio::time::Instant::now();
+                let url = format!("https://{h}/");
+                if client.head(&url).send().await.is_ok() {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    return (n, h, elapsed_ms, true, "proxy");
+                }
+            }
             let start = tokio::time::Instant::now();
             let addr = format!("{h}:443");
             let connect_fut = tokio::net::TcpStream::connect(&addr);
             let res = tokio::time::timeout(std::time::Duration::from_millis(2500), connect_fut).await;
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let success = matches!(res, Ok(Ok(_)));
-            (n, h, elapsed_ms, success)
+            (n, h, elapsed_ms, success, "direct")
         });
     }
 
     let mut results = Vec::new();
     while let Some(res) = set.join_next().await {
-        if let Ok((name, host, ping_ms, ok)) = res {
+        if let Ok((name, host, ping_ms, ok, via)) = res {
             results.push(json!({
                 "name": name,
                 "host": host,
                 "ping_ms": ping_ms,
                 "available": ok,
+                "via": via,
             }));
         }
     }
@@ -1657,6 +1733,24 @@ pub async fn ping_gaming_targets(State(_state): State<AppState>) -> Response {
 // =====================================================================
 // Whitelist Mode (Белые списки) API
 // =====================================================================
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_ndm_netfilter_hook_content(cleanup_cmd: &str, setup_cmds: &[String]) -> String {
+    let mut hook_content = format!(
+        "#!/bin/sh\n\
+        [ \"${{type:-iptables}}\" = \"ip6tables\" ] && exit 0\n\
+        [ \"$table\" != \"nat\" ] && [ \"$table\" != \"mangle\" ] && [ \"$table\" != \"filter\" ] && [ -n \"$table\" ] && exit 0\n\
+        {}\n",
+        crate::system::NDM_NETFILTER_LOCK_SNIPPET
+    );
+    hook_content.push_str(cleanup_cmd);
+    hook_content.push('\n');
+    for cmd in setup_cmds {
+        hook_content.push_str(cmd);
+        hook_content.push('\n');
+    }
+    hook_content
+}
 
 #[cfg(test)]
 mod tests {
@@ -1874,5 +1968,57 @@ mod tests {
         let patch_off = serde_json::json!({ "enabled": false, "smart_mode": false });
         let merged_off = merge_gaming_patch(&current, &patch_off).expect("merge_gaming_patch must succeed");
         assert!(merged_off.gaming.enabled, "POST /api/gaming/save must not silently toggle gaming.enabled from true to false");
+    }
+
+    #[test]
+    fn regression_nr07_ndm_netfilter_hook_skips_ip6tables_and_keeps_lock() {
+        let script = build_ndm_netfilter_hook_content(
+            "iptables -w -t nat -F XKEEN_GAMING 2>/dev/null || true",
+            &["iptables -w -t nat -A XKEEN_GAMING -j RETURN".to_string()],
+        );
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(
+            script.contains("[ \"${type:-iptables}\" = \"ip6tables\" ] && exit 0"),
+            "hook must skip ip6tables events to avoid churning IPv4 chains"
+        );
+        assert!(script.contains(crate::system::NDM_NETFILTER_LOCK_SNIPPET));
+        assert!(script.contains("iptables -w -t nat -F XKEEN_GAMING"));
+        assert!(script.contains("iptables -w -t nat -A XKEEN_GAMING -j RETURN"));
+    }
+
+    #[test]
+    fn regression_atomicity_05_netfilter_sh_error_is_not_swallowed() {
+        assert!(check_netfilter_sh_result("GAMING_TUNNEL", true, "").is_ok());
+        let err = check_netfilter_sh_result("BS_TUNNEL", false, "iptables: No chain/target/match by that name.")
+            .expect_err("non-zero sh exit must propagate as Err");
+        assert!(err.contains("BS_TUNNEL"));
+        assert!(err.contains("No chain/target/match"));
+
+        let err_empty = check_netfilter_sh_result("GAMING_TUNNEL", false, "   ")
+            .expect_err("non-zero sh exit with empty stderr must still return Err");
+        assert!(err_empty.contains("GAMING_TUNNEL"));
+    }
+
+    #[test]
+    fn regression_atomicity_02_05_adguard_hook_outside_nf_lock_and_atomic_pair() {
+        let src = include_str!("gaming.rs");
+        let locked_start = src
+            .find("async fn sync_whitelist_full_tunnel_locked(")
+            .expect("sync_whitelist_full_tunnel_locked must exist");
+        let em_start = src
+            .find("pub async fn emergency_cleanup_full_tunnel_rules()")
+            .expect("emergency_cleanup_full_tunnel_rules must exist");
+        let locked_body = &src[locked_start..em_start];
+        assert!(
+            !locked_body.contains("040-adguard.sh"),
+            "sync_whitelist_full_tunnel_locked must NOT run 040-adguard.sh while netfilter_lock is held"
+        );
+        let em_end = src
+            .find("pub fn effective_full_tunnel_flags(")
+            .expect("effective_full_tunnel_flags must exist");
+        assert!(
+            src[em_start..em_end].contains("acquire_netfilter_lock"),
+            "emergency_cleanup_full_tunnel_rules must serialize via acquire_netfilter_lock"
+        );
     }
 }

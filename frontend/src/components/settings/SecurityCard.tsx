@@ -18,6 +18,7 @@ interface SecurityCardProps {
   handleSaveAuth: () => void
   notify: (msg: string, isError?: boolean) => void
   refresh?: () => void
+  onAuthStateUpdated?: (enabled: boolean) => void
 }
 
 export function SecurityCard({
@@ -35,6 +36,7 @@ export function SecurityCard({
   handleSaveAuth,
   notify,
   refresh,
+  onAuthStateUpdated,
 }: SecurityCardProps) {
   const [confirmDisable, setConfirmDisable] = useState(false)
 
@@ -53,12 +55,13 @@ export function SecurityCard({
       setAuthEnabled(false)
       setConfirmDisable(false)
       setCurrentPassword('')
+      onAuthStateUpdated?.(false)
       notify('Авторизация отключена')
       await apiGet('auth/status').catch(() => null)
       window.dispatchEvent(new CustomEvent('xr:auth-status-changed'))
       refresh?.()
-    } catch (err: any) {
-      notify(err?.message || 'Ошибка отключения пароля', true)
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Ошибка отключения пароля', true)
       setAuthEnabled(true)
     } finally {
       setAuthSaving(false)

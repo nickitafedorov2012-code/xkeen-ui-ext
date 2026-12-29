@@ -45,6 +45,7 @@ pub struct LinuxRoute {
 #[derive(Debug, Clone)]
 struct RciIfaceInfo {
     rci_id: String,
+    rci_type: String,
     name: String,
     ipv4: String,
     gateway: Option<String>,
@@ -57,17 +58,12 @@ pub fn is_excluded_linux_iface(iface: &str) -> bool {
     if s.is_empty() || s == "lo" || s == "csq0" {
         return true;
     }
+    // Примечание: apcli* / wlan* — это WISP-клиенты, их НЕ исключаем.
+    // ra0/rax0/rai0 тоже не исключаем по префиксу (если используется как AP, не будет иметь default gateway).
     const PREFIXES: &[&str] = &[
         "br", "Bridge", "tun", "tap", "nwg", "wg", "ovpn", "ezcfg", "dummy", "gre", "sit",
-        "xfrm", "ip6tnl", "teql", "erspan", "veth", "docker", "ra0", "rax", "rai",
+        "xfrm", "ip6tnl", "teql", "erspan", "veth", "docker",
     ];
-    // Примечание: apcli* / wlan* — это WISP-клиенты (не AP), их НЕ исключаем!
-    // ra0/rax0/rai0 — точки доступа Wi-Fi, но если они не в br0 и имеют внешний IP+gw —
-    // лучше исключать только явные bridge/tunnel префиксы; для ra* проверяем только br-членство.
-    if s.starts_with("ra0") || s.starts_with("rax") || s.starts_with("rai") {
-        // Если на устройстве ra* используется как AP, он не будет иметь default gateway в ip route.
-        return false;
-    }
     PREFIXES.iter().any(|p| s.starts_with(p))
 }
 
@@ -329,6 +325,7 @@ fn parse_rci_interfaces(rci_iface_json: Option<&Value>, rci_route_json: Option<&
             .or_else(|| gw_by_rci_id.get(&rci_id).cloned());
         out.push(RciIfaceInfo {
             rci_id,
+            rci_type: rci_type.to_string(),
             name,
             ipv4,
             gateway: gw,
@@ -533,7 +530,7 @@ pub fn assemble_discovered_wans_full(
         let keenetic_table = linux_route
             .and_then(|r| r.table)
             .or_else(|| policy_tables.get(&rci.rci_id).copied());
-        let kind = classify_wan_kind(&rci.rci_id, "", &addr.iface, &rci.name);
+        let kind = classify_wan_kind(&rci.rci_id, &rci.rci_type, &addr.iface, &rci.name);
         by_linux_iface.insert(
             addr.iface.clone(),
             DiscoveredWan {
@@ -615,6 +612,38 @@ async fn read_proc_net_dev_discovery() -> String {
     }
 }
 
+/// Назначает стабильные `(slot, table_id, fwmark)` по `rci_id` с сохранением ранее выданных слотов (BUG-054).
+/// Если появляется новый интерфейс (например, `apcli0` перед `cdc_br0`), уже закреплённые `rci_id`
+/// сохраняют свой `slot`/`table_id`/`fwmark`, а новый интерфейс получает первый свободный слот.
+pub fn assign_stable_wan_slots(wans: &mut [DiscoveredWan], pinned_slots: &mut HashMap<String, u8>) {
+    let mut used_slots: HashSet<u8> = HashSet::new();
+
+    // Сначала фиксируем слоты для уже известных rci_id (если слот в пределах MAX_WAN_SLOTS и свободен)
+    for wan in wans.iter_mut() {
+        if let Some(&slot) = pinned_slots.get(&wan.rci_id) {
+            if usize::from(slot) < MAX_WAN_SLOTS && used_slots.insert(slot) {
+                wan.slot = slot;
+                wan.table_id = BASE_ROUTE_TABLE + u32::from(slot);
+                wan.fwmark = (u32::from(slot) + 1) << 28;
+            }
+        }
+    }
+
+    // Затем выдаём минимальные свободные слоты новым rci_id
+    for wan in wans.iter_mut() {
+        if wan.fwmark != 0 {
+            continue;
+        }
+        if let Some(free_slot) = (0..MAX_WAN_SLOTS as u8).find(|s| !used_slots.contains(s)) {
+            used_slots.insert(free_slot);
+            pinned_slots.insert(wan.rci_id.clone(), free_slot);
+            wan.slot = free_slot;
+            wan.table_id = BASE_ROUTE_TABLE + u32::from(free_slot);
+            wan.fwmark = (u32::from(free_slot) + 1) << 28;
+        }
+    }
+}
+
 pub async fn discover_wans(http: &reqwest::Client, cfg: &AppConfig) -> (Vec<DiscoveredWan>, Vec<String>) {
     let (rci_iface_res, rci_route_res, rci_policy_res, proc_net_dev, ip_addr_out, ip_route_out) = tokio::join!(
         crate::rci::get_raw_json(http, cfg, "/rci/show/interface"),
@@ -633,4 +662,76 @@ pub async fn discover_wans(http: &reqwest::Client, cfg: &AppConfig) -> (Vec<Disc
         &ip_addr_out,
         &ip_route_out,
     )
+}
+
+#[cfg(test)]
+mod discovery_bug054_tests {
+    use super::*;
+
+    fn mk_wan(rci_id: &str, iface: &str) -> DiscoveredWan {
+        DiscoveredWan {
+            rci_id: rci_id.to_string(),
+            name: rci_id.to_string(),
+            kind: WanKind::Modem,
+            linux_iface: iface.to_string(),
+            ipv4: "10.0.0.2".to_string(),
+            gateway: "10.0.0.1".to_string(),
+            keenetic_table: None,
+            slot: 0,
+            table_id: 0,
+            fwmark: 0,
+        }
+    }
+
+    #[test]
+    fn regression_bug_054_stable_wan_slots_when_apcli0_appears_and_disappears() {
+        let mut pinned = HashMap::new();
+        let mut wans1 = vec![mk_wan("UsbLte0", "cdc_br0"), mk_wan("UsbLte1", "cdc_br1")];
+        assign_stable_wan_slots(&mut wans1, &mut pinned);
+        assert_eq!((wans1[0].slot, wans1[0].table_id, wans1[0].fwmark), (0, 180, 0x1000_0000));
+        assert_eq!((wans1[1].slot, wans1[1].table_id, wans1[1].fwmark), (1, 181, 0x2000_0000));
+
+        // apcli0 appears alphabetically before cdc_br0 — existing UsbLte0/UsbLte1 MUST keep their slots/fwmarks!
+        let mut wans2 = vec![
+            mk_wan("WifiStation0", "apcli0"),
+            mk_wan("UsbLte0", "cdc_br0"),
+            mk_wan("UsbLte1", "cdc_br1"),
+        ];
+        assign_stable_wan_slots(&mut wans2, &mut pinned);
+        assert_eq!(wans2[0].slot, 2);
+        assert_eq!((wans2[1].slot, wans2[1].table_id, wans2[1].fwmark), (0, 180, 0x1000_0000));
+        assert_eq!((wans2[2].slot, wans2[2].table_id, wans2[2].fwmark), (1, 181, 0x2000_0000));
+    }
+
+    #[test]
+    fn regression_bug_216_classify_wan_kind_uses_rci_type_and_is_excluded_iface() {
+        assert_eq!(
+            classify_wan_kind("ISP2", "WifiStation", "eth3", "Uplink"),
+            WanKind::Wisp,
+            "rci_type=WifiStation must classify as WanKind::Wisp even on eth3"
+        );
+        assert!(!is_excluded_linux_iface("ra0"));
+        assert!(!is_excluded_linux_iface("rax0"));
+        assert!(!is_excluded_linux_iface("rai0"));
+        assert!(is_excluded_linux_iface("br0"));
+        assert!(is_excluded_linux_iface("tun0"));
+
+        let rci_json = serde_json::json!({
+            "ISP2": {
+                "id": "ISP2",
+                "type": "WifiStation",
+                "address": "192.168.50.10",
+                "via": "192.168.50.1",
+                "system-name": "eth3",
+                "description": "Uplink",
+                "link": "up",
+                "state": "up"
+            }
+        });
+        let ip_addr = "3: eth3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    inet 192.168.50.10/24 brd 192.168.50.255 scope global eth3\n";
+        let ip_route = "default via 192.168.50.1 dev eth3\n";
+        let (wans, _) = assemble_discovered_wans_full(Some(&rci_json), None, None, None, ip_addr, ip_route);
+        assert_eq!(wans.len(), 1);
+        assert_eq!(wans[0].kind, WanKind::Wisp);
+    }
 }

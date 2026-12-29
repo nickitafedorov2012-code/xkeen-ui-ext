@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { HelpTip } from '../ui/HelpTip'
 import type { VkTurnProfile, VkTurnStatus } from '../../types'
 import { saveVkTurnConfig, testVkTurnSubnets, type VkTurnSubnetProbeResult } from '../../api'
@@ -52,10 +52,44 @@ export function VkTurnCoreSettingsTab({
   const [directIps, setDirectIps] = useState(status.direct_ips || '')
 
   const [saving, setSaving] = useState(false)
+  const [dirty, setDirty] = useState(false)
+  const lastProfileIdRef = useRef<string | null>(activeProfile?.id ?? null)
+
+  const markDirty = () => {
+    setDirty(true)
+  }
 
   useEffect(() => {
+    const profileChanged = lastProfileIdRef.current !== (activeProfile?.id ?? null)
+    if (profileChanged) {
+      lastProfileIdRef.current = activeProfile?.id ?? null
+      setDirty(false)
+    }
+    if (dirty && !profileChanged) return
+
     setPower(normalizePower(activeProfile?.power ?? status.target_streams ?? 20, activeProfile?.threads_limit))
-  }, [activeProfile?.id, activeProfile?.power, activeProfile?.threads_limit, status.target_streams])
+    setExactWorkers(Boolean(status.exact_workers))
+    setAllowHashRedist(Boolean(status.allow_hash_redistribution))
+    setExtraThreads(Boolean(status.extra_threads))
+    setTurnTransport(status.turn_transport || 'auto')
+    setObfsMode(status.obfs_mode || 'audio')
+    setSrtpMode(status.srtp_mode || 'auto')
+    setFingerprint(status.fingerprint || 'chrome')
+    setTurnSubnet(status.turn_subnet || '')
+    setCustomTurnIps(status.custom_turn_ips || '')
+    setClientIds((status.client_ids || []).join(', '))
+    setIdleAutoScale(Boolean(status.idle_auto_scale))
+    setGoobyEnabled(Boolean(status.gooby_enabled))
+    setGoobyStrategy(status.gooby_strategy || 'current')
+    setDomainRouting(Boolean(status.domain_routing))
+    setExcludeRuZones(Boolean(status.exclude_ru_zones))
+    setTemplateDomains(Boolean(status.template_domains))
+    setDomainWhitelist(Boolean(status.domain_whitelist))
+    setDirectDomains(status.direct_domains || '')
+    setIpRouting(Boolean(status.ip_routing))
+    setIpWhitelist(Boolean(status.ip_whitelist))
+    setDirectIps(status.direct_ips || '')
+  }, [dirty, activeProfile?.id, activeProfile?.power, activeProfile?.threads_limit, status])
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -91,6 +125,7 @@ export function VkTurnCoreSettingsTab({
         direct_ips: directIps,
       })
       notify('Настройки ядра focsq сохранены')
+      setDirty(false)
       await onRefreshStatus()
     } catch (err) {
       notify(errMessage(err, 'Не удалось сохранить настройки ядра'), true)
@@ -151,7 +186,10 @@ export function VkTurnCoreSettingsTab({
               type="button"
               className={power === step ? 'btn btn-primary' : 'btn btn-secondary'}
               style={{ fontSize: 12.5, padding: '5px 11px', minWidth: 44 }}
-              onClick={() => setPower(step)}
+              onClick={() => {
+                markDirty()
+                setPower(step)
+              }}
             >
               {step}
             </button>
@@ -179,23 +217,23 @@ export function VkTurnCoreSettingsTab({
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4 }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
-            <input type="checkbox" checked={idleAutoScale} onChange={(e) => setIdleAutoScale(e.target.checked)} />
+            <input type="checkbox" checked={idleAutoScale} onChange={(e) => { markDirty(); setIdleAutoScale(e.target.checked) }} />
             <span>Снижать потоки в простое до 4 (<code>SCALE_WORKERS</code>)</span>
           </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
-            <input type="checkbox" checked={exactWorkers} onChange={(e) => setExactWorkers(e.target.checked)} />
+            <input type="checkbox" checked={exactWorkers} onChange={(e) => { markDirty(); setExactWorkers(e.target.checked) }} />
             <span>Точное число воркеров (<code>--exact-workers</code>)</span>
           </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
             <input
               type="checkbox"
               checked={allowHashRedist}
-              onChange={(e) => setAllowHashRedist(e.target.checked)}
+              onChange={(e) => { markDirty(); setAllowHashRedist(e.target.checked) }}
             />
             <span>Перераспределять воркеры при нехватке хешей (<code>--allow-hash-redistribution</code>)</span>
           </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
-            <input type="checkbox" checked={extraThreads} onChange={(e) => setExtraThreads(e.target.checked)} />
+            <input type="checkbox" checked={extraThreads} onChange={(e) => { markDirty(); setExtraThreads(e.target.checked) }} />
             <span>Дополнительные потоки рантайма (<code>--runtime-threads</code>)</span>
           </label>
         </div>
@@ -208,7 +246,7 @@ export function VkTurnCoreSettingsTab({
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
             <span>Транспорт TURN</span>
-            <select value={turnTransport} onChange={(e) => setTurnTransport(e.target.value)}>
+            <select value={turnTransport} onChange={(e) => { markDirty(); setTurnTransport(e.target.value) }}>
               <option value="auto">Авто (UDP → TCP)</option>
               <option value="udp">Только UDP</option>
               <option value="tcp">Только TCP</option>
@@ -217,7 +255,7 @@ export function VkTurnCoreSettingsTab({
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
             <span>Обфускация (obfs)</span>
-            <select value={obfsMode} onChange={(e) => setObfsMode(e.target.value)}>
+            <select value={obfsMode} onChange={(e) => { markDirty(); setObfsMode(e.target.value) }}>
               <option value="audio">Audio (по умолчанию)</option>
               <option value="video">Video</option>
               <option value="unified">Unified</option>
@@ -226,7 +264,7 @@ export function VkTurnCoreSettingsTab({
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
             <span>Режим SRTP</span>
-            <select value={srtpMode} onChange={(e) => setSrtpMode(e.target.value)}>
+            <select value={srtpMode} onChange={(e) => { markDirty(); setSrtpMode(e.target.value) }}>
               <option value="auto">Авто</option>
               <option value="dtls-srtp">DTLS-SRTP</option>
               <option value="wrap-srtp">WRAP-SRTP</option>
@@ -235,7 +273,7 @@ export function VkTurnCoreSettingsTab({
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
             <span>TLS-отпечаток</span>
-            <select value={fingerprint} onChange={(e) => setFingerprint(e.target.value)}>
+            <select value={fingerprint} onChange={(e) => { markDirty(); setFingerprint(e.target.value) }}>
               <option value="chrome">Chrome</option>
               <option value="firefox">Firefox</option>
               <option value="safari">Safari</option>
@@ -248,7 +286,7 @@ export function VkTurnCoreSettingsTab({
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
             <span>Подсеть TURN VK</span>
-            <select value={turnSubnet} onChange={(e) => setTurnSubnet(e.target.value)}>
+            <select value={turnSubnet} onChange={(e) => { markDirty(); setTurnSubnet(e.target.value) }}>
               <option value="">Автовыбор (все подсети)</option>
               {(status.turn_subnets || []).map((s) => (
                 <option key={s.id} value={s.id}>
@@ -264,7 +302,7 @@ export function VkTurnCoreSettingsTab({
               type="text"
               className="input"
               value={customTurnIps}
-              onChange={(e) => setCustomTurnIps(e.target.value)}
+              onChange={(e) => { markDirty(); setCustomTurnIps(e.target.value) }}
               placeholder="95.163.34.143, 95.163.34.144"
               style={{ width: '100%', boxSizing: 'border-box' }}
             />
@@ -276,7 +314,7 @@ export function VkTurnCoreSettingsTab({
               type="text"
               className="input"
               value={clientIds}
-              onChange={(e) => setClientIds(e.target.value)}
+              onChange={(e) => { markDirty(); setClientIds(e.target.value) }}
               placeholder="По умолчанию встроенные"
               style={{ width: '100%', boxSizing: 'border-box' }}
             />
@@ -300,7 +338,7 @@ export function VkTurnCoreSettingsTab({
                 <input
                   type="checkbox"
                   checked={goobyEnabled}
-                  onChange={(e) => setGoobyEnabled(e.target.checked)}
+                  onChange={(e) => { markDirty(); setGoobyEnabled(e.target.checked) }}
                 />
                 <span>Включить Gooby (DPI-обход TCP)</span>
               </label>
@@ -308,7 +346,7 @@ export function VkTurnCoreSettingsTab({
                 <select
                   aria-label="Стратегия Gooby"
                   value={goobyStrategy}
-                  onChange={(e) => setGoobyStrategy(e.target.value)}
+                  onChange={(e) => { markDirty(); setGoobyStrategy(e.target.value) }}
                   style={{ fontSize: 12.5, padding: '4px 8px' }}
                 >
                   <option value="current">current</option>
@@ -336,7 +374,7 @@ export function VkTurnCoreSettingsTab({
                   key={r.id}
                   type="button"
                   className={turnSubnet === r.id ? 'btn btn-primary' : 'btn btn-secondary'}
-                  onClick={() => setTurnSubnet(r.id)}
+                  onClick={() => { markDirty(); setTurnSubnet(r.id) }}
                   style={{
                     textAlign: 'left',
                     padding: '7px 10px',
@@ -398,19 +436,19 @@ export function VkTurnCoreSettingsTab({
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input type="checkbox" checked={domainRouting} onChange={(e) => setDomainRouting(e.target.checked)} />
+                <input type="checkbox" checked={domainRouting} onChange={(e) => { markDirty(); setDomainRouting(e.target.checked) }} />
                 Доменная маршрутизация
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input type="checkbox" checked={excludeRuZones} onChange={(e) => setExcludeRuZones(e.target.checked)} />
+                <input type="checkbox" checked={excludeRuZones} onChange={(e) => { markDirty(); setExcludeRuZones(e.target.checked) }} />
                 Исключать зоны .ru/.рф
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input type="checkbox" checked={templateDomains} onChange={(e) => setTemplateDomains(e.target.checked)} />
+                <input type="checkbox" checked={templateDomains} onChange={(e) => { markDirty(); setTemplateDomains(e.target.checked) }} />
                 Шаблонные домены
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input type="checkbox" checked={domainWhitelist} onChange={(e) => setDomainWhitelist(e.target.checked)} />
+                <input type="checkbox" checked={domainWhitelist} onChange={(e) => { markDirty(); setDomainWhitelist(e.target.checked) }} />
                 Режим белого списка доменов
               </label>
             </div>
@@ -419,18 +457,18 @@ export function VkTurnCoreSettingsTab({
               className="input"
               rows={2}
               value={directDomains}
-              onChange={(e) => setDirectDomains(e.target.value)}
+              onChange={(e) => { markDirty(); setDirectDomains(e.target.value) }}
               placeholder="Домены для direct/whitelist (по одному на строку или через запятую)"
               style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input type="checkbox" checked={ipRouting} onChange={(e) => setIpRouting(e.target.checked)} />
+                <input type="checkbox" checked={ipRouting} onChange={(e) => { markDirty(); setIpRouting(e.target.checked) }} />
                 IP-маршрутизация
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input type="checkbox" checked={ipWhitelist} onChange={(e) => setIpWhitelist(e.target.checked)} />
+                <input type="checkbox" checked={ipWhitelist} onChange={(e) => { markDirty(); setIpWhitelist(e.target.checked) }} />
                 Режим белого списка IP
               </label>
             </div>
@@ -439,7 +477,7 @@ export function VkTurnCoreSettingsTab({
               className="input"
               rows={2}
               value={directIps}
-              onChange={(e) => setDirectIps(e.target.value)}
+              onChange={(e) => { markDirty(); setDirectIps(e.target.value) }}
               placeholder="IP/CIDR для direct/whitelist (например 192.168.0.0/16)"
               style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />

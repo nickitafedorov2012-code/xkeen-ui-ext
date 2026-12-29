@@ -475,6 +475,34 @@
   border-collapse: collapse;
   font-size: 13px;
 }
+.rules-table th,
+.rules-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+.rule-type-badge {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.08);
+}
+.payload-cell code {
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: 12px;
+}
+.proxy-target-badge {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.proxy-target-badge.direct { background: rgba(16, 185, 129, 0.15); color: #10b981; }
+.proxy-target-badge.reject { background: rgba(239, 68, 68, 0.15); color: var(--accent-red); }
+.proxy-target-badge.proxy { background: rgba(56, 189, 248, 0.15); color: var(--accent-blue); }
 @media (max-width: 768px) {
   .connections-controls {
     gap: 8px;
@@ -505,34 +533,6 @@
     font-size: 10.5px;
   }
 }
-.rules-table th,
-.rules-table td {
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  text-align: left;
-}
-.rule-type-badge {
-  display: inline-block;
-  padding: 3px 8px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 700;
-  background: rgba(255, 255, 255, 0.08);
-}
-.payload-cell code {
-  font-family: 'Cascadia Code', Consolas, monospace;
-  font-size: 12px;
-}
-.proxy-target-badge {
-  display: inline-block;
-  padding: 3px 10px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 600;
-}
-.proxy-target-badge.direct { background: rgba(16, 185, 129, 0.15); color: #10b981; }
-.proxy-target-badge.reject { background: rgba(239, 68, 68, 0.15); color: var(--accent-red); }
-.proxy-target-badge.proxy { background: rgba(56, 189, 248, 0.15); color: var(--accent-blue); }
 
 /* ==========================================================================
    DIAGNOSTICS & SMART DNS

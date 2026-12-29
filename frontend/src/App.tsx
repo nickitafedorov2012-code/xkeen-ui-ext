@@ -181,7 +181,11 @@ export default function App() {
 
   // Тема (Dark / Light)
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    return (localStorage.getItem('xr_theme') as 'dark' | 'light') || 'dark'
+    try {
+      return localStorage.getItem('xr_theme') === 'light' ? 'light' : 'dark'
+    } catch {
+      return 'dark'
+    }
   })
 
   // Глобальный редактор конфигов
@@ -214,7 +218,11 @@ export default function App() {
   // Применение темы
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
-    localStorage.setItem('xr_theme', theme)
+    try {
+      localStorage.setItem('xr_theme', theme)
+    } catch {
+      /* localStorage недоступен (SecurityError / quota) — тема остаётся только в памяти */
+    }
   }, [theme])
 
   const checkAuth = useCallback(async () => {
@@ -267,7 +275,28 @@ export default function App() {
     }
   }, [tab])
 
-  const handleLogout = async () => {
+  const notifyTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+  const mountedRef = useRef(true)
+
+  const notify = useCallback((msg: string, error = false) => {
+    const id = toastSeq++
+    const maxToasts = typeof window !== 'undefined' && window.innerWidth <= 640 ? 2 : 3
+    setToasts((prev) => [...prev, { id, msg, error }].slice(-maxToasts))
+    const outerTimer = setTimeout(() => {
+      notifyTimersRef.current.delete(outerTimer)
+      if (!mountedRef.current) return
+      setToasts((prev) => prev.map((t) => (t.id === id ? { ...t, exiting: true } : t)))
+      const innerTimer = setTimeout(() => {
+        notifyTimersRef.current.delete(innerTimer)
+        if (!mountedRef.current) return
+        setToasts((prev) => prev.filter((t) => t.id !== id))
+      }, TOAST_EXIT_MS)
+      notifyTimersRef.current.add(innerTimer)
+    }, TOAST_VISIBLE_MS)
+    notifyTimersRef.current.add(outerTimer)
+  }, [])
+
+  const handleLogout = useCallback(async () => {
     try {
       await apiPost('auth/logout')
     } catch (err) {
@@ -275,23 +304,13 @@ export default function App() {
     }
     setAuthStatus((prev) => ({ ...prev, authenticated: false }))
     notify('Вы вышли из веб-панели')
-  }
-
-  const notify = useCallback((msg: string, error = false) => {
-    const id = toastSeq++
-    const maxToasts = typeof window !== 'undefined' && window.innerWidth <= 640 ? 2 : 3
-    setToasts((prev) => [...prev, { id, msg, error }].slice(-maxToasts))
-    setTimeout(() => {
-      setToasts((prev) => prev.map((t) => (t.id === id ? { ...t, exiting: true } : t)))
-      setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id))
-      }, TOAST_EXIT_MS)
-    }, TOAST_VISIBLE_MS)
-  }, [])
+  }, [notify])
 
   // FE-01: защита поллинга — не допускаем наложение запросов и опрос в фоновой вкладке
   const refreshInFlight = useRef(false)
   const pendingRefresh = useRef(false)
+  const refreshAbortRef = useRef<AbortController | null>(null)
+  const lastRefreshOkRef = useRef(true)
   const refresh = useCallback(async (force = false) => {
     if (refreshInFlight.current) {
       if (force) {
@@ -301,24 +320,48 @@ export default function App() {
     }
     if (!force && document.hidden) return
     refreshInFlight.current = true
+    const controller = new AbortController()
+    refreshAbortRef.current = controller
     try {
-      const data = await apiGet<StatusInfo>('status')
+      const data = await apiGet<StatusInfo>('status', controller.signal, force ? 12000 : 7000)
+      if (!mountedRef.current || controller.signal.aborted) return
       setStatus(data)
       setConnected(true)
+      lastRefreshOkRef.current = true
     } catch {
       /* роутер недоступен — оставляем прошлые данные, но показываем плашку */
-      setConnected(false)
+      lastRefreshOkRef.current = false
+      if (mountedRef.current && !controller.signal.aborted) {
+        setConnected(false)
+      }
     } finally {
+      if (refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null
+      }
       refreshInFlight.current = false
-      if (pendingRefresh.current) {
+      if (mountedRef.current && pendingRefresh.current) {
         pendingRefresh.current = false
         void refresh(true)
       }
     }
   }, [])
 
+  useEffect(() => {
+    mountedRef.current = true
+    const timers = notifyTimersRef.current
+    return () => {
+      mountedRef.current = false
+      refreshAbortRef.current?.abort()
+      refreshAbortRef.current = null
+      timers.forEach((timerId) => clearTimeout(timerId))
+      timers.clear()
+    }
+  }, [])
+
+  const tabRef = useRef(tab)
+  tabRef.current = tab
   const switchTab = useCallback((t: TabId) => {
-    if (t !== tab && !confirmDiscardUnsaved()) return
+    if (t !== tabRef.current && !confirmDiscardUnsaved()) return
     setTab(t)
     if (window.location.hash !== '#' + t) {
       window.location.hash = t
@@ -326,14 +369,29 @@ export default function App() {
     if (t === 'dashboard' || t === 'settings') {
       refresh(true)
     }
-  }, [refresh, tab])
+  }, [refresh])
 
+  const handleHeaderSwitchTab = useCallback((t: string) => switchTab(t as TabId), [switchTab])
+  const handleToggleTheme = useCallback(() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark')), [])
+  const handleOpenEditor = useCallback(() => setGlobalEditorOpen(true), [])
+  const handleOpenUpdateModal = useCallback(() => setUpdateModalOpen(true), [])
+  const handleOpenMihomoModal = useCallback(() => setMihomoModalOpen(true), [])
+  const handleOpenZapretModal = useCallback(() => setZapretModalOpen(true), [])
+
+  // Первичная загрузка статуса: ровно один раз при монтировании
   useEffect(() => {
-    refresh()
-    const intervalMs = Math.max(3, status?.refresh_interval_sec ?? 3) * 1000
-    const interval = setInterval(() => refresh(false), intervalMs)
+    void refresh()
+  }, [refresh])
+
+  // Периодический опрос: смена интервала перезапускает только таймер, но не шлёт лишний запрос
+  const rawRefreshSec = Number(status?.refresh_interval_sec)
+  const refreshIntervalSec = Number.isFinite(rawRefreshSec) ? Math.max(3, rawRefreshSec) : 3
+  useEffect(() => {
+    const interval = setInterval(() => {
+      void refresh(false)
+    }, refreshIntervalSec * 1000)
     return () => clearInterval(interval)
-  }, [refresh, status?.refresh_interval_sec])
+  }, [refresh, refreshIntervalSec])
 
   useEffect(() => {
     const handleRefreshStatus = () => {
@@ -370,7 +428,12 @@ export default function App() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement
-      const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      const isInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
 
       // Ctrl+K (или Cmd+K): мгновенный переход к поиску серверов
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -390,10 +453,21 @@ export default function App() {
         switchTab('settings')
       }
       // Alt+R или Shift+R: быстрое обновление панели (когда не в инпуте)
-      else if (!isInput && ((e.altKey && e.key.toLowerCase() === 'r') || (e.shiftKey && e.key === 'R'))) {
+      else if (
+        !isInput &&
+        ((e.altKey && e.key.toLowerCase() === 'r') ||
+          (e.shiftKey && e.key === 'R' && !e.ctrlKey && !e.metaKey))
+      ) {
         e.preventDefault()
-        refresh()
-        notify('Данные обновлены')
+        void (async () => {
+          await refresh(true)
+          if (!mountedRef.current) return
+          if (lastRefreshOkRef.current) {
+            notify('Данные обновлены')
+          } else {
+            notify('Не удалось обновить данные: нет связи с роутером', true)
+          }
+        })()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -420,14 +494,14 @@ export default function App() {
           status={status}
           notify={notify}
           refresh={refresh}
-          onSwitchTab={(t) => switchTab(t as TabId)}
+          onSwitchTab={handleHeaderSwitchTab}
           activeTab={tab}
           theme={theme}
-          onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-          onOpenEditor={() => setGlobalEditorOpen(true)}
-          onOpenUpdateModal={() => setUpdateModalOpen(true)}
-          onOpenMihomoModal={() => setMihomoModalOpen(true)}
-          onOpenZapretModal={() => setZapretModalOpen(true)}
+          onToggleTheme={handleToggleTheme}
+          onOpenEditor={handleOpenEditor}
+          onOpenUpdateModal={handleOpenUpdateModal}
+          onOpenMihomoModal={handleOpenMihomoModal}
+          onOpenZapretModal={handleOpenZapretModal}
           authStatus={authStatus}
           onLogout={handleLogout}
         />
@@ -543,52 +617,60 @@ export default function App() {
 
       {/* Глобальное модальное окно редактора конфигов */}
       {globalEditorOpen && (
-        <Suspense fallback={null}>
-          <ConfigEditor
-            isOpen={globalEditorOpen}
-            onClose={() => setGlobalEditorOpen(false)}
-            notify={notify}
-          />
-        </Suspense>
+        <ErrorBoundary>
+          <Suspense fallback={null}>
+            <ConfigEditor
+              isOpen={globalEditorOpen}
+              onClose={() => setGlobalEditorOpen(false)}
+              notify={notify}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Модальное окно 1-клик обновления XKeen Route */}
       {updateModalOpen && (
-        <Suspense fallback={null}>
-          <UpdateModal
-            isOpen={updateModalOpen}
-            onClose={() => setUpdateModalOpen(false)}
-            currentVersion={updateInfo?.current || status?.version || ''}
-            latestVersion={updateInfo?.latest || ''}
-            notes={updateInfo?.notes || []}
-            notify={notify}
-          />
-        </Suspense>
+        <ErrorBoundary>
+          <Suspense fallback={null}>
+            <UpdateModal
+              isOpen={updateModalOpen}
+              onClose={() => setUpdateModalOpen(false)}
+              currentVersion={updateInfo?.current || status?.version || ''}
+              latestVersion={updateInfo?.latest || ''}
+              notes={updateInfo?.notes || []}
+              notify={notify}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Модальное окно управления и обновления ядра Mihomo */}
       {mihomoModalOpen && (
-        <Suspense fallback={null}>
-          <MihomoCoreModal
-            isOpen={mihomoModalOpen}
-            onClose={() => setMihomoModalOpen(false)}
-            notify={notify}
-            onUpdated={refresh}
-            currentVersion={status?.mihomo_version}
-          />
-        </Suspense>
+        <ErrorBoundary>
+          <Suspense fallback={null}>
+            <MihomoCoreModal
+              isOpen={mihomoModalOpen}
+              onClose={() => setMihomoModalOpen(false)}
+              notify={notify}
+              onUpdated={refresh}
+              currentVersion={status?.mihomo_version}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Модальное окно управления и выбора ядра Zapret (DPI) */}
       {zapretModalOpen && (
-        <Suspense fallback={null}>
-          <ZapretCoreModal
-            isOpen={zapretModalOpen}
-            onClose={() => setZapretModalOpen(false)}
-            notify={notify}
-            onUpdated={refresh}
-          />
-        </Suspense>
+        <ErrorBoundary>
+          <Suspense fallback={null}>
+            <ZapretCoreModal
+              isOpen={zapretModalOpen}
+              onClose={() => setZapretModalOpen(false)}
+              notify={notify}
+              onUpdated={refresh}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   )

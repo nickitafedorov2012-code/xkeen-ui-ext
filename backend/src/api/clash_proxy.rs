@@ -11,9 +11,37 @@ use crate::{mihomo, AppState};
 
 const MAX_CLASH_PROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-pub fn normalize_clash_path(path: &str) -> String {
+fn percent_decode_once(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 || decoded == b'\\' {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 || bytes[i] == b'\\' {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn normalize_decoded_clash_path(decoded: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    for seg in decoded.split('/') {
         match seg {
             "" | "." => continue,
             ".." => {
@@ -29,8 +57,36 @@ pub fn normalize_clash_path(path: &str) -> String {
     }
 }
 
+/// Нормализует сырой percent-encoded путь для отправки в Mihomo:
+/// удаляет `.` и сворачивает `..` (включая `%2e`/`%2e%2e`), но сохраняет исходное
+/// percent-кодирование обычных сегментов (`%20`, `%25`, `%2F`, UTF-8).
+fn normalize_encoded_clash_path(raw: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let decoded = percent_decode_once(seg)?;
+        match decoded.as_str() {
+            "" | "." => continue,
+            ".." => {
+                let _ = parts.pop();
+            }
+            _ => parts.push(seg),
+        }
+    }
+    if parts.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
+}
+
 pub fn is_streaming_clash_path(path: &str) -> bool {
-    let norm = normalize_clash_path(path);
+    let Some(decoded) = percent_decode_once(path) else {
+        return true;
+    };
+    let norm = normalize_decoded_clash_path(&decoded);
     let trimmed = norm.trim_end_matches('/');
     matches!(trimmed, "/logs" | "/traffic" | "/memory")
         || trimmed.starts_with("/logs/")
@@ -38,11 +94,7 @@ pub fn is_streaming_clash_path(path: &str) -> bool {
         || trimmed.starts_with("/memory/")
 }
 
-pub fn is_valid_connection_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
+use super::is_valid_connection_id;
 
 // ==================== СКВОЗНОЙ РЕЛЕЙ CLASH API (REVERSE PROXY) =============
 
@@ -60,8 +112,14 @@ pub async fn clash_proxy(
             .into_response();
     }
     let raw_path = req.uri().path().strip_prefix("/clash").unwrap_or("");
-    let path = normalize_clash_path(raw_path);
-    if is_streaming_clash_path(&path) {
+    let Some(path) = normalize_encoded_clash_path(raw_path) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": "Некорректная кодировка пути Clash API" })),
+        )
+            .into_response();
+    };
+    if is_streaming_clash_path(raw_path) || is_streaming_clash_path(&path) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "success": false, "error": "Потоковые эндпоинты (/logs, /traffic, /memory) не поддерживаются через HTTP-прокси" })),
@@ -80,10 +138,7 @@ pub async fn clash_proxy(
 
     for (k, v) in req.headers() {
         let name = k.as_str().to_ascii_lowercase();
-        if !matches!(
-            name.as_str(),
-            "host" | "authorization" | "cookie" | "origin" | "content-length" | "connection"
-        ) {
+        if !is_stripped_clash_proxy_header(&name) {
             proxy_req = proxy_req.header(k, v);
         }
     }
@@ -394,7 +449,7 @@ pub async fn test_rule_match(
                         "target_group": format!("Устройство {}", src_ip),
                         "resolved_server": first_srv,
                         "reason": format!("Весь трафик устройства {} направлен на сервер {}", src_ip, first_srv),
-                        "estimated": !is_runtime,
+                        "estimated": true,
                         "limitations": if !is_runtime { Some("Предварительная оценка: опрос произведён по конфигурации XKeen без проверки активного рантайма") } else { None }
                     }));
                 }
@@ -412,7 +467,7 @@ pub async fn test_rule_match(
                 "target_group": "Google AI",
                 "resolved_server": flow_tgt,
                 "reason": "Выделенный маршрут Google AI / Antigravity Cloud Code",
-                "estimated": !is_runtime,
+                "estimated": true,
                 "limitations": if !is_runtime { Some("Предварительная оценка: опрос произведён по конфигурации XKeen без проверки активного рантайма") } else { None }
             }));
         }
@@ -428,7 +483,7 @@ pub async fn test_rule_match(
                 "target_group": "DIRECT",
                 "resolved_server": "DIRECT (Напрямую)",
                 "reason": "Домен находится в белом списке прямого доступа (минуя прокси)",
-                "estimated": !is_runtime,
+                "estimated": true,
                 "limitations": if !is_runtime { Some("Предварительная оценка: опрос произведён по конфигурации XKeen без проверки активного рантайма") } else { None }
             }));
         }
@@ -446,7 +501,7 @@ pub async fn test_rule_match(
                         "target_group": "PROXY",
                         "resolved_server": active_srv,
                         "reason": "Изоляция IP-блокировок через VPN-прокси (Zapret Hybrid)",
-                        "estimated": !is_runtime,
+                        "estimated": true,
                         "limitations": if !is_runtime { Some("Предварительная оценка: правила Zapret проверяются без эмуляции сокетов") } else { None }
                     }));
                 }
@@ -463,7 +518,7 @@ pub async fn test_rule_match(
                     "target_group": "DIRECT",
                     "resolved_server": "DIRECT (Локальный обход Zapret)",
                     "reason": "Zapret DPI bypass — YouTube Direct (напрямую с кэш-серверов GGC без расхода VPS)",
-                    "estimated": !is_runtime,
+                    "estimated": true,
                     "limitations": if !is_runtime { Some("Предварительная оценка: правила Zapret проверяются без эмуляции сокетов") } else { None }
                 }));
             }
@@ -479,7 +534,7 @@ pub async fn test_rule_match(
                     "target_group": "DIRECT",
                     "resolved_server": "DIRECT (Локальный обход Zapret)",
                     "reason": "Zapret DPI bypass — Discord Direct (минимальный пинг напрямую без VPS)",
-                    "estimated": !is_runtime,
+                    "estimated": true,
                     "limitations": if !is_runtime { Some("Предварительная оценка: правила Zapret проверяются без эмуляции сокетов") } else { None }
                 }));
             }
@@ -498,7 +553,7 @@ pub async fn test_rule_match(
                     "target_group": "DIRECT",
                     "resolved_server": "DIRECT (Локальный обход Zapret)",
                     "reason": "Zapret DPI bypass — GitHub Direct (быстрый доступ к репозиториям и релизам без расхода VPS)",
-                    "estimated": !is_runtime,
+                    "estimated": true,
                     "limitations": if !is_runtime { Some("Предварительная оценка: правила Zapret проверяются без эмуляции сокетов") } else { None }
                 }));
             }
@@ -515,7 +570,7 @@ pub async fn test_rule_match(
                     "target_group": "DIRECT",
                     "resolved_server": "DIRECT (Локальный обход Zapret)",
                     "reason": "Zapret DPI bypass — Торрент-трекеры Direct (скачивание метаданных и раздач без блокировки)",
-                    "estimated": !is_runtime,
+                    "estimated": true,
                     "limitations": if !is_runtime { Some("Предварительная оценка: правила Zapret проверяются без эмуляции сокетов") } else { None }
                 }));
             }
@@ -532,7 +587,7 @@ pub async fn test_rule_match(
                     "target_group": "DIRECT",
                     "resolved_server": "DIRECT (Локальный обход Zapret)",
                     "reason": "Zapret DPI bypass — 18+ Контент Direct (локальный обход блокировок ТСПУ без нагрузки на VPS)",
-                    "estimated": !is_runtime,
+                    "estimated": true,
                     "limitations": if !is_runtime { Some("Предварительная оценка: правила Zapret проверяются без эмуляции сокетов") } else { None }
                 }));
             }
@@ -561,7 +616,7 @@ pub async fn test_rule_match(
                         "target_group": "DIRECT",
                         "resolved_server": "DIRECT (Локальный обход Zapret)",
                         "reason": format!("Zapret DPI bypass — Ускоренный сайт /boost ({})", entry.domain),
-                        "estimated": !is_runtime,
+                        "estimated": true,
                         "limitations": if !is_runtime { Some("Предварительная оценка: правила Zapret проверяются без эмуляции сокетов") } else { None }
                     }));
                 }
@@ -579,7 +634,7 @@ pub async fn test_rule_match(
                 "target_group": "PROXY",
                 "resolved_server": active_srv,
                 "reason": "Домен находится в списке принудительного проксирования XKeen",
-                "estimated": !is_runtime,
+                "estimated": true,
                 "limitations": if !is_runtime { Some("Предварительная оценка: опрос произведён по конфигурации XKeen без проверки активного рантайма") } else { None }
             }));
         }
@@ -597,7 +652,7 @@ pub async fn test_rule_match(
             "target_group": "YouTube",
             "resolved_server": active_srv,
             "reason": "Специальная группа проксирования YouTube (Mihomo Selector)",
-            "estimated": !is_runtime,
+            "estimated": true,
             "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по статической маске без активного рантайма") } else { None }
         }));
     }
@@ -613,7 +668,7 @@ pub async fn test_rule_match(
             "target_group": "Discord",
             "resolved_server": active_srv,
             "reason": "Специальная группа проксирования Discord",
-            "estimated": !is_runtime,
+            "estimated": true,
             "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по статической маске без активного рантайма") } else { None }
         }));
     }
@@ -628,7 +683,7 @@ pub async fn test_rule_match(
             "target_group": "Telegram",
             "resolved_server": active_srv,
             "reason": "Специальная группа проксирования Telegram",
-            "estimated": !is_runtime,
+            "estimated": true,
             "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по статической маске без активного рантайма") } else { None }
         }));
     }
@@ -643,7 +698,7 @@ pub async fn test_rule_match(
             "target_group": "Steam",
             "resolved_server": active_srv,
             "reason": "Группа маршрутизации Steam",
-            "estimated": !is_runtime,
+            "estimated": true,
             "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по статической маске без активного рантайма") } else { None }
         }));
     }
@@ -658,7 +713,7 @@ pub async fn test_rule_match(
             "target_group": "Twitch",
             "resolved_server": active_srv,
             "reason": "Группа маршрутизации Twitch",
-            "estimated": !is_runtime,
+            "estimated": true,
             "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по статической маске без активного рантайма") } else { None }
         }));
     }
@@ -685,7 +740,7 @@ pub async fn test_rule_match(
             "target_group": target_group,
             "resolved_server": resolved_server,
             "reason": reason,
-            "estimated": !is_runtime,
+            "estimated": true,
             "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по конфигурации панели без активного рантайма") } else { None }
         }));
     }
@@ -704,7 +759,7 @@ pub async fn test_rule_match(
             "target_group": "DIRECT",
             "resolved_server": "DIRECT (Напрямую)",
             "reason": "Российский сегмент интернета — прямой доступ без прокси",
-            "estimated": !is_runtime,
+            "estimated": true,
             "limitations": if !is_runtime { Some("Предварительная оценка: правила проверяются по статической маске без активного рантайма") } else { None }
         }));
     }
@@ -717,7 +772,7 @@ pub async fn test_rule_match(
             "target_group": "DIRECT",
             "resolved_server": "DIRECT (Напрямую)",
             "reason": "Режим «Только заблокированное» (refilter + zkeenip): незаблокированные сайты идут напрямую (MATCH,DIRECT)",
-            "estimated": !is_runtime,
+            "estimated": true,
             "limitations": if !is_runtime { Some("Mihomo offline: симуляция по локальной конфигурации панели без проверки активных Rule-Providers (refilter/zkeenip)") } else { None }
         }));
     }
@@ -728,9 +783,30 @@ pub async fn test_rule_match(
         "target_group": "PROXY",
         "resolved_server": active_srv,
         "reason": "Режим «Всё, кроме РФ»: финальное правило направляет трафик через VPN (MATCH,PROXY)",
-        "estimated": !is_runtime,
+        "estimated": true,
         "limitations": if !is_runtime { Some("Mihomo offline: симуляция по локальной конфигурации панели без проверки активных Rule-Providers и динамических групп ядра") } else { None }
     }))
+}
+
+/// RFC 7230 hop-by-hop и служебные заголовки, которые нельзя проксировать (BUG-129).
+pub(crate) fn is_stripped_clash_proxy_header(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "host"
+            | "authorization"
+            | "cookie"
+            | "origin"
+            | "content-length"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "trailer"
+            | "transfer-encoding"
+    )
 }
 
 #[cfg(test)]
@@ -754,13 +830,74 @@ mod tests {
 
     #[test]
     fn regression_m02_normalize_clash_path_prevents_stream_bypass() {
-        assert_eq!(normalize_clash_path("//logs"), "/logs");
-        assert_eq!(normalize_clash_path("/./traffic/"), "/traffic");
-        assert_eq!(normalize_clash_path("/proxies/../memory"), "/memory");
-        assert!(is_streaming_clash_path(&normalize_clash_path("//logs")));
-        assert!(is_streaming_clash_path(&normalize_clash_path("/./traffic/")));
-        assert!(is_streaming_clash_path(&normalize_clash_path("/proxies/../memory")));
-        assert!(!is_streaming_clash_path(&normalize_clash_path("/logs/../proxies")));
+        let p1 = normalize_encoded_clash_path("//logs").unwrap();
+        let p2 = normalize_encoded_clash_path("/./traffic/").unwrap();
+        let p3 = normalize_encoded_clash_path("/proxies/../memory").unwrap();
+        let p4 = normalize_encoded_clash_path("/logs/../proxies").unwrap();
+        assert_eq!(p1, "/logs");
+        assert_eq!(p2, "/traffic");
+        assert_eq!(p3, "/memory");
+        assert_eq!(p4, "/proxies");
+        assert!(is_streaming_clash_path(&p1));
+        assert!(is_streaming_clash_path(&p2));
+        assert!(is_streaming_clash_path(&p3));
+        assert!(!is_streaming_clash_path(&p4));
+        assert!(normalize_encoded_clash_path("/bad%zz").is_none());
+    }
+
+    #[test]
+    fn regression_br25_percent_encoded_streaming_paths_blocked() {
+        assert!(is_streaming_clash_path("/%2e%2e/logs"));
+        assert!(is_streaming_clash_path("/%6cogs"));
+        assert!(is_streaming_clash_path("/logs%2f"));
+        assert!(is_streaming_clash_path("/bad%zz"));
+        assert!(is_streaming_clash_path("/foo%00bar"));
+        assert!(!is_streaming_clash_path("/proxies"));
+        // Прокси с '%', пробелом и '/' в percent-encoded имени не должны ложно блокироваться или портиться
+        assert!(!is_streaming_clash_path("/proxies/100%25%20Fast"));
+        assert_eq!(
+            normalize_encoded_clash_path("/proxies/100%25%20Fast").as_deref(),
+            Some("/proxies/100%25%20Fast")
+        );
+        assert_eq!(
+            normalize_encoded_clash_path("/proxies/US%20%2F%2001").as_deref(),
+            Some("/proxies/US%20%2F%2001")
+        );
+        assert_eq!(
+            normalize_encoded_clash_path("/proxies/%2e%2e/version").as_deref(),
+            Some("/version")
+        );
+    }
+
+    #[test]
+    fn regression_bug_129_hop_by_hop_headers_stripped_and_heuristics_marked_estimated() {
+        for h in [
+            "connection",
+            "upgrade",
+            "te",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "host",
+            "authorization",
+            "cookie",
+        ] {
+            assert!(is_stripped_clash_proxy_header(h), "header {h} must be stripped");
+        }
+        assert!(!is_stripped_clash_proxy_header("content-type"));
+        assert!(!is_stripped_clash_proxy_header("accept"));
+
+        let src = include_str!("clash_proxy.rs");
+        let fallback_start = src
+            .find("// 3. Персональное назначение устройства")
+            .expect("step 3 marker");
+        let test_mod_start = src.find("#[cfg(test)]").expect("tests");
+        let heuristic_body = &src[fallback_start..test_mod_start];
+        assert!(
+            !heuristic_body.contains("\"estimated\": !is_runtime"),
+            "heuristic fallback branches must always report estimated: true"
+        );
+        assert!(heuristic_body.contains("\"estimated\": true"));
     }
 }
 

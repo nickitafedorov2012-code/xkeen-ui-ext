@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent, type RefObject } from 'react'
+import { useEffect, useState, type ChangeEvent, type RefObject } from 'react'
 import { apiPost } from '../../api'
 import type { AppSettings, DnsEnhancedMode, RoutingPresetsConfig, StatusInfo } from '../../types'
 import NumberInput from '../NumberInput'
@@ -48,6 +48,7 @@ interface SystemSettingsCardsProps {
   restoreBackup: (name: string) => void
   deleteBackup: (name: string) => void
   notify?: (msg: string, isError?: boolean) => void
+  onRoutingPresetsSaved?: (presets: RoutingPresetsConfig) => void
 }
 
 export function SystemSettingsCards({
@@ -76,6 +77,7 @@ export function SystemSettingsCards({
   restoreBackup,
   deleteBackup,
   notify,
+  onRoutingPresetsSaved,
 }: SystemSettingsCardsProps) {
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetBusy, setResetBusy] = useState(false)
@@ -89,20 +91,34 @@ export function SystemSettingsCards({
       ? settings.routing_presets.torrent_client_ports
       : [],
   }
-  const [torrentPortsDraft, setTorrentPortsDraft] = useState<string>(() =>
-    routingPresets.torrent_client_ports.join(', ')
-  )
+  const serializedTorrentPorts = routingPresets.torrent_client_ports.join(', ')
+  const [torrentPortsDraft, setTorrentPortsDraft] = useState<string>(serializedTorrentPorts)
+
+  useEffect(() => {
+    setTorrentPortsDraft(serializedTorrentPorts)
+  }, [serializedTorrentPorts])
+
   const isBlockedOnly = !routingPresets.proxy_mode || routingPresets.proxy_mode === 'blocked_only'
 
   const saveRoutingPresets = async (next: RoutingPresetsConfig, toastMsg?: string) => {
+    const prevPresets: RoutingPresetsConfig = {
+      ...routingPresets,
+      torrent_client_ports: [...routingPresets.torrent_client_ports],
+    }
+    const prevDraft = prevPresets.torrent_client_ports.join(', ')
     setPresetsBusy(true)
     patch((s) => {
       s.routing_presets = next
     })
     try {
       await apiPost('settings', { routing_presets: next })
+      onRoutingPresetsSaved?.(next)
       if (toastMsg) notify?.(toastMsg)
     } catch (e) {
+      patch((s) => {
+        s.routing_presets = prevPresets
+      })
+      setTorrentPortsDraft(prevDraft)
       notify?.(`Ошибка сохранения правил: ${e instanceof Error ? e.message : String(e)}`, true)
     } finally {
       setPresetsBusy(false)
@@ -120,6 +136,7 @@ export function SystemSettingsCards({
       patch((s) => {
         s.routing_presets = applied
       })
+      onRoutingPresetsSaved?.(applied)
       setTorrentPortsDraft((applied.torrent_client_ports || []).join(', '))
       notify?.(res?.message || 'Рекомендуемые правила маршрутизации применены')
     } catch (e) {

@@ -272,6 +272,29 @@ pub fn mask_settings_for_api(cfg: &config::AppConfig) -> serde_json::Value {
                         *tok = serde_json::Value::String("[REDACTED]".into());
                     }
                 }
+                if let Some(sub_url) = prof.get_mut("subscription_url") {
+                    if sub_url.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        *sub_url = serde_json::Value::String("******".into());
+                    }
+                }
+            }
+        }
+        if let Some(subs) = vkturn.get_mut("subscriptions").and_then(|v| v.as_array_mut()) {
+            for sub in subs.iter_mut() {
+                if let Some(url) = sub.get_mut("url") {
+                    if url.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        *url = serde_json::Value::String("******".into());
+                    }
+                }
+            }
+        }
+        if let Some(wg) = vkturn.get_mut("wg").and_then(|v| v.as_object_mut()) {
+            for key in ["private_key", "preshared_key"] {
+                if let Some(v) = wg.get_mut(key) {
+                    if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        *v = serde_json::Value::String("******".into());
+                    }
+                }
             }
         }
     }
@@ -435,7 +458,7 @@ pub async fn put_settings(
                         .ok()
                         .flatten()
                         .unwrap_or(new_cfg.adguard.dns_port);
-                    crate::adguard::apply_adguard_iptables_async(active_port).await
+                    crate::adguard::apply_adguard_iptables_async_for(active_port, new_cfg.mihomo.config_path.clone()).await
                 } else {
                     crate::adguard::remove_adguard_iptables_for_mihomo_config_async(new_cfg.mihomo.config_path.clone()).await
                 };
@@ -522,6 +545,23 @@ pub fn merge_settings_update(current: &config::AppConfig, body: &serde_json::Val
 
     // AUD-06: Централизованное сохранение auth, восстановление "******" секретов и валидация system paths
     crate::transaction::validate_and_sanitize_config(current, &mut new_cfg)?;
+    // BUG-120: восстанавливаем замаскированные subscription_url в vkturn.profiles и url в vkturn.subscriptions
+    for prof in &mut new_cfg.vkturn.profiles {
+        if let Some(prev) = current.vkturn.profiles.iter().find(|p| p.id == prof.id) {
+            if let Some(ref u) = prof.subscription_url {
+                if crate::transaction::is_secret_mask(u, false) {
+                    prof.subscription_url = prev.subscription_url.clone();
+                }
+            }
+        }
+    }
+    for sub in &mut new_cfg.vkturn.subscriptions {
+        if let Some(prev) = current.vkturn.subscriptions.iter().find(|s| s.id == sub.id) {
+            if crate::transaction::is_secret_mask(&sub.url, false) {
+                sub.url = prev.url.clone();
+            }
+        }
+    }
 
     // AUD-27: Валидация vkturn.peer, ключей device_routing/device_domain_rules и zapret.custom_args
     if !is_valid_vkturn_peer(&new_cfg.vkturn.peer) {
@@ -1642,22 +1682,7 @@ pub async fn list_config_files(State(state): State<AppState>) -> Response {
     api_ok(json!(files))
 }
 
-pub fn redact_adguard_yaml(content: &str) -> String {
-    let mut out = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("password:") {
-            let indent_len = line.len() - trimmed.len();
-            let indent = &line[..indent_len];
-            if !rest.trim().is_empty() {
-                out.push(format!("{indent}password: \"******\""));
-                continue;
-            }
-        }
-        out.push(line.to_string());
-    }
-    out.join("\n")
-}
+use super::redact_adguard_yaml;
 
 /// GET /api/config-files/read?file=mihomo
 pub async fn read_config_file(
@@ -1830,9 +1855,15 @@ pub async fn get_diagnostics_health(State(state): State<AppState>) -> Response {
         None => ("fail", "Mihomo API недоступен".into()),
     };
 
-    // 3. Проверка DNS резолва
+    // 3. Проверка DNS резолва (BUG-168: с таймаутом 3с)
     let start_dns = std::time::Instant::now();
-    let dns_ok = tokio::net::lookup_host("google.com:80").await.is_ok();
+    let dns_ok = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host("google.com:80"),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false);
     let dns_ms = start_dns.elapsed().as_millis();
     let (dns_status, dns_msg) = if dns_ok {
         ("ok", format!("DNS резолв успешен ({} мс)", dns_ms))
@@ -1851,9 +1882,16 @@ pub async fn get_diagnostics_health(State(state): State<AppState>) -> Response {
         ("warn", "Прямой доступ к тестовому узлу не отвечает".to_string())
     };
 
-    // 5. Проверка хранилища /opt (DIAG-03: честный статус вместо безусловного ok)
-    let (disk_status, disk_msg) = match tokio::process::Command::new("df").arg("-h").arg("/opt").output().await {
-        Ok(out) if out.status.success() => {
+    // 5. Проверка хранилища /opt (DIAG-03, BUG-168: таймаут 3с + kill_on_drop)
+    let mut df_cmd = tokio::process::Command::new("df");
+    df_cmd.arg("-h").arg("/opt").kill_on_drop(true);
+    let (disk_status, disk_msg) = match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        df_cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             // Безопасный поиск процента использования: пропускаем заголовок и ищем токен, оканчивающийся на %
             let use_percent = stdout.lines()
@@ -1875,8 +1913,9 @@ pub async fn get_diagnostics_health(State(state): State<AppState>) -> Response {
                 ("ok", display_text)
             }
         }
-        Ok(out) => ("warn", format!("Команда df вернула ошибку: {}", out.status)),
-        Err(e) => ("unknown", format!("Проверка дискового пространства недоступна: {}", e)),
+        Ok(Ok(out)) => ("warn", format!("Команда df вернула ошибку: {}", out.status)),
+        Ok(Err(e)) => ("unknown", format!("Проверка дискового пространства недоступна: {}", e)),
+        Err(_) => ("warn", "Проверка дискового пространства /opt превысила таймаут (3 с)".to_string()),
     };
 
     api_ok(json!({
@@ -2200,8 +2239,16 @@ mod tests {
         assert_eq!(on_disk.auth.session_secret, "test_secret_keep", "AUDIT-024: auth.session_secret должен сохраняться");
     }
 
-    #[tokio::test]
-    async fn regression_reset_settings_cleans_free_sub_cache_providers_and_reloads_mihomo() {
+    #[test]
+    fn regression_reset_settings_cleans_free_sub_cache_providers_and_reloads_mihomo() {
+        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2313,6 +2360,7 @@ rules:
         assert!(switched_direct.load(Ordering::SeqCst), "reset_settings должен возвращать PROXY в DIRECT");
 
         let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
@@ -2396,5 +2444,51 @@ rules:
         assert_eq!(std::fs::read_to_string(&yaml_path).unwrap(), orig_yaml);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_bug_120_settings_masks_and_preserves_vkturn_subscription_urls() {
+        let mut cfg = config::AppConfig::default();
+        cfg.vkturn.profiles.push(config::VkTurnProfile {
+            id: "p1".into(),
+            name: "Main".into(),
+            peer: "1.2.3.4:46000".into(),
+            password: "pw".into(),
+            power: 10,
+            threads_limit: None,
+            token: Some("tok".into()),
+            sub_uuid: None,
+            subscription_url: Some("https://sub.example.com/secret-prof".into()),
+            cert_fingerprint: None,
+        });
+        cfg.vkturn.subscriptions.push(config::VkTurnSubscription {
+            id: "s1".into(),
+            url: "https://sub.example.com/secret-sub".into(),
+            title: "MySub".into(),
+            last_updated: None,
+            node_count: 1,
+            auto_apply_hashes: false,
+        });
+
+        let masked = mask_settings_for_api(&cfg);
+        assert_eq!(masked["vkturn"]["profiles"][0]["subscription_url"], "******");
+        assert_eq!(masked["vkturn"]["subscriptions"][0]["url"], "******");
+
+        let merged = merge_settings_update(&cfg, &masked).expect("round-trip masked settings");
+        assert_eq!(
+            merged.vkturn.profiles[0].subscription_url.as_deref(),
+            Some("https://sub.example.com/secret-prof")
+        );
+        assert_eq!(merged.vkturn.subscriptions[0].url, "https://sub.example.com/secret-sub");
+    }
+
+    #[test]
+    fn regression_bug_168_diagnostics_health_uses_timeouts_and_kill_on_drop() {
+        let src = include_str!("system_ssh.rs");
+        let start = src.find("pub async fn get_diagnostics_health").expect("get_diagnostics_health");
+        let end = src[start..].find("pub async fn reset_settings").map(|i| start + i).unwrap();
+        let body = &src[start..end];
+        assert!(body.contains("kill_on_drop(true)"));
+        assert!(body.matches("tokio::time::timeout(").count() >= 2);
     }
 }

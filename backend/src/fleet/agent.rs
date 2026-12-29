@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::fleet::apply::{apply_manifest, ApplyReport};
-use crate::fleet::manifest::{verify_and_parse_manifest, MAX_MANIFEST_BYTES};
+use crate::fleet::manifest::{
+    verify_and_parse_manifest_typed, ManifestVerifyError, VerifiedManifest, MAX_MANIFEST_BYTES,
+};
 use crate::fleet::{current_unix_secs, ensure_client_id, load_state, save_state_if_changed};
 use crate::AppState;
 
@@ -77,6 +79,64 @@ pub fn collect_candidate_manifest_urls(mirrors: &[String], config_urls: &[String
     out
 }
 
+enum MirrorPollOutcome {
+    Updated(Box<VerifiedManifest>),
+    AlreadyCurrent,
+    Failed(String),
+}
+
+async fn poll_manifest_mirrors_with<F, Fut>(
+    urls: &[String],
+    trusted_keys: &std::collections::BTreeMap<String, String>,
+    last_version: u64,
+    last_issued_at: u64,
+    now_epoch: u64,
+    agent_version: &str,
+    mut fetch_fn: F,
+) -> MirrorPollOutcome
+where
+    F: FnMut(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let mut last_err = "Ни один URL манифеста не ответил".to_string();
+    let mut saw_current = false;
+
+    for url in urls {
+        match fetch_fn(url).await {
+            Ok(raw) => {
+                match verify_and_parse_manifest_typed(
+                    &raw,
+                    trusted_keys,
+                    last_version,
+                    last_issued_at,
+                    now_epoch,
+                    agent_version,
+                ) {
+                    Ok(v) => return MirrorPollOutcome::Updated(Box::new(v)),
+                    Err(ManifestVerifyError::AlreadyCurrent(_)) => {
+                        // Не обрываем цикл: следующее зеркало может уже содержать более новую версию v > last_version (BUG-045).
+                        saw_current = true;
+                    }
+                    Err(e) => {
+                        crate::log_w!("[Fleet] Отклонён манифест из {url}: {e}");
+                        last_err = e.to_string();
+                    }
+                }
+            }
+            Err(e) => {
+                crate::log_w!("[Fleet] Ошибка загрузки {url}: {e}");
+                last_err = e;
+            }
+        }
+    }
+
+    if saw_current {
+        MirrorPollOutcome::AlreadyCurrent
+    } else {
+        MirrorPollOutcome::Failed(last_err)
+    }
+}
+
 /// Запускает немедленную проверку и применение манифеста Fleet (защищено мьютексом от параллельного запуска).
 pub async fn check_now(state: &AppState, reason: &str) -> Result<CheckResult, String> {
     let Ok(_guard) = check_lock().try_lock() else {
@@ -124,62 +184,49 @@ pub async fn check_now(state: &AppState, reason: &str) -> Result<CheckResult, St
         wan.dns
     );
 
-    let mut last_err = "Ни один URL манифеста не ответил".to_string();
-    let mut verified_opt = None;
-
-    for url in &urls {
-        match crate::ru_cloud::fetch_bytes(&wan, url, MAX_MANIFEST_BYTES).await {
-            Ok(raw) => {
-                match verify_and_parse_manifest(
-                    &raw,
-                    &cfg.fleet.trusted_keys,
-                    prev_state.last_version,
-                    prev_state.last_issued_at,
-                    current_unix_secs(),
-                    crate::VERSION,
-                ) {
-                    Ok(v) => {
-                        verified_opt = Some(v);
-                        break;
-                    }
-                    Err(e) => {
-                        // Если версия совпадает с уже применённой и подпись валидна — это не ошибка, а актуальное состояние
-                        if e.contains("Replay-защита") && prev_state.last_version > 0 {
-                            next_state.last_ok_at = current_unix_secs();
-                            next_state.last_error = None;
-                            let _ = save_state_if_changed(&state.config_path, &prev_state, &next_state);
-                            return Ok(CheckResult {
-                                checked: true,
-                                applied: false,
-                                noop: true,
-                                manifest_version: prev_state.last_version,
-                                ota_actions: vec![],
-                                message: format!("Манифест v{} уже актуален", prev_state.last_version),
-                            });
-                        }
-                        crate::log_w!("[Fleet] Отклонён манифест из {url}: {e}");
-                        last_err = e;
-                    }
-                }
-            }
-            Err(e) => {
-                crate::log_w!("[Fleet] Ошибка загрузки {url} через WAN {}: {e}", wan.iface);
-                last_err = e;
-            }
+    let verified = match poll_manifest_mirrors_with(
+        &urls,
+        &cfg.fleet.trusted_keys,
+        prev_state.last_version,
+        prev_state.last_issued_at,
+        current_unix_secs(),
+        crate::VERSION,
+        |url| {
+            let wan_ref = &wan;
+            let url_owned = url.to_string();
+            async move { crate::ru_cloud::fetch_bytes(wan_ref, &url_owned, MAX_MANIFEST_BYTES).await }
+        },
+    )
+    .await
+    {
+        MirrorPollOutcome::Updated(v) => *v,
+        MirrorPollOutcome::AlreadyCurrent => {
+            next_state.last_ok_at = current_unix_secs();
+            next_state.last_error = None;
+            let _ = save_state_if_changed(&state.config_path, &prev_state, &next_state);
+            return Ok(CheckResult {
+                checked: true,
+                applied: false,
+                noop: true,
+                manifest_version: prev_state.last_version,
+                ota_actions: vec![],
+                message: format!("Манифест v{} уже актуален", prev_state.last_version),
+            });
         }
-    }
-
-    let Some(verified) = verified_opt else {
-        next_state.last_error = Some(last_err.clone());
-        let _ = save_state_if_changed(&state.config_path, &prev_state, &next_state);
-        return Err(last_err);
+        MirrorPollOutcome::Failed(last_err) => {
+            next_state.last_error = Some(last_err.clone());
+            let _ = save_state_if_changed(&state.config_path, &prev_state, &next_state);
+            return Err(last_err);
+        }
     };
 
     let report: ApplyReport = match apply_manifest(state, &verified, &client_id, &mut next_state).await {
         Ok(r) => r,
         Err(e) => {
-            next_state.last_error = Some(e.clone());
-            let _ = save_state_if_changed(&state.config_path, &prev_state, &next_state);
+            let mut err_state = prev_state.clone();
+            err_state.last_checked_at = next_state.last_checked_at;
+            err_state.last_error = Some(e.clone());
+            let _ = save_state_if_changed(&state.config_path, &prev_state, &err_state);
             return Err(e);
         }
     };
@@ -284,5 +331,93 @@ mod tests {
             .collect();
         let combined = collect_candidate_manifest_urls(&mirrors, &cfg_urls);
         assert_eq!(combined.len(), MAX_URLS_PER_CYCLE);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_045_stale_current_mirror_does_not_short_circuit_newer_mirror() {
+        use base64::Engine;
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::collections::BTreeMap;
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".into(), b64.encode(kp.public_key().as_ref()));
+
+        let make_env = |ver: u64| -> Vec<u8> {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "fleet_id": "test",
+                "manifest_version": ver,
+                "issued_at": 1_765_000_000u64,
+                "expires_at": 1_900_000_000u64,
+                "min_agent_version": "1.18.1-beta.3",
+                "defaults": {}
+            }))
+            .unwrap();
+            let mut msg = Vec::with_capacity(
+                crate::fleet::manifest::SIGNATURE_DOMAIN_PREFIX.len() + payload.len(),
+            );
+            msg.extend_from_slice(crate::fleet::manifest::SIGNATURE_DOMAIN_PREFIX);
+            msg.extend_from_slice(&payload);
+            let sig = kp.sign(&msg);
+            serde_json::to_vec(&crate::fleet::manifest::FleetEnvelope {
+                format: crate::fleet::manifest::ENVELOPE_FORMAT.into(),
+                key_id: "k1".into(),
+                payload: b64.encode(&payload),
+                sig: b64.encode(sig.as_ref()),
+            })
+            .unwrap()
+        };
+
+        let env_v5 = make_env(5);
+        let env_v6 = make_env(6);
+        let urls = vec![
+            "https://disk.yandex.ru/i/m1".to_string(),
+            "https://disk.yandex.ru/i/m2".to_string(),
+        ];
+
+        // Mirror 1 returns v5 (current), Mirror 2 returns v6 (newer) -> MUST pick v6!
+        let out = poll_manifest_mirrors_with(
+            &urls,
+            &keys,
+            5,
+            1_764_900_000,
+            1_765_500_000,
+            "v1.18.1-beta.4",
+            |u| {
+                let bytes = if u.ends_with("m1") {
+                    env_v5.clone()
+                } else {
+                    env_v6.clone()
+                };
+                async move { Ok(bytes) }
+            },
+        )
+        .await;
+
+        match out {
+            MirrorPollOutcome::Updated(v) => assert_eq!(v.manifest.manifest_version, 6),
+            _ => panic!("expected Updated(v6) when mirror2 has newer manifest"),
+        }
+
+        // If all mirrors return v5 -> AlreadyCurrent
+        let out_noop = poll_manifest_mirrors_with(
+            &urls,
+            &keys,
+            5,
+            1_764_900_000,
+            1_765_500_000,
+            "v1.18.1-beta.4",
+            |_| {
+                let bytes = env_v5.clone();
+                async move { Ok(bytes) }
+            },
+        )
+        .await;
+        assert!(matches!(out_noop, MirrorPollOutcome::AlreadyCurrent));
     }
 }

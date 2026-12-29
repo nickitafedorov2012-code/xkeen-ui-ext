@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { PRESET_CATEGORIES, type PresetCategory, type PresetService } from '../constants/presets'
 import { apiGet, apiPost } from '../api'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface PresetCatalogModalProps {
   isOpen?: boolean
@@ -25,11 +26,11 @@ export default function PresetCatalogModal({
   useEffect(() => {
     if (!isOpen) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape' && !saving) onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isOpen, onClose])
+  }, [isOpen, saving, onClose])
 
   const currentCategory: PresetCategory =
     PRESET_CATEGORIES.find((c) => c.id === activeCat) || PRESET_CATEGORIES[0]
@@ -111,8 +112,8 @@ export default function PresetCatalogModal({
       )
       onSuccess?.()
       onClose()
-    } catch (err: any) {
-      notify('Ошибка сохранения правил: ' + err.message, true)
+    } catch (err: unknown) {
+      notify('Ошибка сохранения правил: ' + getErrorMessage(err), true)
     } finally {
       setSaving(false)
     }
@@ -204,7 +205,8 @@ export default function PresetCatalogModal({
                   <input
                     type="checkbox"
                     checked={isSelected}
-                    onChange={() => {}} // Обрабатывается кликом по карточке
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleService(srv.id)}
                     className="preset-service-checkbox"
                   />
                 </div>

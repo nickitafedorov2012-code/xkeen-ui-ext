@@ -93,7 +93,7 @@ describe('FreeSubPoolSubmenu & ServerList free-sub cards', () => {
         root.render(<FreeSubPoolSubmenu mode="vpn" notify={notify} onUpdated={onUpdated} open={true} />)
       })
 
-      expect(mockGet).toHaveBeenCalledWith('providers/free-sub/pool?mode=vpn')
+      expect(mockGet).toHaveBeenCalledWith('providers/free-sub/pool?mode=vpn', expect.any(AbortSignal))
       expect(container.textContent).toContain('Пул узлов (1 / 5)')
       expect(container.textContent).toContain('🚫 ЧС: 1')
       expect(container.textContent).toContain('🇫🇷 France — #1')

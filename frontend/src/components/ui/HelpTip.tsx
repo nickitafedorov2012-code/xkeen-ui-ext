@@ -85,7 +85,14 @@ export function HelpTip({ text, label = 'Подсказка', className }: HelpT
       setOpen(false)
     }
 
-    const handleReposition = () => updatePosition()
+    let rafId: number | null = null
+    const handleReposition = () => {
+      if (rafId !== null) return
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null
+        updatePosition()
+      })
+    }
 
     document.addEventListener('keydown', handleKeyDown)
     document.addEventListener('mousedown', handleOutsidePointer, true)
@@ -94,6 +101,10 @@ export function HelpTip({ text, label = 'Подсказка', className }: HelpT
     window.addEventListener('scroll', handleReposition, true)
 
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId)
+        rafId = null
+      }
       document.removeEventListener('keydown', handleKeyDown)
       document.removeEventListener('mousedown', handleOutsidePointer, true)
       document.removeEventListener('touchstart', handleOutsidePointer, true)

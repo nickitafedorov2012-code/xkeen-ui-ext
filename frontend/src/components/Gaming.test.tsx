@@ -197,6 +197,8 @@ describe('Gaming Component', () => {
       enabled: false,
       mode: 'compatibility',
       device_mac: '00:11:22:33:44:55',
+      device_ip: '192.168.2.115',
+      device_name: 'Gaming-PC',
       target_server: 'Fastest',
     })
     expect(notify).toHaveBeenCalledWith('⚪ Игровой режим выключен')
@@ -307,6 +309,8 @@ describe('Gaming Component', () => {
       enabled: true,
       mode: 'compatibility',
       device_mac: 'aa:bb:cc:dd:ee:ff',
+      device_ip: '192.168.2.200',
+      device_name: 'My-Console',
       target_server: 'Fastest',
     })
   })
@@ -431,6 +435,8 @@ describe('Gaming Component', () => {
       enabled: true,
       mode: 'known_services',
       device_mac: 'aa:bb:cc:dd:ee:ff',
+      device_ip: '192.168.2.200',
+      device_name: 'My-Console',
       target_server: 'Fastest',
     })
   })
@@ -493,6 +499,8 @@ describe('Gaming Component', () => {
       enabled: true,
       mode: 'bypass_ru',
       device_mac: '11:22:33:44:55:66',
+      device_ip: '192.168.2.205',
+      device_name: 'Gaming-Rig',
       target_server: 'Fastest',
     })
   })

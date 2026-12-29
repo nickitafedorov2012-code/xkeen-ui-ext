@@ -14,6 +14,7 @@ import type {
 } from '../types'
 import { HelpTip } from './ui/HelpTip'
 import { IconRefresh } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface AdGuardProps {
   notify: (msg: string, error?: boolean) => void
@@ -42,6 +43,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
 
   // Фильтры и правила
   const [filters, setFilters] = useState<AghFilterSubscription[]>([])
+  const filterToggleInFlightRef = useRef<Set<string>>(new Set())
+  const [togglingFilterUrls, setTogglingFilterUrls] = useState<Set<string>>(new Set())
   const [userRulesText, setUserRulesText] = useState('')
   const [rulesSaving, setRulesSaving] = useState(false)
 
@@ -52,6 +55,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
   const [rewriteAdding, setRewriteAdding] = useState(false)
 
   // Форма настроек
+  const [savingSettings, setSavingSettings] = useState(false)
   const [settingsForm, setSettingsForm] = useState<AdGuardConfig>({
     enabled: true,
     host: '127.0.0.1',
@@ -67,32 +71,45 @@ export default function AdGuard({ notify }: AdGuardProps) {
   const formDirtyRef = useRef(false)
 
   const loadInFlightRef = useRef(false)
+  const loadReqIdRef = useRef(0)
+  const bgAbortRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      bgAbortRef.current?.abort()
+      bgAbortRef.current = null
     }
   }, [])
 
   // Загрузка первичных данных (без вспышки loading на фоновом поллинге)
   const loadData = useCallback(async (isBackground = false) => {
     if (isBackground && document.hidden) return
-    if (loadInFlightRef.current) return
+    if (isBackground && loadInFlightRef.current) return
+    if (!isBackground && bgAbortRef.current) {
+      bgAbortRef.current.abort()
+      bgAbortRef.current = null
+    }
+    const reqId = ++loadReqIdRef.current
+    const controller = new AbortController()
+    if (isBackground) {
+      bgAbortRef.current = controller
+    }
     loadInFlightRef.current = true
     if (!isBackground) {
       setLoading(true)
     }
     try {
       const [st, hl, ov, cfg, diag] = await Promise.all([
-        apiGet<AghStatus>('/adguard/status').catch(() => null),
-        apiGet<AghHealth>('/adguard/health').catch(() => null),
-        apiGet<AghOverview>('/adguard/overview').catch(() => null),
-        apiGet<AdGuardConfig>('/adguard/config').catch(() => null),
-        apiGet<AghDiagnostics>('/adguard/diagnostics').catch(() => null),
+        apiGet<AghStatus>('/adguard/status', controller.signal).catch(() => null),
+        apiGet<AghHealth>('/adguard/health', controller.signal).catch(() => null),
+        apiGet<AghOverview>('/adguard/overview', controller.signal).catch(() => null),
+        apiGet<AdGuardConfig>('/adguard/config', controller.signal).catch(() => null),
+        apiGet<AghDiagnostics>('/adguard/diagnostics', controller.signal).catch(() => null),
       ])
 
-      if (!mountedRef.current) return
+      if (!mountedRef.current || controller.signal.aborted || reqId !== loadReqIdRef.current) return
       if (st) setStatus(st)
       if (hl) setHealth(hl)
       if (ov) setOverview(ov)
@@ -104,13 +121,18 @@ export default function AdGuard({ notify }: AdGuardProps) {
       }
       if (diag) setDiagnostics(diag)
     } catch (e: unknown) {
-      if (mountedRef.current && !isBackground) {
+      if (mountedRef.current && !controller.signal.aborted && reqId === loadReqIdRef.current && !isBackground) {
         const msg = e instanceof Error ? e.message : String(e)
         notify(`Ошибка загрузки данных AdGuard Home: ${msg}`, true)
       }
     } finally {
-      loadInFlightRef.current = false
-      if (mountedRef.current && !isBackground) {
+      if (bgAbortRef.current === controller) {
+        bgAbortRef.current = null
+      }
+      if (reqId === loadReqIdRef.current) {
+        loadInFlightRef.current = false
+      }
+      if (mountedRef.current && !isBackground && reqId === loadReqIdRef.current) {
         setLoading(false)
       }
     }
@@ -137,12 +159,13 @@ export default function AdGuard({ notify }: AdGuardProps) {
     if (!installStatus?.running) return
     let active = true
     let inFlight = false
+    const controller = new AbortController()
     const timer = window.setInterval(async () => {
-      if (inFlight) return
+      if (document.hidden || inFlight || controller.signal.aborted) return
       inFlight = true
       try {
-        const next = await apiGet<AghInstallStatus>('/adguard/install/status')
-        if (!active || !next || typeof next.stage !== 'string') return
+        const next = await apiGet<AghInstallStatus>('/adguard/install/status', controller.signal)
+        if (!active || controller.signal.aborted || !next || typeof next.stage !== 'string') return
         setInstallStatus(next)
         if (!next.running) {
           window.clearInterval(timer)
@@ -163,6 +186,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
     }, 500)
     return () => {
       active = false
+      controller.abort()
       window.clearInterval(timer)
     }
   }, [installStatus?.running, loadData, notify])
@@ -181,9 +205,9 @@ export default function AdGuard({ notify }: AdGuardProps) {
       const res = await apiGet<{ data: AghQueryLogItem[] }>(`/adguard/query-log?${params.toString()}`)
       if (reqId !== queryLogReqIdRef.current) return
       setQueryLog(res?.data || [])
-    } catch (e: any) {
+    } catch (e: unknown) {
       if (reqId !== queryLogReqIdRef.current) return
-      notify(`Не удалось загрузить журнал запросов: ${e.message || e}`, true)
+      notify(`Не удалось загрузить журнал запросов: ${getErrorMessage(e)}`, true)
     } finally {
       if (reqId === queryLogReqIdRef.current) {
         setLogLoading(false)
@@ -209,8 +233,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
       const res = await apiGet<{ filters: AghFilterSubscription[]; user_rules: string[] }>('/adguard/filtering')
       if (res?.filters) setFilters(res.filters)
       if (Array.isArray(res?.user_rules)) setUserRulesText(res.user_rules.join('\n'))
-    } catch (e: any) {
-      notify(`Ошибка загрузки фильтров: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Ошибка загрузки фильтров: ${getErrorMessage(e)}`, true)
     }
   }, [notify])
 
@@ -219,8 +243,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
     try {
       const res = await apiGet<AghRewriteEntry[]>('/adguard/rewrites')
       if (Array.isArray(res)) setRewrites(res)
-    } catch (e: any) {
-      notify(`Ошибка загрузки DNS переопределений: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Ошибка загрузки DNS переопределений: ${getErrorMessage(e)}`, true)
     }
   }, [notify])
 
@@ -241,26 +265,27 @@ export default function AdGuard({ notify }: AdGuardProps) {
     return () => window.removeEventListener('xr:adguard-protection-changed', handleSync)
   }, [])
 
-  // Переключение защиты (Protection Toggle, H-07: учитываем iptables_redirect_active)
+  // Переключение защиты (Protection Toggle, H-07 / BUG-208: учитываем iptables_active и legacy iptables_redirect_active)
   const handleToggleProtection = async () => {
     if (!status || actionPending) return
-    const effectiveActive = Boolean(status.protection_enabled && status.iptables_redirect_active !== false)
+    const iptActive = status.iptables_active ?? status.iptables_redirect_active
+    const effectiveActive = Boolean(status.protection_enabled && iptActive !== false)
     const nextState = !effectiveActive
     setActionPending(true)
     try {
       const res = await apiPost<{ enabled: boolean }>('/adguard/protection', { enabled: nextState })
       const effectiveState = res?.enabled !== undefined ? res.enabled : nextState
       if (nextState && !effectiveState) {
-        setStatus({ ...status, protection_enabled: false })
+        setStatus((prev) => (prev ? { ...prev, protection_enabled: false } : prev))
         notify('Не удалось включить защиту AdGuard Home', true)
         return
       }
-      setStatus({ ...status, protection_enabled: effectiveState })
+      setStatus((prev) => (prev ? { ...prev, protection_enabled: effectiveState } : prev))
       window.dispatchEvent(new CustomEvent('xr:adguard-protection-changed', { detail: { enabled: effectiveState } }))
       notify(effectiveState ? 'Защита AdGuard Home включена' : 'Защита AdGuard Home временно отключена')
       await loadData()
-    } catch (e: any) {
-      notify(`Не удалось изменить статус защиты: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Не удалось изменить статус защиты: ${getErrorMessage(e)}`, true)
     } finally {
       setActionPending(false)
     }
@@ -280,8 +305,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
       notify(`Служба AdGuard Home: ${action} (${res.output || 'успешно'})`)
       await new Promise((r) => setTimeout(r, 2000))
       await loadData()
-    } catch (e: any) {
-      notify(`Ошибка управления службой AdGuard Home: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Ошибка управления службой AdGuard Home: ${getErrorMessage(e)}`, true)
     } finally {
       setActionPending(false)
     }
@@ -309,9 +334,9 @@ export default function AdGuard({ notify }: AdGuardProps) {
         setActionPending(false)
         await handleServiceAction('start')
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       setActionPending(false)
-      notify(`Ошибка установки AdGuard Home: ${e.message || e}`, true)
+      notify(`Ошибка установки AdGuard Home: ${getErrorMessage(e)}`, true)
     }
   }
 
@@ -327,8 +352,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
       await apiPost('/adguard/filtering/rules', { rules })
       notify(`Пользовательские правила сохранены (правил: ${rules.length})`)
       await loadFiltering()
-    } catch (e: any) {
-      notify(`Ошибка сохранения правил: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Ошибка сохранения правил: ${getErrorMessage(e)}`, true)
     } finally {
       setRulesSaving(false)
     }
@@ -336,16 +361,25 @@ export default function AdGuard({ notify }: AdGuardProps) {
 
   // Переключение подписки фильтрации
   const handleToggleFilter = async (url: string, currentEnabled: boolean) => {
+    if (filterToggleInFlightRef.current.has(url)) return
+    filterToggleInFlightRef.current.add(url)
+    setTogglingFilterUrls(new Set(filterToggleInFlightRef.current))
+    const nextEnabled = !currentEnabled
+    setFilters((prev) => prev.map((f) => (f.url === url ? { ...f, enabled: nextEnabled } : f)))
     try {
       await apiPost('/adguard/filtering/toggle-filter', {
         url,
-        enabled: !currentEnabled,
+        enabled: nextEnabled,
         whitelist: false,
       })
-      notify(`Список фильтров ${!currentEnabled ? 'включен' : 'отключен'}`)
+      notify(`Список фильтров ${nextEnabled ? 'включен' : 'отключен'}`)
       await loadFiltering()
-    } catch (e: any) {
-      notify(`Ошибка переключения фильтра: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      setFilters((prev) => prev.map((f) => (f.url === url ? { ...f, enabled: currentEnabled } : f)))
+      notify(`Ошибка переключения фильтра: ${getErrorMessage(e)}`, true)
+    } finally {
+      filterToggleInFlightRef.current.delete(url)
+      setTogglingFilterUrls(new Set(filterToggleInFlightRef.current))
     }
   }
 
@@ -367,8 +401,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
       setNewRewriteDomain('')
       setNewRewriteAnswer('')
       await loadRewrites()
-    } catch (e: any) {
-      notify(`Ошибка добавления DNS Rewrite: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Ошибка добавления DNS Rewrite: ${getErrorMessage(e)}`, true)
     } finally {
       setRewriteAdding(false)
     }
@@ -384,8 +418,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
       })
       notify(`DNS Rewrite удален: ${entry.domain}`)
       await loadRewrites()
-    } catch (e: any) {
-      notify(`Ошибка удаления DNS Rewrite: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Ошибка удаления DNS Rewrite: ${getErrorMessage(e)}`, true)
     }
   }
 
@@ -409,22 +443,32 @@ export default function AdGuard({ notify }: AdGuardProps) {
         return prev.trim() ? `${prev}\n${rule}` : rule
       })
       notify(`Домен ${domain} заблокирован пользовательским правилом`)
-    } catch (e: any) {
-      notify(`Ошибка блокировки: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      notify(`Ошибка блокировки: ${getErrorMessage(e)}`, true)
     }
   }
 
   // Сохранение настроек интеграции
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (savingSettings) return
+    if (config === null) {
+      notify('Конфигурация AdGuard Home ещё не загружена', true)
+      return
+    }
+    if (!Number.isInteger(settingsForm.http_port) || settingsForm.http_port < 1 || settingsForm.http_port > 65535) {
+      notify('HTTP порт должен быть в диапазоне от 1 до 65535', true)
+      return
+    }
     if (!Number.isInteger(settingsForm.dns_port) || settingsForm.dns_port < 1 || settingsForm.dns_port > 65535) {
       notify('DNS порт должен быть в диапазоне от 1 до 65535', true)
       return
     }
+    setSavingSettings(true)
     try {
       // Баг 133: только изменённые поля — иначе снимок с момента открытия откатывает порт и включение,
       // которые за это время поменял сторож. Включение меняется переключателем, не этой формой.
-      const patch = diffSettings(config ?? {}, settingsForm) as Partial<AdGuardConfig> | undefined
+      const patch = diffSettings(config, settingsForm) as Partial<AdGuardConfig> | undefined
       if (patch) delete patch.enabled
       if (!patch || Object.keys(patch).length === 0) {
         formDirtyRef.current = false
@@ -435,8 +479,11 @@ export default function AdGuard({ notify }: AdGuardProps) {
       formDirtyRef.current = false
       notify('Настройки интеграции AdGuard Home успешно сохранены')
       await loadData()
-    } catch (e: any) {
-      notify(`Ошибка сохранения настроек: ${e.message || e}`, true)
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e)
+      notify(`Ошибка сохранения настроек: ${msg}`, true)
+    } finally {
+      setSavingSettings(false)
     }
   }
 
@@ -671,7 +718,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                   ? installStatus.error
                   : installStatus.stage_label || 'Установка AdGuard Home…'}
               </span>
-              <span style={{ fontSize: 12, fontWeight: 700, color: installStatus.stage === 'error' ? '#f87171' : '#38bdf8' }}>
+              <span className="tabular-nums" style={{ fontSize: 12, fontWeight: 700, color: installStatus.stage === 'error' ? '#f87171' : '#38bdf8' }}>
                 {installStatus.stage === 'error' ? 'Ошибка' : `${installStatus.percent}%`}
               </span>
             </div>
@@ -700,7 +747,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                   {[installStatus.source_label, installStatus.route].filter(Boolean).join(' · ') || 'Подготовка…'}
                 </span>
                 {installStatus.downloaded_bytes > 0 && (
-                  <span>
+                  <span className="tabular-nums">
                     {(installStatus.downloaded_bytes / (1024 * 1024)).toFixed(1)}
                     {installStatus.total_bytes ? ` / ${(installStatus.total_bytes / (1024 * 1024)).toFixed(1)}` : ''} МБ
                     {installStatus.speed_bps > 0 ? ` · ${Math.round(installStatus.speed_bps / 1024)} КБ/с` : ''}
@@ -811,7 +858,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                 <span className="agh-metric-label">DNS Запросов (24ч)</span>
                 <div className="agh-metric-icon-box blue">🌐</div>
               </div>
-              <div className="agh-metric-val">
+              <div className="agh-metric-val tabular-nums">
                 {overview?.num_dns_queries !== undefined ? overview.num_dns_queries.toLocaleString() : '0'}
               </div>
               <div className="agh-metric-sub">Все входящие DNS-резолвы сети</div>
@@ -822,7 +869,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                 <span className="agh-metric-label">Заблокировано</span>
                 <div className="agh-metric-icon-box green">🛑</div>
               </div>
-              <div className="agh-metric-val">
+              <div className="agh-metric-val tabular-nums">
                 <span style={{ color: '#34d399' }}>
                   {overview?.num_blocked_filtering !== undefined ? overview.num_blocked_filtering.toLocaleString() : '0'}
                 </span>
@@ -838,7 +885,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                 <span className="agh-metric-label">Активных правил</span>
                 <div className="agh-metric-icon-box purple">📑</div>
               </div>
-              <div className="agh-metric-val">
+              <div className="agh-metric-val tabular-nums">
                 {overview?.active_rules_count !== undefined ? overview.active_rules_count.toLocaleString() : '0'}
               </div>
               <div className="agh-metric-sub">Правил в подписках и вручную</div>
@@ -849,7 +896,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                 <span className="agh-metric-label">Время обработки</span>
                 <div className="agh-metric-icon-box amber">⚡</div>
               </div>
-              <div className="agh-metric-val">
+              <div className="agh-metric-val tabular-nums">
                 {overview?.avg_processing_time_ms ? `${overview.avg_processing_time_ms.toFixed(1)} мс` : '—'}
               </div>
               <div className="agh-metric-sub">Средняя задержка ответа клиенту</div>
@@ -874,11 +921,11 @@ export default function AdGuard({ notify }: AdGuardProps) {
                     return (
                       <li key={i} className="agh-stat-item">
                         <div className="agh-stat-row">
-                          <span className="agh-stat-rank">#{i + 1}</span>
+                          <span className="agh-stat-rank tabular-nums">#{i + 1}</span>
                           <span className="agh-stat-domain" title={d.domain}>
                             {d.domain}
                           </span>
-                          <span className="agh-stat-count">{d.count.toLocaleString()}</span>
+                          <span className="agh-stat-count tabular-nums">{d.count.toLocaleString()}</span>
                         </div>
                         <div className="agh-stat-bar-track">
                           <div className="agh-stat-bar-fill blue" style={{ width: `${pct}%` }} />
@@ -913,14 +960,14 @@ export default function AdGuard({ notify }: AdGuardProps) {
                     return (
                       <li key={i} className="agh-stat-item">
                         <div className="agh-stat-row">
-                          <span className="agh-stat-rank" style={{ color: '#f87171' }}>
+                          <span className="agh-stat-rank tabular-nums" style={{ color: '#f87171' }}>
                             #{i + 1}
                           </span>
                           <span className="agh-stat-domain" title={d.domain} style={{ color: '#fca5a5' }}>
                             {d.domain}
                           </span>
                           <span
-                            className="agh-stat-count"
+                            className="agh-stat-count tabular-nums"
                             style={{
                               background: 'rgba(239, 68, 68, 0.12)',
                               color: '#f87171',
@@ -961,7 +1008,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                     return (
                       <li key={i} className="agh-stat-item">
                         <div className="agh-stat-row">
-                          <span className="agh-stat-rank">#{i + 1}</span>
+                          <span className="agh-stat-rank tabular-nums">#{i + 1}</span>
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <span className="agh-stat-domain" title={c.ip}>
                               {c.ip}
@@ -972,7 +1019,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                               </div>
                             )}
                           </div>
-                          <span className="agh-stat-count">{c.count.toLocaleString()}</span>
+                          <span className="agh-stat-count tabular-nums">{c.count.toLocaleString()}</span>
                         </div>
                         <div className="agh-stat-bar-track">
                           <div className="agh-stat-bar-fill emerald" style={{ width: `${pct}%` }} />
@@ -1085,7 +1132,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span className="badge">Записей: {queryLog.length}</span>
+              <span className="badge tabular-nums">Записей: {queryLog.length}</span>
               <button
                 type="button"
                 onClick={loadQueryLog}
@@ -1123,7 +1170,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
 
                     return (
                       <tr key={idx}>
-                        <td className="mono" style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+                        <td className="mono tabular-nums" style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>
                           {timePart}
                         </td>
                         <td style={{ whiteSpace: 'nowrap' }}>
@@ -1168,7 +1215,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                             <span className="agh-pill ok">ОК</span>
                           )}
                         </td>
-                        <td className="mono" style={{ color: 'var(--muted)', fontSize: 12 }}>
+                        <td className="mono tabular-nums" style={{ color: 'var(--muted)', fontSize: 12 }}>
                           {item.elapsed_ms ? `${item.elapsed_ms.toFixed(1)} мс` : '<1 мс'}
                         </td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -1237,7 +1284,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-bright)' }}>{flt.name}</span>
-                        <span className="badge mono">{flt.rules_count?.toLocaleString()} правил</span>
+                        <span className="badge mono tabular-nums">{flt.rules_count?.toLocaleString()} правил</span>
                       </div>
                       <div
                         className="mono muted"
@@ -1257,6 +1304,7 @@ export default function AdGuard({ notify }: AdGuardProps) {
                       <input
                         type="checkbox"
                         checked={flt.enabled}
+                        disabled={togglingFilterUrls.has(flt.url)}
                         onChange={() => handleToggleFilter(flt.url, flt.enabled)}
                       />
                       <span className="slider" />
@@ -1559,7 +1607,14 @@ export default function AdGuard({ notify }: AdGuardProps) {
               <input
                 type="number"
                 value={settingsForm.http_port}
-                onChange={(e) => { formDirtyRef.current = true; setSettingsForm({ ...settingsForm, http_port: parseInt(e.target.value, 10) || 3000 }) }}
+                min={1}
+                max={65535}
+                data-testid="adguard-http-port-input"
+                onChange={(e) => {
+                  formDirtyRef.current = true
+                  const parsed = parseInt(e.target.value, 10)
+                  setSettingsForm({ ...settingsForm, http_port: Number.isNaN(parsed) ? 0 : parsed })
+                }}
                 className="input"
                 style={{ width: '100%' }}
               />
@@ -1616,8 +1671,8 @@ export default function AdGuard({ notify }: AdGuardProps) {
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
-            <button type="submit" className="btn btn-primary">
-              💾 Сохранить параметры
+            <button type="submit" className="btn btn-primary" disabled={savingSettings || config === null}>
+              {savingSettings ? '⏳ Сохранение…' : '💾 Сохранить параметры'}
             </button>
           </div>
         </form>

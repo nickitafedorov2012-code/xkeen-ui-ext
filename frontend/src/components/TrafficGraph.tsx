@@ -1,7 +1,8 @@
-import { useEffect, useState, useRef } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../api'
 import { IconActivity, IconRefresh } from './ui/Icons'
 import { HelpTip } from './ui/HelpTip'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface TrafficGraphProps {
   notify?: (msg: string, error?: boolean) => void
@@ -79,29 +80,117 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
-export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
-  const [history, setHistory] = useState<TrafficHistoryItem[]>(() => {
-    const now = Date.now()
-    return Array.from({ length: 60 }, (_, i) => ({
-      timestamp: now - (59 - i) * 1000,
-      directDown: 0,
-      directUp: 0,
-      tunnelDown: 0,
-      tunnelUp: 0,
-    }))
-  })
+interface TrafficGraphState {
+  history: TrafficHistoryItem[]
+  currentDirect: SpeedPair
+  currentProxy: SpeedPair
+  currentWhitelist: SpeedPair
+  isWhitelistActive: boolean
+  lastWlActive: boolean | null
+  whitelistBytes: number
+  proxyBytes: number
+  directBytes: number
+  peakDirect: number
+  peakTunnel: number
+  isDirectEstimated: boolean
+}
 
-  const [currentDirect, setCurrentDirect] = useState<SpeedPair>({ down: 0, up: 0 })
-  const [currentProxy, setCurrentProxy] = useState<SpeedPair>({ down: 0, up: 0 })
-  const [currentWhitelist, setCurrentWhitelist] = useState<SpeedPair>({ down: 0, up: 0 })
-  const [isWhitelistActive, setIsWhitelistActive] = useState(false)
-  const [whitelistBytes, setWhitelistBytes] = useState(0)
-  const [proxyBytes, setProxyBytes] = useState(0)
-  const [directBytes, setDirectBytes] = useState(0)
-  const [peakDirect, setPeakDirect] = useState(0)
-  const [peakTunnel, setPeakTunnel] = useState(0)
-  const [isDirectEstimated, setIsDirectEstimated] = useState(false)
+const TRAFFIC_POLL_INTERVAL_MS = 1500
+
+function createInitialHistory(): TrafficHistoryItem[] {
+  const now = Date.now()
+  return Array.from({ length: 60 }, (_, i) => ({
+    timestamp: now - (59 - i) * TRAFFIC_POLL_INTERVAL_MS,
+    directDown: 0,
+    directUp: 0,
+    tunnelDown: 0,
+    tunnelUp: 0,
+  }))
+}
+
+const SVG_WIDTH = 640
+const SVG_HEIGHT = 130
+
+function buildLineD(pts: { x: number; y: number }[]): string {
+  return pts.reduce((acc, p, i) => `${acc} ${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`, '')
+}
+
+function buildAreaD(line: string): string {
+  return `${line} L ${SVG_WIDTH} ${SVG_HEIGHT} L 0 ${SVG_HEIGHT} Z`
+}
+
+function getValueForMode(
+  item: TrafficHistoryItem,
+  type: 'direct' | 'tunnel',
+  mode: 'down' | 'up' | 'both',
+): number {
+  if (type === 'direct') {
+    if (mode === 'down') return item.directDown
+    if (mode === 'up') return item.directUp
+    return item.directDown + item.directUp
+  }
+  if (mode === 'down') return item.tunnelDown
+  if (mode === 'up') return item.tunnelUp
+  return item.tunnelDown + item.tunnelUp
+}
+
+function getQuantizedMax(val: number): number {
+  const tiers = [
+    4 * 1024,
+    8 * 1024,
+    16 * 1024,
+    32 * 1024,
+    64 * 1024,
+    128 * 1024,
+    256 * 1024,
+    512 * 1024,
+    1024 * 1024,
+    2 * 1024 * 1024,
+    5 * 1024 * 1024,
+    10 * 1024 * 1024,
+    25 * 1024 * 1024,
+    50 * 1024 * 1024,
+    100 * 1024 * 1024,
+    250 * 1024 * 1024,
+    500 * 1024 * 1024,
+    1024 * 1024 * 1024,
+  ]
+  for (const t of tiers) {
+    if (val <= t) return t
+  }
+  return Math.ceil(val / (100 * 1024 * 1024)) * 100 * 1024 * 1024
+}
+
+function TrafficGraph({ notify }: TrafficGraphProps = {}) {
+  const [graphState, setGraphState] = useState<TrafficGraphState>(() => ({
+    history: createInitialHistory(),
+    currentDirect: { down: 0, up: 0 },
+    currentProxy: { down: 0, up: 0 },
+    currentWhitelist: { down: 0, up: 0 },
+    isWhitelistActive: false,
+    lastWlActive: null,
+    whitelistBytes: 0,
+    proxyBytes: 0,
+    directBytes: 0,
+    peakDirect: 0,
+    peakTunnel: 0,
+    isDirectEstimated: false,
+  }))
   const [resettingTarget, setResettingTarget] = useState<string | null>(null)
+
+  const {
+    history,
+    currentDirect,
+    currentProxy,
+    currentWhitelist,
+    isWhitelistActive,
+    whitelistBytes,
+    proxyBytes,
+    directBytes,
+    peakDirect,
+    peakTunnel,
+    isDirectEstimated,
+  } = graphState
 
   const handleResetTraffic = async (target: 'direct' | 'vps' | 'whitelist', label: string) => {
     if (!window.confirm(`Сбросить накопленный трафик (${label}) в 0?`)) {
@@ -113,16 +202,29 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
         `traffic/reset?target=${target}`,
         {}
       )
-      if (target === 'direct') {
-        setDirectBytes(res.direct_bytes ?? 0)
-      } else if (target === 'vps') {
-        setProxyBytes(res.proxy_bytes ?? 0)
-      } else if (target === 'whitelist') {
-        setWhitelistBytes(res.whitelist_bytes ?? 0)
-      }
+      setGraphState((prev) => {
+        if (target === 'direct') {
+          return { ...prev, directBytes: res.direct_bytes ?? 0, peakDirect: 0 }
+        }
+        if (target === 'vps') {
+          return {
+            ...prev,
+            proxyBytes: res.proxy_bytes ?? 0,
+            peakTunnel: prev.isWhitelistActive ? prev.peakTunnel : 0,
+          }
+        }
+        if (target === 'whitelist') {
+          return {
+            ...prev,
+            whitelistBytes: res.whitelist_bytes ?? 0,
+            peakTunnel: prev.isWhitelistActive ? 0 : prev.peakTunnel,
+          }
+        }
+        return prev
+      })
       notify?.(`Счётчик трафика (${label}) сброшен`)
-    } catch (e: any) {
-      notify?.(`Ошибка сброса: ${e?.message || e}`, true)
+    } catch (e: unknown) {
+      notify?.(`Ошибка сброса: ${getErrorMessage(e)}`, true)
     } finally {
       setResettingTarget(null)
     }
@@ -137,13 +239,16 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
   useEffect(() => {
     activeRef.current = true
     let inFlight = false
+    let activeController: AbortController | null = null
 
     const poll = async () => {
       if ((document.hidden && initialHistoryLoaded.current) || inFlight) return
       inFlight = true
+      const controller = new AbortController()
+      activeController = controller
       try {
-        const data = await apiGet<TrafficPayload>('traffic/poll')
-        if (!activeRef.current || !data) return
+        const data = await apiGet<TrafficPayload>('traffic/poll', controller.signal, 5000)
+        if (!activeRef.current || controller.signal.aborted || !data) return
 
         const wlActive = Boolean(data.whitelist_active ?? data.whitelist?.active)
         const dDown = data.direct?.down ?? 0
@@ -155,181 +260,181 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
 
         const activeTunnelDown = wlActive ? wlDown : (data.proxy?.down ?? data.down ?? 0)
         const activeTunnelUp = wlActive ? wlUp : (data.proxy?.up ?? data.up ?? 0)
-
-        setIsWhitelistActive(wlActive)
-        setCurrentWhitelist({ down: wlDown, up: wlUp })
-        setCurrentProxy({ down: pDown, up: pUp })
-        setCurrentDirect({ down: dDown, up: dUp, estimated: data.direct?.estimated, source: data.direct?.source })
-        setIsDirectEstimated(Boolean(data.direct?.estimated))
-
-        if (typeof data.whitelist_bytes === 'number') {
-          setWhitelistBytes(data.whitelist_bytes)
-        }
-        if (typeof data.proxy_bytes === 'number') {
-          setProxyBytes(data.proxy_bytes)
-        }
-        if (typeof data.direct_bytes === 'number') {
-          setDirectBytes(data.direct_bytes)
-        }
-
-        setPeakDirect((prev) => Math.max(prev, dDown + dUp))
-        setPeakTunnel((prev) => Math.max(prev, activeTunnelDown + activeTunnelUp))
-
         const now = Date.now()
-
-        if (!initialHistoryLoaded.current && Array.isArray(data.history) && data.history.length > 0) {
-          const histLen = data.history.length
-          const mapped: TrafficHistoryItem[] = data.history.map((h, idx) => {
-            const hWl = Boolean(h.whitelist?.active ?? data.whitelist_active)
-            const tDown = hWl ? (h.whitelist?.down ?? h.down ?? 0) : (h.proxy?.down ?? h.down ?? 0)
-            const tUp = hWl ? (h.whitelist?.up ?? h.up ?? 0) : (h.proxy?.up ?? h.up ?? 0)
-            return {
-              timestamp: now - (histLen - 1 - idx) * 1000,
-              directDown: h.direct?.down ?? 0,
-              directUp: h.direct?.up ?? 0,
-              tunnelDown: tDown,
-              tunnelUp: tUp,
-            }
-          })
-
-          let maxD = dDown + dUp
-          let maxT = activeTunnelDown + activeTunnelUp
-          for (const item of mapped) {
-            maxD = Math.max(maxD, item.directDown + item.directUp)
-            maxT = Math.max(maxT, item.tunnelDown + item.tunnelUp)
-          }
-          setPeakDirect((prev) => Math.max(prev, maxD))
-          setPeakTunnel((prev) => Math.max(prev, maxT))
-
-          const padLen = Math.max(0, 60 - mapped.length)
-          const padded: TrafficHistoryItem[] = Array.from({ length: padLen }, (_, i) => ({
-            timestamp: now - (59 - i) * 1000,
-            directDown: 0,
-            directUp: 0,
-            tunnelDown: 0,
-            tunnelUp: 0,
-          })).concat(mapped)
-          setHistory(padded.slice(-60))
+        const useInitialHistory = !initialHistoryLoaded.current && Array.isArray(data.history) && data.history.length > 0
+        if (useInitialHistory) {
           initialHistoryLoaded.current = true
-        } else {
-          setHistory((prev) => [
-            ...prev.slice(1),
-            {
-              timestamp: now,
-              directDown: dDown,
-              directUp: dUp,
-              tunnelDown: activeTunnelDown,
-              tunnelUp: activeTunnelUp,
-            },
-          ])
         }
+
+        setGraphState((prev) => {
+          const nextWhitelistBytes = typeof data.whitelist_bytes === 'number' ? data.whitelist_bytes : prev.whitelistBytes
+          const nextProxyBytes = typeof data.proxy_bytes === 'number' ? data.proxy_bytes : prev.proxyBytes
+          const nextDirectBytes = typeof data.direct_bytes === 'number' ? data.direct_bytes : prev.directBytes
+          const modeChanged = prev.lastWlActive !== null && prev.lastWlActive !== wlActive
+
+          let nextHistory: TrafficHistoryItem[]
+          let nextPeakDirect = Math.max(prev.peakDirect, dDown + dUp)
+          let nextPeakTunnel = modeChanged
+            ? activeTunnelDown + activeTunnelUp
+            : Math.max(prev.peakTunnel, activeTunnelDown + activeTunnelUp)
+
+          if (useInitialHistory && data.history) {
+            const histLen = data.history.length
+            const mapped: TrafficHistoryItem[] = data.history.map((h, idx) => {
+              const hWl = Boolean(h.whitelist?.active ?? data.whitelist_active)
+              const sameChannel = hWl === wlActive
+              const tDown = sameChannel
+                ? (wlActive ? (h.whitelist?.down ?? h.down ?? 0) : (h.proxy?.down ?? h.down ?? 0))
+                : 0
+              const tUp = sameChannel
+                ? (wlActive ? (h.whitelist?.up ?? h.up ?? 0) : (h.proxy?.up ?? h.up ?? 0))
+                : 0
+              return {
+                timestamp: now - (histLen - 1 - idx) * TRAFFIC_POLL_INTERVAL_MS,
+                directDown: h.direct?.down ?? 0,
+                directUp: h.direct?.up ?? 0,
+                tunnelDown: tDown,
+                tunnelUp: tUp,
+              }
+            })
+
+            let maxD = dDown + dUp
+            let maxT = activeTunnelDown + activeTunnelUp
+            for (const item of mapped) {
+              maxD = Math.max(maxD, item.directDown + item.directUp)
+              maxT = Math.max(maxT, item.tunnelDown + item.tunnelUp)
+            }
+            nextPeakDirect = Math.max(nextPeakDirect, maxD)
+            nextPeakTunnel = Math.max(nextPeakTunnel, maxT)
+
+            const padLen = Math.max(0, 60 - mapped.length)
+            const padded: TrafficHistoryItem[] = Array.from({ length: padLen }, (_, i) => ({
+              timestamp: now - (59 - i) * TRAFFIC_POLL_INTERVAL_MS,
+              directDown: 0,
+              directUp: 0,
+              tunnelDown: 0,
+              tunnelUp: 0,
+            })).concat(mapped)
+            nextHistory = padded.slice(-60)
+          } else {
+            const baseHistory = modeChanged
+              ? prev.history.slice(1).map((item) => ({ ...item, tunnelDown: 0, tunnelUp: 0 }))
+              : prev.history.slice(1)
+            nextHistory = [
+              ...baseHistory,
+              {
+                timestamp: now,
+                directDown: dDown,
+                directUp: dUp,
+                tunnelDown: activeTunnelDown,
+                tunnelUp: activeTunnelUp,
+              },
+            ]
+          }
+
+          return {
+            history: nextHistory,
+            currentDirect: { down: dDown, up: dUp, estimated: data.direct?.estimated, source: data.direct?.source },
+            currentProxy: { down: pDown, up: pUp },
+            currentWhitelist: { down: wlDown, up: wlUp },
+            isWhitelistActive: wlActive,
+            lastWlActive: wlActive,
+            whitelistBytes: nextWhitelistBytes,
+            proxyBytes: nextProxyBytes,
+            directBytes: nextDirectBytes,
+            peakDirect: nextPeakDirect,
+            peakTunnel: nextPeakTunnel,
+            isDirectEstimated: Boolean(data.direct?.estimated),
+          }
+        })
       } catch {
         /* игнорируем одиночные ошибки опроса */
       } finally {
+        if (activeController === controller) {
+          activeController = null
+        }
         inFlight = false
       }
     }
 
     poll()
-    const interval = setInterval(poll, 1500)
+    const interval = setInterval(poll, TRAFFIC_POLL_INTERVAL_MS)
     return () => {
       activeRef.current = false
+      activeController?.abort()
       clearInterval(interval)
     }
   }, [])
 
-  // Вычисление отображаемого значения в зависимости от режима
-  const getValue = (item: TrafficHistoryItem, type: 'direct' | 'tunnel') => {
-    if (type === 'direct') {
-      if (metricMode === 'down') return item.directDown
-      if (metricMode === 'up') return item.directUp
-      return item.directDown + item.directUp
-    } else {
-      if (metricMode === 'down') return item.tunnelDown
-      if (metricMode === 'up') return item.tunnelUp
-      return item.tunnelDown + item.tunnelUp
-    }
-  }
+  const width = SVG_WIDTH
+  const height = SVG_HEIGHT
 
-  // Стабильное квантование шкалы скорости без скачков и дрожания
-  const actualMax = Math.max(
-    ...history.map((h) => Math.max(getValue(h, 'direct'), getValue(h, 'tunnel'))),
-    0
-  )
-  const isIdleTraffic = actualMax <= 0
+  // Мемоизируем вычисление координат и SVG-путей отдельно от состояния наведения
+  const {
+    maxVal,
+    isIdleTraffic,
+    directPoints,
+    tunnelPoints,
+    directLineD,
+    directAreaD,
+    tunnelLineD,
+    tunnelAreaD,
+  } = useMemo(() => {
+    const actualMax = Math.max(
+      ...history.map((h) => Math.max(getValueForMode(h, 'direct', metricMode), getValueForMode(h, 'tunnel', metricMode))),
+      0
+    )
+    const idle = actualMax <= 0
+    const computedMax = idle ? 1 : getQuantizedMax(actualMax)
+    const step = history.length > 1 ? SVG_WIDTH / (history.length - 1) : 0
 
-  const getQuantizedMax = (val: number): number => {
-    const tiers = [
-      4 * 1024,
-      8 * 1024,
-      16 * 1024,
-      32 * 1024,
-      64 * 1024,
-      128 * 1024,
-      256 * 1024,
-      512 * 1024,
-      1024 * 1024,
-      2 * 1024 * 1024,
-      5 * 1024 * 1024,
-      10 * 1024 * 1024,
-      25 * 1024 * 1024,
-      50 * 1024 * 1024,
-      100 * 1024 * 1024,
-      250 * 1024 * 1024,
-      500 * 1024 * 1024,
-      1024 * 1024 * 1024,
-    ]
-    for (const t of tiers) {
-      if (val <= t) return t
-    }
-    return Math.ceil(val / (100 * 1024 * 1024)) * 100 * 1024 * 1024
-  }
-
-  const maxVal = isIdleTraffic ? 1 : getQuantizedMax(actualMax)
-
-  const width = 640
-  const height = 130
-  const step = width / (history.length - 1)
-
-  const getPoints = (type: 'direct' | 'tunnel') => {
-    return history.map((d, i) => {
+    const dPts = history.map((d, i) => {
       const x = i * step
-      const val = getValue(d, type)
-      const y = height - (val / maxVal) * (height - 18) - 6
+      const val = getValueForMode(d, 'direct', metricMode)
+      const y = SVG_HEIGHT - (val / computedMax) * (SVG_HEIGHT - 18) - 6
       return { x, y }
     })
-  }
+    const tPts = history.map((d, i) => {
+      const x = i * step
+      const val = getValueForMode(d, 'tunnel', metricMode)
+      const y = SVG_HEIGHT - (val / computedMax) * (SVG_HEIGHT - 18) - 6
+      return { x, y }
+    })
 
-  const directPoints = getPoints('direct')
-  const tunnelPoints = getPoints('tunnel')
-
-  const lineD = (pts: { x: number; y: number }[]) =>
-    pts.reduce((acc, p, i) => `${acc} ${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`, '')
-
-  const areaD = (pts: { x: number; y: number }[]) => {
-    const l = lineD(pts)
-    return `${l} L ${width} ${height} L 0 ${height} Z`
-  }
+    const dLine = buildLineD(dPts)
+    const tLine = buildLineD(tPts)
+    return {
+      maxVal: computedMax,
+      isIdleTraffic: idle,
+      directPoints: dPts,
+      tunnelPoints: tPts,
+      directLineD: dLine,
+      directAreaD: buildAreaD(dLine),
+      tunnelLineD: tLine,
+      tunnelAreaD: buildAreaD(tLine),
+    }
+  }, [history, metricMode])
 
   // Hover Tooltip состояние в стиле KeeneticOS
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
   const [hoverPos, setHoverPos] = useState<{ x: number; clientX: number } | null>(null)
   const svgWrapperRef = useRef<HTMLDivElement>(null)
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (!svgWrapperRef.current) return
     const rect = svgWrapperRef.current.getBoundingClientRect()
     const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left))
     const ratio = rect.width > 0 ? x / rect.width : 0
-    const idx = Math.min(history.length - 1, Math.max(0, Math.round(ratio * (history.length - 1))))
+    const len = history.length
+    const idx = Math.min(len - 1, Math.max(0, Math.round(ratio * (len - 1))))
     setHoverIndex(idx)
     setHoverPos({ x, clientX: e.clientX })
-  }
+  }, [history.length])
 
-  const handlePointerLeave = () => {
+  const handlePointerLeave = useCallback(() => {
     setHoverIndex(null)
     setHoverPos(null)
-  }
+  }, [])
 
   const hoveredItem = hoverIndex !== null ? history[hoverIndex] : null
   const hoveredDirectUp = hoveredItem ? hoveredItem.directUp : 0
@@ -526,12 +631,12 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
           <line x1="0" y1={height * 0.75} x2={width} y2={height * 0.75} className="traffic-grid-line" strokeDasharray="3 3" />
 
           {/* Заливки областей */}
-          <path d={areaD(directPoints)} fill="url(#directGrad)" />
-          <path d={areaD(tunnelPoints)} fill="url(#tunnelGrad)" />
+          <path d={directAreaD} fill="url(#directGrad)" />
+          <path d={tunnelAreaD} fill="url(#tunnelGrad)" />
 
           {/* Зеленая линия прямого трафика (Канал 1: Direct) */}
           <path
-            d={lineD(directPoints)}
+            d={directLineD}
             fill="none"
             stroke="#22c55e"
             strokeWidth="2.5"
@@ -541,7 +646,7 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
 
           {/* Линия активного туннеля (Канал 2: БС фиолетовый / VPS синий) */}
           <path
-            d={lineD(tunnelPoints)}
+            d={tunnelLineD}
             fill="none"
             stroke={isWhitelistActive ? "#a855f7" : "#38bdf8"}
             strokeWidth="2.5"
@@ -595,7 +700,7 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
         {hoverPos && (
           <div
             className="traffic-hover-guide"
-            style={{ left: hoverPos.x }}
+            style={{ left: 0, transform: `translateX(${hoverPos.x}px)`, pointerEvents: 'none' }}
           />
         )}
 
@@ -646,5 +751,7 @@ export default function TrafficGraph({ notify }: TrafficGraphProps = {}) {
     </div>
   )
 }
+
+export default memo(TrafficGraph)
 
 

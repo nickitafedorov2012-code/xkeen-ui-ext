@@ -18,10 +18,10 @@ pub fn base64_encode(input: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(input)
 }
 
-/// Форматирование заголовка HTTP Basic Auth для API AdGuard Home
+/// Форматирование заголовка HTTP Basic Auth для API AdGuard Home (BUG-200: пароль не триммим).
 pub fn build_auth_header(username: Option<&str>, password: Option<&str>) -> Option<String> {
     let u = username.unwrap_or("").trim();
-    let p = password.unwrap_or("").trim();
+    let p = password.unwrap_or("");
     if u.is_empty() && p.is_empty() {
         return None;
     }
@@ -29,9 +29,45 @@ pub fn build_auth_header(username: Option<&str>, password: Option<&str>) -> Opti
     Some(format!("Basic {}", base64_encode(creds.as_bytes())))
 }
 
-/// Базовый URL для обращения к API AdGuard Home
+/// Базовый URL для обращения к API AdGuard Home (BUG-200: оборачиваем IPv6 в `[...]`).
 pub fn agh_base_url(cfg: &AdGuardConfig) -> String {
-    format!("http://{}:{}", cfg.host, cfg.http_port)
+    let host = cfg.host.trim();
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("http://[{}]:{}", host, cfg.http_port)
+    } else {
+        format!("http://{}:{}", host, cfg.http_port)
+    }
+}
+
+/// Максимальный размер HTTP-ответа AdGuard Home API (4 МБ, защита от OOM — BUG-200).
+pub const AGH_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_agh_response_text_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if resp.content_length().is_some_and(|cl| cl > max_bytes as u64) {
+        return Err(format!(
+            "Ответ AdGuard Home превышает лимит {} байт (Content-Length={})",
+            max_bytes,
+            resp.content_length().unwrap_or(0)
+        ));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Не удалось прочитать ответ AdGuard Home: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Ответ AdGuard Home превышает лимит {} байт",
+                max_bytes
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("Ответ AdGuard Home содержит невалидный UTF-8: {e}"))
 }
 
 /// Универсальный HTTP-клиент для вызовов AdGuard Home REST API
@@ -78,7 +114,9 @@ pub async fn agh_request(
     }
 
     if !status.is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
+        let err_text = read_agh_response_text_bounded(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
         return Err(format!("AdGuard Home вернул ошибку HTTP {status}: {err_text}"));
     }
 
@@ -86,7 +124,7 @@ pub async fn agh_request(
         return Ok(Value::Null);
     }
 
-    let text = resp.text().await.map_err(|e| format!("Не удалось прочитать ответ AdGuard Home: {e}"))?;
+    let text = read_agh_response_text_bounded(resp, AGH_MAX_RESPONSE_BYTES).await?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(Value::Null);
@@ -201,11 +239,13 @@ pub async fn get_health(
     cfg: &AdGuardConfig,
     router_ip: Option<&str>,
 ) -> AghHealth {
-    // 1. Проверка процесса
+    // 1. Проверка процесса (в spawn_blocking — BUG-105)
     let process_alive = {
         #[cfg(target_os = "linux")]
         {
-            crate::system::is_process_running("AdGuardHome")
+            tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
+                .await
+                .unwrap_or(false)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -554,10 +594,71 @@ where
     starter().await.map(|_| ())
 }
 
+/// Проверяет, что включение защиты AdGuard проходит post-check (protection_enabled + DNS listener);
+/// при любом отказе выполняет откат iptables и остановку запущенной нами службы (BUG-049).
+#[allow(dead_code)]
+pub(crate) async fn finalize_protection_enable_with_rollback<D, DFut, A, AFut, R, RFut, S, SFut>(
+    protection_enabled: bool,
+    started_by_us: bool,
+    check_dns: D,
+    apply_iptables: A,
+    remove_iptables: R,
+    stop_service: S,
+) -> Result<bool, String>
+where
+    D: FnOnce() -> DFut,
+    DFut: std::future::Future<Output = bool>,
+    A: FnOnce() -> AFut,
+    AFut: std::future::Future<Output = Result<(), String>>,
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = ()>,
+    S: FnOnce() -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    if !protection_enabled {
+        remove_iptables().await;
+        if started_by_us {
+            stop_service().await;
+        }
+        return Err("Не удалось включить защиту AdGuard Home или получить ответ службы".to_string());
+    }
+    if !check_dns().await {
+        remove_iptables().await;
+        if started_by_us {
+            stop_service().await;
+        }
+        return Err("AdGuard Home DNS-listener не отвечает; редирект iptables не применён".to_string());
+    }
+    if let Err(e) = apply_iptables().await {
+        remove_iptables().await;
+        if started_by_us {
+            stop_service().await;
+        }
+        return Err(format!("Не удалось применить правила iptables AdGuard: {e}"));
+    }
+    Ok(true)
+}
+
 /// Включение/выключение защиты AdGuard Home с обязательной пост-валидацией
 /// При выключении защиты останавливаем процесс AdGuardHome и удаляем правила iptables для экономии памяти роутера.
 /// При включении проверяем работу процесса, запускаем службу при необходимости, включаем защиту и настраиваем iptables.
 pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled: bool) -> Result<bool, String> {
+    set_protection_with_mihomo_path(
+        http,
+        cfg,
+        enabled,
+        &crate::config::MihomoConfig::default().config_path,
+    )
+    .await
+}
+
+/// Включение/выключение защиты AdGuard Home с явным путём к `config.yaml` Mihomo (BUG-104).
+pub async fn set_protection_with_mihomo_path(
+    http: &reqwest::Client,
+    cfg: &AdGuardConfig,
+    enabled: bool,
+    mihomo_config_path: &str,
+) -> Result<bool, String> {
     if !enabled {
         // 1. Попытка корректно выставить protection_enabled: false через API AdGuard (если процесс отвечает)
         let body = json!({
@@ -567,7 +668,7 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
         let _ = agh_request(http, cfg, reqwest::Method::POST, "/control/protection", Some(body), 2).await;
 
         // 2. Снимаем системный редирект DNS в iptables и чистим NDM-хук
-        let _ = remove_adguard_iptables_async(None).await;
+        let _ = remove_adguard_iptables_for_mihomo_config_async(mihomo_config_path.to_string()).await;
 
         // 3. Останавливаем службу и принудительно убиваем процесс AdGuardHome для освобождения RAM
         let _ = service_action("stop").await;
@@ -576,17 +677,20 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
     }
 
     // Включение (enabled == true):
-    // 1. Проверяем, запущен ли процесс AdGuardHome
+    // 1. Проверяем, запущен ли процесс AdGuardHome (в spawn_blocking — BUG-105)
     let mut is_running = {
         #[cfg(target_os = "linux")]
         {
-            crate::system::is_process_running("AdGuardHome")
+            tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
+                .await
+                .unwrap_or(false)
         }
         #[cfg(not(target_os = "linux"))]
         {
             true
         }
     };
+    let started_by_us = !is_running;
 
     // 2. Если служба остановлена, запускаем её через init-скрипт (ошибку старта не проглатываем!)
     if !is_running {
@@ -596,7 +700,9 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
         for _ in 0..10 {
             #[cfg(target_os = "linux")]
             {
-                is_running = crate::system::is_process_running("AdGuardHome");
+                is_running = tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
+                    .await
+                    .unwrap_or(false);
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -615,42 +721,48 @@ pub async fn set_protection(http: &reqwest::Client, cfg: &AdGuardConfig, enabled
         "enabled": true
     });
     // Делаем несколько попыток с небольшой паузой, так как Go-демон на ARM/MIPS может инициализировать HTTP API 2–5 сек
-    let mut api_success = false;
     for _ in 0..10 {
         if agh_request(http, cfg, reqwest::Method::POST, "/control/protection", Some(body.clone()), 3).await.is_ok() {
-            api_success = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
     }
 
-    // 4. Пост-валидация: убеждаемся, что статус действительно изменился (H-06)
+    // 4. Пост-валидация: убеждаемся, что статус действительно изменился (H-06 + BUG-049)
     let status = get_status(http, cfg).await;
-    #[cfg(target_os = "linux")]
-    if !api_success && !status.protection_enabled {
-        return Err("Не удалось включить защиту AdGuard Home или получить ответ службы".to_string());
-    }
-    let _ = (status, api_success);
-
     let active_port = tokio::task::spawn_blocking(detect_adguard_dns_port)
         .await
         .ok()
         .flatten()
         .unwrap_or(cfg.dns_port);
+    let mihomo_path_owned = mihomo_config_path.to_string();
+    let mihomo_path_rollback = mihomo_config_path.to_string();
+
     #[cfg(target_os = "linux")]
     {
-        let host = if cfg.host.trim().is_empty() { "127.0.0.1" } else { cfg.host.trim() };
-        if !test_agh_dns_listener(host, active_port).await {
-            return Err(format!(
-                "AdGuard Home DNS-listener на {host}:{active_port} не отвечает; редирект iptables не применён"
-            ));
-        }
-    }
-    apply_adguard_iptables_async(active_port)
+        let host = if cfg.host.trim().is_empty() { "127.0.0.1" } else { cfg.host.trim() }.to_string();
+        finalize_protection_enable_with_rollback(
+            status.protection_enabled,
+            started_by_us,
+            || async move { test_agh_dns_listener(&host, active_port).await },
+            || async move { apply_adguard_iptables_async_for(active_port, mihomo_path_owned).await },
+            || async move {
+                let _ = remove_adguard_iptables_for_mihomo_config_async(mihomo_path_rollback).await;
+            },
+            || async move {
+                let _ = service_action("stop").await;
+            },
+        )
         .await
-        .map_err(|e| format!("Не удалось применить правила iptables AdGuard: {e}"))?;
-
-    Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (status, started_by_us, mihomo_path_rollback);
+        apply_adguard_iptables_async_for(active_port, mihomo_path_owned)
+            .await
+            .map_err(|e| format!("Не удалось применить правила iptables AdGuard: {e}"))?;
+        Ok(true)
+    }
 }
 
 /// Фильтр подписки AdGuard Home
@@ -968,6 +1080,15 @@ pub struct DomainCheckResult {
     pub adguard_online: bool,
 }
 
+/// Точное доменное совпадение с границей точки (`ya.ru` матчит `ya.ru` и `sub.ya.ru`, но НЕ `evil-ya.ru` — BUG-020).
+pub(crate) fn domain_matches_rule(domain: &str, rule_domain: &str) -> bool {
+    let r = rule_domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    domain == r || domain.ends_with(&format!(".{r}"))
+}
+
 pub async fn check_domain_adguard(
     http: &reqwest::Client,
     cfg: &crate::config::AppConfig,
@@ -990,17 +1111,17 @@ pub async fn check_domain_adguard(
         return Err("Пустой домен для проверки".to_string());
     }
 
-    // Определение маршрута XKeen Route
+    // Определение маршрута XKeen Route (с границей доменной метки — BUG-020)
     let mut routing_target = "Авто-маршрутизация (Mihomo Rule)".to_string();
-    if cfg.direct_domains.iter().any(|d| clean_domain.ends_with(&d.to_lowercase())) {
+    if cfg.direct_domains.iter().any(|d| domain_matches_rule(&clean_domain, d)) {
         routing_target = "Прямое соединение (Исключение DIRECT)".to_string();
-    } else if cfg.force_domains.iter().any(|d| clean_domain.ends_with(&d.to_lowercase())) {
+    } else if cfg.force_domains.iter().any(|d| domain_matches_rule(&clean_domain, d)) {
         routing_target = "Прокси (Принудительно PROXY)".to_string();
     } else if cfg.whitelist.enabled {
         routing_target = "Белые списки (Туннель зарубежных)".to_string();
     }
 
-    let check_path = format!("/control/filtering/check_host?name={}", clean_domain);
+    let check_path = format!("/control/filtering/check_host?name={}", urlencoding_lite(&clean_domain));
     let agh_res = agh_request(http, &cfg.adguard, reqwest::Method::GET, &check_path, None, 5).await;
 
     match agh_res {
@@ -1085,6 +1206,9 @@ pub async fn unblock_domain_adguard(
 
     if clean_domain.is_empty() {
         return Err("Не указан домен для разблокировки".to_string());
+    }
+    if clean_domain.contains('*') || !is_valid_rewrite_domain(&clean_domain) {
+        return Err(format!("Некорректный домен для разблокировки: '{clean_domain}'"));
     }
 
     let unblock_rule = format!("@@||{clean_domain}^");
@@ -1316,8 +1440,43 @@ mod tests {
 
     #[tokio::test]
     async fn test_adguard_installer_flags_and_urls() {
-        // SEC-06: Ensure no ghproxy and no -k or --no-check-certificate in installer logic
-        let _ = install_adguard_package().await;
+        // SEC-06 (BUG-233): Real assertions verifying installer URLs, TLS verification, and checksum enforcement.
+        let service_src = include_str!("service.rs");
+        let prod = &service_src[..service_src.find("#[cfg(test)]").unwrap_or(service_src.len())];
+        assert!(
+            !prod.contains("ghproxy"),
+            "AdGuard installer must never route downloads through third-party ghproxy mirrors"
+        );
+        assert!(
+            !prod.contains("--no-check-certificate"),
+            "AdGuard installer must never disable TLS certificate verification (--no-check-certificate)"
+        );
+        assert!(
+            !prod.contains("danger_accept_invalid_certs(true)"),
+            "AdGuard installer must never use danger_accept_invalid_certs(true)"
+        );
+        assert!(
+            !prod.contains("curl\", &[\"-k\"") && !prod.contains("\"-k\""),
+            "AdGuard installer must never pass insecure curl -k flag"
+        );
+        assert!(
+            prod.contains("https://static.adguard.com/adguardhome/release/"),
+            "AdGuard installer must download from official static.adguard.com HTTPS origin"
+        );
+        assert!(
+            prod.contains("https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/"),
+            "AdGuard installer must fallback to official GitHub Releases HTTPS origin"
+        );
+        assert!(
+            prod.contains("verify_adguard_checksums_txt("),
+            "AdGuard installer must verify SHA-256 checksums.txt before extracting"
+        );
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let res = install_adguard_package().await;
+            assert!(res.is_ok(), "non-linux dev stub must succeed: {res:?}");
+        }
     }
 
     #[test]
@@ -1848,5 +2007,112 @@ dns:
         assert!(changed_normal);
         assert!(healed_normal.contains("upstream_mode: parallel"), "must still migrate load_balance to parallel:\n{healed_normal}");
         assert!(healed_normal.contains("dns.google"), "non-BS mode preserves custom user upstreams (Bug 114):\n{healed_normal}");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_020_check_domain_boundary_urlencode_and_unblock_validation() {
+        assert!(super::domain_matches_rule("ya.ru", "ya.ru"));
+        assert!(super::domain_matches_rule("sub.ya.ru", "ya.ru"));
+        assert!(!super::domain_matches_rule("evil-ya.ru", "ya.ru"), "evil-ya.ru must NOT match ya.ru");
+
+        assert_eq!(super::urlencoding_lite("example.com&qtype=ANY"), "example.com%26qtype%3DANY");
+
+        let http = reqwest::Client::new();
+        let cfg = crate::config::AdGuardConfig::default();
+        assert!(super::unblock_domain_adguard(&http, &cfg, "*").await.is_err());
+        assert!(super::unblock_domain_adguard(&http, &cfg, "*.example.com").await.is_err());
+        assert!(super::unblock_domain_adguard(&http, &cfg, "good.com\n||evil.com^").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn regression_bug_049_set_protection_rolls_back_on_dead_dns_listener() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let applied = Arc::new(AtomicBool::new(false));
+        let removed = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+
+        let a = applied.clone();
+        let r = removed.clone();
+        let s = stopped.clone();
+        let res = super::finalize_protection_enable_with_rollback(
+            true,
+            true,
+            || async { false }, // DNS listener fails
+            || async move {
+                a.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async move {
+                r.store(true, Ordering::SeqCst);
+            },
+            || async move {
+                s.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+        assert!(res.is_err(), "must return Err when DNS listener is dead");
+        assert!(!applied.load(Ordering::SeqCst), "iptables must NOT be applied when DNS listener fails");
+        assert!(removed.load(Ordering::SeqCst), "iptables rollback must run on failure");
+        assert!(stopped.load(Ordering::SeqCst), "service must be stopped if started_by_us");
+    }
+
+    #[test]
+    fn regression_bug_200_auth_header_preserves_password_spaces_and_ipv6_base_url_and_yaml_comment() {
+        // 1. build_auth_header не должен триммить пробелы в пароле
+        let hdr = super::build_auth_header(Some("admin"), Some(" secret ")).expect("auth header");
+        let expected = format!("Basic {}", super::base64_encode(b"admin: secret "));
+        assert_eq!(hdr, expected, "пробелы в пароле должны сохраняться");
+
+        // 2. agh_base_url должен оборачивать IPv6 в [...]
+        let mut cfg = crate::config::AdGuardConfig {
+            host: "::1".to_string(),
+            http_port: 3000,
+            ..Default::default()
+        };
+        assert_eq!(super::agh_base_url(&cfg), "http://[::1]:3000");
+        cfg.host = "[::1]".to_string();
+        assert_eq!(super::agh_base_url(&cfg), "http://[::1]:3000");
+        cfg.host = "127.0.0.1".to_string();
+        assert_eq!(super::agh_base_url(&cfg), "http://127.0.0.1:3000");
+
+        // 3. parse_adguard_dns_port_from_yaml должен игнорировать inline-комментарии
+        let yaml = "dns:\n  port: 5354 # custom dns port\n";
+        assert_eq!(super::parse_adguard_dns_port_from_yaml(yaml), Some(5354));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_200_agh_request_enforces_4mb_response_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let oversized = super::AGH_MAX_RESPONSE_BYTES + 1024;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized}\r\n\r\n"
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let cfg = crate::config::AdGuardConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: port,
+            ..Default::default()
+        };
+        let res = super::agh_request(&http, &cfg, reqwest::Method::GET, "/control/status", None, 3).await;
+        srv.abort();
+        assert!(res.is_err(), "ответ >4 МБ должен отклоняться с ошибкой");
+        assert!(
+            res.unwrap_err().contains("превышает лимит"),
+            "сообщение должно указывать на превышение лимита"
+        );
     }
 }

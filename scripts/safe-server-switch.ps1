@@ -43,6 +43,20 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($RouterIp -notmatch '^[a-zA-Z0-9.\-:]+$' -or $RouterIp.StartsWith('-')) {
+    throw "Invalid RouterIp: '$RouterIp'"
+}
+if ($SshUser -notmatch '^[a-zA-Z0-9._-]+$' -or $SshUser.StartsWith('-')) {
+    throw "Invalid SshUser: '$SshUser'"
+}
+if ($ApiPort -lt 1 -or $ApiPort -gt 65535) {
+    throw "ApiPort out of range: $ApiPort"
+}
+if ($TimeoutSec -lt 1 -or $TimeoutSec -gt 3600) {
+    throw "TimeoutSec out of range: $TimeoutSec"
+}
+
 $BaseUrl = "http://${RouterIp}:${ApiPort}"
 
 function Get-ApiHeaders {
@@ -91,10 +105,21 @@ function Arm-RouterDeadman([string]$PrevServer) {
         return $false
     }
     $escapedPrev = $PrevServer.Replace("'", "'\''")
-    $escapedAuth = $AuthHeader.Replace("'", "'\''")
     $scriptLf = (Get-Content -Raw -Path $deadmanScript) -replace "`r`n", "`n"
+    $sshTarget = "${SshUser}@${RouterIp}"
     try {
-        $scriptLf | ssh -p $SshPort -o ConnectTimeout=5 -o BatchMode=yes "${SshUser}@${RouterIp}" "cat > /tmp/router-deadman-switch.sh && chmod +x /tmp/router-deadman-switch.sh && nohup sh /tmp/router-deadman-switch.sh '${escapedPrev}' ${TimeoutSec} ${ApiPort} '${escapedAuth}' >/dev/null 2>&1 &"
+        if (-not [string]::IsNullOrWhiteSpace($AuthHeader)) {
+            # Pass auth header over stdin into a 0600 file so it never appears in remote ps / cmdline
+            $AuthHeader | ssh -p $SshPort -o ConnectTimeout=5 -o BatchMode=yes -- $sshTarget "umask 077 && rm -f /tmp/xkeen_deadman.auth && cat > /tmp/xkeen_deadman.auth && chmod 600 /tmp/xkeen_deadman.auth"
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Failed to upload deadman auth header via SSH."
+                return $false
+            }
+            $armCmd = "umask 077 && cat > /tmp/router-deadman-switch.sh && chmod 700 /tmp/router-deadman-switch.sh && AUTH_HEADER_FILE=/tmp/xkeen_deadman.auth nohup sh /tmp/router-deadman-switch.sh '${escapedPrev}' ${TimeoutSec} ${ApiPort} >/dev/null 2>&1 &"
+        } else {
+            $armCmd = "umask 077 && rm -f /tmp/xkeen_deadman.auth && cat > /tmp/router-deadman-switch.sh && chmod 700 /tmp/router-deadman-switch.sh && nohup sh /tmp/router-deadman-switch.sh '${escapedPrev}' ${TimeoutSec} ${ApiPort} >/dev/null 2>&1 &"
+        }
+        $scriptLf | ssh -p $SshPort -o ConnectTimeout=5 -o BatchMode=yes -- $sshTarget $armCmd
         return ($LASTEXITCODE -eq 0)
     } catch {
         Write-Warning "Failed to arm router Dead-Man's Switch via SSH: $_"
@@ -105,7 +130,7 @@ function Arm-RouterDeadman([string]$PrevServer) {
 function Disarm-RouterDeadman {
     if (-not $UseRouterDeadman) { return }
     try {
-        ssh -p $SshPort -o ConnectTimeout=5 -o BatchMode=yes "${SshUser}@${RouterIp}" "touch /tmp/xkeen_deadman.cancel" 2>$null | Out-Null
+        ssh -p $SshPort -o ConnectTimeout=5 -o BatchMode=yes -- "${SshUser}@${RouterIp}" "touch /tmp/xkeen_deadman.cancel && rm -f /tmp/xkeen_deadman.auth" 2>$null | Out-Null
     } catch {
         # Игнорируем ошибку снятия, если SSH недоступен
     }

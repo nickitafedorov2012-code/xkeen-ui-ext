@@ -5,6 +5,7 @@ import NumberInput from '../NumberInput'
 import { ToggleSwitch } from '../ui/ToggleSwitch'
 import { WhitelistClassifierModal } from '../WhitelistClassifierModal'
 import { HelpTip } from '../ui/HelpTip'
+import { getErrorMessage } from '../../utils/errorMessage'
 
 interface WhitelistDetectorSectionProps {
   settings: AppSettings
@@ -56,8 +57,8 @@ export function WhitelistDetectorSection({
       notify(res.message || 'Проверка детектора БС выполнена')
       await loadLiveStatus()
       refresh?.()
-    } catch (e: any) {
-      notify(e?.message || 'Ошибка проверки детектора БС', true)
+    } catch (e: unknown) {
+      notify(getErrorMessage(e, 'Ошибка проверки детектора БС'), true)
     } finally {
       setCheckingNow(false)
     }
@@ -143,8 +144,8 @@ export function WhitelistDetectorSection({
                   )
                   setSettingsDetectorModalOpen(false)
                   refresh?.()
-                } catch (e: any) {
-                  notify(e?.message || 'Ошибка применения белых списков', true)
+                } catch (e: unknown) {
+                  notify(getErrorMessage(e, 'Ошибка применения белых списков'), true)
                 } finally {
                   setSettingsClassifierApplying(false)
                 }

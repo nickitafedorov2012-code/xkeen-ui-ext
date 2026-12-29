@@ -46,6 +46,9 @@ export default function Devices({ notify }: Props) {
   const [filter, setFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all')
   const [offlineExpanded, setOfflineExpanded] = useState(false)
+  const DEVICES_PAGE = 50
+  const [onlineLimit, setOnlineLimit] = useState(DEVICES_PAGE)
+  const [offlineLimit, setOfflineLimit] = useState(DEVICES_PAGE)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [excludedZapretDevices, setExcludedZapretDevices] = useState<Set<string>>(new Set())
   const [includedZapretDevices, setIncludedZapretDevices] = useState<Set<string>>(new Set())
@@ -116,17 +119,30 @@ export default function Devices({ notify }: Props) {
   const [whitelistProviders, setWhitelistProviders] = useState<string[]>([])
 
   const loadInFlightRef = useRef(false)
+  const loadReqIdRef = useRef(0)
+  const bgAbortRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      bgAbortRef.current?.abort()
+      bgAbortRef.current = null
     }
   }, [])
 
   const load = useCallback(async (isBackground = false) => {
     if (isBackground && document.hidden) return
-    if (loadInFlightRef.current) return
+    if (isBackground && loadInFlightRef.current) return
+    if (!isBackground && bgAbortRef.current) {
+      bgAbortRef.current.abort()
+      bgAbortRef.current = null
+    }
+    const reqId = ++loadReqIdRef.current
+    const controller = new AbortController()
+    if (isBackground) {
+      bgAbortRef.current = controller
+    }
     loadInFlightRef.current = true
     try {
       const [
@@ -139,43 +155,55 @@ export default function Devices({ notify }: Props) {
         gamingRes,
         whitelistRes,
       ] = await Promise.allSettled([
-        apiGet<{ devices: DeviceInfo[]; policy_summary?: PolicySummary | null }>('devices'),
-        apiGet<{ policies: PolicyInfo[] }>('policies'),
-        apiGet<{ servers: ServerInfo[]; whitelist_providers?: string[] }>('servers'),
-        apiGet<{ assignments: RoutingAssignmentInfo[] }>('routing'),
-        apiGet<{ routing: Record<string, DeviceRoutingEntry>; device_failover_enabled: boolean }>('device-routing'),
+        apiGet<{ devices: DeviceInfo[]; policy_summary?: PolicySummary | null }>('devices', controller.signal),
+        apiGet<{ policies: PolicyInfo[] }>('policies', controller.signal),
+        apiGet<{ servers: ServerInfo[]; whitelist_providers?: string[] }>('servers', controller.signal),
+        apiGet<{ assignments: RoutingAssignmentInfo[] }>('routing', controller.signal),
+        apiGet<{ routing: Record<string, DeviceRoutingEntry>; device_failover_enabled: boolean }>('device-routing', controller.signal),
         apiGet<{
           excluded_devices?: string[]
           included_devices?: string[]
           device_mode?: string
           zapret_enabled?: boolean
-        }>('devices/zapret'),
-        apiGet<{ is_active?: boolean; enabled?: boolean; config?: { enabled?: boolean; devices?: Array<{ mac: string; enabled: boolean }> } }>('gaming/status'),
-        apiGet<WhitelistStatusResponse>('whitelist/status'),
+        }>('devices/zapret', controller.signal),
+        apiGet<{ is_active?: boolean; enabled?: boolean; config?: { enabled?: boolean; devices?: Array<{ mac: string; enabled: boolean }> } }>('gaming/status', controller.signal),
+        apiGet<WhitelistStatusResponse>('whitelist/status', controller.signal),
       ])
 
-      const d = devicesRes.status === 'fulfilled' ? devicesRes.value : { devices: [] }
-      const p = policiesRes.status === 'fulfilled' ? policiesRes.value : { policies: [] }
-      const s = serversRes.status === 'fulfilled' ? serversRes.value : { servers: [] }
-      const r = routingRes.status === 'fulfilled' ? routingRes.value : { assignments: [] }
-      const dr = drRes.status === 'fulfilled' ? drRes.value : { routing: {} as Record<string, DeviceRoutingEntry>, device_failover_enabled: false }
-      const zDev = zapretDevRes.status === 'fulfilled' ? zapretDevRes.value : { excluded_devices: [] }
-      const gamingData = gamingRes.status === 'fulfilled' ? gamingRes.value : null
-      const whitelistData = whitelistRes.status === 'fulfilled' ? whitelistRes.value : null
-      if (!mountedRef.current) return
-      setDevices(Array.isArray(d?.devices) ? d.devices : [])
-      setPolicies(Array.isArray(p?.policies) ? p.policies : [])
-      setPolicySummaryFromApi((d as { policy_summary?: PolicySummary | null })?.policy_summary ?? null)
-      setServers(Array.isArray(s?.servers) ? s.servers : [])
-      setWhitelistProviders(Array.isArray(s?.whitelist_providers) ? s.whitelist_providers : [])
-      setRouting(Array.isArray(r?.assignments) ? r.assignments : [])
-      setDrMap(dr?.routing && typeof dr.routing === 'object' ? dr.routing : {})
-      setDevFailover(Boolean(dr?.device_failover_enabled))
-      setExcludedZapretDevices(new Set(Array.isArray(zDev?.excluded_devices) ? zDev.excluded_devices : []))
-      setIncludedZapretDevices(new Set(Array.isArray(zDev?.included_devices) ? zDev.included_devices : []))
-      setZapretDeviceMode(zDev?.device_mode === 'selected' ? 'selected' : 'all_except_excluded')
-      setZapretGlobalEnabled(typeof zDev?.zapret_enabled === 'boolean' ? zDev.zapret_enabled : true)
-      if (gamingData) {
+      if (!mountedRef.current || controller.signal.aborted || reqId !== loadReqIdRef.current) return
+
+      if (devicesRes.status === 'fulfilled' && devicesRes.value) {
+        const d = devicesRes.value
+        setDevices(Array.isArray(d.devices) ? d.devices : [])
+        setPolicySummaryFromApi(d.policy_summary ?? null)
+      } else if (!isBackground && devicesRes.status === 'rejected') {
+        const err = devicesRes.reason
+        notify(err instanceof Error ? err.message : 'Ошибка загрузки устройств', true)
+      }
+
+      if (policiesRes.status === 'fulfilled' && policiesRes.value) {
+        setPolicies(Array.isArray(policiesRes.value.policies) ? policiesRes.value.policies : [])
+      }
+      if (serversRes.status === 'fulfilled' && serversRes.value) {
+        setServers(Array.isArray(serversRes.value.servers) ? serversRes.value.servers : [])
+        setWhitelistProviders(Array.isArray(serversRes.value.whitelist_providers) ? serversRes.value.whitelist_providers : [])
+      }
+      if (routingRes.status === 'fulfilled' && routingRes.value) {
+        setRouting(Array.isArray(routingRes.value.assignments) ? routingRes.value.assignments : [])
+      }
+      if (drRes.status === 'fulfilled' && drRes.value) {
+        setDrMap(drRes.value.routing && typeof drRes.value.routing === 'object' ? drRes.value.routing : {})
+        setDevFailover(Boolean(drRes.value.device_failover_enabled))
+      }
+      if (zapretDevRes.status === 'fulfilled' && zapretDevRes.value) {
+        const zDev = zapretDevRes.value
+        setExcludedZapretDevices(new Set(Array.isArray(zDev.excluded_devices) ? zDev.excluded_devices : []))
+        setIncludedZapretDevices(new Set(Array.isArray(zDev.included_devices) ? zDev.included_devices : []))
+        setZapretDeviceMode(zDev.device_mode === 'selected' ? 'selected' : 'all_except_excluded')
+        setZapretGlobalEnabled(typeof zDev.zapret_enabled === 'boolean' ? zDev.zapret_enabled : true)
+      }
+      if (gamingRes.status === 'fulfilled' && gamingRes.value) {
+        const gamingData = gamingRes.value
         const macs = new Set<string>()
         const isGamingActive = Boolean(gamingData.is_active ?? gamingData.config?.enabled ?? gamingData.enabled)
         if (isGamingActive && Array.isArray(gamingData.config?.devices)) {
@@ -185,25 +213,36 @@ export default function Devices({ notify }: Props) {
         }
         setGamingDeviceMacs(macs)
       }
-      const wlMacs = new Set<string>()
-      if (whitelistData && Array.isArray(whitelistData.devices)) {
-        for (const wd of whitelistData.devices) {
-          if (wd?.enabled && wd.mac) wlMacs.add(wd.mac.toLowerCase())
+      if (whitelistRes.status === 'fulfilled' || devicesRes.status === 'fulfilled') {
+        const whitelistData = whitelistRes.status === 'fulfilled' ? whitelistRes.value : null
+        const devicesList = devicesRes.status === 'fulfilled' && Array.isArray(devicesRes.value?.devices)
+          ? devicesRes.value.devices
+          : null
+        const wlMacs = new Set<string>()
+        if (whitelistData && Array.isArray(whitelistData.devices)) {
+          for (const wd of whitelistData.devices) {
+            if (wd?.enabled && wd.mac) wlMacs.add(wd.mac.toLowerCase())
+          }
         }
-      }
-      if (Array.isArray(d?.devices)) {
-        for (const dev of d.devices) {
-          if (dev.is_whitelist && dev.mac) wlMacs.add(dev.mac.toLowerCase())
+        if (devicesList) {
+          for (const dev of devicesList) {
+            if (dev.is_whitelist && dev.mac) wlMacs.add(dev.mac.toLowerCase())
+          }
         }
+        setWhitelistDeviceMacs(wlMacs)
       }
-      setWhitelistDeviceMacs(wlMacs)
     } catch (e) {
-      if (mountedRef.current && !isBackground) {
+      if (mountedRef.current && !controller.signal.aborted && reqId === loadReqIdRef.current && !isBackground) {
         notify(e instanceof Error ? e.message : 'Ошибка загрузки устройств', true)
       }
     } finally {
-      loadInFlightRef.current = false
-      if (mountedRef.current) setLoading(false)
+      if (bgAbortRef.current === controller) {
+        bgAbortRef.current = null
+      }
+      if (reqId === loadReqIdRef.current) {
+        loadInFlightRef.current = false
+        if (mountedRef.current) setLoading(false)
+      }
     }
   }, [notify])
 
@@ -336,14 +375,14 @@ export default function Devices({ notify }: Props) {
     })
   }
 
-  const toggleSelect = (mac: string, on: boolean) => {
+  const toggleSelect = useCallback((mac: string, on: boolean) => {
     setSelected((prev) => {
       const next = new Set(prev)
       if (on) next.add(mac)
       else next.delete(mac)
       return next
     })
-  }
+  }, [])
 
   const handleSort = (col: SortColumn) => {
     if (sortCol === col) {
@@ -358,21 +397,28 @@ export default function Devices({ notify }: Props) {
     }
   }
 
-  const applyPolicy = async (macs: string[], policy_id: string) => {
-    if (!macs.length || !policy_id) return
+  useEffect(() => {
+    setOnlineLimit(DEVICES_PAGE)
+    setOfflineLimit(DEVICES_PAGE)
+  }, [filter, statusFilter, sortCol, sortAsc])
+
+  const applyPolicy = useCallback(async (macs: string[], policy_id: string): Promise<boolean> => {
+    if (!macs.length || !policy_id) return false
     setBusy(true)
     try {
       const data = await apiPost<{ applied: number; errors: string[] }>('devices/policy', { macs, policy_id })
       notify(`Policy applied to ${data.applied} device(s)${data.errors.length ? `, errors: ${data.errors.length}` : ''}`, data.errors.length > 0)
       load()
+      return true
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Error applying policy', true)
+      return false
     } finally {
       setBusy(false)
     }
-  }
+  }, [notify, load])
 
-  const applySpeed = async (macs: string[], kbps: number) => {
+  const applySpeed = useCallback(async (macs: string[], kbps: number) => {
     if (!macs.length) return
     setBusy(true)
     try {
@@ -385,9 +431,9 @@ export default function Devices({ notify }: Props) {
     } finally {
       setBusy(false)
     }
-  }
+  }, [notify, load])
 
-  const applyServer = async (ip: string, name: string, server: string) => {
+  const applyServer = useCallback(async (ip: string, name: string, server: string) => {
     setBusy(true)
     try {
       const data = await apiPost<{ applied: number }>('routing', {
@@ -400,15 +446,21 @@ export default function Devices({ notify }: Props) {
     } finally {
       setBusy(false)
     }
-  }
+  }, [notify, load])
 
-  const serverLabel = (id: string) => {
-    const s = servers.find((x) => x.id === id)
+  const serversById = useMemo(() => {
+    const map = new Map<string, ServerInfo>()
+    for (const s of servers) map.set(s.id, s)
+    return map
+  }, [servers])
+
+  const serverLabel = useCallback((id: string) => {
+    const s = serversById.get(id)
     if (!s) return id
     return s.ping_ms > 0 ? `${s.name} · ${s.ping_ms} ms` : `${s.name} · —`
-  }
+  }, [serversById])
 
-  const openDrModal = (d: DeviceInfo, assigned?: string) => {
+  const openDrModal = useCallback((d: DeviceInfo, assigned?: string) => {
     const entry = drMap[d.ip]
     setDrModal({
       ip: d.ip,
@@ -418,7 +470,11 @@ export default function Devices({ notify }: Props) {
       autoRestore: entry?.auto_restore ?? true,
       followWhitelist: entry?.follow_whitelist ?? true,
     })
-  }
+  }, [drMap])
+
+  const handleOpenSchedule = useCallback((d: DeviceInfo) => {
+    setScheduleTarget({ ip: d.ip, name: d.name })
+  }, [])
 
   const saveDr = async () => {
     if (!drModal) return
@@ -444,9 +500,11 @@ export default function Devices({ notify }: Props) {
 
   // Пакетные действия
   const handleBatchPolicyApply = async (policyId: string) => {
-    await applyPolicy([...selected], policyId)
-    setBatchPolicyOpen(false)
-    setSelected(new Set())
+    const ok = await applyPolicy([...selected], policyId)
+    if (ok) {
+      setBatchPolicyOpen(false)
+      setSelected(new Set())
+    }
   }
 
   const handleBatchServerApply = async (serverId: string) => {
@@ -563,7 +621,7 @@ export default function Devices({ notify }: Props) {
     return next
   }
 
-  const handleToggleZapret = async (ip: string, mac: string, enabled: boolean) => {
+  const handleToggleZapret = useCallback(async (ip: string, mac: string, enabled: boolean) => {
     const devKey = (mac || ip).toLowerCase()
     if (!devKey || zapretBusyKeysRef.current.has(devKey)) return
 
@@ -600,9 +658,9 @@ export default function Devices({ notify }: Props) {
         return next
       })
     }
-  }
+  }, [excludedZapretDevices, includedZapretDevices, zapretDeviceMode, notify])
 
-  const handleToggleGaming = async (mac: string, ip: string, enabled: boolean) => {
+  const handleToggleGaming = useCallback(async (mac: string, ip: string, enabled: boolean) => {
     const macLower = mac.toLowerCase()
     setGamingDeviceMacs((prev) => {
       const next = new Set(prev)
@@ -626,14 +684,23 @@ export default function Devices({ notify }: Props) {
       notify(enabled ? `🎮 Игровой режим включен для ${ip || mac}` : `⚪ Игровой режим выключен для ${ip || mac}`)
       window.dispatchEvent(new CustomEvent('xr:refresh-status'))
     } catch (e) {
+      setGamingDeviceMacs((prev) => {
+        const next = new Set(prev)
+        if (enabled) {
+          next.delete(macLower)
+        } else {
+          next.add(macLower)
+        }
+        return next
+      })
       notify(e instanceof Error ? e.message : 'Ошибка переключения игрового режима', true)
-      await load()
+      await load(false)
     } finally {
       setBusy(false)
     }
-  }
+  }, [devices, notify, load])
 
-  const handleToggleWhitelist = async (ip: string, mac: string, enabled: boolean) => {
+  const handleToggleWhitelist = useCallback(async (ip: string, mac: string, enabled: boolean) => {
     const macLower = mac.toLowerCase()
     setWhitelistDeviceMacs((prev) => {
       const next = new Set(prev)
@@ -658,12 +725,21 @@ export default function Devices({ notify }: Props) {
       )
       window.dispatchEvent(new CustomEvent('xr:refresh-status'))
     } catch (e) {
+      setWhitelistDeviceMacs((prev) => {
+        const next = new Set(prev)
+        if (enabled) {
+          next.delete(macLower)
+        } else {
+          next.add(macLower)
+        }
+        return next
+      })
       notify(e instanceof Error ? e.message : 'Ошибка переключения белого списка', true)
-      await load()
+      await load(false)
     } finally {
       setBusy(false)
     }
-  }
+  }, [notify, load])
 
   const isDeviceZapretActive = (d: DeviceInfo) => {
     if (!zapretGlobalEnabled) return false
@@ -736,7 +812,7 @@ export default function Devices({ notify }: Props) {
                 >
                   <span className="devices-pill-dot online" />
                   <span>В сети</span>
-                  <span className="devices-pill-count">{onlineTotal}</span>
+                  <span className="devices-pill-count tabular-nums">{onlineTotal}</span>
                 </button>
                 <button
                   type="button"
@@ -745,7 +821,7 @@ export default function Devices({ notify }: Props) {
                 >
                   <span className="devices-pill-dot offline" />
                   <span>Не в сети</span>
-                  <span className="devices-pill-count">{offlineTotal}</span>
+                  <span className="devices-pill-count tabular-nums">{offlineTotal}</span>
                 </button>
                 <button
                   type="button"
@@ -753,7 +829,7 @@ export default function Devices({ notify }: Props) {
                   onClick={() => setStatusFilter('all')}
                 >
                   <span>Все</span>
-                  <span className="devices-pill-count">{devices.length}</span>
+                  <span className="devices-pill-count tabular-nums">{devices.length}</span>
                 </button>
               </div>
 
@@ -774,7 +850,7 @@ export default function Devices({ notify }: Props) {
             <div className="devices-summary-text" style={{ display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' }}>
               <span>{onlineTotal} в сети / {offlineTotal} не в сети из {devices.length} устройств</span>
               {(totalDownBytes > 0 || totalUpBytes > 0) && (
-                <span style={{ fontFamily: 'Consolas, monospace', fontSize: 12, color: 'var(--accent)' }}>
+                <span className="tabular-nums" style={{ fontFamily: 'Consolas, monospace', fontSize: 12, color: 'var(--accent)' }}>
                   ⚡ Трафик: ↓ {fmtBytes(totalDownBytes)} · ↑ {fmtBytes(totalUpBytes)}
                 </span>
               )}
@@ -897,7 +973,7 @@ export default function Devices({ notify }: Props) {
                       </td>
                     </tr>
                   )}
-                  {sortedOnline.map((d) => (
+                  {sortedOnline.slice(0, onlineLimit).map((d) => (
                     <DeviceRow
                       key={d.mac}
                       d={d}
@@ -915,7 +991,7 @@ export default function Devices({ notify }: Props) {
                       applyServer={applyServer}
                       serverLabel={serverLabel}
                       openDrModal={openDrModal}
-                      onOpenSchedule={(d) => setScheduleTarget({ ip: d.ip, name: d.name })}
+                      onOpenSchedule={handleOpenSchedule}
                       zapretActive={isDeviceZapretActive(d)}
                       onToggleZapret={handleToggleZapret}
                       gamingActive={gamingDeviceMacs.has(d.mac.toLowerCase())}
@@ -925,6 +1001,20 @@ export default function Devices({ notify }: Props) {
                       onToggleWhitelist={handleToggleWhitelist}
                     />
                   ))}
+                  {sortedOnline.length > onlineLimit && (
+                    <tr>
+                      <td colSpan={11} style={{ textAlign: 'center', padding: '10px 14px' }}>
+                        <button
+                          type="button"
+                          className="btn sm ghost"
+                          data-testid="devices-show-more-online"
+                          onClick={() => setOnlineLimit((prev) => prev + DEVICES_PAGE)}
+                        >
+                          Показать ещё {Math.min(DEVICES_PAGE, sortedOnline.length - onlineLimit)} (осталось {sortedOnline.length - onlineLimit})
+                        </button>
+                      </td>
+                    </tr>
+                  )}
                 </>
               )}
 
@@ -954,7 +1044,7 @@ export default function Devices({ notify }: Props) {
                     </td>
                   </tr>
                   {offlineExpanded &&
-                    sortedOffline.map((d) => (
+                    sortedOffline.slice(0, offlineLimit).map((d) => (
                       <DeviceRow
                         key={d.mac}
                         d={d}
@@ -972,7 +1062,7 @@ export default function Devices({ notify }: Props) {
                         applyServer={applyServer}
                         serverLabel={serverLabel}
                         openDrModal={openDrModal}
-                        onOpenSchedule={(d) => setScheduleTarget({ ip: d.ip, name: d.name })}
+                        onOpenSchedule={handleOpenSchedule}
                         zapretActive={isDeviceZapretActive(d)}
                         onToggleZapret={handleToggleZapret}
                         gamingActive={gamingDeviceMacs.has(d.mac.toLowerCase())}
@@ -982,6 +1072,20 @@ export default function Devices({ notify }: Props) {
                         onToggleWhitelist={handleToggleWhitelist}
                       />
                     ))}
+                  {offlineExpanded && sortedOffline.length > offlineLimit && (
+                    <tr>
+                      <td colSpan={11} style={{ textAlign: 'center', padding: '10px 14px' }}>
+                        <button
+                          type="button"
+                          className="btn sm ghost"
+                          data-testid="devices-show-more-offline"
+                          onClick={() => setOfflineLimit((prev) => prev + DEVICES_PAGE)}
+                        >
+                          Показать ещё {Math.min(DEVICES_PAGE, sortedOffline.length - offlineLimit)} (осталось {sortedOffline.length - offlineLimit})
+                        </button>
+                      </td>
+                    </tr>
+                  )}
                 </>
               )}
 
@@ -1001,7 +1105,7 @@ export default function Devices({ notify }: Props) {
                       </td>
                     </tr>
                   )}
-                  {sortedOffline.map((d) => (
+                  {sortedOffline.slice(0, offlineLimit).map((d) => (
                     <DeviceRow
                       key={d.mac}
                       d={d}
@@ -1019,7 +1123,7 @@ export default function Devices({ notify }: Props) {
                       applyServer={applyServer}
                       serverLabel={serverLabel}
                       openDrModal={openDrModal}
-                      onOpenSchedule={(d) => setScheduleTarget({ ip: d.ip, name: d.name })}
+                      onOpenSchedule={handleOpenSchedule}
                       zapretActive={isDeviceZapretActive(d)}
                       onToggleZapret={handleToggleZapret}
                       gamingActive={gamingDeviceMacs.has(d.mac.toLowerCase())}
@@ -1029,6 +1133,20 @@ export default function Devices({ notify }: Props) {
                       onToggleWhitelist={handleToggleWhitelist}
                     />
                   ))}
+                  {sortedOffline.length > offlineLimit && (
+                    <tr>
+                      <td colSpan={11} style={{ textAlign: 'center', padding: '10px 14px' }}>
+                        <button
+                          type="button"
+                          className="btn sm ghost"
+                          data-testid="devices-show-more-offline"
+                          onClick={() => setOfflineLimit((prev) => prev + DEVICES_PAGE)}
+                        >
+                          Показать ещё {Math.min(DEVICES_PAGE, sortedOffline.length - offlineLimit)} (осталось {sortedOffline.length - offlineLimit})
+                        </button>
+                      </td>
+                    </tr>
+                  )}
                 </>
               )}
             </tbody>
@@ -1043,6 +1161,7 @@ export default function Devices({ notify }: Props) {
           <button
             type="button"
             className="floating-batch-btn"
+            disabled={busy}
             onClick={() => setBatchPolicyOpen(true)}
           >
             Сменить политику
@@ -1050,6 +1169,7 @@ export default function Devices({ notify }: Props) {
           <button
             type="button"
             className="floating-batch-btn"
+            disabled={busy}
             onClick={() => setBatchServerOpen(true)}
           >
             Сменить сервер
@@ -1057,6 +1177,7 @@ export default function Devices({ notify }: Props) {
           <button
             type="button"
             className="floating-batch-btn"
+            disabled={busy}
             onClick={() => handleBatchZapret(true)}
             data-testid="batch-zapret-on-btn"
           >
@@ -1065,6 +1186,7 @@ export default function Devices({ notify }: Props) {
           <button
             type="button"
             className="floating-batch-btn"
+            disabled={busy}
             onClick={() => handleBatchZapret(false)}
             data-testid="batch-zapret-off-btn"
           >
@@ -1073,6 +1195,7 @@ export default function Devices({ notify }: Props) {
           <button
             type="button"
             className="floating-batch-btn danger"
+            disabled={busy}
             onClick={handleBatchDelete}
           >
             Удалить
@@ -1147,6 +1270,7 @@ export default function Devices({ notify }: Props) {
           onClose={() => setDrModal(null)}
           onSave={saveDr}
           serverLabel={serverLabel}
+          notify={notify}
         />
       )}
 

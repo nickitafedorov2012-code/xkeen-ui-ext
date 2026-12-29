@@ -9,7 +9,7 @@ use super::firewall::{
     QueueSpec, DEFAULT_ZAPRET_HOSTS, NDM_IFSTATE_SCRIPT, NDM_NETFILTER_SCRIPT,
 };
 use crate::api::{api_err, api_ok, atomic_write_file};
-use crate::{config, log_w, routing, AppState};
+use crate::{config, routing, AppState};
 pub fn is_nfqws2_available() -> bool {
     (std::path::Path::new("/opt/zapret2/nfqws2").exists()
         || std::path::Path::new("/opt/sbin/nfqws2").exists()
@@ -118,7 +118,35 @@ pub fn is_zapret_5am_due(last_checked: Option<&str>, now: chrono::DateTime<chron
     }
 }
 
+static ZAPRET_UPDATE_RAM_CACHE: std::sync::RwLock<Option<(std::time::Instant, String, serde_json::Value)>> =
+    std::sync::RwLock::new(None);
+const ZAPRET_UPDATE_RAM_CACHE_TTL_SECS: u64 = 1800;
+
+/// Выполнение S51zapret с жёстким таймаутом 20с и `kill_on_drop(true)` (Atomicity #6).
+pub(super) async fn run_s51_zapret_bounded(
+    init_script: &str,
+    arg: &str,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(init_script);
+    cmd.arg(arg).kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("Таймаут выполнения {init_script} {arg} (20с)"),
+        )),
+    }
+}
+
 pub async fn check_zapret_update_core(state: &AppState, force: bool) -> Result<serde_json::Value, String> {
+    check_zapret_update_core_inner(state, force, true).await
+}
+
+async fn check_zapret_update_core_inner(
+    state: &AppState,
+    force: bool,
+    persist_to_config: bool,
+) -> Result<serde_json::Value, String> {
     let now = chrono::Local::now();
     let v1_inst = is_nfqws1_available();
     let v2_inst = is_nfqws2_available();
@@ -147,6 +175,18 @@ pub async fn check_zapret_update_core(state: &AppState, force: bool) -> Result<s
     } else {
         "• Классический движок Zapret 1 (nfqws v72.13): проверенная десинхронизация fake,split2 / disorder2 с минимальным потреблением RAM.\n• Доступно переключение на движок Zapret 2 (nfqws2 + Lua) в 1 клик."
     };
+
+    if !force && !persist_to_config {
+        if let Ok(guard) = ZAPRET_UPDATE_RAM_CACHE.read() {
+            if let Some((cached_at, cached_eng, val)) = guard.as_ref() {
+                if cached_eng == &engine
+                    && cached_at.elapsed().as_secs() < ZAPRET_UPDATE_RAM_CACHE_TTL_SECS
+                {
+                    return Ok(val.clone());
+                }
+            }
+        }
+    }
 
     let is_due = is_zapret_5am_due(last_checked.as_deref(), now);
 
@@ -256,13 +296,15 @@ pub async fn check_zapret_update_core(state: &AppState, force: bool) -> Result<s
         final_latest
     };
 
-    let _ = state
-        .update_config(|cfg| {
-            cfg.zapret.last_update_check = Some(now_str.clone());
-            cfg.zapret.update_available = update_available;
-            cfg.zapret.latest_version = Some(display_latest.clone());
-        })
-        .await;
+    if persist_to_config {
+        let _ = state
+            .update_config(|cfg| {
+                cfg.zapret.last_update_check = Some(now_str.clone());
+                cfg.zapret.update_available = update_available;
+                cfg.zapret.latest_version = Some(display_latest.clone());
+            })
+            .await;
+    }
 
     let label = if engine == "v2" {
         format!("Zapret 2 {cur_ver}")
@@ -270,7 +312,7 @@ pub async fn check_zapret_update_core(state: &AppState, force: bool) -> Result<s
         format!("Zapret 1 {cur_ver}")
     };
 
-    Ok(json!({
+    let result = json!({
         "current_engine": engine,
         "current_version": cur_ver,
         "label": label,
@@ -281,7 +323,11 @@ pub async fn check_zapret_update_core(state: &AppState, force: bool) -> Result<s
         "v2_installed": v2_inst,
         "notes": fetched_notes.unwrap_or_else(|| default_notes.to_string()),
         "last_check": now_str,
-    }))
+    });
+    if let Ok(mut guard) = ZAPRET_UPDATE_RAM_CACHE.write() {
+        *guard = Some((std::time::Instant::now(), engine, result.clone()));
+    }
+    Ok(result)
 }
 
 pub async fn check_zapret_update_route(
@@ -289,7 +335,8 @@ pub async fn check_zapret_update_route(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let force = query.get("force").map(|v| v == "1" || v == "true").unwrap_or(false);
-    match check_zapret_update_core(&state, force).await {
+    // Desync #1 (Flash Protection): GET-маршрут не пишет config.json на флеш — кэширует результат в RAM
+    match check_zapret_update_core_inner(&state, force, false).await {
         Ok(data) => api_ok(data),
         Err(e) => api_err(e),
     }
@@ -511,154 +558,10 @@ pub fn convert_lua_to_legacy_desync(args: &str) -> String {
     }
 }
 
-pub fn build_nfqws_args_with_desync(cfg: &crate::config::ZapretConfig, custom_desync: Option<&str>) -> (String, bool) {
-    let mut profiles: Vec<String> = Vec::new();
-
-    let default_yt_desync = if cfg.aggressive_dpi {
-        "--dpi-desync=fake,split2 --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=ts,md5sig --dpi-desync-cutoff=d4"
-    } else {
-        "--dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4"
-    };
-    let yt_desync = custom_desync.unwrap_or(default_yt_desync);
-
-    // YouTube profile (TCP 80/443) - fake,split2 at pos 1 with repeats=6 and ts (TCP timestamp) fooling reliably bypasses TSPU inspection
-    if cfg.youtube_turbo || cfg.hybrid_youtube || cfg.smart_tv_mode {
-        let yt_domains = if cfg.smart_tv_mode {
-            "googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,redirector.googlevideo.com,manifest.googlevideo.com,gvt1.com,play.google.com"
-        } else {
-            "googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com"
-        };
-        profiles.push(format!(
-            "--filter-tcp=80,443 --hostlist-domains={yt_domains} {yt_desync}"
-        ));
-    }
-
-    // Discord Web/Chat profile - fake,split2 with ts fooling for TLS 1.3
-    if cfg.hybrid_discord {
-        let dc_default = if cfg.aggressive_dpi {
-            "--dpi-desync=fake,split2 --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=ts,md5sig --dpi-desync-cutoff=d4"
-        } else {
-            "--dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4"
-        };
-        let dc_desync = custom_desync.unwrap_or(dc_default);
-        profiles.push(format!(
-            "--filter-tcp=80,443 --hostlist-domains=discord.com,discord.gg,discordapp.com,discordapp.net,discord.media,discord-attachments-uploads-prd.storage.googleapis.com,dis.gd,discord-activities.com {dc_desync}"
-        ));
-    }
-
-    // Discord Voice UDP profile
-    if cfg.discord_voice_udp {
-        profiles.push("--filter-udp=50000-65535 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-repeats=6".to_string());
-    }
-
-    // General Web Hostlist profile (включает универсальный хостлист, GitHub, торренты, 18+ и пользовательские сайты)
-    let has_active_custom = cfg.custom_entries.iter().any(|e| e.enabled);
-    if cfg.general_bypass || cfg.bypass_github || cfg.bypass_torrents || cfg.bypass_adult || cfg.community_hostlist_enabled || has_active_custom {
-        let gen_default = if cfg.aggressive_dpi {
-            "--dpi-desync=fake,split2 --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=6 --dpi-desync-fooling=ts,md5sig --dpi-desync-cutoff=d4"
-        } else {
-            "--dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4"
-        };
-        let gen_desync = custom_desync.unwrap_or(gen_default);
-        profiles.push(format!(
-            "--filter-tcp=80,443 --hostlist=/opt/etc/zapret/zapret-hosts.txt {gen_desync}"
-        ));
-    }
-
-    // If no specific profiles enabled, provide safe basic profile
-    if profiles.is_empty() {
-        let fallback_desync = custom_desync.unwrap_or("--dpi-desync=fake,split2 --dpi-desync-split-pos=1 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-cutoff=d4");
-        profiles.push(format!("--filter-tcp=80,443 --hostlist-domains=googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,discord.com,discord.gg,discordapp.com {}", fallback_desync));
-    }
-
-    let args = format!(
-        "--daemon --qnum=200 --dpi-desync-fwmark=0x{:x} {}",
-        crate::system::FWMARK_ZAPRET,
-        profiles.join(" --new ")
-    );
-    let voice_enabled = cfg.discord_voice_udp;
-    (args, voice_enabled)
-}
-
-pub fn build_nfqws_args(cfg: &crate::config::ZapretConfig) -> (String, bool) {
-    build_nfqws_args_with_desync(cfg, None)
-}
-
-/// Генератор аргументов zapret2 (nfqws2 с рантаймом Lua, --payload и --lua-desync)
-pub fn build_nfqws2_args_with_desync(cfg: &crate::config::ZapretConfig, custom_desync: Option<&str>) -> (String, bool) {
-    let mut profiles: Vec<String> = Vec::new();
-
-    let default_fake_desync = if cfg.aggressive_dpi {
-        "--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid:tcp_ts_up:seqovl=5:tcp_ack=-66000 --lua-desync=multisplit:pos=1,midsld"
-    } else if cfg.youtube_turbo || cfg.smart_tv_mode {
-        "--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid:tcp_ts_up --lua-desync=multisplit:pos=1,midsld"
-    } else {
-        "--lua-desync=fake:blob=fake_default_tls --lua-desync=multisplit:pos=1"
-    };
-    let fake_desync = custom_desync.unwrap_or(default_fake_desync);
-
-    // YouTube profile (TCP 80/443) - Fake ClientHello + multisplit desync с рандомизацией и ранняя отсечка -d10
-    if cfg.youtube_turbo || cfg.hybrid_youtube || cfg.smart_tv_mode {
-        let yt_domains = if cfg.smart_tv_mode {
-            "googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,redirector.googlevideo.com,manifest.googlevideo.com,gvt1.com,play.google.com"
-        } else {
-            "googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com"
-        };
-        profiles.push(format!(
-            "--filter-tcp=80,443 --filter-l7=tls,http --hostlist-domains={yt_domains} --out-range=-d10 --payload=tls_client_hello {fake_desync}"
-        ));
-    }
-
-    // Discord Web/Chat profile (TCP 80/443)
-    if cfg.hybrid_discord {
-        let dc_default = if cfg.aggressive_dpi {
-            "--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid:tcp_ts_up:seqovl=5:tcp_ack=-66000 --lua-desync=multisplit:pos=1,midsld"
-        } else {
-            "--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid:tcp_ts_up --lua-desync=multisplit:pos=1,midsld"
-        };
-        let dc_desync = custom_desync.unwrap_or(dc_default);
-        profiles.push(format!(
-            "--filter-tcp=80,443 --filter-l7=tls,http --hostlist-domains=discord.com,discord.gg,discordapp.com,discordapp.net,discord.media,discord-attachments-uploads-prd.storage.googleapis.com,dis.gd,discord-activities.com --out-range=-d10 --payload=tls_client_hello {dc_desync}"
-        ));
-    }
-
-    // Discord Voice UDP profile (перехват голосовых каналов UDP 50000:65535, фейковые пакеты для STUN и IP Discovery)
-    if cfg.discord_voice_udp {
-        profiles.push("--filter-udp=50000-65535 --filter-l7=discord,stun --payload=discord_ip_discovery,stun --lua-desync=fake:blob=0x00000000:repeats=4".to_string());
-    }
-
-    // General Web Hostlist profile (общий файл zapret-hosts.txt)
-    let has_active_custom = cfg.custom_entries.iter().any(|e| e.enabled);
-    if cfg.general_bypass || cfg.bypass_github || cfg.bypass_torrents || cfg.bypass_adult || cfg.community_hostlist_enabled || has_active_custom {
-        let gen_default = if cfg.aggressive_dpi {
-            "--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid:tcp_ts_up:seqovl=5:tcp_ack=-66000 --lua-desync=multisplit:pos=1,midsld"
-        } else {
-            "--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid:tcp_ts_up --lua-desync=multisplit:pos=1"
-        };
-        let desync_args = custom_desync.unwrap_or(gen_default);
-        profiles.push(format!(
-            "--filter-tcp=80,443 --filter-l7=tls,http --hostlist=/opt/etc/zapret/zapret-hosts.txt --out-range=-d10 --payload=tls_client_hello {desync_args}"
-        ));
-    }
-
-    // Базовый безопасный профиль по умолчанию, если ничего не выбрано
-    if profiles.is_empty() {
-        let fallback_desync = custom_desync.unwrap_or("--lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6:tls_mod=rnd,dupsid:tcp_ts_up --lua-desync=multisplit:pos=1");
-        profiles.push(format!("--filter-tcp=80,443 --filter-l7=tls,http --hostlist-domains=googlevideo.com,youtube.com,ytimg.com,ggpht.com,youtu.be,yt.be,youtube-nocookie.com,discord.com,discord.gg,discordapp.com --out-range=-d10 --payload=tls_client_hello {}", fallback_desync));
-    }
-
-    let args = format!(
-        "--daemon --qnum=200 --dpi-desync-fwmark=0x{:x} {}",
-        crate::system::FWMARK_ZAPRET,
-        profiles.join(" --new ")
-    );
-    let voice_enabled = cfg.discord_voice_udp;
-    (args, voice_enabled)
-}
-
-pub fn build_nfqws2_args(cfg: &crate::config::ZapretConfig) -> (String, bool) {
-    build_nfqws2_args_with_desync(cfg, None)
-}
+#[cfg(test)]
+pub use crate::shared_utils::{
+    build_nfqws2_args, build_nfqws_args_with_desync, zapret_conf_adguard_flag,
+};
 
 pub const ZAPRET_HOSTS_MANAGED_BEGIN: &str = "# --- START XKEEN ROUTE DYNAMIC HOSTS ---";
 pub const ZAPRET_HOSTS_MANAGED_END: &str = "# --- END XKEEN ROUTE DYNAMIC HOSTS ---";
@@ -833,6 +736,23 @@ fn is_safe_arg_value(val: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ',' | ':' | '/' | '=' | '@' | '+' | '-'))
 }
 
+fn is_zapret_file_path_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--hostlist" | "--hostlist-exclude" | "--hostlist-auto" | "--ipset" | "--ipset-exclude"
+    )
+}
+
+fn is_safe_zapret_file_path(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed.starts_with("/opt/etc/zapret/")
+        && trimmed.len() > "/opt/etc/zapret/".len()
+        && !trimmed.contains("..")
+        && !trimmed.contains('\\')
+        && !trimmed.contains('\0')
+        && is_safe_arg_value(trimmed)
+}
+
 pub fn validate_custom_args(args: &str) -> Result<(), String> {
     for ch in args.chars() {
         if matches!(
@@ -867,10 +787,10 @@ pub fn validate_custom_args(args: &str) -> Result<(), String> {
         }
     }
 
-    let mut expect_value = false;
+    let mut expect_value_for: Option<&str> = None;
     for token in args.split_whitespace() {
         if token.starts_with('-') {
-            expect_value = false;
+            expect_value_for = None;
             let (flag, val_opt) = match token.split_once('=') {
                 Some((f, v)) => (f, Some(v)),
                 None => (token, None),
@@ -884,14 +804,23 @@ pub fn validate_custom_args(args: &str) -> Result<(), String> {
                 if !is_safe_arg_value(v) {
                     return Err(format!("Недопустимое значение флага '{flag}': '{v}'"));
                 }
+                if is_zapret_file_path_flag(flag) && !is_safe_zapret_file_path(v) {
+                    return Err(format!(
+                        "Недопустимый путь для флага '{flag}': '{v}'. Разрешены только файлы внутри /opt/etc/zapret/ без '..'"
+                    ));
+                }
             } else if flag != "--new" {
-                expect_value = true;
+                expect_value_for = Some(flag);
             }
-        } else if expect_value {
+        } else if let Some(flag) = expect_value_for.take() {
             if !is_safe_arg_value(token) {
                 return Err(format!("Недопустимое значение параметра Zapret: '{token}'"));
             }
-            expect_value = false;
+            if is_zapret_file_path_flag(flag) && !is_safe_zapret_file_path(token) {
+                return Err(format!(
+                    "Недопустимый путь для флага '{flag}': '{token}'. Разрешены только файлы внутри /opt/etc/zapret/ без '..'"
+                ));
+            }
         } else {
             return Err(format!(
                 "Недопустимый позиционный аргумент в custom_args Zapret: '{token}'"
@@ -963,7 +892,17 @@ pub fn validate_zapret_conf(content: &str) -> Result<(), String> {
                         return Err(format!("Недопустимое значение в EXCLUDED_MACS: '{mac}'. Разрешены только MAC-адреса формата 00:11:22:33:44:55"));
                     }
                 }
-            } else if k != "DISCORD_VOICE_ENABLED" && k != "BLOCK_QUIC" && k != "SMART_TV_MODE" && k != "ADGUARD_ENABLED" {
+            } else if matches!(
+                k,
+                "DISCORD_VOICE_ENABLED" | "BLOCK_QUIC" | "SMART_TV_MODE" | "ADGUARD_ENABLED"
+            ) {
+                let clean_val = val.trim().trim_matches('"').trim_matches('\'');
+                if !matches!(clean_val, "0" | "1") {
+                    return Err(format!(
+                        "Недопустимое значение {k}: '{clean_val}'. Разрешены только \"0\" или \"1\""
+                    ));
+                }
+            } else {
                 return Err(format!("Неизвестный параметр в zapret.conf: '{k}'. Разрешены только ZAPRET_ENGINE, NFQWS_ARGS, DISCORD_VOICE_ENABLED, BLOCK_QUIC, SMART_TV_MODE, DEVICE_MODE, INCLUDED_IPS, INCLUDED_MACS, EXCLUDED_IPS, EXCLUDED_MACS, ADGUARD_ENABLED"));
             }
         } else {
@@ -971,12 +910,6 @@ pub fn validate_zapret_conf(content: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Флаг ADGUARD_ENABLED для zapret.conf (баг 31): AdGuard «активен», только если интеграция включена
-/// в конфиге или процесс AdGuardHome реально работает. Одно наличие init-скрипта ничего не значит.
-pub fn zapret_conf_adguard_flag(integration_enabled: bool, process_running: bool, _installed: bool) -> bool {
-    integration_enabled || process_running
 }
 
 pub async fn sync_zapret_files(cfg: &crate::config::ZapretConfig) -> Result<(), String> {
@@ -1194,18 +1127,23 @@ pub async fn get_zapret_status(State(state): State<AppState>) -> Response {
     }
 
     let autostart = if installed {
-        tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("[ -x /opt/etc/init.d/S51zapret ]")
-            .output()
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::metadata("/opt/etc/init.d/S51zapret")
+                .await
+                .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            std::path::Path::new("/opt/etc/init.d/S51zapret").exists()
+        }
     } else {
         false
     };
 
-    let mut iptables_active = tokio::process::Command::new("sh")
+    let iptables_active = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(format!("({ipt} -t mangle -S POSTROUTING 2>/dev/null | grep -q zapret || {ipt} -t mangle -S PREROUTING 2>/dev/null | grep -q zapret) && {ipt} -t mangle -nL zapret 2>/dev/null | grep -q NFQUEUE", ipt = crate::system::iptables_cmd_str()))
         .output()
@@ -1218,15 +1156,9 @@ pub async fn get_zapret_status(State(state): State<AppState>) -> Response {
 
     let cfg = state.config.read().await.clone();
 
-    // Z-05: GET-эндпоинт стал строго read-only — убирать процессы здесь нельзя:
-    // поллинг каждые 10с и мутации в идемпотентном GET — источник гонок со стартом.
-    // Чисткой осиротевшего процесса при выключенной службе занимается watchdog.
-    if !cfg.zapret.enabled {
-        running = false;
-        iptables_active = false;
-        pid = None;
-        cmdline = None;
-    }
+    // Z-05 + Desync #6: GET-эндпоинт строго read-only и не маскирует реальное состояние
+    // осиротевшего процесса/правил — отдаёт фактические running/iptables_active + флаг orphaned.
+    let orphaned = !cfg.zapret.enabled && (running || iptables_active);
 
     // Определение текущего пресета
     let check_str = cmdline.as_deref().or(config_content.as_deref()).unwrap_or("");
@@ -1314,6 +1246,7 @@ pub async fn get_zapret_status(State(state): State<AppState>) -> Response {
     api_ok(json!({
         "installed": installed,
         "running": running,
+        "orphaned": orphaned,
         "pid": pid,
         "autostart": autostart,
         "iptables_active": iptables_active,
@@ -1562,7 +1495,19 @@ impl ZapretFilesSnapshot {
         for (path, content) in &self.entries {
             match content {
                 Some(data) => {
-                    let _ = atomic_write_file(path, data).await;
+                    if atomic_write_file(path, data).await.is_ok() {
+                        #[cfg(unix)]
+                        {
+                            let p_str = path.to_string_lossy();
+                            if p_str.ends_with("S51zapret") || p_str.ends_with(".sh") {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    path,
+                                    std::fs::Permissions::from_mode(0o755),
+                                );
+                            }
+                        }
+                    }
                 }
                 None => {
                     let _ = tokio::fs::remove_file(path).await;
@@ -1660,14 +1605,18 @@ pub async fn apply_zapret_preset_action(
         .await;
         let is_running = crate::zapret::find_our_zapret_pid().await.is_some();
         if is_running && !_cfg.zapret.enabled {
-            let _ = tokio::process::Command::new("/opt/etc/init.d/S51zapret").arg("stop").output().await;
+            let _ = run_s51_zapret_bounded("/opt/etc/init.d/S51zapret", "stop").await;
         } else if _cfg.zapret.enabled {
             let cmd_arg = if is_running { "restart" } else { "start" };
-            if let Ok(out) = tokio::process::Command::new("/opt/etc/init.d/S51zapret").arg(cmd_arg).output().await {
-                if !out.status.success() {
+            match run_s51_zapret_bounded("/opt/etc/init.d/S51zapret", cmd_arg).await {
+                Ok(out) if !out.status.success() => {
                     let err_msg = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
                     return Err(format!("Ошибка перезапуска Zapret при применении пресета '{p}':\n{}", err_msg.trim()));
                 }
+                Err(e) => {
+                    return Err(format!("Ошибка запуска S51zapret при применении пресета '{p}': {e}"));
+                }
+                Ok(_) => {}
             }
         }
     }
@@ -1705,9 +1654,7 @@ pub async fn zapret_set_enabled_core(state: &AppState, enabled: bool) -> Result<
             // Освобождаем файловый lockdir перед вызовом S51zapret (иначе self-deadlock на PID панели)
             guard.release_fs_lock();
 
-            let out = tokio::process::Command::new(init_script)
-                .arg("start")
-                .output()
+            let out = run_s51_zapret_bounded(init_script, "start")
                 .await
                 .map_err(|e| {
                     crate::zapret::set_zapret_disabled_marker();
@@ -1731,7 +1678,7 @@ pub async fn zapret_set_enabled_core(state: &AppState, enabled: bool) -> Result<
                 crate::zapret::ZapretOperationState::Stopping,
             )
             .await;
-            let _ = tokio::process::Command::new(init_script).arg("stop").output().await;
+            let _ = run_s51_zapret_bounded(init_script, "stop").await;
             return Err(e);
         }
         let cur_cfg = state.config.read().await.clone();
@@ -1741,6 +1688,7 @@ pub async fn zapret_set_enabled_core(state: &AppState, enabled: bool) -> Result<
         }
         Ok("🟢 Служба Zapret запущена".to_string())
     } else {
+        super::diagnostics::flush_zapret_saved_bytes(state).await;
         // Баг 58: сначала транзакционно обновляем конфиг и reload Mihomo (без zapret_lock — порядок I3)
         persist_zapret_enabled_strict(state, false).await?;
         let mut guard = crate::zapret::ZapretLockGuard::acquire(
@@ -1754,7 +1702,7 @@ pub async fn zapret_set_enabled_core(state: &AppState, enabled: bool) -> Result<
         let zcfg = state.config.read().await.zapret.clone();
         let _ = sync_zapret_files_with_config_path(&zcfg, &state.config_path).await;
         guard.release_fs_lock();
-        let _ = tokio::process::Command::new(init_script).arg("stop").output().await;
+        let _ = run_s51_zapret_bounded(init_script, "stop").await;
         Ok("⚪ Служба Zapret остановлена".to_string())
     }
 }
@@ -1790,27 +1738,6 @@ pub async fn apply_zapret_conf_save(
     // Сохраняем и перезагружаем ядро Mihomo атомарно
     tx.commit_and_reload().await?;
     Ok(new_cfg)
-}
-
-pub async fn persist_zapret_enabled_with_routing(state: &AppState, enabled: bool) -> Result<(), String> {
-    async fn attempt(state: &AppState, enabled: bool, reload: bool) -> Result<(), String> {
-        let mut tx = crate::transaction::ConfigTx::begin(state).await?;
-        tx.config_mut().zapret.enabled = enabled;
-        let raw = tx.read_yaml().await?;
-        let prepared = routing::ensure_default_routing_rules(&raw, tx.config());
-        let (new_yaml, _) = routing::apply_routing(&prepared, tx.config())?;
-        tx.set_yaml(new_yaml)?;
-        if reload {
-            tx.commit_and_reload().await
-        } else {
-            tx.commit_without_reload().await
-        }
-    }
-    if let Err(e) = attempt(state, enabled, true).await {
-        log_w!("[ZAPRET] Reload Mihomo не удался ({e}) — сохраняю конфигурацию без reload");
-        attempt(state, enabled, false).await?;
-    }
-    Ok(())
 }
 
 /// Shell-скрипт параллельной проверки YouTube/Discord напрямую и через прокси Mihomo (кнопка «Проверка DPI»).
@@ -1986,6 +1913,27 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_bug_010_validate_zapret_conf_booleans_and_custom_args_paths() {
+        // Boolean flags in zapret.conf must strictly accept only "0" or "1"
+        assert!(validate_zapret_conf("BLOCK_QUIC=\"0\"\nDISCORD_VOICE_ENABLED=\"1\"\nSMART_TV_MODE=\"0\"\nADGUARD_ENABLED=\"1\"\n").is_ok());
+        assert!(validate_zapret_conf("BLOCK_QUIC=\"2\"\n").is_err());
+        assert!(validate_zapret_conf("BLOCK_QUIC=\"1; id\"\n").is_err());
+        assert!(validate_zapret_conf("DISCORD_VOICE_ENABLED=\"true\"\n").is_err());
+        assert!(validate_zapret_conf("SMART_TV_MODE=\"$(id)\"\n").is_err());
+        assert!(validate_zapret_conf("ADGUARD_ENABLED=\"yes\"\n").is_err());
+
+        // File path flags in custom_args must strictly stay inside /opt/etc/zapret/ without '..'
+        assert!(validate_custom_args("--hostlist=/opt/etc/zapret/zapret-hosts.txt --dpi-desync=fake").is_ok());
+        assert!(validate_custom_args("--hostlist /opt/etc/zapret/custom.txt --dpi-desync=fake").is_ok());
+        assert!(validate_custom_args("--hostlist=/etc/passwd").is_err());
+        assert!(validate_custom_args("--hostlist /etc/shadow").is_err());
+        assert!(validate_custom_args("--hostlist-exclude=/opt/etc/zapret/../../etc/passwd").is_err());
+        assert!(validate_custom_args("--ipset=/tmp/evil.txt").is_err());
+        assert!(validate_custom_args("--ipset-exclude=/opt/etc/zapret/../secret").is_err());
+        assert!(validate_custom_args("--hostlist-auto=/var/log/syslog").is_err());
     }
 }
 

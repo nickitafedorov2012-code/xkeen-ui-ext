@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
 import { copyToClipboard as safeCopyToClipboard } from '../utils/clipboard'
 import type { XboxDnsCheckResponse, XboxDnsStatusResponse, XboxDnsServerInfo } from '../types'
@@ -40,33 +40,56 @@ export default function XboxDns({ notify }: XboxDnsProps) {
   const [activeGuide, setActiveGuide] = useState<GuideDevice>('xbox')
   const [copiedItem, setCopiedItem] = useState<string | null>(null)
   const [applyingKeenetic, setApplyingKeenetic] = useState(false)
+  const mountedRef = useRef(true)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const loadControllerRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      loadControllerRef.current?.abort()
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
 
   const loadStatus = useCallback(async () => {
+    loadControllerRef.current?.abort()
+    const controller = new AbortController()
+    loadControllerRef.current = controller
     setLoading(true)
     try {
-      const res = await apiGet<XboxDnsStatusResponse>('xbox-dns/status')
+      const res = await apiGet<XboxDnsStatusResponse>('xbox-dns/status', controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) return
       setStatus(res)
-    } catch (e: any) {
+    } catch (e: unknown) {
+      if (!mountedRef.current || controller.signal.aborted) return
       notify(e instanceof Error ? e.message : 'Ошибка загрузки статуса Xbox DNS', true)
     } finally {
-      setLoading(false)
+      if (mountedRef.current && !controller.signal.aborted) setLoading(false)
     }
   }, [notify])
 
   useEffect(() => {
-    loadStatus()
+    void loadStatus()
   }, [loadStatus])
 
   const handleCheckDns = async () => {
     setChecking(true)
     try {
       const res = await apiPost<XboxDnsCheckResponse>('xbox-dns/check', {})
+      if (!mountedRef.current) return
       setCheckResults(res)
       notify('Диагностика DNS-серверов успешно завершена')
-    } catch (e: any) {
-      notify('Ошибка проверки серверов DNS: ' + (e?.message || e), true)
+    } catch (e: unknown) {
+      if (!mountedRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      notify('Ошибка проверки серверов DNS: ' + msg, true)
     } finally {
-      setChecking(false)
+      if (mountedRef.current) setChecking(false)
     }
   }
 
@@ -77,20 +100,27 @@ export default function XboxDns({ notify }: XboxDnsProps) {
         'xbox-dns/apply-keenetic',
         {}
       )
-      notify(res?.message || `✓ Применено ${res?.applied || 3} доменов на IP ${res?.dns_ip || '188.68.214.130'}`)
-    } catch (e: any) {
+      if (!mountedRef.current) return
+      notify(res?.message || `✓ Применено ${res?.applied || 3} доменов на IP ${res?.dns_ip || '—'}`)
+    } catch (e: unknown) {
+      if (!mountedRef.current) return
       notify(e instanceof Error ? e.message : 'Ошибка применения правил на Keenetic', true)
     } finally {
-      setApplyingKeenetic(false)
+      if (mountedRef.current) setApplyingKeenetic(false)
     }
   }
 
   const copyToClipboard = async (text: string, label: string) => {
     const ok = await safeCopyToClipboard(text)
+    if (!mountedRef.current) return
     if (ok) {
       setCopiedItem(label)
       notify(`Скопировано в буфер: ${text}`)
-      setTimeout(() => setCopiedItem(null), 2500)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null
+        if (mountedRef.current) setCopiedItem(null)
+      }, 2500)
     } else {
       notify('Не удалось скопировать в буфер обмена', true)
     }
@@ -324,7 +354,7 @@ export default function XboxDns({ notify }: XboxDnsProps) {
                 >
                   {checkRes.reachable ? (
                     <span>
-                      ⚡ Задержка ответа: <b>{checkRes.latency_ms ?? 0} мс</b> · Реверс-прокси: <code>{checkRes.resolved_ips?.[0] || '188.68.214.130'}</code>
+                      ⚡ Задержка ответа: <b>{checkRes.latency_ms ?? 0} мс</b> · Реверс-прокси: <code>{checkRes.resolved_ips?.[0] || '—'}</code>
                     </span>
                   ) : (
                     <span style={{ color: '#ef4444' }}>

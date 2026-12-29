@@ -46,6 +46,8 @@ pub fn random_hex(len_bytes: usize) -> String {
 
 static REVOKED_TOKENS_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 static REVOKED_TOKENS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+static REVOKED_TOKENS_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REVOKED_TMP_COUNTER: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
 /// Инициализация постоянного хранилища отозванных токенов на диске (баг 93)
 pub fn init_revoked_tokens_storage(path: &Path) {
@@ -88,7 +90,8 @@ pub fn persist_revoked_tokens_to(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp_path = path.with_extension("tmp");
+    let seq = REVOKED_TMP_COUNTER.fetch_add(1, portable_atomic::Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -96,18 +99,24 @@ pub fn persist_revoked_tokens_to(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&tmp_path)?;
-    file.write_all(&json_bytes)?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&json_bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, path)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    std::fs::rename(&tmp_path, path)
+    write_res
 }
 
-fn revoke_token_in_memory(token: &str) -> Option<(std::path::PathBuf, std::collections::HashMap<String, u64>)> {
+fn revoke_token_in_memory(token: &str) -> Option<std::path::PathBuf> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -131,13 +140,20 @@ fn revoke_token_in_memory(token: &str) -> Option<(std::path::PathBuf, std::colle
     map.insert(token.to_string(), exp);
 
     let p_guard = REVOKED_TOKENS_PATH.lock().unwrap_or_else(|e| e.into_inner());
-    p_guard.as_ref().map(|path| (path.clone(), map.clone()))
+    p_guard.clone()
 }
 
 /// Асинхронная инвалидация токена с выносом блокирующего fsync на `spawn_blocking`.
 pub async fn revoke_token_async(token: String) {
-    if let Some((path, snapshot)) = revoke_token_in_memory(&token) {
+    if let Some(path) = revoke_token_in_memory(&token) {
         let _ = tokio::task::spawn_blocking(move || {
+            let _persist_guard = REVOKED_TOKENS_PERSIST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let snapshot = {
+                let guard = REVOKED_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone().unwrap_or_default()
+            };
             let _ = persist_revoked_tokens_to(&path, &snapshot);
         })
         .await;
@@ -164,6 +180,8 @@ pub fn is_token_revoked(token: &str) -> bool {
     false
 }
 
+pub const MAX_FAILED_LOGIN_IPS: usize = 2048;
+
 /// Проверка и атомарное резервирование попытки входа (защита от race condition при параллельных запросах, баг 92)
 pub fn check_and_reserve_rate_limit(ip: IpAddr) -> bool {
     let now = std::time::SystemTime::now()
@@ -178,6 +196,19 @@ pub fn check_and_reserve_rate_limit(ip: IpAddr) -> bool {
         attempts.retain(|&ts| now.saturating_sub(ts) < 60);
         !attempts.is_empty()
     });
+
+    // Жёсткий лимит уникальных IP (защита RAM роутера при распределённом переборе)
+    if !map.contains_key(&ip) && map.len() >= MAX_FAILED_LOGIN_IPS {
+        let excess = map.len() - MAX_FAILED_LOGIN_IPS + 1;
+        let mut by_age: Vec<(IpAddr, u64)> = map
+            .iter()
+            .map(|(&k, v)| (k, v.iter().copied().max().unwrap_or(0)))
+            .collect();
+        by_age.sort_by_key(|&(_, ts)| ts);
+        for (old_ip, _) in by_age.into_iter().take(excess) {
+            map.remove(&old_ip);
+        }
+    }
 
     let list = map.entry(ip).or_default();
     if list.len() >= 5 {
@@ -824,6 +855,7 @@ pub async fn auth_middleware(
         || path == "/api/flow/extension.zip";
     let is_token_exempt = path == "/api/auth/login"
         || path == "/api/auth/status"
+        || path == "/api/health"
         || is_early_public;
 
     if !is_protected && !is_early_public {
@@ -1036,7 +1068,14 @@ mod tests {
     static REVOKED_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn revoke_token(token: &str) {
-        if let Some((path, snapshot)) = revoke_token_in_memory(token) {
+        if let Some(path) = revoke_token_in_memory(token) {
+            let _persist_guard = REVOKED_TOKENS_PERSIST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let snapshot = {
+                let guard = REVOKED_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone().unwrap_or_default()
+            };
             let _ = persist_revoked_tokens_to(&path, &snapshot);
         }
     }
@@ -1534,5 +1573,62 @@ mod tests {
         assert!(ws_ok.starts_with("HTTP/1.1 200"), "WS with trusted Origin must pass middleware: {ws_ok}");
 
         server.abort();
+    }
+
+    #[test]
+    fn regression_desync_failed_login_attempts_ip_cap() {
+        {
+            let mut guard = FAILED_LOGIN_ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(HashMap::new());
+        }
+        for i in 0..(MAX_FAILED_LOGIN_IPS + 20) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            let _ = check_and_reserve_rate_limit(ip);
+        }
+        let len = FAILED_LOGIN_ATTEMPTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(len <= MAX_FAILED_LOGIN_IPS, "FAILED_LOGIN_ATTEMPTS must stay <= {MAX_FAILED_LOGIN_IPS}, got {len}");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_162_concurrent_revoke_token_async_persists_all() {
+        let dir = std::env::temp_dir().join(format!(
+            "xkeen_bug162_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("revoked_tokens.json");
+        init_revoked_tokens_storage(&path);
+
+        let mut handles = Vec::new();
+        for i in 0..10 {
+            let tok = format!("concurrent-revoked-tok-{i}");
+            handles.push(tokio::spawn(async move {
+                revoke_token_async(tok).await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let raw = std::fs::read(&path).expect("revoked tokens file must exist");
+        let saved: HashMap<String, u64> = serde_json::from_slice(&raw).expect("valid JSON");
+        for i in 0..10 {
+            let tok = format!("concurrent-revoked-tok-{i}");
+            assert!(saved.contains_key(&tok), "missing persisted token {tok}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

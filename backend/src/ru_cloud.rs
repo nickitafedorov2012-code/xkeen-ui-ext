@@ -529,18 +529,24 @@ pub fn validate_ru_cloud_https_url(url: &str) -> Result<(reqwest::Url, String, u
 }
 
 /// Строит HTTP-клиент reqwest, жёстко привязанный к WAN, без прокси и без авторедиректов.
-fn build_direct_wan_client(
+/// При `request_timeout = None` не ставит общий лимит на время скачивания всего тела (BUG-038),
+/// оставляя `connect_timeout` и per-chunk таймауты для потоковых загрузок больших файлов.
+fn build_direct_wan_client_with_timeout(
     wan: &DirectWan,
     host: &str,
     addrs: &[SocketAddr],
+    request_timeout: Option<Duration>,
 ) -> Result<reqwest::Client, String> {
-    let builder = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .local_address(wan.src_ip)
         .resolve_to_addrs(host, addrs)
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS));
+
+    if let Some(t) = request_timeout {
+        builder = builder.timeout(t);
+    }
 
     #[cfg(target_os = "linux")]
     let builder = if !wan.iface.trim().is_empty() {
@@ -576,22 +582,37 @@ pub async fn send_direct_with_redirects(
     initial_url: &str,
     headers: &[(&str, &str)],
 ) -> Result<reqwest::Response, String> {
+    send_direct_with_redirects_inner(
+        wan,
+        initial_url,
+        headers,
+        Some(Duration::from_secs(REQUEST_TIMEOUT_SECS)),
+    )
+    .await
+}
+
+async fn send_direct_with_redirects_inner(
+    wan: &DirectWan,
+    initial_url: &str,
+    headers: &[(&str, &str)],
+    request_timeout: Option<Duration>,
+) -> Result<reqwest::Response, String> {
     let (mut current_url, _, _) = validate_ru_cloud_https_url(initial_url)?;
 
     for hop in 0..=MAX_REDIRECTS {
         let (_, host, port) = validate_ru_cloud_https_url(current_url.as_str())?;
         let ips = resolve_host(wan, &host).await?;
         let sock_addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
-        let client = build_direct_wan_client(wan, &host, &sock_addrs)?;
+        let client = build_direct_wan_client_with_timeout(wan, &host, &sock_addrs, request_timeout)?;
 
         let mut req = client.get(current_url.clone());
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
 
-        let resp = req
-            .send()
+        let resp = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), req.send())
             .await
+            .map_err(|_| format!("Таймаут ожидания ответа от {host}"))?
             .map_err(|e| format!("Ошибка прямого WAN-запроса к {host}: {}", e.without_url()))?;
 
         let status = resp.status();
@@ -733,7 +754,10 @@ pub async fn fetch_bytes(wan: &DirectWan, url: &str, max_bytes: usize) -> Result
     } else {
         url.trim().to_string()
     };
-    let resp = send_direct_with_redirects(wan, &target, &[]).await?;
+    // BUG-038: для потокового скачивания файла не ставим общий reqwest `.timeout(20s)`,
+    // чтобы медленная загрузка бинарника на мобильном модеме не обрывалась; защита обеспечивается
+    // `connect_timeout`, таймаутом заголовков в `send_direct_with_redirects_inner` и per-chunk таймаутом.
+    let resp = send_direct_with_redirects_inner(wan, &target, &[], None).await?;
     read_response_bounded(resp, max_bytes).await
 }
 
@@ -763,7 +787,10 @@ pub async fn fetch_to_file(
         url.trim().to_string()
     };
 
-    let resp = send_direct_with_redirects(wan, &target, &[]).await?;
+    // BUG-038: для потокового скачивания файла не ставим общий reqwest `.timeout(20s)`,
+    // чтобы медленная загрузка бинарника на мобильном модеме не обрывалась; защита обеспечивается
+    // `connect_timeout`, таймаутом заголовков в `send_direct_with_redirects_inner` и per-chunk таймаутом.
+    let resp = send_direct_with_redirects_inner(wan, &target, &[], None).await?;
     if let Some(len) = resp.content_length() {
         if len > max_bytes {
             return Err(format!(
@@ -777,11 +804,28 @@ pub async fn fetch_to_file(
         }
     }
 
-    let res = stream_response_to_file(resp, dest, max_bytes, &expected_hex, expected_size).await;
-    if res.is_err() {
-        let _ = tokio::fs::remove_file(dest).await;
+    // BUG-188: пишем во временный `.tmp`; рабочий `dest` заменяется только после проверки size/SHA-256.
+    let tmp = tmp_download_path(dest);
+    let res = stream_response_to_file(resp, &tmp, max_bytes, &expected_hex, expected_size).await;
+    match res {
+        Ok(n) => {
+            if let Err(e) = tokio::fs::rename(&tmp, dest).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("Не удалось заменить {}: {e}", dest.display()));
+            }
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            Err(e)
+        }
     }
-    res
+}
+
+fn tmp_download_path(dest: &Path) -> std::path::PathBuf {
+    let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".tmp");
+    dest.with_file_name(name)
 }
 
 async fn stream_response_to_file(
@@ -791,93 +835,88 @@ async fn stream_response_to_file(
     expected_hex: &str,
     expected_size: u64,
 ) -> Result<u64, String> {
+    let stream = resp
+        .bytes_stream()
+        .map(|item| item.map_err(|e| format!("Ошибка чтения потока: {}", e.without_url())));
+    stream_chunks_to_file(stream, dest, max_bytes, expected_hex, expected_size).await
+}
+
+async fn stream_chunks_to_file<T, S>(
+    mut stream: S,
+    dest: &Path,
+    max_bytes: u64,
+    expected_hex: &str,
+    expected_size: u64,
+) -> Result<u64, String>
+where
+    T: AsRef<[u8]>,
+    S: futures_util::Stream<Item = Result<T, String>> + Unpin,
+{
     if let Some(parent) = dest.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    let file = tokio::fs::File::create(dest)
-        .await
-        .map_err(|e| format!("Не удалось создать файл {}: {e}", dest.display()))?;
-    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut downloaded = 0u64;
-    let mut stream = resp.bytes_stream();
-
-    const MAX_CHUNKS: usize = 262_144;
-    for _ in 0..MAX_CHUNKS {
-        let next = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), stream.next())
+    let res: Result<u64, String> = async {
+        let file = tokio::fs::File::create(dest)
             .await
-            .map_err(|_| "Таймаут чтения потока RU-облака".to_string())?;
-        let Some(item) = next else {
+            .map_err(|e| format!("Не удалось создать файл {}: {e}", dest.display()))?;
+        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
+
+        const MAX_CHUNKS: usize = 262_144;
+        for _ in 0..MAX_CHUNKS {
+            let next = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), stream.next())
+                .await
+                .map_err(|_| "Таймаут чтения потока RU-облака".to_string())?;
+            let Some(item) = next else {
+                writer
+                    .flush()
+                    .await
+                    .map_err(|e| format!("Ошибка flush файла {}: {e}", dest.display()))?;
+                let inner = writer.into_inner();
+                inner
+                    .sync_all()
+                    .await
+                    .map_err(|e| format!("Ошибка sync_all файла {}: {e}", dest.display()))?;
+
+                if expected_size > 0 && downloaded != expected_size {
+                    return Err(format!(
+                        "Размер скачанного файла ({downloaded}) не совпадает с ожидаемым ({expected_size})"
+                    ));
+                }
+                let actual_hex = hex::encode(hasher.finalize());
+                if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+                    return Err(format!(
+                        "Несовпадение SHA-256: получено {actual_hex}, ожидалось {expected_hex}"
+                    ));
+                }
+                return Ok(downloaded);
+            };
+            let chunk = item?;
+            let bytes = chunk.as_ref();
+            downloaded = downloaded.saturating_add(bytes.len() as u64);
+            if downloaded > max_bytes {
+                return Err(format!("Размер файла превысил лимит {max_bytes} байт"));
+            }
+            hasher.update(bytes);
             writer
-                .flush()
+                .write_all(bytes)
                 .await
-                .map_err(|e| format!("Ошибка flush файла {}: {e}", dest.display()))?;
-            let inner = writer.into_inner();
-            inner
-                .sync_all()
-                .await
-                .map_err(|e| format!("Ошибка sync_all файла {}: {e}", dest.display()))?;
-
-            if expected_size > 0 && downloaded != expected_size {
-                return Err(format!(
-                    "Размер скачанного файла ({downloaded}) не совпадает с ожидаемым ({expected_size})"
-                ));
-            }
-            let actual_hex = hex::encode(hasher.finalize());
-            if actual_hex != expected_hex {
-                return Err(format!(
-                    "Несовпадение SHA-256: получено {actual_hex}, ожидалось {expected_hex}"
-                ));
-            }
-            return Ok(downloaded);
-        };
-        let chunk = item.map_err(|e| format!("Ошибка чтения потока: {}", e.without_url()))?;
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > max_bytes {
-            return Err(format!("Размер файла превысил лимит {max_bytes} байт"));
+                .map_err(|e| format!("Ошибка записи на диск: {e}"))?;
         }
-        hasher.update(&chunk);
-        writer
-            .write_all(&chunk)
-            .await
-            .map_err(|e| format!("Ошибка записи на диск: {e}"))?;
+        Err("Превышен лимит чанков при потоковой загрузке файла".into())
     }
+    .await;
 
-    Err("Превышен лимит чанков при потоковой загрузке файла".into())
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Вспомогательная потоковая проверка буфера/потока на диск (используется в юнит-тестах).
-    async fn write_and_verify_bytes_to_file(
-        bytes: &[u8],
-        dest: &Path,
-        max_bytes: u64,
-        expected_sha256: &str,
-        expected_size: u64,
-    ) -> Result<u64, String> {
-        if bytes.len() as u64 > max_bytes {
-            return Err(format!("Размер файла превысил лимит {max_bytes} байт"));
-        }
-        let mut file = tokio::fs::File::create(dest)
-            .await
-            .map_err(|e| format!("create: {e}"))?;
-        file.write_all(bytes).await.map_err(|e| format!("write: {e}"))?;
-        file.sync_all().await.map_err(|e| format!("sync: {e}"))?;
-        drop(file);
-
-        let actual_size = bytes.len() as u64;
-        let actual_sha = hex::encode(Sha256::digest(bytes));
-        if (expected_size > 0 && actual_size != expected_size)
-            || !actual_sha.eq_ignore_ascii_case(expected_sha256)
-        {
-            let _ = tokio::fs::remove_file(dest).await;
-            return Err("Несовпадение размера или SHA-256".into());
-        }
-        Ok(actual_size)
-    }
 
     fn build_fake_dns_response(txid: u16, ips: &[Ipv4Addr]) -> Vec<u8> {
         let mut pkt = Vec::new();
@@ -1008,26 +1047,31 @@ mod tests {
         let payload = b"hello-fleet-binary";
         let good_sha = hex::encode(Sha256::digest(payload));
 
-        // Bad sha256 -> error and file removed
+        // Bad sha256 -> error and file removed (tests real production stream_chunks_to_file)
         let bad_sha = "0".repeat(64);
-        assert!(write_and_verify_bytes_to_file(payload, &dest, 1024, &bad_sha, payload.len() as u64)
+        let s1 = futures_util::stream::iter([Ok(payload.to_vec())]);
+        assert!(stream_chunks_to_file(s1, &dest, 1024, &bad_sha, payload.len() as u64)
             .await
             .is_err());
         assert!(!dest.exists(), "file must be deleted on sha256 mismatch");
 
         // Bad size -> error and file removed
-        assert!(write_and_verify_bytes_to_file(payload, &dest, 1024, &good_sha, 999)
+        let s2 = futures_util::stream::iter([Ok(payload.to_vec())]);
+        assert!(stream_chunks_to_file(s2, &dest, 1024, &good_sha, 999)
             .await
             .is_err());
         assert!(!dest.exists(), "file must be deleted on size mismatch");
 
-        // Exceeds max_bytes -> error
-        assert!(write_and_verify_bytes_to_file(payload, &dest, 4, &good_sha, payload.len() as u64)
+        // Exceeds max_bytes -> error and file removed
+        let s3 = futures_util::stream::iter([Ok(payload.to_vec())]);
+        assert!(stream_chunks_to_file(s3, &dest, 4, &good_sha, payload.len() as u64)
             .await
             .is_err());
+        assert!(!dest.exists(), "file must be deleted on max_bytes overflow");
 
         // Valid -> succeeds and file exists
-        let n = write_and_verify_bytes_to_file(payload, &dest, 1024, &good_sha, payload.len() as u64)
+        let s4 = futures_util::stream::iter([Ok(payload.to_vec())]);
+        let n = stream_chunks_to_file(s4, &dest, 1024, &good_sha, payload.len() as u64)
             .await
             .unwrap();
         assert_eq!(n, payload.len() as u64);
@@ -1079,5 +1123,111 @@ default dev ppp0  scope link  metric 1000
         );
         #[cfg(not(unix))]
         assert!(discover_direct_wan_os().await.is_err());
+    }
+
+    #[test]
+    fn regression_bug_188_tmp_download_path_is_sibling_with_tmp_suffix() {
+        let p = tmp_download_path(Path::new("/opt/sbin/xkeen-route"));
+        assert_eq!(p, Path::new("/opt/sbin/xkeen-route.tmp"));
+        assert_ne!(p, Path::new("/opt/sbin/xkeen-route"));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_188_failed_download_keeps_existing_dest() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let wan = DirectWan { iface: String::new(), src_ip: IpAddr::V4(Ipv4Addr::LOCALHOST), dns: vec![] };
+        let client = build_direct_wan_client_with_timeout(&wan, "test.local", &[addr], None).unwrap();
+        let resp = client.get(format!("http://test.local:{}/f.bin", addr.port())).send().await.unwrap();
+
+        let dir = std::env::temp_dir().join(format!("xkeen_bug188_{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let dest = dir.join("work.bin");
+        tokio::fs::write(&dest, b"GOOD").await.unwrap();
+        let tmp = tmp_download_path(&dest);
+        let bad_sha = "0".repeat(64);
+        let res = stream_response_to_file(resp, &tmp, 1024, &bad_sha, 5).await;
+        assert!(res.is_err());
+        let _ = tokio::fs::remove_file(&tmp).await;
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"GOOD");
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn regression_bug_038_streaming_client_has_no_total_request_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n")
+                        .await;
+                    for chunk in [b"chunk", b"12345", b"abcde"] {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if sock.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let wan = DirectWan {
+            iface: String::new(),
+            src_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dns: vec![],
+        };
+        let url = format!("http://test.local:{}/slow.bin", addr.port());
+
+        // 1. Bounded total timeout (200ms) aborts a 360ms slow stream
+        let bounded = build_direct_wan_client_with_timeout(
+            &wan,
+            "test.local",
+            &[addr],
+            Some(Duration::from_millis(200)),
+        )
+        .unwrap();
+        let resp_bounded = bounded.get(&url).send().await.unwrap();
+        assert!(
+            resp_bounded.bytes().await.is_err(),
+            "client with short total timeout must abort slow stream"
+        );
+
+        // 2. Streaming client (request_timeout = None) completes slow stream to disk with valid SHA-256
+        let streaming = build_direct_wan_client_with_timeout(&wan, "test.local", &[addr], None).unwrap();
+        let resp_stream = streaming.get(&url).send().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("xkeen_bug038_{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let dest = dir.join("slow.bin");
+        let expected_sha = hex::encode(Sha256::digest(b"chunk12345abcde"));
+        let n = stream_response_to_file(resp_stream, &dest, 1024, &expected_sha, 15)
+            .await
+            .expect("streaming client must complete slow download");
+        assert_eq!(n, 15);
+
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

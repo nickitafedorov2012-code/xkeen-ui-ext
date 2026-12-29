@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, type Dispatch, type SetStateAction } from 'react'
 import { apiGet, apiPost } from '../api'
 import type {
   ZapretStatus,
@@ -104,11 +104,66 @@ export default function Zapret({ notify }: ZapretProps) {
   // Z-19: защита поллинга — не опрашиваем фоновую вкладку и не допускаем наложение
   // запросов (раньше наложение триггерило побочные эффекты GET /api/zapret/status)
   const statusInFlightRef = useRef(false)
-  const loadStatus = async () => {
-    if (document.hidden || statusInFlightRef.current) return
+  const statusReqIdRef = useRef(0)
+  const communityUrlDirtyRef = useRef(false)
+  const analyticsInFlightRef = useRef(false)
+  const zapretMountedRef = useRef(true)
+
+  const handleCommunityUrlChange: Dispatch<SetStateAction<string>> = (value) => {
+    communityUrlDirtyRef.current = true
+    setCommunityUrl(value)
+  }
+
+  const mergePendingFeatures = (
+    prev: ZapretFeatures,
+    incoming: ZapretFeatures,
+    skipKey?: string
+  ): ZapretFeatures => {
+    const merged: ZapretFeatures = {
+      ...incoming,
+      custom_entries: incoming.custom_entries || [],
+    }
+    const mergedRecord = merged as unknown as Record<string, unknown>
+    const prevRecord = prev as unknown as Record<string, unknown>
+    for (const k of pendingKeysRef.current) {
+      if (skipKey && k === skipKey) continue
+      if (k in prev && k !== 'custom_entries') {
+        mergedRecord[k] = prevRecord[k]
+      } else if (k.startsWith('custom:')) {
+        const domain = k.slice(7)
+        if (domain === 'all') {
+          const prevEntries = prev.custom_entries || []
+          if (merged.custom_entries) {
+            merged.custom_entries = merged.custom_entries.map((e) => {
+              const match = prevEntries.find((pe) => normalizeDomainInput(pe.domain) === normalizeDomainInput(e.domain))
+              return match ? { ...e, enabled: match.enabled } : e
+            })
+          }
+        } else {
+          const prevEntry = prev.custom_entries?.find((e) => normalizeDomainInput(e.domain) === domain)
+          if (prevEntry && merged.custom_entries) {
+            merged.custom_entries = merged.custom_entries.map((e) =>
+              normalizeDomainInput(e.domain) === domain ? { ...e, enabled: prevEntry.enabled } : e
+            )
+          }
+        }
+      } else if (k.startsWith('delete:')) {
+        const domain = k.slice(7)
+        if (merged.custom_entries) {
+          merged.custom_entries = merged.custom_entries.filter((e) => normalizeDomainInput(e.domain) !== domain)
+        }
+      }
+    }
+    return merged
+  }
+
+  const loadStatus = async (isBackground = false, signal?: AbortSignal) => {
+    if (isBackground && (document.hidden || statusInFlightRef.current)) return
+    const reqId = ++statusReqIdRef.current
     statusInFlightRef.current = true
     try {
-      const res = await apiGet<ZapretStatus>('zapret/status')
+      const res = await apiGet<ZapretStatus>('zapret/status', signal)
+      if (!zapretMountedRef.current || signal?.aborted || reqId !== statusReqIdRef.current) return
       setStatusError(null)
       setStatus((prev) => {
         if (!prev) return res
@@ -124,73 +179,38 @@ export default function Zapret({ notify }: ZapretProps) {
         setAnalytics(res.analytics)
       }
       if (res.features) {
-        if (res.features.community_hostlist_url) {
+        if (res.features.community_hostlist_url && !communityUrlDirtyRef.current) {
           setCommunityUrl(res.features.community_hostlist_url)
         }
         setFeatures((prev) => {
           if (pendingKeysRef.current.has('preset_in_flight')) {
             return prev
           }
-          const merged: ZapretFeatures = {
-            ...res.features!,
-            custom_entries: res.features!.custom_entries || [],
-          }
-          // Защищаем ключи, которые прямо сейчас меняются пользователем
-          const mergedRecord = merged as unknown as Record<string, unknown>
-          const prevRecord = prev as unknown as Record<string, unknown>
-          for (const k of pendingKeysRef.current) {
-            if (k in prev && k !== 'custom_entries') {
-              mergedRecord[k] = prevRecord[k]
-            } else if (k.startsWith('custom:')) {
-              const domain = k.slice(7)
-              if (domain === 'all') {
-                const prevEntries = prev.custom_entries || []
-                if (merged.custom_entries) {
-                  merged.custom_entries = merged.custom_entries.map((e) => {
-                    const match = prevEntries.find((pe) => normalizeDomainInput(pe.domain) === normalizeDomainInput(e.domain))
-                    return match ? { ...e, enabled: match.enabled } : e
-                  })
-                }
-              } else {
-                const prevEntry = prev.custom_entries?.find((e) => normalizeDomainInput(e.domain) === domain)
-                if (prevEntry && merged.custom_entries) {
-                  merged.custom_entries = merged.custom_entries.map((e) =>
-                    normalizeDomainInput(e.domain) === domain ? { ...e, enabled: prevEntry.enabled } : e
-                  )
-                }
-              }
-            } else if (k.startsWith('delete:')) {
-              const domain = k.slice(7)
-              if (merged.custom_entries) {
-                merged.custom_entries = merged.custom_entries.filter((e) => normalizeDomainInput(e.domain) !== domain)
-              }
-            }
-          }
-          return merged
+          return mergePendingFeatures(prev, res.features!)
         })
       }
       if (!configDirtyRef.current && typeof res.config === 'string') setConfigDraft(res.config)
       if (!hostsDirtyRef.current && typeof res.hosts === 'string') setHostsDraft(res.hosts)
     } catch (e) {
+      if (!zapretMountedRef.current || signal?.aborted || reqId !== statusReqIdRef.current) return
       const msg = e instanceof Error ? e.message : 'Ошибка загрузки статуса Zapret'
       setStatusError(msg)
       notify(msg, true)
     } finally {
-      statusInFlightRef.current = false
-      setLoading(false)
+      if (reqId === statusReqIdRef.current) {
+        statusInFlightRef.current = false
+        if (zapretMountedRef.current) setLoading(false)
+      }
     }
   }
 
-  const analyticsInFlightRef = useRef(false)
-  const zapretMountedRef = useRef(true)
-
-  const loadAnalytics = async (isBackground = false) => {
+  const loadAnalytics = async (isBackground = false, signal?: AbortSignal) => {
     if (isBackground && document.hidden) return
     if (analyticsInFlightRef.current) return
     analyticsInFlightRef.current = true
     try {
-      const res = await apiGet<ZapretAnalytics>('zapret/analytics')
-      if (zapretMountedRef.current && res) setAnalytics(res)
+      const res = await apiGet<ZapretAnalytics>('zapret/analytics', signal)
+      if (zapretMountedRef.current && !signal?.aborted && res) setAnalytics(res)
     } catch {
       /* non-critical */
     } finally {
@@ -200,15 +220,17 @@ export default function Zapret({ notify }: ZapretProps) {
 
   useEffect(() => {
     zapretMountedRef.current = true
-    void loadStatus()
-    void loadAnalytics(false)
+    const pollController = new AbortController()
+    void loadStatus(false, pollController.signal)
+    void loadAnalytics(false, pollController.signal)
     const timer = setInterval(() => {
       if (document.hidden) return
-      void loadStatus()
+      void loadStatus(true, pollController.signal)
     }, 10000)
-    const aTimer = setInterval(() => void loadAnalytics(true), 3500)
+    const aTimer = setInterval(() => void loadAnalytics(true, pollController.signal), 3500)
     return () => {
       zapretMountedRef.current = false
+      pollController.abort()
       clearInterval(timer)
       clearInterval(aTimer)
     }
@@ -243,6 +265,7 @@ export default function Zapret({ notify }: ZapretProps) {
 
   const handleApplyStrategy = async (strat: BlockcheckStrategy) => {
     setApplyingStrategy(strat.id)
+    setBusy(true)
     try {
       const res = await apiPost<{ success: boolean; message?: string }>('zapret/action', {
         action: 'apply_strategy',
@@ -256,6 +279,7 @@ export default function Zapret({ notify }: ZapretProps) {
       notify(e instanceof Error ? e.message : 'Ошибка применения стратегии', true)
     } finally {
       setApplyingStrategy(null)
+      setBusy(false)
     }
   }
 
@@ -286,6 +310,7 @@ export default function Zapret({ notify }: ZapretProps) {
       if (res.features) {
         setFeatures((prev) => ({ ...prev, ...res.features }))
       }
+      communityUrlDirtyRef.current = false
       notify('URL внешнего списка сохранен')
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Ошибка сохранения URL внешнего списка', true)
@@ -303,6 +328,7 @@ export default function Zapret({ notify }: ZapretProps) {
         action: nextVal ? 'start' : 'stop',
         enabled: nextVal,
       })
+      if (!zapretMountedRef.current) return
       if (res.features) {
         setFeatures((prev) => ({
           ...prev,
@@ -313,23 +339,21 @@ export default function Zapret({ notify }: ZapretProps) {
       notify(res.action === 'start' ? '🟢 Служба Zapret запущена' : '⚪ Служба Zapret остановлена')
       // Даём nfqws2 время на инициализацию или остановку перед опросом PID
       await new Promise((r) => setTimeout(r, 600))
+      if (!zapretMountedRef.current) return
       let statusRes = await apiGet<ZapretStatus>('zapret/status')
+      if (!zapretMountedRef.current) return
       if (nextVal && !statusRes.running) {
         await new Promise((r) => setTimeout(r, 1200))
+        if (!zapretMountedRef.current) return
         statusRes = await apiGet<ZapretStatus>('zapret/status')
       } else if (!nextVal && statusRes.running) {
         await new Promise((r) => setTimeout(r, 800))
+        if (!zapretMountedRef.current) return
         statusRes = await apiGet<ZapretStatus>('zapret/status')
       }
-      if (!nextVal) {
-        statusRes = {
-          ...statusRes,
-          running: false,
-          features: {
-            ...(statusRes.features || {}),
-            enabled: false,
-          } as ZapretFeatures,
-        }
+      if (!zapretMountedRef.current) return
+      if (!nextVal && statusRes.running) {
+        notify('⚠️ Процесс Zapret не остановился после команды stop — демон всё ещё активен', true)
       }
       setStatus(statusRes)
       if (statusRes.features) {
@@ -340,12 +364,17 @@ export default function Zapret({ notify }: ZapretProps) {
         })
       }
     } catch (e) {
-      setStatus((prev) => (prev ? { ...prev, running: !nextVal } : prev))
-      setFeatures((prev) => ({ ...prev, enabled: !nextVal }))
-      notify(e instanceof Error ? e.message : 'Ошибка переключения Zapret', true)
+      if (zapretMountedRef.current) {
+        setStatus((prev) => (prev ? { ...prev, running: !nextVal } : prev))
+        setFeatures((prev) => ({ ...prev, enabled: !nextVal }))
+        notify(e instanceof Error ? e.message : 'Ошибка переключения Zapret', true)
+      }
     } finally {
-      removePendingKey('enabled')
-      setBusy(false)
+      pendingKeysRef.current.delete('enabled')
+      if (zapretMountedRef.current) {
+        setPendingKeys(new Set(pendingKeysRef.current))
+        setBusy(false)
+      }
     }
   }
 
@@ -675,20 +704,7 @@ export default function Zapret({ notify }: ZapretProps) {
         enabled: nextVal,
       })
       if (res.features) {
-        setFeatures((prev) => {
-          const merged: ZapretFeatures = {
-            ...res.features!,
-            custom_entries: res.features!.custom_entries || [],
-          }
-          const mergedRecord = merged as unknown as Record<string, unknown>
-          const prevRecord = prev as unknown as Record<string, unknown>
-          for (const k of pendingKeysRef.current) {
-            if (k !== key && k in prev && k !== 'custom_entries') {
-              mergedRecord[k] = prevRecord[k]
-            }
-          }
-          return merged
-        })
+        setFeatures((prev) => mergePendingFeatures(prev, res.features!, key))
       }
       notify(
         nextVal
@@ -747,10 +763,7 @@ export default function Zapret({ notify }: ZapretProps) {
         domain: clean,
       })
       if (res.features) {
-        setFeatures({
-          ...res.features,
-          custom_entries: res.features.custom_entries || [],
-        })
+        setFeatures((prev) => mergePendingFeatures(prev, res.features!))
       }
       setCustomDomainInput('')
       notify(res.message || `Сайт ${clean} добавлен и ускорен (/boost)`)
@@ -775,10 +788,7 @@ export default function Zapret({ notify }: ZapretProps) {
         domain: clean,
       })
       if (res.features) {
-        setFeatures({
-          ...res.features,
-          custom_entries: res.features.custom_entries || [],
-        })
+        setFeatures((prev) => mergePendingFeatures(prev, res.features!, pendingKey))
       }
       notify(res.message || `Сайт ${clean} удален из Zapret`)
     } catch (e) {
@@ -808,10 +818,7 @@ export default function Zapret({ notify }: ZapretProps) {
       })
       removePendingKey(pendingKey)
       if (res.features) {
-        setFeatures({
-          ...res.features,
-          custom_entries: res.features.custom_entries || [],
-        })
+        setFeatures((prev) => mergePendingFeatures(prev, res.features!, pendingKey))
       }
       notify(nextVal ? `🟢 ${clean} включен в обход DPI` : `⚪ ${clean} выключен`)
     } catch (e) {
@@ -844,10 +851,7 @@ export default function Zapret({ notify }: ZapretProps) {
       })
       removePendingKey(pendingKey)
       if (res.features) {
-        setFeatures({
-          ...res.features,
-          custom_entries: res.features.custom_entries || [],
-        })
+        setFeatures((prev) => mergePendingFeatures(prev, res.features!, pendingKey))
       }
       notify(nextVal ? '🟢 Все сайты /boost включены в обход DPI' : '⚪ Все сайты /boost выключены')
     } catch (e) {
@@ -939,7 +943,7 @@ export default function Zapret({ notify }: ZapretProps) {
           flexDirection: 'column',
           justifyContent: 'space-between',
           gap: 12,
-          transition: 'all 0.2s ease',
+          transition: 'background-color 0.2s ease, border-color 0.2s ease, opacity 0.2s ease',
           boxShadow: isChecked && isEngineSupported ? '0 4px 16px rgba(56, 189, 248, 0.06)' : 'none',
           opacity: isEngineSupported ? 1 : 0.45,
           filter: isEngineSupported ? 'none' : 'grayscale(0.8)',
@@ -1016,7 +1020,7 @@ export default function Zapret({ notify }: ZapretProps) {
                 ? 'linear-gradient(135deg, #38bdf8 0%, #2563eb 100%)'
                 : 'rgba(255, 255, 255, 0.15)',
               position: 'relative',
-              transition: 'all 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
+              transition: 'background-color 0.25s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
               padding: 2,
               flexShrink: 0,
               marginTop: 2,
@@ -1113,7 +1117,7 @@ export default function Zapret({ notify }: ZapretProps) {
                     ? 'linear-gradient(135deg, #38bdf8 0%, #2563eb 100%)'
                     : 'rgba(255, 255, 255, 0.15)',
                   position: 'relative',
-                  transition: 'all 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
+                  transition: 'background-color 0.25s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
                   padding: 2,
                   flexShrink: 0,
                   boxShadow: subChecked ? '0 0 10px rgba(56, 189, 248, 0.35)' : 'none',
@@ -1196,38 +1200,41 @@ export default function Zapret({ notify }: ZapretProps) {
         .zapret-spin {
           animation: zapretSpin 0.75s linear infinite;
         }
-        @keyframes zapretGlowPulse {
+        @keyframes zapretGlowPulseOpacity {
           0%, 100% {
-            box-shadow: 0 0 8px rgba(56, 189, 248, 0.4), 0 0 0 2px rgba(56, 189, 248, 0.3);
+            opacity: 0.45;
+            transform: scale(1);
           }
           50% {
-            box-shadow: 0 0 18px rgba(56, 189, 248, 0.8), 0 0 0 4px rgba(56, 189, 248, 0.5);
+            opacity: 1;
+            transform: scale(1.08);
           }
         }
-        @keyframes zapretGlowPulseGreen {
-          0%, 100% {
-            box-shadow: 0 0 8px rgba(34, 197, 94, 0.4), 0 0 0 2px rgba(34, 197, 94, 0.3);
-          }
-          50% {
-            box-shadow: 0 0 18px rgba(34, 197, 94, 0.8), 0 0 0 4px rgba(34, 197, 94, 0.5);
-          }
-        }
-        @keyframes zapretGlowPulsePurple {
-          0%, 100% {
-            box-shadow: 0 0 8px rgba(168, 85, 247, 0.4), 0 0 0 2px rgba(168, 85, 247, 0.3);
-          }
-          50% {
-            box-shadow: 0 0 18px rgba(168, 85, 247, 0.8), 0 0 0 4px rgba(168, 85, 247, 0.5);
-          }
-        }
-        .zapret-glow-pulse-blue {
-          animation: zapretGlowPulse 1.2s ease-in-out infinite !important;
-        }
-        .zapret-glow-pulse-green {
-          animation: zapretGlowPulseGreen 1.2s ease-in-out infinite !important;
-        }
+        .zapret-glow-pulse-blue,
+        .zapret-glow-pulse-green,
         .zapret-glow-pulse-purple {
-          animation: zapretGlowPulsePurple 1.2s ease-in-out infinite !important;
+          position: relative;
+          isolation: isolate;
+        }
+        .zapret-glow-pulse-blue::after,
+        .zapret-glow-pulse-green::after,
+        .zapret-glow-pulse-purple::after {
+          content: '';
+          position: absolute;
+          inset: -3px;
+          border-radius: inherit;
+          pointer-events: none;
+          will-change: opacity, transform;
+          animation: zapretGlowPulseOpacity 1.2s ease-in-out infinite;
+        }
+        .zapret-glow-pulse-blue::after {
+          box-shadow: 0 0 16px rgba(56, 189, 248, 0.75), 0 0 0 2px rgba(56, 189, 248, 0.45);
+        }
+        .zapret-glow-pulse-green::after {
+          box-shadow: 0 0 16px rgba(34, 197, 94, 0.75), 0 0 0 2px rgba(34, 197, 94, 0.45);
+        }
+        .zapret-glow-pulse-purple::after {
+          box-shadow: 0 0 16px rgba(168, 85, 247, 0.75), 0 0 0 2px rgba(168, 85, 247, 0.45);
         }
       `}</style>
       {/* 1. ГЛАВНАЯ КАРТОЧКА С ВЫКЛЮЧАТЕЛЕМ */}
@@ -1300,7 +1307,7 @@ export default function Zapret({ notify }: ZapretProps) {
       <CommunityHostlistsSection
         busy={busy}
         communityUrl={communityUrl}
-        setCommunityUrl={setCommunityUrl}
+        setCommunityUrl={handleCommunityUrlChange}
         syncingCommunity={syncingCommunity}
         pendingKeys={pendingKeys}
         features={features}

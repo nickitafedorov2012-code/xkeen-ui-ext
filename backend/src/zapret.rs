@@ -104,6 +104,20 @@ where
                 let _ = std::fs::write(lock_file, std::process::id().to_string());
                 return Ok(iterations);
             }
+            // BUG-138: если отсутствует родительский каталог — создаём его, иначе сразу возвращаем ошибку,
+            // не трактуя NotFound/PermissionDenied как AlreadyExists.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = lock_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if let Err(pe) = std::fs::create_dir_all(parent) {
+                        return Err(format!("Не удалось создать родительский каталог блокировки {}: {pe}", parent.display()));
+                    }
+                    continue;
+                }
+                return Err(format!("Не удалось создать каталог блокировки {}: {e}", lock_dir.display()));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("Ошибка создания каталога блокировки {}: {e}", lock_dir.display()));
+            }
             Err(_) => {
                 // Каталог уже существует — проверяем, жив ли держатель блокировки
                 let holder_pid = std::fs::read_to_string(&pid_file)
@@ -169,22 +183,31 @@ impl ZapretLockGuard {
         lock_file: PathBuf,
         timeout_secs: u64,
     ) -> Result<Self, String> {
+        struct OpStateResetGuard {
+            armed: bool,
+        }
+        impl Drop for OpStateResetGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    set_current_operation_state(ZapretOperationState::Idle);
+                }
+            }
+        }
+
         let guard = in_process_lock.lock_owned().await;
         set_current_operation_state(op_state);
+        let mut op_reset = OpStateResetGuard { armed: true };
 
-        if let Err(e) = acquire_fs_lock_with_limits(
+        acquire_fs_lock_with_limits(
             &lock_dir,
             &lock_file,
             timeout_secs,
             ZAPRET_LOCK_MAX_ITERATIONS,
             |p| std::fs::remove_dir_all(p),
         )
-        .await
-        {
-            set_current_operation_state(ZapretOperationState::Idle);
-            return Err(e);
-        }
+        .await?;
 
+        op_reset.armed = false;
         Ok(Self {
             _in_process_guard: guard,
             lock_dir,
@@ -337,7 +360,7 @@ pub fn build_zapret_pid_check_fn_with_qnum(qnum: u16) -> String {
   [ -z \"$p\" ] && return 1\n\
   [ -d \"/proc/$p\" ] || return 1\n\
   if [ -r \"/proc/$p/cmdline\" ]; then\n\
-    local cmdline=$(tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null)\n\
+    local cmdline=\"$(tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null)\"\n\
     local argv0=\"${{cmdline%% *}}\"\n\
     local bin=\"${{argv0##*/}}\"\n\
     case \"$bin\" in\n\
@@ -631,15 +654,33 @@ pub fn get_hardware_adaptive_timeout(base: std::time::Duration) -> std::time::Du
     }
 }
 
-/// Проверка конфигурации DNS на риск циклических петель (NET-01)
+/// Проверка конфигурации DNS на риск циклических петель (NET-01 / BUG-138: корректный разбор IPv6 `[::1]:port`)
 pub fn detect_dns_loop_risk(nameservers: &[String], local_ports: &[u16]) -> Result<(), String> {
     for ns in nameservers {
-        let trimmed = ns.trim().trim_start_matches("udp://").trim_start_matches("tcp://");
-        let host_port: Vec<&str> = trimmed.split(':').collect();
-        let host = host_port.first().copied().unwrap_or("").trim();
-        let port: u16 = host_port.get(1).and_then(|p| p.parse().ok()).unwrap_or(53);
+        let trimmed = ns
+            .trim()
+            .trim_start_matches("udp://")
+            .trim_start_matches("tcp://")
+            .trim_start_matches("tls://")
+            .trim_start_matches("https://");
+        let (host, port): (String, u16) = if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+            (sa.ip().to_string(), sa.port())
+        } else if let Ok(ip) = trimmed.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+            (ip.to_string(), 53)
+        } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+            let clean_h = h.trim().trim_start_matches('[').trim_end_matches(']');
+            (clean_h.to_string(), p.trim().parse::<u16>().unwrap_or(53))
+        } else {
+            (trimmed.to_string(), 53)
+        };
 
-        let is_localhost = host == "127.0.0.1" || host == "localhost" || host == "0.0.0.0" || host == "::1";
+        let is_localhost = host.eq_ignore_ascii_case("localhost")
+            || host == "0.0.0.0"
+            || host == "::"
+            || host
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_loopback() || ip.is_unspecified())
+                .unwrap_or(false);
         if is_localhost && local_ports.contains(&port) {
             return Err(format!(
                 "Обнаружен риск циклической петли DNS: адрес '{ns}' ссылается на локальный порт {port}, перенаправляемый системой"
@@ -795,7 +836,7 @@ pub fn serialize_zapret_conf_with_adguard(
     cfg: &crate::config::ZapretConfig,
     adguard_cfg_enabled: bool,
 ) -> String {
-    let use_v2 = crate::api::should_use_nfqws2(cfg);
+    let use_v2 = crate::shared_utils::should_use_nfqws2(cfg);
     let engine_str = if use_v2 { "v2" } else { "v1" };
 
     let (args, voice_enabled) = if let Some(custom) = &cfg.custom_args {
@@ -804,23 +845,24 @@ pub fn serialize_zapret_conf_with_adguard(
             if is_full {
                 (custom.clone(), cfg.discord_voice_udp)
             } else {
-                crate::api::build_nfqws2_args_with_desync(cfg, Some(custom.as_str()))
+                crate::shared_utils::build_nfqws2_args_with_desync(cfg, Some(custom.as_str()))
             }
         } else {
             if is_full && !custom.contains("lua-desync") && !custom.contains("payload=") && !custom.contains("out-range=") {
                 (custom.replace("multisplit", "split2"), cfg.discord_voice_udp)
             } else {
-                let legacy_desync = crate::api::convert_lua_to_legacy_desync(custom);
-                crate::api::build_nfqws_args_with_desync(cfg, Some(&legacy_desync))
+                let legacy_desync = crate::shared_utils::convert_lua_to_legacy_desync(custom);
+                crate::shared_utils::build_nfqws_args_with_desync(cfg, Some(&legacy_desync))
             }
         }
     } else if use_v2 {
-        crate::api::build_nfqws2_args(cfg)
+        crate::shared_utils::build_nfqws2_args(cfg)
     } else {
-        crate::api::build_nfqws_args(cfg)
+        crate::shared_utils::build_nfqws_args(cfg)
     };
 
-    let sanitized_args = args.replace(['\r', '\n'], " ").replace('"', "");
+    let sanitized_args = sanitize_nfqws_args(&args);
+    let quoted_nfqws_args = posix_single_quote(sanitized_args.trim());
 
     let excluded_ips_str = cfg
         .excluded_devices
@@ -862,7 +904,7 @@ pub fn serialize_zapret_conf_with_adguard(
 
     let block_quic_str = if cfg.smart_tv_mode { "1" } else { "0" };
     let smart_tv_str = if cfg.smart_tv_mode { "1" } else { "0" };
-    let adguard_enabled = crate::api::zapret_conf_adguard_flag(
+    let adguard_enabled = crate::shared_utils::zapret_conf_adguard_flag(
         adguard_cfg_enabled,
         crate::system::is_process_running("AdGuardHome"),
         std::path::Path::new("/opt/etc/init.d/S99adguardhome").exists(),
@@ -870,9 +912,9 @@ pub fn serialize_zapret_conf_with_adguard(
     let adguard_str = if adguard_enabled { "1" } else { "0" };
 
     format!(
-        "ZAPRET_ENGINE=\"{}\"\nNFQWS_ARGS=\"{}\"\nDISCORD_VOICE_ENABLED=\"{}\"\nBLOCK_QUIC=\"{}\"\nSMART_TV_MODE=\"{}\"\nDEVICE_MODE=\"{}\"\nINCLUDED_IPS=\"{}\"\nINCLUDED_MACS=\"{}\"\nEXCLUDED_IPS=\"{}\"\nEXCLUDED_MACS=\"{}\"\nADGUARD_ENABLED=\"{}\"\n",
+        "ZAPRET_ENGINE=\"{}\"\nNFQWS_ARGS={}\nDISCORD_VOICE_ENABLED=\"{}\"\nBLOCK_QUIC=\"{}\"\nSMART_TV_MODE=\"{}\"\nDEVICE_MODE=\"{}\"\nINCLUDED_IPS=\"{}\"\nINCLUDED_MACS=\"{}\"\nEXCLUDED_IPS=\"{}\"\nEXCLUDED_MACS=\"{}\"\nADGUARD_ENABLED=\"{}\"\n",
         engine_str,
-        sanitized_args.trim(),
+        quoted_nfqws_args,
         if voice_enabled { "1" } else { "0" },
         block_quic_str,
         smart_tv_str,
@@ -883,6 +925,30 @@ pub fn serialize_zapret_conf_with_adguard(
         excluded_macs_str.trim(),
         adguard_str
     )
+}
+
+/// Строгий allowlist символов для аргументов `nfqws`/`nfqws2` (BUG-001):
+/// полностью исключает shell-метасимволы (`$`, `` ` ``, `\`, `;`, `|`, `&`, `>`, `<`, `"`, `'`, `(`, `)`, `{`, `}`, `*`, `#`).
+fn sanitize_nfqws_args(args: &str) -> String {
+    let mut out = String::with_capacity(args.len());
+    for ch in args.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                ' ' | '-' | '_' | '.' | '/' | '=' | ',' | ':' | '+' | '@' | '%' | '~' | '^' | '!' | '?' | '[' | ']'
+            )
+        {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Безопасное POSIX single-quote экранирование (`'...'` с заменой `'` -> `'\''`).
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Симметричный парсинг zapret.conf (Z-07)
@@ -915,7 +981,7 @@ pub fn parse_zapret_conf(
             let clean_val = v.trim().trim_matches('"').trim_matches('\'').trim();
             match key {
                 "ZAPRET_ENGINE" => {
-                    cfg.engine = crate::api::normalize_engine_choice(clean_val).to_string();
+                    cfg.engine = crate::shared_utils::normalize_engine_choice(clean_val).to_string();
                 }
                 "NFQWS_ARGS" => {
                     if !clean_val.is_empty() {
@@ -999,18 +1065,18 @@ pub fn parse_zapret_conf(
     if let Some(raw_args) = parsed_nfqws_args {
         let mut tmp_zapret = cfg.clone();
         tmp_zapret.custom_args = None;
-        let (default_args, _) = if crate::api::should_use_nfqws2(&cfg) {
-            crate::api::build_nfqws2_args(&tmp_zapret)
+        let (default_args, _) = if crate::shared_utils::should_use_nfqws2(&cfg) {
+            crate::shared_utils::build_nfqws2_args(&tmp_zapret)
         } else {
-            crate::api::build_nfqws_args(&tmp_zapret)
+            crate::shared_utils::build_nfqws_args(&tmp_zapret)
         };
         if raw_args.trim() == default_args.trim() {
             cfg.custom_args = None;
         } else {
-            let effective = if !crate::api::should_use_nfqws2(&cfg)
+            let effective = if !crate::shared_utils::should_use_nfqws2(&cfg)
                 && (raw_args.contains("--lua-desync") || raw_args.contains("multisplit"))
             {
-                crate::api::convert_lua_to_legacy_desync(&raw_args)
+                crate::shared_utils::convert_lua_to_legacy_desync(&raw_args)
             } else {
                 raw_args
             };
@@ -1445,6 +1511,106 @@ mod tests {
         assert_eq!(get_current_operation_state(), ZapretOperationState::Starting);
         drop(in_proc);
         assert_eq!(get_current_operation_state(), ZapretOperationState::Idle);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn regression_bug_001_zapret_conf_no_shell_injection_in_nfqws_args() {
+        let cfg = crate::config::ZapretConfig {
+            engine: "v2".to_string(),
+            custom_args: Some(
+                "--daemon --qnum=200 $(touch /tmp/pwned) `id` $HOME \\; rm -rf / | sh & > /tmp/x < /etc/passwd"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let conf = serialize_zapret_conf_with_adguard(&cfg, false);
+        let nfqws_line = conf
+            .lines()
+            .find(|l| l.starts_with("NFQWS_ARGS="))
+            .expect("NFQWS_ARGS line must exist");
+        assert!(
+            nfqws_line.starts_with("NFQWS_ARGS='") && nfqws_line.ends_with('\''),
+            "NFQWS_ARGS must be single-quoted for POSIX sh safety: {nfqws_line}"
+        );
+        for forbidden in ["$(", "`", "$HOME", "\\", ";", "|", "&", ">", "<", "\""] {
+            assert!(
+                !nfqws_line.contains(forbidden),
+                "NFQWS_ARGS must not contain shell metacharacter '{forbidden}': {nfqws_line}"
+            );
+        }
+        assert!(nfqws_line.contains("--daemon --qnum=200"));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_138_ipv6_dns_loop_and_fs_lock_missing_parent() {
+        assert!(
+            detect_dns_loop_risk(&["[::1]:1053".to_string()], &[1053]).is_err(),
+            "[::1]:1053 must be caught as DNS loop"
+        );
+        assert!(
+            detect_dns_loop_risk(&["::1".to_string()], &[53]).is_err(),
+            "bare ::1 on default port 53 must be caught"
+        );
+        assert!(detect_dns_loop_risk(&["[2001:4860:4860::8888]:53".to_string()], &[53]).is_ok());
+
+        // Несуществующий родительский каталог должен создаваться автоматически (1-2 итерации, не таймаут)
+        let base = std::env::temp_dir().join(format!("xkeen_bug138_parent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lock_dir = base.join("nested").join("dir").join("zapret.lock.d");
+        let lock_file = base.join("nested").join("dir").join("zapret.lock");
+        let iters = acquire_fs_lock_with_limits(&lock_dir, &lock_file, 2, 10, |p| {
+            std::fs::remove_dir_all(p)
+        })
+            .await
+            .expect("must create missing parent and acquire lock");
+        assert!(iters <= 3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_039_zapret_lock_cancel_resets_op_state_and_quotes_cmdline() {
+        // Part (d): cmdline assignment must be double-quoted to prevent BusyBox ash word splitting
+        let fn_def = build_zapret_pid_check_fn_with_qnum(200);
+        assert!(
+            fn_def.contains("local cmdline=\"$(tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null)\""),
+            "cmdline command substitution must be double-quoted: {fn_def}"
+        );
+
+        // Part (c): cancelling ZapretLockGuard::acquire_at mid-wait must reset op_state to Idle
+        let base = std::env::temp_dir().join(format!(
+            "xkeen_bug039_cancel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let lock_dir = base.join("xkeen-zapret.lock.d");
+        let lock_file = base.join("xkeen-zapret.lock");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        // Leave pid file absent with fresh mtime (< 60s) so acquire_fs_lock_with_limits waits
+        // on all OSes (on Windows is_pid_alive returns false for any numeric PID).
+
+        let mutex = Arc::new(Mutex::new(()));
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(80),
+            ZapretLockGuard::acquire_at(
+                mutex.clone(),
+                ZapretOperationState::Restarting,
+                lock_dir.clone(),
+                lock_file.clone(),
+                5,
+            ),
+        )
+        .await;
+        assert!(res.is_err(), "acquire_at must time out while lock_dir is held");
+        assert_eq!(
+            get_current_operation_state(),
+            ZapretOperationState::Idle,
+            "operation state must reset to Idle when acquire_at future is cancelled"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

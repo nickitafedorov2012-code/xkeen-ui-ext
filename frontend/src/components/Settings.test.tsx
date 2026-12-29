@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+﻿import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import Settings, { cleanServerDisplayName, formatActiveServerStatus } from './Settings'
@@ -79,7 +79,7 @@ describe('Settings Component — Best-Ping Failover Configuration', () => {
 
     // Trigger auto-save debounce (400ms)
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 500))
+      await vi.waitFor(() => expect(putSpy).toHaveBeenCalled())
     })
 
     expect(putSpy).toHaveBeenCalled()

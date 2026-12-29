@@ -197,6 +197,17 @@ const FORMAT_INFO_L = [
   0x77c4, 0x72f3, 0x7daa, 0x789d, 0x662f, 0x6318, 0x6c41, 0x6976,
 ];
 
+// 18-bit BCH(18, 6) version information for QR versions >= 7 (ISO/IEC 18004 §7.10)
+function computeVersionInfo(version: number): number {
+  let rem = version << 12;
+  for (let i = 5; i >= 0; i--) {
+    if ((rem >>> (i + 12)) & 1) {
+      rem ^= 0x1f25 << i;
+    }
+  }
+  return (version << 12) | rem;
+}
+
 function createMatrix(spec: VersionSpec, codewords: Uint8Array): boolean[][] {
   const size = spec.version * 4 + 17;
   const matrix: (boolean | null)[][] = Array.from({ length: size }, () =>
@@ -270,6 +281,16 @@ function createMatrix(spec: VersionSpec, codewords: Uint8Array): boolean[][] {
   }
   matrix[size - 8][8] = true;
 
+  // 5b. Reserve version info areas for version >= 7 (ISO/IEC 18004 §7.10)
+  if (spec.version >= 7) {
+    for (let i = 0; i < 6; i++) {
+      for (let j = 0; j < 3; j++) {
+        if (matrix[i][size - 11 + j] === null) matrix[i][size - 11 + j] = false;
+        if (matrix[size - 11 + j][i] === null) matrix[size - 11 + j][i] = false;
+      }
+    }
+  }
+
   // 6. Place data bits in zigzag pattern
   let bitIdx = 0;
   const totalBits = codewords.length * 8;
@@ -307,22 +328,22 @@ function createMatrix(spec: VersionSpec, codewords: Uint8Array): boolean[][] {
     formatBits.push(((format >>> i) & 1) === 1);
   }
 
-  // Top-left finder (b0..b14)
-  setModule(8, 0, formatBits[0]);
-  setModule(8, 1, formatBits[1]);
-  setModule(8, 2, formatBits[2]);
-  setModule(8, 3, formatBits[3]);
-  setModule(8, 4, formatBits[4]);
-  setModule(8, 5, formatBits[5]);
-  setModule(8, 7, formatBits[6]);
+  // Top-left finder (ISO/IEC 18004 Figure 25: MSB b14 at (8,0) .. LSB b0 at (0,8))
+  setModule(8, 0, formatBits[14]);
+  setModule(8, 1, formatBits[13]);
+  setModule(8, 2, formatBits[12]);
+  setModule(8, 3, formatBits[11]);
+  setModule(8, 4, formatBits[10]);
+  setModule(8, 5, formatBits[9]);
+  setModule(8, 7, formatBits[8]);
   setModule(8, 8, formatBits[7]);
-  setModule(7, 8, formatBits[8]);
-  setModule(5, 8, formatBits[9]);
-  setModule(4, 8, formatBits[10]);
-  setModule(3, 8, formatBits[11]);
-  setModule(2, 8, formatBits[12]);
-  setModule(1, 8, formatBits[13]);
-  setModule(0, 8, formatBits[14]);
+  setModule(7, 8, formatBits[6]);
+  setModule(5, 8, formatBits[5]);
+  setModule(4, 8, formatBits[4]);
+  setModule(3, 8, formatBits[3]);
+  setModule(2, 8, formatBits[2]);
+  setModule(1, 8, formatBits[1]);
+  setModule(0, 8, formatBits[0]);
 
   // Top-right finder (8 bits: b0..b7)
   for (let i = 0; i < 8; i++) {
@@ -337,18 +358,37 @@ function createMatrix(spec: VersionSpec, codewords: Uint8Array): boolean[][] {
   // Dark module is at (size - 8, 8) and must always remain dark
   matrix[size - 8][8] = true;
 
+  // 8. Write 18-bit version info for version >= 7 (ISO/IEC 18004 Figure 27)
+  if (spec.version >= 7) {
+    const versionBits = computeVersionInfo(spec.version);
+    for (let i = 0; i < 6; i++) {
+      for (let j = 0; j < 3; j++) {
+        const bit = ((versionBits >>> (i * 3 + j)) & 1) === 1;
+        setModule(i, size - 11 + j, bit);
+        setModule(size - 11 + j, i, bit);
+      }
+    }
+  }
+
   return matrix.map((row) => row.map((cell) => cell ?? false));
+}
+
+/**
+ * Generates the boolean QR matrix for a given UTF-8 text payload.
+ */
+export function generateQrMatrix(text: string): boolean[][] {
+  const encoder = new TextEncoder();
+  const utf8 = encoder.encode(text);
+  const spec = selectVersion(utf8.length);
+  const codewords = encodeData(utf8, spec);
+  return createMatrix(spec, codewords);
 }
 
 /**
  * Generates an offline SVG QR Code data URL (zero network requests, pure TypeScript).
  */
 export function generateQrSvg(text: string, size = 200): string {
-  const encoder = new TextEncoder();
-  const utf8 = encoder.encode(text);
-  const spec = selectVersion(utf8.length);
-  const codewords = encodeData(utf8, spec);
-  const matrix = createMatrix(spec, codewords);
+  const matrix = generateQrMatrix(text);
 
   const moduleCount = matrix.length;
   const margin = 2;

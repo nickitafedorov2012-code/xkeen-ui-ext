@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
 import XboxDns from './XboxDns'
 import { useDirtyGuard } from '../utils/dirtyGuard'
@@ -18,6 +18,7 @@ import type {
   RecentGamingConn,
   ServerInfo,
 } from '../types'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface GamingProps {
   notify: (msg: string, error?: boolean) => void
@@ -110,11 +111,11 @@ const PLATFORMS: PlatformDef[] = [
   },
 ]
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(1024))
-  return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1)} ${units[i] || 'B'}`
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`
 }
 
 function getDeviceIcon(name?: string): string {
@@ -154,8 +155,15 @@ export default function Gaming({ notify }: GamingProps) {
   // FE-MOBILE/UX: при сбое загрузки gaming/status раньше показывался ПУСТОЙ конфиг
   // («Не выбраны» без устройств) — выглядело как будто устройства стёрты
   const [loadFailed, setLoadFailed] = useState(false)
+  const hasLoadedRef = useRef(false)
   const [saving, setSaving] = useState(false)
   const [toggling, setToggling] = useState(false)
+  const [togglingSmartMode, setTogglingSmartMode] = useState(false)
+  const [togglingIgnoreTargets, setTogglingIgnoreTargets] = useState<Set<string>>(new Set())
+  const smartToggleInFlightRef = useRef(false)
+  const smartToggleReqIdRef = useRef(0)
+  const ignoreConnInFlightRef = useRef<Set<string>>(new Set())
+  const ignoreConnReqIdRef = useRef<Map<string, number>>(new Map())
   const [pinging, setPinging] = useState(false)
   const [refreshingConns, setRefreshingConns] = useState(false)
   const [pingResults, setPingResults] = useState<GamingPingResult[] | null>(null)
@@ -208,6 +216,7 @@ export default function Gaming({ notify }: GamingProps) {
 
       if (statusRes) {
         statusOk = true
+        hasLoadedRef.current = true
         setStatus(statusRes)
         if (statusRes.config) {
           setCfg(statusRes.config)
@@ -224,10 +233,14 @@ export default function Gaming({ notify }: GamingProps) {
       if (devicesRes?.devices) {
         setDevices(devicesRes.devices)
       }
-    } catch (e: any) {
-      notify(e.message || 'Ошибка загрузки настроек игрового режима', true)
+    } catch (e: unknown) {
+      notify(getErrorMessage(e, 'Ошибка загрузки настроек игрового режима'), true)
     } finally {
-      setLoadFailed(!statusOk)
+      if (statusOk) {
+        setLoadFailed(false)
+      } else if (!hasLoadedRef.current) {
+        setLoadFailed(true)
+      }
       setLoading(false)
     }
   }, [notify])
@@ -281,22 +294,29 @@ export default function Gaming({ notify }: GamingProps) {
     const updatedCfg: GamingConfig = { ...cfg, enabled: val, mode: targetMode, devices: currentDevices }
     setCfg(updatedCfg)
     try {
-      const preferredMac =
-        currentDevices.find((d) => d.enabled)?.mac ||
-        devices.find((d) => d.is_current_device)?.mac ||
-        devices[0]?.mac ||
-        undefined
+      const preferredDev =
+        currentDevices.find((d) => d.enabled) ||
+        devices.find((d) => d.is_current_device) ||
+        devices[0]
       const payload: {
         enabled: boolean
         mode: GamingConfig['mode']
         device_mac?: string
+        device_ip?: string
+        device_name?: string
         target_server?: string
       } = {
         enabled: val,
         mode: targetMode,
       }
-      if (preferredMac) {
-        payload.device_mac = preferredMac
+      if (preferredDev?.mac) {
+        payload.device_mac = preferredDev.mac
+      }
+      if (preferredDev?.ip) {
+        payload.device_ip = preferredDev.ip
+      }
+      if (preferredDev?.name) {
+        payload.device_name = preferredDev.name
       }
       if (cfg.target_server) {
         payload.target_server = cfg.target_server
@@ -312,9 +332,9 @@ export default function Gaming({ notify }: GamingProps) {
           : '⚪ Игровой режим выключен'
       )
       await loadData()
-    } catch (e: any) {
+    } catch (e: unknown) {
       setCfg((prev) => ({ ...prev, enabled: !val }))
-      notify(e.message || 'Ошибка переключения игрового режима', true)
+      notify(getErrorMessage(e, 'Ошибка переключения игрового режима'), true)
       await loadData()
     } finally {
       setToggling(false)
@@ -430,8 +450,14 @@ export default function Gaming({ notify }: GamingProps) {
         .filter((s) => s.length > 0 && s.includes('.'))
       const uniqueDomains = Array.from(new Set(lines))
 
+      const clampedIdleMins =
+        cfg.smart_idle_timeout_mins !== undefined
+          ? Math.min(180, Math.max(1, Math.round(cfg.smart_idle_timeout_mins)))
+          : undefined
+
       const newCfg: GamingConfig = {
         ...cfg,
+        ...(clampedIdleMins !== undefined ? { smart_idle_timeout_mins: clampedIdleMins } : {}),
         devices: cfg.devices,
         custom_domains: uniqueDomains,
       }
@@ -442,8 +468,8 @@ export default function Gaming({ notify }: GamingProps) {
       setCfg(newCfg)
       notify('✓ Настройки игрового режима успешно сохранены и применены')
       await loadData()
-    } catch (e: any) {
-      notify(e.message || 'Ошибка сохранения настроек игрового режима', true)
+    } catch (e: unknown) {
+      notify(getErrorMessage(e, 'Ошибка сохранения настроек игрового режима'), true)
     } finally {
       setSaving(false)
     }
@@ -457,19 +483,42 @@ export default function Gaming({ notify }: GamingProps) {
         setPingResults(res.results)
         notify('✓ Замер задержки до игровых серверов завершен')
       }
-    } catch (e: any) {
-      notify(e.message || 'Ошибка замера задержки', true)
+    } catch (e: unknown) {
+      notify(getErrorMessage(e, 'Ошибка замера задержки'), true)
     } finally {
       setPinging(false)
     }
   }
 
   const handleToggleIgnoreConn = async (target: string, currentlyIgnored: boolean) => {
+    if (ignoreConnInFlightRef.current.has(target)) return
+    ignoreConnInFlightRef.current.add(target)
+    const reqId = (ignoreConnReqIdRef.current.get(target) ?? 0) + 1
+    ignoreConnReqIdRef.current.set(target, reqId)
+    setTogglingIgnoreTargets(new Set(ignoreConnInFlightRef.current))
+
+    const prevIgnoredList = cfg.ignored_game_conns
+    const prevRecentConns = status?.recent_gaming_conns
+    const nextIgnored = !currentlyIgnored
+
+    setStatus((prev) =>
+      prev && prev.recent_gaming_conns
+        ? {
+            ...prev,
+            recent_gaming_conns: prev.recent_gaming_conns.map((c) => {
+              const t = c.target || c.host || c.destination
+              return t === target ? { ...c, ignored: nextIgnored } : c
+            }),
+          }
+        : prev
+    )
+
     try {
       const res = await apiPost<{ saved: boolean; ignored_game_conns: string[]; recent_gaming_conns: RecentGamingConn[] }>(
         'gaming/ignore-conn',
         { target, remove: currentlyIgnored }
       )
+      if (ignoreConnReqIdRef.current.get(target) !== reqId) return
       notify(currentlyIgnored ? `✓ Хост '${target}' удален из игнор-листа` : `✓ Хост '${target}' добавлен в игнор-лист`)
       if (res?.ignored_game_conns) {
         setCfg((prev: GamingConfig) => ({ ...prev, ignored_game_conns: res.ignored_game_conns }))
@@ -479,18 +528,41 @@ export default function Gaming({ notify }: GamingProps) {
       } else {
         await loadData()
       }
-    } catch (e: any) {
-      notify(e.message || 'Ошибка обновления игнор-листа', true)
+    } catch (e: unknown) {
+      if (ignoreConnReqIdRef.current.get(target) === reqId) {
+        setCfg((prev: GamingConfig) => ({ ...prev, ignored_game_conns: prevIgnoredList }))
+        setStatus((prev) => (prev ? { ...prev, recent_gaming_conns: prevRecentConns } : prev))
+        notify(getErrorMessage(e, 'Ошибка обновления игнор-листа'), true)
+      }
+    } finally {
+      if (ignoreConnReqIdRef.current.get(target) === reqId) {
+        ignoreConnInFlightRef.current.delete(target)
+        setTogglingIgnoreTargets(new Set(ignoreConnInFlightRef.current))
+      }
     }
   }
 
   const handleToggleSmartMode = async (enabled: boolean) => {
+    if (smartToggleInFlightRef.current) return
+    smartToggleInFlightRef.current = true
+    const reqId = ++smartToggleReqIdRef.current
+    const prevEnabled = cfg.smart_mode ?? false
+    setTogglingSmartMode(true)
     setCfg((prev: GamingConfig) => ({ ...prev, smart_mode: enabled }))
     try {
       await apiPost('gaming/save', { smart_mode: enabled })
+      if (reqId !== smartToggleReqIdRef.current) return
       notify(enabled ? '✓ Умный игровой режим включен' : 'Умный игровой режим выключен')
-    } catch (e: any) {
-      notify(e.message || 'Ошибка сохранения настроек', true)
+    } catch (e: unknown) {
+      if (reqId === smartToggleReqIdRef.current) {
+        setCfg((prev: GamingConfig) => ({ ...prev, smart_mode: prevEnabled }))
+        notify(getErrorMessage(e, 'Ошибка сохранения настроек'), true)
+      }
+    } finally {
+      if (reqId === smartToggleReqIdRef.current) {
+        smartToggleInFlightRef.current = false
+        setTogglingSmartMode(false)
+      }
     }
   }
 
@@ -726,7 +798,7 @@ export default function Gaming({ notify }: GamingProps) {
             </div>
             <div className="muted small" style={{ fontSize: 11 }}>
               {status?.tunnel_status?.reachable ? (
-                <span style={{ color: '#4ade80' }}>
+                <span className="tabular-nums" style={{ color: '#4ade80' }}>
                   ✓ Доступен {status.tunnel_status.latency_ms ? `(${status.tunnel_status.latency_ms} ms)` : ''}
                 </span>
               ) : (
@@ -843,7 +915,9 @@ export default function Gaming({ notify }: GamingProps) {
         status={status}
         handleToggleSmartMode={handleToggleSmartMode}
         handleToggleIgnoreConn={handleToggleIgnoreConn}
-        loadData={loadData}
+        togglingSmartMode={togglingSmartMode}
+        togglingIgnoreTargets={togglingIgnoreTargets}
+        loadData={handleRefreshConnections}
       />
 
       {/* 2. Результаты пинга, если замерены */}
@@ -872,7 +946,7 @@ export default function Gaming({ notify }: GamingProps) {
                   <div className="muted small" style={{ fontSize: 11 }}>{r.host}</div>
                 </div>
                 <span
-                  className="badge"
+                  className="badge tabular-nums"
                   style={{
                     background: r.available ? (r.ping_ms < 100 ? 'rgba(34, 197, 94, 0.2)' : 'rgba(234, 179, 8, 0.2)') : 'rgba(239, 68, 68, 0.2)',
                     color: r.available ? (r.ping_ms < 100 ? '#4ade80' : '#facc15') : '#f87171',
@@ -894,7 +968,7 @@ export default function Gaming({ notify }: GamingProps) {
             <span style={{ fontSize: 16 }}>📊</span>
             <b style={{ fontSize: 13.5 }}>Реальные соединения устройств через Mihomo</b>
             {status?.real_connections && (
-              <span className="badge" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', fontSize: 11 }}>
+              <span className="badge tabular-nums" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', fontSize: 11 }}>
                 {filteredRealConns.length} активных
               </span>
             )}
@@ -977,7 +1051,7 @@ export default function Gaming({ notify }: GamingProps) {
                           : (c.chains?.[0] || '🎮 Gaming')}
                       </span>
                     </td>
-                    <td style={{ padding: '6px 8px', textAlign: 'right', fontFamily: 'Consolas, monospace', fontSize: 11 }}>
+                    <td className="tabular-nums" style={{ padding: '6px 8px', textAlign: 'right', fontFamily: 'Consolas, monospace', fontSize: 11 }}>
                       ↓ {formatBytes(c.download)} / ↑ {formatBytes(c.upload)}
                     </td>
                   </tr>
@@ -1029,7 +1103,7 @@ export default function Gaming({ notify }: GamingProps) {
                   borderRadius: 10,
                   cursor: 'pointer',
                   userSelect: 'none',
-                  transition: 'all 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
+                  transition: 'background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
                   background: isChecked
                     ? 'linear-gradient(135deg, rgba(56, 189, 248, 0.12) 0%, rgba(14, 165, 233, 0.05) 100%)'
                     : 'var(--bg-grouped)',
@@ -1064,7 +1138,7 @@ export default function Gaming({ notify }: GamingProps) {
                     {p.desc}
                   </p>
                 </div>
-                <div style={{ flexShrink: 0, marginTop: 2 }}>
+                <div style={{ flexShrink: 0, marginTop: 2 }} onClick={(e) => e.stopPropagation()}>
                   <ToggleSwitch
                     checked={isChecked}
                     onChange={() => handlePlatformToggle(p.key)}

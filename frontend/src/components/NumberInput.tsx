@@ -43,8 +43,10 @@ export default function NumberInput({
       // Позволяет пользователю полностью стереть значение и начать ввод с нуля
       return
     }
-    const num = Number(raw)
-    if (!isNaN(num)) {
+    let num = Number(raw)
+    if (!Number.isNaN(num)) {
+      if (min !== undefined && num < min) num = min
+      if (max !== undefined && num > max) num = max
       onChange(num)
     }
   }

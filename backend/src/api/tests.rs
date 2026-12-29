@@ -2371,8 +2371,16 @@ mod core_tests {
         assert_eq!(synced, synced_twice);
     }
 
-    #[tokio::test]
-    async fn regression_bug_30b_zapret_conf_save_rebuilds_routing() {
+    #[test]
+    fn regression_bug_30b_zapret_conf_save_rebuilds_routing() {
+        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2430,6 +2438,7 @@ mod core_tests {
 
         let final_yaml = tokio::fs::read_to_string(&yaml_path).await.unwrap();
         assert!(final_yaml.contains("rules:"), "YAML must be rebuilt and saved");
+        });
     }
 
     #[test]
@@ -2599,8 +2608,16 @@ mod core_tests {
         );
     }
 
-    #[tokio::test]
-    async fn regression_marking_active_subscription_enables_whitelist_mode() {
+    #[test]
+    fn regression_marking_active_subscription_enables_whitelist_mode() {
+        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
         use axum::{routing::{get, put}, Json, Router, http::StatusCode};
 
         crate::mihomo::invalidate_proxies_cache();
@@ -2764,6 +2781,7 @@ mod core_tests {
         srv_handle.abort();
         crate::mihomo::invalidate_proxies_cache();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        });
     }
 
     #[test]
@@ -2818,7 +2836,7 @@ mod core_tests {
         let zap_core_fn = api_src
             .split("pub async fn zapret_set_enabled_core(")
             .nth(1)
-            .and_then(|s| s.split("pub async fn persist_zapret_enabled_with_routing(").next())
+            .and_then(|s| s.split("pub fn build_dpi_test_script(").next())
             .expect("zapret_set_enabled_core must exist");
         assert!(
             zap_core_fn.contains("apply_exemptions"),
@@ -4160,8 +4178,16 @@ ADGUARD_ENABLED=\"1\"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn regression_init_default_routing_rules_endpoint_migrates_match_direct() {
+    #[test]
+    fn regression_init_default_routing_rules_endpoint_migrates_match_direct() {
+        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
         use std::sync::Arc;
         let dir = std::env::temp_dir().join(format!("xkeen_init_rules_{}", crate::auth::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4224,6 +4250,7 @@ ADGUARD_ENABLED=\"1\"
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
@@ -4235,5 +4262,70 @@ ADGUARD_ENABLED=\"1\"
         assert_eq!(crate::api::status::resolve_effective_zapret_engine("v2", false, true), "v2");
         assert_eq!(crate::api::status::resolve_effective_zapret_engine("v2", true, false), "v1");
         assert_eq!(crate::api::status::resolve_effective_zapret_engine("v1", true, true), "v1");
+    }
+
+    #[tokio::test]
+    async fn regression_nr01_api_health_returns_200_with_auth_enabled() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.auth.enabled = true;
+        cfg.auth.session_secret = "test_secret_nr01".into();
+        let config_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cfg)));
+        let ag = std::sync::Arc::new(crate::antigravity::AntigravityManager::new(config_arc.clone()));
+        let state = crate::AppState {
+            config: config_arc,
+            config_path: std::sync::Arc::new(std::env::temp_dir().join("xkeen-route-test-nr01-health.json")),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        let app = crate::build_app_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{}/api/health", addr))
+            .header("Host", format!("127.0.0.1:{}", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn regression_bug_221_unified_connection_id_and_redact_adguard_yaml() {
+        // Единая валидация connection_id (разрешает '.', запрещает '.' / '..' / '../')
+        assert!(crate::api::is_valid_connection_id("a.b"));
+        assert!(crate::api::is_valid_connection_id("abc-123_XYZ.9"));
+        assert!(!crate::api::is_valid_connection_id(""));
+        assert!(!crate::api::is_valid_connection_id("."));
+        assert!(!crate::api::is_valid_connection_id(".."));
+        assert!(!crate::api::is_valid_connection_id("../proxies"));
+        assert!(!crate::api::is_valid_connection_id("id?foo=bar"));
+
+        // Единое редактирование AdGuardHome.yaml (маскирует непустой password, сохраняет отступы)
+        let raw = "users:\n  - name: admin\n    password: $2a$10$secret\n  - name: empty\n    password:\n";
+        let redacted = crate::api::redact_adguard_yaml(raw);
+        assert!(redacted.contains("    password: \"******\""));
+        assert!(!redacted.contains("$2a$10$secret"));
+        assert!(redacted.contains("    password:\n") || redacted.ends_with("    password:"));
     }
 }

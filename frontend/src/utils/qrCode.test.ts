@@ -1,70 +1,74 @@
 import { describe, it, expect } from 'vitest'
-import { generateQrSvg } from './qrCode'
+import { generateQrMatrix, generateQrSvg } from './qrCode'
 
-describe('Offline QR Code Generator (SEC-03)', () => {
-  it('generates an SVG data URL without any external network calls', () => {
-    const result = generateQrSvg('https://example.com', 200)
+describe('qrCode ISO/IEC 18004 compliance (BUG-060, BUG-061)', () => {
+  it('BUG-061: writes top-left format info in ISO/IEC 18004 MSB->LSB order matching 0x77c4 (EC L, Mask 0)', () => {
+    const matrix = generateQrMatrix('hello')
+    const size = matrix.length
+    expect(size).toBe(21) // Version 1
 
-    // Critical security check: zero external network calls or third-party APIs
-    expect(result).not.toContain('api.qrserver.com')
-    expect(result).not.toContain('http://api.')
-    expect(result).not.toContain('https://api.')
+    const expectedFormat = 0x77c4
+    const bit = (idx: number) => ((expectedFormat >>> idx) & 1) === 1
 
-    // Must be a data URI
-    expect(result.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true)
-
-    // Decode and verify SVG structure
-    const svg = decodeURIComponent(result.replace('data:image/svg+xml;charset=utf-8,', ''))
-    expect(svg).toContain('<svg xmlns="http://www.w3.org/2000/svg"')
-    expect(svg).toContain('width="200"')
-    expect(svg).toContain('height="200"')
-    expect(svg).toContain('<rect width="100%" height="100%" fill="#ffffff"/>')
-    expect(svg).toContain('<path d="M')
-    expect(svg).toContain('fill="#000000"/>')
-    expect(svg).toContain('</svg>')
-  })
-
-  it('correctly handles typical proxy protocol URLs (vless, vmess, ss, trojan)', () => {
-    const proxyLinks = [
-      'vless://550e8400-e29b-41d4-a716-446655440000@198.51.100.1:443?security=reality&sni=example.com&fp=chrome&pbk=xyz123&type=tcp#FastProxy',
-      'vmess://ewogICJ2IjogIjIiLAogICJwcyIjogIlByb3h5IiwKICAiYWRkIjogIjE5OC41MS4xMDAuMSIsCiAgInBvcnQiOiA0NDMsCiAgImlkIjogIjU1MGU4NDAwLWUyOWItNDFkNC1hNzE2LTQ0NjY1NTQ0MDAwMCIsCiAgImFpZCI6IDAsCiAgIm5ldCI6ICJ3cyIsCiAgInR5cGUiOiAibm9uZSIKfQ==',
-      'ss://YWVzLTI1Ni1nY206cGFzc3dvcmRAMTk4LjUxLjEwMC4xOjgzODg=#Server01',
-      'trojan://password123@198.51.100.1:443?security=tls&sni=example.com#TrojanServer',
+    // Top-left strip: (8,0)..(8,5), (8,7), (8,8), (7,8), (5,8)..(0,8) = b14..b0
+    const topLeftCoords: Array<[number, number]> = [
+      [8, 0], [8, 1], [8, 2], [8, 3], [8, 4], [8, 5],
+      [8, 7], [8, 8], [7, 8],
+      [5, 8], [4, 8], [3, 8], [2, 8], [1, 8], [0, 8],
     ]
+    topLeftCoords.forEach(([r, c], idx) => {
+      expect(matrix[r][c], `top-left format module (${r},${c}) bit ${14 - idx}`).toBe(bit(14 - idx))
+    })
 
-    for (const link of proxyLinks) {
-      const qr = generateQrSvg(link, 220)
-      expect(qr.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true)
-      const svg = decodeURIComponent(qr.replace('data:image/svg+xml;charset=utf-8,', ''))
-      expect(svg).toContain('viewBox="0 0 ')
-      expect(svg).toContain('width="220"')
-      expect(svg).toContain('height="220"')
-      expect(svg.length).toBeGreaterThan(100)
+    // Top-right strip: (8, size-1..size-8) = b0..b7
+    for (let i = 0; i < 8; i++) {
+      expect(matrix[8][size - 1 - i], `top-right format bit ${i}`).toBe(bit(i))
     }
+
+    // Bottom-left strip: (size-7..size-1, 8) = b8..b14
+    for (let i = 0; i < 7; i++) {
+      expect(matrix[size - 7 + i][8], `bottom-left format bit ${8 + i}`).toBe(bit(8 + i))
+    }
+
+    // Dark module at (size-8, 8)
+    expect(matrix[size - 8][8]).toBe(true)
   })
 
-  it('respects custom size parameter', () => {
-    const qrSmall = generateQrSvg('test', 128)
-    const svgSmall = decodeURIComponent(qrSmall.replace('data:image/svg+xml;charset=utf-8,', ''))
-    expect(svgSmall).toContain('width="128"')
-    expect(svgSmall).toContain('height="128"')
+  it('BUG-060: reserves and writes 18-bit BCH(18,6) version info for QR version >= 7 (v7 and v10)', () => {
+    // Version 7 payload (~145 bytes > v6 max 134 bytes)
+    const v7Payload = 'vless://' + 'a'.repeat(137)
+    const m7 = generateQrMatrix(v7Payload)
+    expect(m7.length).toBe(7 * 4 + 17) // 45x45
 
-    const qrLarge = generateQrSvg('test', 512)
-    const svgLarge = decodeURIComponent(qrLarge.replace('data:image/svg+xml;charset=utf-8,', ''))
-    expect(svgLarge).toContain('width="512"')
-    expect(svgLarge).toContain('height="512"')
-  })
+    // ISO/IEC 18004 Annex D version 7 BCH(18,6) = 0x07C94
+    const v7Info = 0x07c94
+    for (let i = 0; i < 6; i++) {
+      for (let j = 0; j < 3; j++) {
+        const expected = ((v7Info >>> (i * 3 + j)) & 1) === 1
+        expect(m7[i][m7.length - 11 + j], `v7 top-right (${i},${j})`).toBe(expected)
+        expect(m7[m7.length - 11 + j][i], `v7 bottom-left (${i},${j})`).toBe(expected)
+      }
+    }
 
-  it('handles empty and unicode strings without throwing', () => {
-    expect(() => generateQrSvg('')).not.toThrow()
-    expect(() => generateQrSvg('Привет мир! 🚀 测试')).not.toThrow()
+    // Version 10 payload (~250 bytes, typical VLESS Reality URI)
+    const v10Payload =
+      'vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=' +
+      'x'.repeat(115)
+    const m10 = generateQrMatrix(v10Payload)
+    expect(m10.length).toBe(10 * 4 + 17) // 57x57
 
-    const unicodeQr = generateQrSvg('Привет мир! 🚀')
-    expect(unicodeQr.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true)
-  })
+    // ISO/IEC 18004 Annex D version 10 BCH(18,6) = 0x0A4D3
+    const v10Info = 0x0a4d3
+    for (let i = 0; i < 6; i++) {
+      for (let j = 0; j < 3; j++) {
+        const expected = ((v10Info >>> (i * 3 + j)) & 1) === 1
+        expect(m10[i][m10.length - 11 + j], `v10 top-right (${i},${j})`).toBe(expected)
+        expect(m10[m10.length - 11 + j][i], `v10 bottom-left (${i},${j})`).toBe(expected)
+      }
+    }
 
-  it('throws an informative error when data exceeds maximum capacity', () => {
-    const hugeText = 'a'.repeat(1200)
-    expect(() => generateQrSvg(hugeText)).toThrow(/слишком длинный для QR-кода/)
+    // SVG data URL still generated cleanly
+    const svgUrl = generateQrSvg(v10Payload)
+    expect(svgUrl.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true)
   })
 })

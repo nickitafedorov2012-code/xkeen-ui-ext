@@ -11,18 +11,30 @@ export function MultiWanWidget({ onSwitchTab }: Props) {
 
   useEffect(() => {
     let active = true
+    let inFlight = false
+    let activeController: AbortController | null = null
     const load = async () => {
+      if ((typeof document !== 'undefined' && document.hidden) || inFlight) return
+      inFlight = true
+      const controller = new AbortController()
+      activeController = controller
       try {
-        const data = await apiGet<MultiWanStatus>('multiwan/status')
-        if (active) setMw(data)
+        const data = await apiGet<MultiWanStatus>('multiwan/status', controller.signal, 5000)
+        if (active && data) setMw(data)
       } catch {
         // Игнорируем ошибку опроса на дашборде
+      } finally {
+        if (activeController === controller) {
+          activeController = null
+        }
+        inFlight = false
       }
     }
     void load()
     const timer = window.setInterval(load, 4000)
     return () => {
       active = false
+      activeController?.abort()
       window.clearInterval(timer)
     }
   }, [])
@@ -72,7 +84,10 @@ export function MultiWanWidget({ onSwitchTab }: Props) {
             </span>
           )}
           {mw.enabled && (
-            <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+            <span
+              className="muted tabular-nums"
+              style={{ fontSize: 12, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', minWidth: 165, display: 'inline-block' }}
+            >
               Суммарно: ↓ {(mw.total_rx_mbps ?? 0).toFixed(1)} · ↑ {(mw.total_tx_mbps ?? 0).toFixed(1)} Мбит/с
             </span>
           )}
@@ -107,8 +122,8 @@ export function MultiWanWidget({ onSwitchTab }: Props) {
             <span
               key={ch.rci_id}
               data-testid={`multiwan-widget-channel-${ch.linux_iface}`}
-              className="badge"
-              style={{ fontSize: 12, padding: '4px 10px', whiteSpace: 'nowrap' }}
+              className="badge tabular-nums"
+              style={{ fontSize: 12, padding: '4px 10px', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', minWidth: 230 }}
             >
               {dot} {ch.name} ({ch.linux_iface}): {ch.effective_weight}% · ↓ {ch.rx_mbps.toFixed(1)} ↑ {ch.tx_mbps.toFixed(1)} Мбит/с
               {ch.rtt_ms != null ? ` · ${ch.rtt_ms} мс` : ''}

@@ -144,7 +144,7 @@ export function CustomSitesBoostSection({
                     ? 'linear-gradient(135deg, #a855f7 0%, #7c3aed 100%)'
                     : 'rgba(255, 255, 255, 0.15)',
                   position: 'relative',
-                  transition: 'all 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
+                  transition: 'background-color 0.25s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
                   padding: 2,
                   flexShrink: 0,
                   boxShadow: isBoostChecked ? '0 0 14px rgba(168, 85, 247, 0.45)' : 'none',
@@ -280,7 +280,7 @@ export function CustomSitesBoostSection({
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 10,
-                    transition: 'all 0.2s ease',
+                    transition: 'background-color 0.2s ease, border-color 0.2s ease, opacity 0.2s ease',
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
@@ -387,7 +387,7 @@ export function CustomSitesBoostSection({
                                 ? 'linear-gradient(135deg, #a855f7 0%, #7c3aed 100%)'
                                 : 'rgba(255, 255, 255, 0.15)',
                               position: 'relative',
-                              transition: 'all 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
+                              transition: 'background-color 0.25s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s cubic-bezier(0.4, 0, 0.2, 1)',
                               padding: 2,
                               flexShrink: 0,
                               boxShadow: isChecked ? '0 0 10px rgba(168, 85, 247, 0.4)' : 'none',

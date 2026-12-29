@@ -302,16 +302,15 @@ describe('Devices Component — Per-Device Zapret DPI (Feature 3)', () => {
     expect(serverSelects?.length).toBeGreaterThan(0)
 
     const select = serverSelects?.[1] as HTMLSelectElement | undefined // second select in the row (first is policy)
-    if (select) {
-      await act(async () => {
-        select.value = 'node_nl'
-        select.dispatchEvent(new Event('change', { bubbles: true }))
-      })
+    expect(select).toBeDefined()
+    await act(async () => {
+      select!.value = 'node_nl'
+      select!.dispatchEvent(new Event('change', { bubbles: true }))
+    })
 
-      expect(postSpy).toHaveBeenCalledWith('routing', {
-        assignments: [{ ip: '192.168.1.100', name: 'Smart TV Samsung', server: 'node_nl' }]
-      })
-    }
+    expect(postSpy).toHaveBeenCalledWith('routing', {
+      assignments: [{ ip: '192.168.1.100', name: 'Smart TV Samsung', server: 'node_nl' }]
+    })
   })
 
   it('anti-regression: renders exactly 11 table columns with aligned buttons and actions without overflowing', async () => {

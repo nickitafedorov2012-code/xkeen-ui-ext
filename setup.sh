@@ -9,6 +9,7 @@
 #            sh setup.sh uninstall purge
 
 export PATH="/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+set -u
 
 GREEN=$(printf '\033[32m')
 RED=$(printf '\033[31m')
@@ -24,12 +25,12 @@ BETA=false
 LITE="${LITE:-false}"
 ACTION="install"
 UNINSTALL_MODE=""
-case "$1" in
+case "${1:-}" in
   beta) BETA=true ;;
   lite) LITE=true ;;
   uninstall)
     ACTION="uninstall"
-    [ "$2" = "purge" ] && UNINSTALL_MODE="purge"
+    [ "${2:-}" = "purge" ] && UNINSTALL_MODE="purge"
     ;;
 esac
 
@@ -123,12 +124,19 @@ download_url() {
 
   du_api_url="https://api.github.com/repos/$REPO/releases/latest"
   [ "$BETA" = "true" ] && du_api_url="https://api.github.com/repos/$REPO/releases"
-  du_releases_json=$(curl -fsSL --proto '=https' --max-time 15 "$du_api_url" 2>/dev/null)
-  if [ -z "$du_releases_json" ] || echo "$du_releases_json" | grep -q '"message": "Not Found"'; then
-    du_releases_json=$(curl -fsSL --proto '=https' --max-time 15 "https://api.github.com/repos/$REPO/releases" 2>/dev/null)
+  du_releases_json=$(curl -fsSL --proto '=https' --max-time 15 "$du_api_url" 2>/dev/null || true)
+  if [ "$BETA" = "false" ] && { [ -z "$du_releases_json" ] || echo "$du_releases_json" | grep -q '"message": "Not Found"'; }; then
+    # Fallback to /releases list, but keep ONLY non-prerelease entries when BETA=false
+    du_all_json=$(curl -fsSL --proto '=https' --max-time 15 "https://api.github.com/repos/$REPO/releases" 2>/dev/null || true)
+    du_releases_json=$(printf '%s\n' "$du_all_json" | awk '
+      /"prerelease"[[:space:]]*:/ { is_pre = ($0 ~ /true/) }
+      /"browser_download_url"/ { if (!is_pre) print }
+    ')
+  elif [ -z "$du_releases_json" ] || echo "$du_releases_json" | grep -q '"message": "Not Found"'; then
+    du_releases_json=$(curl -fsSL --proto '=https' --max-time 15 "https://api.github.com/repos/$REPO/releases" 2>/dev/null || true)
   fi
   for cand in $du_candidates; do
-    du_url=$(echo "$du_releases_json" | grep '"browser_download_url".*'"${du_prefix}${cand}"'"' | head -1 | cut -d '"' -f4)
+    du_url=$(printf '%s\n' "$du_releases_json" | grep '"browser_download_url".*'"${du_prefix}${cand}"'"' | head -1 | cut -d '"' -f4 || true)
     if [ -n "$du_url" ]; then
       echo "$du_url"
       return 0
@@ -206,7 +214,19 @@ do_install() {
       rm -f "$BIN.tmp"
       return 1
     fi
-    chmod +x "$BIN.tmp" && mv -f "$BIN.tmp" "$BIN"
+    # Резервная копия работающего бинарника для отката при сбое create-init
+    HAS_BIN_BAK=0
+    if [ -f "$BIN" ]; then
+      if cp -f "$BIN" "$BIN.bak" 2>/dev/null; then
+        HAS_BIN_BAK=1
+      fi
+    fi
+    if ! chmod +x "$BIN.tmp" || ! mv -f "$BIN.tmp" "$BIN"; then
+      msg "${RED} ❌ Ошибка установки бинарника${NC}"
+      rm -f "$BIN.tmp"
+      [ "$HAS_BIN_BAK" = "1" ] && mv -f "$BIN.bak" "$BIN" 2>/dev/null || true
+      return 1
+    fi
   else
     msg "${RED} ❌ Не удалось загрузить бинарник${NC}"
     rm -f "$BIN.tmp"
@@ -214,7 +234,14 @@ do_install() {
   fi
 
   msg "${GREEN}🧩 Init-скрипт и Watchdog...${NC}"
-  "$BIN" create-init || { msg "${RED} ❌ Ошибка создания init${NC}"; return 1; }
+  if ! "$BIN" create-init; then
+    msg "${RED} ❌ Ошибка создания init — откат предыдущего бинарника${NC}"
+    if [ "$HAS_BIN_BAK" = "1" ] && [ -f "$BIN.bak" ]; then
+      mv -f "$BIN.bak" "$BIN" 2>/dev/null || true
+    fi
+    return 1
+  fi
+  rm -f "$BIN.bak"
 
   mkdir -p "$CONF_DIR"
 
@@ -222,7 +249,24 @@ do_install() {
 
   # Резервный watchdog: start идемпотентен и заодно восстанавливает XKeen/Mihomo.
   if which crontab >/dev/null 2>&1; then
-    (crontab -l 2>/dev/null | grep -v 'xkeen-route'; echo "*/5 * * * * /opt/etc/init.d/S99xkeen-route start >/dev/null 2>&1") | crontab -
+    _cron_err=""
+    _cron_tmp="/tmp/xkeen-route-cron.$$"
+    if crontab -l > "$_cron_tmp" 2>/tmp/xkeen-route-cron.err.$$; then
+      _cron_ok=1
+    else
+      _cron_err=$(cat /tmp/xkeen-route-cron.err.$$ 2>/dev/null || true)
+      case "$_cron_err" in
+        *"no crontab"*|*"can't open"*|"") _cron_ok=1; : > "$_cron_tmp" ;;
+        *) _cron_ok=0 ;;
+      esac
+    fi
+    rm -f /tmp/xkeen-route-cron.err.$$
+    if [ "$_cron_ok" = "1" ]; then
+      (grep -v 'xkeen-route' "$_cron_tmp" || true; echo "*/5 * * * * /opt/etc/init.d/S99xkeen-route start >/dev/null 2>&1") | crontab - || true
+    else
+      msg "${RED} ⚠️ Не удалось прочитать текущий crontab — пропускаем обновление cron${NC}"
+    fi
+    rm -f "$_cron_tmp"
   fi
 
   msg "${GREEN}🚀 Запуск...${NC}"
@@ -239,12 +283,21 @@ do_install() {
 }
 
 do_uninstall() {
-  PURGE="$1"
+  PURGE="${1:-}"
   msg "${GREEN}🛑 Остановка сервиса...${NC}"
-  [ -f "$INIT" ] && sh "$INIT" stop 2>/dev/null
-  rm -f "$INIT" "$BIN"
+  [ -f "$INIT" ] && sh "$INIT" stop 2>/dev/null || true
+  rm -f "$INIT" "$BIN" "$BIN.bak"
   if which crontab >/dev/null 2>&1; then
-    (crontab -l 2>/dev/null | grep -v 'xkeen-route') | crontab -
+    _cron_tmp="/tmp/xkeen-route-cron.$$"
+    if crontab -l > "$_cron_tmp" 2>/dev/null; then
+      _cron_filtered=$(grep -v 'xkeen-route' "$_cron_tmp" || true)
+      if [ -n "$_cron_filtered" ]; then
+        printf '%s\n' "$_cron_filtered" | crontab - || true
+      else
+        crontab -r 2>/dev/null || printf '' | crontab - 2>/dev/null || true
+      fi
+    fi
+    rm -f "$_cron_tmp"
   fi
   if [ "$PURGE" = "purge" ]; then
     rm -rf "$CONF_DIR"
@@ -291,7 +344,7 @@ EOF
   printf "\n  0. Выйти\n\n"
 }
 
-if [ "$ACTION" = "install" ] && [ "$BETA" = false ]; then
+if [ "$ACTION" = "install" ] && [ "$BETA" = false ] && [ "$LITE" != "true" ]; then
   if [ -t 0 ] || [ -e /dev/tty ]; then
     show_menu
     printf ">: "

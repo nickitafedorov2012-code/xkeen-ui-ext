@@ -110,13 +110,19 @@ pub async fn get_diagnostics(
         "inactive".to_string()
     };
 
-    // 2. Обнаружение файлов конфигурации и службы
-    let detected_service_path = find_adguard_init_script().map(|p| p.to_string_lossy().to_string());
-    let detected_config_path = find_adguard_config().map(|p| p.to_string_lossy().to_string());
-    let detected_binary_path = find_adguard_binary().map(|p| p.to_string_lossy().to_string());
-
-    // 3. Проверка iptables NAT редиректов (Linux) с точным поиском порта AdGuard / XKEEN_ADGUARD
-    let iptables_redirect_active = is_adguard_iptables_active(cfg.dns_port);
+    // 2. Обнаружение файлов конфигурации и службы и проверка iptables NAT (в spawn_blocking — BUG-105)
+    let dns_port_for_check = cfg.dns_port;
+    let (detected_service_path, detected_config_path, detected_binary_path, iptables_redirect_active) =
+        tokio::task::spawn_blocking(move || {
+            (
+                find_adguard_init_script().map(|p| p.to_string_lossy().to_string()),
+                find_adguard_config().map(|p| p.to_string_lossy().to_string()),
+                find_adguard_binary().map(|p| p.to_string_lossy().to_string()),
+                is_adguard_iptables_active(dns_port_for_check),
+            )
+        })
+        .await
+        .unwrap_or((None, None, None, false));
     let dnsmasq_redirect_active = iptables_redirect_active;
 
     // 4. Проверка риска циклов
@@ -250,6 +256,23 @@ pub fn generate_adguard_init_script_content(bin_path: &str, conf_path: &str, wor
     generate_adguard_init_script_content_with_mem(bin_path, conf_path, work_dir, mem_mb, gogc)
 }
 
+/// Безопасное экранирование пути для вставки в shell-скрипт (BUG-019):
+/// - для канонических путей (`[a-zA-Z0-9/_.-]`) использует двойные кавычки (`"/opt/bin/AdGuardHome"`),
+///   где подстановка невозможна и сохраняется совместимость с init-скриптами;
+/// - при наличии любых метасимволов (`$`, `` ` ``, `"`, `\`, `'`, `;`, пробелов и т.д.) использует строгое POSIX single-quote экранирование.
+pub fn posix_single_quote(s: &str) -> String {
+    let cleaned: String = s.chars().filter(|&c| c != '\0' && c != '\r' && c != '\n').collect();
+    if !cleaned.is_empty()
+        && cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'-'))
+    {
+        format!("\"{cleaned}\"")
+    } else {
+        format!("'{}'", cleaned.replace('\'', "'\\''"))
+    }
+}
+
 /// Генерация init-скрипта AdGuard Home с явными лимитами Go GC (`GOMEMLIMIT` / `GOGC`).
 pub fn generate_adguard_init_script_content_with_mem(
     bin_path: &str,
@@ -258,6 +281,9 @@ pub fn generate_adguard_init_script_content_with_mem(
     mem_mb: u32,
     gogc: u32,
 ) -> String {
+    let bin_q = posix_single_quote(bin_path);
+    let work_q = posix_single_quote(work_dir);
+    let conf_q = posix_single_quote(conf_path);
     format!(
 r#"#!/bin/sh
 
@@ -267,9 +293,9 @@ export GOGC="{gogc}"
 ENABLED=yes
 
 NAME="AdGuardHome"
-BIN="{bin_path}"
-WORK_DIR="{work_dir}"
-CONF="{conf_path}"
+BIN={bin_q}
+WORK_DIR={work_q}
+CONF={conf_q}
 PID_FILE="/opt/var/run/AdGuardHome.pid"
 LOG_FILE="/opt/var/log/adguardhome.log"
 
@@ -302,6 +328,9 @@ start() {{
     echo "Starting $NAME..."
     if [ ! -f "$CONF" ]; then
         mkdir -p "$(dirname "$CONF")" 2>/dev/null
+    fi
+    if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+        tail -c 65536 "$LOG_FILE" > "${{LOG_FILE}}.tmp" 2>/dev/null && mv -f "${{LOG_FILE}}.tmp" "$LOG_FILE" 2>/dev/null || : > "$LOG_FILE"
     fi
     "$BIN" -c "$CONF" -w "$WORK_DIR" --no-check-update >> "$LOG_FILE" 2>&1 &
     pid=$!
@@ -443,7 +472,7 @@ pub fn ensure_adguard_init_script() -> Result<PathBuf, String> {
         &work_dir,
     );
 
-    std::fs::write(&target_script, content)
+    crate::transaction::sync_atomic_write_or_remove(&target_script, Some(&content))
         .map_err(|e| format!("Не удалось создать init-скрипт {:?}: {e}", target_script))?;
 
     #[cfg(unix)]
@@ -490,6 +519,14 @@ static ADGUARD_INSTALL_STATUS: LazyLock<RwLock<AdGuardInstallStatus>> =
     LazyLock::new(|| RwLock::new(AdGuardInstallStatus::default()));
 static ADGUARD_INSTALL_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// RAII-гард для сброса `ADGUARD_INSTALL_RUNNING` при любом завершении/панике/отмене задачи (BUG-200).
+struct AdguardInstallRunningGuard;
+impl Drop for AdguardInstallRunningGuard {
+    fn drop(&mut self) {
+        ADGUARD_INSTALL_RUNNING.store(false, Ordering::Release);
+    }
+}
+
 pub async fn get_adguard_install_status() -> AdGuardInstallStatus {
     ADGUARD_INSTALL_STATUS.read().await.clone()
 }
@@ -508,6 +545,7 @@ pub async fn start_adguard_install(state: crate::AppState) -> Result<AdGuardInst
     {
         return Ok(get_adguard_install_status().await);
     }
+    let install_guard = AdguardInstallRunningGuard;
 
     update_install_status(|st| {
         *st = AdGuardInstallStatus {
@@ -529,6 +567,7 @@ pub async fn start_adguard_install(state: crate::AppState) -> Result<AdGuardInst
 
     let initial = get_adguard_install_status().await;
     tokio::spawn(async move {
+        let _install_guard = install_guard;
         let proxy_url = {
             let cfg = state.cfg_snapshot().await;
             let live = crate::mihomo::get_active_server(&state.http, &cfg)
@@ -569,7 +608,6 @@ pub async fn start_adguard_install(state: crate::AppState) -> Result<AdGuardInst
                 .await;
             }
         }
-        ADGUARD_INSTALL_RUNNING.store(false, Ordering::Release);
     });
 
     Ok(initial)
@@ -622,6 +660,50 @@ pub async fn install_adguard_package() -> Result<String, String> {
     install_adguard_package_with_proxy(None).await
 }
 
+/// Преобразует имя архитектуры AdGuard Home в имя архитектуры `updater::validate_elf_header` (BUG-050).
+pub fn adguard_arch_to_elf_arch(adguard_arch: &str) -> &'static str {
+    match adguard_arch {
+        "arm64" => "arm64",
+        "armv7" => "armv7",
+        "armv6" => "armv6",
+        "armv5" => "armv5",
+        "mipsle_softfloat" => "mipsle",
+        "mips_softfloat" => "mips",
+        "amd64" => "amd64",
+        "386" => "386",
+        _ => crate::updater::current_arch(),
+    }
+}
+
+/// RAII-гард для гарантированной очистки временных директорий/файлов при любом раннем выходе `?` (BUG-050).
+#[cfg(any(target_os = "linux", test))]
+struct StageCleanupGuard {
+    paths: Vec<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl StageCleanupGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+    fn track(&mut self, p: PathBuf) {
+        self.paths.push(p);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for StageCleanupGuard {
+    fn drop(&mut self) {
+        for p in self.paths.iter().rev() {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
 async fn install_adguard_package_with_proxy(preferred_proxy: Option<&str>) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
@@ -655,6 +737,8 @@ async fn install_adguard_package_with_proxy(preferred_proxy: Option<&str>) -> Re
                 .create(&stage_dir)
                 .map_err(|e| format!("Не удалось создать приватный каталог {stage_dir:?}: {e}"))?;
         }
+        let mut _cleanup_guard = StageCleanupGuard::new();
+        _cleanup_guard.track(stage_dir.clone());
         let archive_path = stage_dir.join(&filename);
         let dl_started_all = std::time::Instant::now();
         let _ = dl_started_all;
@@ -871,14 +955,15 @@ async fn install_adguard_package_with_proxy(preferred_proxy: Option<&str>) -> Re
                     return Err(e);
                 }
             };
-            if let Err(e) = crate::updater::validate_elf_header(&hdr[..n], crate::updater::current_arch()) {
-                let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            let expected_elf_arch = adguard_arch_to_elf_arch(arch);
+            if let Err(e) = crate::updater::validate_elf_header(&hdr[..n], expected_elf_arch) {
                 return Err(format!("Проверка ELF-бинарника AdGuardHome не пройдена: {e}"));
             }
         }
 
         let target_bin = std::path::Path::new("/opt/AdGuardHome/AdGuardHome");
         let tmp_bin = std::path::Path::new("/opt/AdGuardHome/AdGuardHome.new");
+        _cleanup_guard.track(tmp_bin.to_path_buf());
         tokio::fs::copy(&extracted_bin, tmp_bin)
             .await
             .map_err(|e| format!("Ошибка копирования бинарника AdGuardHome: {e}"))?;
@@ -893,7 +978,7 @@ async fn install_adguard_package_with_proxy(preferred_proxy: Option<&str>) -> Re
             let _ = tokio::fs::remove_file("/opt/bin/AdGuardHome").await;
             let _ = std::os::unix::fs::symlink(target_bin, "/opt/bin/AdGuardHome");
         }
-        let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+        drop(_cleanup_guard);
 
         let bin = find_adguard_binary().ok_or_else(|| {
             "Установка завершена, но бинарный файл не обнаружен в /opt/AdGuardHome/AdGuardHome.".to_string()
@@ -981,14 +1066,86 @@ pub fn patch_adguard_init_script_enabled(raw: &str, enabled: bool) -> Option<Str
     }
 }
 
-/// Переключить флаг ENABLED=yes/no в init-скрипте Entware для AdGuard Home.
+/// Переключить флаг ENABLED=yes/no в init-скрипте Entware для AdGuard Home (атомарно, с сохранением 0o755 — BUG-105).
 pub fn set_init_script_enabled(script_path: &std::path::Path, enabled: bool) -> Result<bool, String> {
     let raw = std::fs::read_to_string(script_path).map_err(|e| e.to_string())?;
     let Some(content) = patch_adguard_init_script_enabled(&raw, enabled) else {
         return Ok(false);
     };
-    std::fs::write(script_path, content).map_err(|e| e.to_string())?;
+    crate::transaction::sync_atomic_write_or_remove(script_path, Some(&content))
+        .map_err(|e| format!("Не удалось сохранить init-скрипт {:?}: {e}", script_path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o755));
+    }
     Ok(true)
+}
+
+/// Чтение ограниченного хвоста файла (не более `max_tail_bytes`), начиная не раньше `min_offset` (BUG-112).
+/// Исключает OOM при чтении многомегабайтного лога и игнорирует старые записи до `min_offset`.
+pub async fn read_file_tail_after_offset(
+    path: &std::path::Path,
+    min_offset: u64,
+    max_tail_bytes: u64,
+) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut f = tokio::fs::File::open(path).await.ok()?;
+    let file_len = f.metadata().await.ok()?.len();
+    if file_len <= min_offset {
+        return Some(String::new());
+    }
+    let start = min_offset.max(file_len.saturating_sub(max_tail_bytes));
+    let to_read = (file_len - start).min(max_tail_bytes);
+    f.seek(std::io::SeekFrom::Start(start)).await.ok()?;
+    let mut buf = Vec::with_capacity(to_read as usize);
+    f.take(to_read).read_to_end(&mut buf).await.ok()?;
+    Some(String::from_utf8_lossy(&buf).to_string())
+}
+
+/// Прямой запуск init-скрипта без `sh -c` с перенаправлением stdout/stderr в лог-файл (BUG-019).
+#[cfg(target_os = "linux")]
+async fn run_init_script_direct(
+    script_path: &std::path::Path,
+    act: &str,
+    log_path: &std::path::Path,
+    mem_profile: Option<(u32, u32)>,
+    timeout_secs: u64,
+) -> Result<std::process::ExitStatus, String> {
+    let log_path_owned = log_path.to_path_buf();
+    let (stdout_file, stderr_file) = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, std::fs::File), String> {
+        if let Some(parent) = log_path_owned.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let out = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path_owned)
+            .map_err(|e| format!("Не удалось открыть лог службы {:?}: {e}", log_path_owned))?;
+        let err = out
+            .try_clone()
+            .map_err(|e| format!("Не удалось клонировать дескриптор лога: {e}"))?;
+        Ok((out, err))
+    })
+    .await
+    .map_err(|e| format!("Ошибка задачи открытия лога: {e}"))??;
+
+    let mut cmd = tokio::process::Command::new(script_path);
+    cmd.arg(act)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file))
+        .kill_on_drop(true);
+    if let Some((agh_mem_mb, agh_gogc)) = mem_profile {
+        cmd.env("GOMEMLIMIT", format!("{agh_mem_mb}MiB"))
+            .env("GOGC", agh_gogc.to_string());
+    }
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.status()).await {
+        Ok(Ok(st)) => Ok(st),
+        Ok(Err(e)) => Err(format!("Ошибка запуска команды для {}: {e}", script_path.display())),
+        Err(_) => Err(format!("Таймаут ({timeout_secs} сек) выполнения службы {} {act}", script_path.display())),
+    }
 }
 
 /// Управление системной службой AdGuard Home (/opt/etc/init.d/S99adguardhome)
@@ -1001,36 +1158,44 @@ pub async fn service_action(action: &str) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
         let log_path = agh_service_log_path();
-        let log_file = log_path.to_string_lossy().to_string();
         if act == "stop" {
-            if let Ok(script_path) = ensure_adguard_init_script() {
+            if let Ok(Ok(script_path)) = tokio::task::spawn_blocking(ensure_adguard_init_script).await {
                 let script = script_path.to_string_lossy().to_string();
                 if crate::config::is_valid_init_script_path(&script) {
-                    let cmd_str = format!("exec '{script}' 'stop' </dev/null >'{log_file}' 2>&1");
-                    let mut cmd = tokio::process::Command::new("sh");
-                    cmd.arg("-c").arg(&cmd_str).kill_on_drop(true);
-                    let _ = tokio::time::timeout(Duration::from_secs(10), cmd.status()).await;
-                    let _ = set_init_script_enabled(&script_path, false);
+                    let _ = run_init_script_direct(&script_path, "stop", &log_path, None, 10).await;
+                    let sp_clone = script_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || set_init_script_enabled(&sp_clone, false)).await;
                 }
             }
             let _ = remove_adguard_iptables_async(None).await;
-            let _ = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg("killall -9 AdGuardHome 2>/dev/null || true; pkill -9 -f AdGuardHome 2>/dev/null || true")
+            let _ = tokio::process::Command::new("killall")
+                .args(["-9", "AdGuardHome"])
+                .kill_on_drop(true)
+                .status()
+                .await;
+            let _ = tokio::process::Command::new("pkill")
+                .args(["-9", "-f", "AdGuardHome"])
+                .kill_on_drop(true)
                 .status()
                 .await;
             return Ok("Служба AdGuard Home остановлена и выгружена из памяти".to_string());
         }
 
-        let script_path = match ensure_adguard_init_script() {
+        let ensure_res = tokio::task::spawn_blocking(ensure_adguard_init_script)
+            .await
+            .map_err(|e| format!("Ошибка задачи поиска init-скрипта: {e}"))?;
+        let script_path = match ensure_res {
             Ok(p) => p,
             Err(e) => {
                 if act == "start" {
                     crate::log_i!("Служба AdGuard Home не найдена, выполняем автоматическую установку с CDN...");
                     match install_adguard_package().await {
-                        Ok(_) => ensure_adguard_init_script().map_err(|e2| {
-                            format!("AdGuard Home был установлен, но init-скрипт не найден: {e2}")
-                        })?,
+                        Ok(_) => tokio::task::spawn_blocking(ensure_adguard_init_script)
+                            .await
+                            .map_err(|e2| format!("Ошибка задачи создания init-скрипта: {e2}"))?
+                            .map_err(|e2| {
+                                format!("AdGuard Home был установлен, но init-скрипт не найден: {e2}")
+                            })?,
                         Err(install_err) => {
                             return Err(format!(
                                 "AdGuard Home не установлен. Попытка автоматической загрузки завершилась с ошибкой: {install_err}"
@@ -1044,21 +1209,26 @@ pub async fn service_action(action: &str) -> Result<String, String> {
         };
 
         if act == "start" || act == "restart" {
-            let _ = set_init_script_enabled(&script_path, true);
-            let total_mb = crate::system::detect_total_ram_mb();
-            let (agh_mem_mb, agh_gogc) = crate::system::recommended_adguard_memory_profile(total_mb);
-            let _ = ensure_init_script_memory_limits(&script_path, agh_mem_mb, agh_gogc);
-            // Гарантируем права +x на init-скрипт перед запуском
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&script_path) {
-                let mut perms = meta.permissions();
-                if perms.mode() & 0o111 == 0 {
-                    perms.set_mode(perms.mode() | 0o755);
-                    let _ = std::fs::set_permissions(&script_path, perms);
+            let sp_prep = script_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = set_init_script_enabled(&sp_prep, true);
+                let total_mb = crate::system::detect_total_ram_mb();
+                let (agh_mem_mb, agh_gogc) = crate::system::recommended_adguard_memory_profile(total_mb);
+                let _ = ensure_init_script_memory_limits(&sp_prep, agh_mem_mb, agh_gogc);
+                // Гарантируем права +x на init-скрипт перед запуском
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&sp_prep) {
+                    let mut perms = meta.permissions();
+                    if perms.mode() & 0o111 == 0 {
+                        perms.set_mode(perms.mode() | 0o755);
+                        let _ = std::fs::set_permissions(&sp_prep, perms);
+                    }
                 }
-            }
+            })
+            .await;
+
             // Перед стартом лечим очевидный DNS-луп / невалидный порт 53 в AdGuardHome.yaml
-            if let Some(conf_path) = find_adguard_config() {
+            if let Ok(Some(conf_path)) = tokio::task::spawn_blocking(find_adguard_config).await {
                 if let Ok(conf_str) = tokio::fs::read_to_string(&conf_path).await {
                     let current_port = get_adguard_port_from_yaml(&conf_str);
                     let safe_target_port = if current_port == 53 || current_port == 0 {
@@ -1078,34 +1248,30 @@ pub async fn service_action(action: &str) -> Result<String, String> {
         if !crate::config::is_valid_init_script_path(&script) {
             return Err(format!("Недопустимый путь к init-скрипту AdGuard Home: '{script}'"));
         }
-        // КРИТИЧЕСКИ ВАЖНО:
-        // Перенаправление stdin/stdout/stderr в приватный лог (0700 runtime dir)
-        // и жесткий таймаут 15 секунд с kill_on_drop исключают зависание tokio на пайпах фонового демона!
-        let cmd_str = format!("exec '{script}' '{act}' </dev/null >'{log_file}' 2>&1");
-        let total_mb = crate::system::detect_total_ram_mb();
-        let (agh_mem_mb, agh_gogc) = crate::system::recommended_adguard_memory_profile(total_mb);
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg(&cmd_str)
-            .env("GOMEMLIMIT", format!("{agh_mem_mb}MiB"))
-            .env("GOGC", agh_gogc.to_string())
-            .kill_on_drop(true);
-        let timeout_res = tokio::time::timeout(Duration::from_secs(15), cmd.status()).await;
 
-        let status = match timeout_res {
-            Ok(Ok(st)) => st,
-            Ok(Err(e)) => return Err(format!("Ошибка запуска команды для {script}: {e}")),
-            Err(_) => return Err(format!("Таймаут (15 сек) выполнения службы {script} {act}")),
-        };
+        let agh_log_path = std::path::Path::new("/opt/var/log/adguardhome.log");
+        let pre_start_offset = tokio::fs::metadata(agh_log_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
 
-        let log_content = tokio::fs::read_to_string(&log_file)
+        // КРИТИЧЕСКИ ВАЖНО (BUG-019): прямой exec init-скрипта без `sh -c`, с открытым File для stdout/stderr и таймаутом 15с.
+        let total_mb = tokio::task::spawn_blocking(crate::system::detect_total_ram_mb)
+            .await
+            .unwrap_or(256);
+        let mem_profile = crate::system::recommended_adguard_memory_profile(total_mb);
+        let status = run_init_script_direct(&script_path, &act, &log_path, Some(mem_profile), 15).await?;
+
+        let log_content = read_file_tail_after_offset(&log_path, 0, 16 * 1024)
             .await
             .unwrap_or_default()
             .trim()
             .to_string();
 
         if act == "status" {
-            let is_running = crate::system::is_process_running("AdGuardHome");
+            let is_running = tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
+                .await
+                .unwrap_or(false);
             return Ok(if is_running {
                 "Служба AdGuard Home активна (работает)".to_string()
             } else {
@@ -1117,28 +1283,32 @@ pub async fn service_action(action: &str) -> Result<String, String> {
         let mut is_running = false;
         for _ in 0..7 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if crate::system::is_process_running("AdGuardHome") {
+            if tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
+                .await
+                .unwrap_or(false)
+            {
                 is_running = true;
                 break;
             }
         }
 
-        // Если процесс не запустился из-за конфликта порта 53 (ndnproxy на Keenetic) или 5353 (avahi-daemon), автоматически переключаем на 5354
+        // Если процесс не запустился из-за конфликта порта 53 (ndnproxy на Keenetic) или 5353 (avahi-daemon),
+        // читаем ТОЛЬКО новые строки лога после pre_start_offset (не более 32 KiB — BUG-112).
         if !is_running && (act == "start" || act == "restart") {
-            if let Ok(agh_log) = tokio::fs::read_to_string("/opt/var/log/adguardhome.log").await {
+            if let Some(agh_log) = read_file_tail_after_offset(agh_log_path, pre_start_offset, 32 * 1024).await {
                 if agh_log.contains("address already in use") || agh_log.contains("bind: address already in use") {
                     crate::log_w!("Обнаружен конфликт порта DNS. Автоматическое переключение DNS-порта AdGuard Home на {}...", DEFAULT_ADGUARD_DNS_FALLBACK_PORT);
-                    if let Some(conf_path) = find_adguard_config() {
+                    if let Ok(Some(conf_path)) = tokio::task::spawn_blocking(find_adguard_config).await {
                         if let Ok(conf_str) = tokio::fs::read_to_string(&conf_path).await {
                             let (patched, _) = sanitize_and_heal_adguard_yaml(&conf_str, DEFAULT_ADGUARD_DNS_FALLBACK_PORT);
                             let _ = crate::api::atomic_write_file(&conf_path, &patched).await;
-                            let cmd_retry = format!("exec '{script}' '{act}' </dev/null >'{log_file}' 2>&1");
-                            let mut retry_cmd = tokio::process::Command::new("sh");
-                            retry_cmd.arg("-c").arg(&cmd_retry).kill_on_drop(true);
-                            let _ = tokio::time::timeout(Duration::from_secs(15), retry_cmd.status()).await;
+                            let _ = run_init_script_direct(&script_path, &act, &log_path, Some(mem_profile), 15).await;
                             for _ in 0..6 {
                                 tokio::time::sleep(Duration::from_millis(500)).await;
-                                if crate::system::is_process_running("AdGuardHome") {
+                                if tokio::task::spawn_blocking(|| crate::system::is_process_running("AdGuardHome"))
+                                    .await
+                                    .unwrap_or(false)
+                                {
                                     is_running = true;
                                     break;
                                 }
@@ -1151,12 +1321,19 @@ pub async fn service_action(action: &str) -> Result<String, String> {
 
         if is_running {
             if act == "start" || act == "restart" {
+                // BUG-049: проверяем реальный UDP DNS listener ДО применения iptables, чтобы не увести LAN DNS в мёртвый порт.
                 let active_port = tokio::task::spawn_blocking(detect_adguard_dns_port)
                     .await
                     .ok()
                     .flatten()
                     .unwrap_or(DEFAULT_ADGUARD_DNS_FALLBACK_PORT);
-                let _ = apply_adguard_iptables_async(active_port).await;
+                if test_agh_dns_listener("127.0.0.1", active_port).await {
+                    let _ = apply_adguard_iptables_async(active_port).await;
+                } else {
+                    crate::log_w!(
+                        "[ADGUARD] Процесс запущен, но UDP DNS-listener на 127.0.0.1:{active_port} ещё не отвечает — редирект iptables отложен"
+                    );
+                }
             }
             let msg = if !log_content.is_empty() {
                 format!("Служба AdGuard Home успешно выполнила команду '{act}': {log_content}")
@@ -1169,7 +1346,7 @@ pub async fn service_action(action: &str) -> Result<String, String> {
             if !log_content.is_empty() {
                 err_msg.push_str(&format!(" Вывод службы: {log_content}."));
             }
-            if let Ok(agh_log) = tokio::fs::read_to_string("/opt/var/log/adguardhome.log").await {
+            if let Some(agh_log) = read_file_tail_after_offset(agh_log_path, pre_start_offset, 32 * 1024).await {
                 let tail = agh_log.lines().rev().take(5).collect::<Vec<_>>();
                 if !tail.is_empty() {
                     let reversed_tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
@@ -1240,7 +1417,7 @@ pub fn patch_adguard_init_script_memory_limits(
     }
 }
 
-/// Обновляет существующий init-скрипт AdGuard Home, добавляя или актуализируя `GOMEMLIMIT` и `GOGC`.
+/// Обновляет существующий init-скрипт AdGuard Home, добавляя или актуализируя `GOMEMLIMIT` и `GOGC` (атомарно — BUG-105).
 pub fn ensure_init_script_memory_limits(
     script_path: &std::path::Path,
     mem_mb: u32,
@@ -1250,7 +1427,13 @@ pub fn ensure_init_script_memory_limits(
     let Some(updated) = patch_adguard_init_script_memory_limits(&raw, mem_mb, gogc) else {
         return Ok(false);
     };
-    std::fs::write(script_path, updated).map_err(|e| e.to_string())?;
+    crate::transaction::sync_atomic_write_or_remove(script_path, Some(&updated))
+        .map_err(|e| format!("Не удалось обновить лимиты init-скрипта {:?}: {e}", script_path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o755));
+    }
     Ok(true)
 }
 
@@ -1327,6 +1510,84 @@ mod tests {
         assert_eq!(detect_adguard_arch_with_endian("mipsel", false), "mipsle_softfloat");
         assert_eq!(detect_adguard_arch_with_endian("mipsbe", true), "mips_softfloat");
         assert_eq!(detect_adguard_arch_with_endian("aarch64", true), "arm64");
+    }
+
+    #[test]
+    fn regression_bug_019_init_script_single_quote_and_no_sh_c_in_service_action() {
+        let script = generate_adguard_init_script_content_with_mem(
+            "/opt/bin/$(id);`whoami`\"'test",
+            "/opt/etc/conf;rm -rf /",
+            "/opt/work$HOME",
+            64,
+            50,
+        );
+        assert!(script.contains("BIN='/opt/bin/$(id);`whoami`\"'\\''test'"), "BIN must be POSIX single-quoted:\n{script}");
+        assert!(script.contains("CONF='/opt/etc/conf;rm -rf /'"), "CONF must be POSIX single-quoted:\n{script}");
+        assert!(script.contains("WORK_DIR='/opt/work$HOME'"), "WORK_DIR must be POSIX single-quoted:\n{script}");
+
+        let src = include_str!("service.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(!prod.contains("exec '{script}'"), "service_action must not shell out via sh -c with interpolated paths");
+        assert!(!prod.contains("Command::new(\"sh\")"), "service_action must execute init scripts directly without sh -c");
+    }
+
+    #[test]
+    fn regression_bug_050_arch_mapping_and_stage_cleanup_guard() {
+        assert_eq!(adguard_arch_to_elf_arch("arm64"), "arm64");
+        assert_eq!(adguard_arch_to_elf_arch("armv7"), "armv7");
+        assert_eq!(adguard_arch_to_elf_arch("mipsle_softfloat"), "mipsle");
+        assert_eq!(adguard_arch_to_elf_arch("mips_softfloat"), "mips");
+
+        let dir = std::env::temp_dir().join(format!(
+            "xkeen_agh_stage_guard_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp_file = dir.join("AdGuardHome.new");
+        std::fs::write(&tmp_file, b"partial").unwrap();
+        {
+            let mut guard = StageCleanupGuard::new();
+            guard.track(dir.clone());
+            guard.track(tmp_file.clone());
+        }
+        assert!(!tmp_file.exists(), "tmp_bin must be removed on Drop");
+        assert!(!dir.exists(), "stage_dir must be removed on Drop");
+    }
+
+    #[test]
+    fn regression_bug_105_atomic_init_script_writes_no_std_fs_write() {
+        let src = include_str!("service.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(!prod.contains("std::fs::write("), "adguard/service.rs must use atomic writes, not std::fs::write");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_112_read_file_tail_after_offset_bounded_and_ignores_old() {
+        let path = std::env::temp_dir().join(format!(
+            "xkeen_agh_log_tail_{}.log",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let old_part = "OLD ERROR: bind: address already in use\n";
+        std::fs::write(&path, old_part).unwrap();
+        let offset = old_part.len() as u64;
+        // Append new lines without address already in use
+        let new_part = format!("{}NEW LINE OK\n", "x".repeat(40_000));
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(new_part.as_bytes()).unwrap();
+        drop(f);
+
+        let tail = read_file_tail_after_offset(&path, offset, 1024).await.unwrap();
+        assert!(tail.len() <= 1024, "tail must be bounded to max_tail_bytes");
+        assert!(tail.contains("NEW LINE OK"), "tail must include latest log content");
+        assert!(!tail.contains("address already in use"), "tail must ignore old errors before pre_start_offset");
+        let _ = std::fs::remove_file(&path);
     }
 }
 

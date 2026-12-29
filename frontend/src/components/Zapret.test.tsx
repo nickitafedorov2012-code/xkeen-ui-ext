@@ -1092,12 +1092,18 @@ describe('Zapret Component — Features 1, 2, 4, 5 (Mini-Blockcheck, DPI Analyti
       return Promise.resolve({})
     })
 
+    // Unmount and recreate root so useEffect([], ...) re-fetches disabledSitesStatus cleanly
+    await act(async () => {
+      root!.unmount()
+    })
+    root = createRoot(container!)
     await act(async () => {
       root!.render(<Zapret notify={notifyMock} />)
     })
 
     text = container?.textContent || ''
     expect(text).toContain('⚪ /boost выключен')
+    expect(text).not.toContain('Zapret остановлен')
   })
 
   it('toggles all custom sites via master switch in /boost card header', async () => {

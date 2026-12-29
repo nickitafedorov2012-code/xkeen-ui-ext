@@ -1983,7 +1983,7 @@ async fn regression_l7_metrics_separates_rtt_from_score_and_falls_back_on_youtub
 #[cfg(test)]
 pub static PROXIES_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn with_proxies_cache_lock<F: std::future::Future<Output = ()>>(fut: F) {
+pub(super) fn with_proxies_cache_lock<F: std::future::Future<Output = ()>>(fut: F) {
     let _guard = PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2029,6 +2029,9 @@ pub fn get_cached_provider_proxies_if_fresh() -> Option<BTreeMap<String, Value>>
 pub fn reset_manual_ping_state_for_test() {
     MANUAL_PING_IN_FLIGHT.store(0, std::sync::atomic::Ordering::SeqCst);
     *LAST_MANUAL_PING_AT.write().unwrap_or_else(|e| e.into_inner()) = None;
+    AUTO_PING_FAIL_STREAK.store(0, std::sync::atomic::Ordering::SeqCst);
+    *AUTO_PING_BACKOFF_UNTIL.write().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::failover::scoring::set_wan_online_cached(true);
 }
 
 
@@ -2592,5 +2595,181 @@ fn regression_bug1_whitelist_vkturn_autoselect_from_direct_and_active_server() {
 
         mock.abort();
         clear_proxies_cache_for_test();
+    });
+}
+
+#[test]
+fn regression_desync_04_07_ping_cache_hard_cap_and_invalidation() {
+    with_proxies_cache_lock(async {
+        invalidate_ping_cache().await;
+        // Insert 600 fresh entries -> hard cap PING_CACHE_MAX_ENTRIES (512) must evict oldest
+        let mut batch1 = BTreeMap::new();
+        for i in 0..300 {
+            batch1.insert(format!("old-node-{i}"), 50);
+        }
+        store_ping_cache(&batch1);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut batch2 = BTreeMap::new();
+        for i in 0..300 {
+            batch2.insert(format!("new-node-{i}"), 60);
+        }
+        store_ping_cache(&batch2);
+
+        let len = ping_cache().read().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(
+            len <= PING_CACHE_MAX_ENTRIES,
+            "PING_CACHE must enforce hard 512-entry cap, got {len}"
+        );
+        assert_eq!(
+            cached_ping("new-node-299"),
+            Some(60),
+            "newest entries must survive oldest-eviction"
+        );
+
+        invalidate_ping_cache().await;
+        assert_eq!(cached_ping("new-node-299"), None, "invalidate_ping_cache must clear all entries");
+    });
+}
+
+#[test]
+fn regression_atomicity_09_reload_restores_gaming_flow_and_device_selectors_and_skips_heal_on_err() {
+    with_proxies_cache_lock(async {
+        use axum::{extract::Request, http::StatusCode, response::IntoResponse, Json, Router};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        clear_proxies_cache_for_test();
+        let mut map = BTreeMap::new();
+        map.insert("stale-node".into(), 77);
+        store_ping_cache(&map);
+
+        let put_log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let reloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let log_srv = put_log.clone();
+        let rel_srv = reloaded.clone();
+        let fail_srv = fail_reload.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().fallback(move |req: Request| {
+            let log_srv = log_srv.clone();
+            let rel_srv = rel_srv.clone();
+            let fail_srv = fail_srv.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let body_bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap_or_default();
+                let body_name = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                    .ok()
+                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string));
+                match (method, path.as_str()) {
+                    (axum::http::Method::PUT, "/configs") => {
+                        if fail_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                            (StatusCode::BAD_REQUEST, "invalid yaml").into_response()
+                        } else {
+                            rel_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                            StatusCode::NO_CONTENT.into_response()
+                        }
+                    }
+                    (axum::http::Method::GET, "/proxies") => {
+                        let is_post = rel_srv.load(std::sync::atomic::Ordering::SeqCst);
+                        // Before reload: custom selections; after reload: Mihomo resets all selectors to NodeA
+                        let gaming_now = if is_post { "NodeA" } else { "GamingNode" };
+                        let flow_now = if is_post { "NodeA" } else { "US-Flow" };
+                        let dev_now = if is_post { "NodeA" } else { "DevNode2" };
+                        Json(json!({
+                            "proxies": {
+                                "PROXY": { "type": "Selector", "now": "NodeA", "all": ["NodeA", "GamingNode", "US-Flow", "DevNode2"] },
+                                "🎮 Gaming": { "type": "Selector", "now": gaming_now, "all": ["NodeA", "GamingNode"] },
+                                "Google AI": { "type": "Selector", "now": flow_now, "all": ["NodeA", "US-Flow"] },
+                                "Big PC 192_168_1_50": { "type": "Selector", "now": dev_now, "all": ["NodeA", "DevNode2"] },
+                                "NodeA": { "type": "Vless" },
+                                "GamingNode": { "type": "Vless" },
+                                "US-Flow": { "type": "Vless" },
+                                "DevNode2": { "type": "Vless" }
+                            }
+                        }))
+                        .into_response()
+                    }
+                    (axum::http::Method::PUT, p) if p.starts_with("/proxies/") => {
+                        if let Some(name) = body_name {
+                            log_srv.lock().unwrap().push((p.to_string(), name));
+                        }
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    _ => StatusCode::NO_CONTENT.into_response(),
+                }
+            }
+        });
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".into();
+        cfg.mihomo.port = port;
+        cfg.gaming.enabled = true;
+        cfg.gaming.target_server = "GamingNode".into();
+        cfg.flow_server = Some("US-Flow".into());
+        cfg.device_routing.insert(
+            "192.168.1.50".into(),
+            crate::config::DeviceRouting {
+                servers: vec!["DevNode2".into()],
+                ping_threshold_ms: 300,
+                auto_restore: true,
+                follow_whitelist: true,
+            },
+        );
+
+        let http = reqwest::Client::new();
+        reload_config(&http, &cfg).await.expect("reload_config must succeed");
+        assert_eq!(cached_ping("stale-node"), None, "reload_config must invalidate PING_CACHE");
+
+        let puts = put_log.lock().unwrap().clone();
+        assert!(
+            puts.iter().any(|(p, n)| p.contains("Gaming") && n == "GamingNode"),
+            "🎮 Gaming selector must be restored after reload: {puts:?}"
+        );
+        assert!(
+            puts.iter().any(|(p, n)| p.contains("Google") && n == "US-Flow"),
+            "Google AI selector must be restored after reload: {puts:?}"
+        );
+        assert!(
+            puts.iter().any(|(p, n)| p.contains("192_168_1_50") && n == "DevNode2"),
+            "AUTO-DEVICE selector must be restored after reload: {puts:?}"
+        );
+
+        // On reload error, auto_heal_proxy_selectors must NOT issue any PUT /proxies/*
+        put_log.lock().unwrap().clear();
+        fail_reload.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(reload_config(&http, &cfg).await.is_err());
+        assert!(
+            put_log.lock().unwrap().is_empty(),
+            "failed reload_config must skip auto_heal_proxy_selectors and restore"
+        );
+
+        srv.abort();
+        clear_proxies_cache_for_test();
+    });
+}
+
+#[test]
+fn regression_wan11_auto_ping_skips_when_wan_offline_and_backs_off_on_full_failure() {
+    with_proxies_cache_lock(async {
+        reset_manual_ping_state_for_test();
+        let cfg = AppConfig::default();
+        let http = reqwest::Client::new();
+
+        crate::failover::scoring::set_wan_online_cached(false);
+        assert!(should_skip_auto_ping(), "auto-ping must skip when WAN is offline");
+        assert!(!run_auto_ping_tick(&http, &cfg).await);
+
+        crate::failover::scoring::set_wan_online_cached(true);
+        assert_eq!(auto_ping_failure_backoff(1), std::time::Duration::from_secs(60));
+        assert_eq!(auto_ping_failure_backoff(2), std::time::Duration::from_secs(120));
+        assert_eq!(auto_ping_failure_backoff(3), std::time::Duration::from_secs(240));
+        assert_eq!(auto_ping_failure_backoff(4), std::time::Duration::from_secs(300));
+        reset_manual_ping_state_for_test();
     });
 }

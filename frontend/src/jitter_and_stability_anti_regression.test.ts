@@ -69,4 +69,34 @@ describe('Jitter & Ping Stability Anti-Regression Tests', () => {
     expect(pingsS1[0].ms).toBe(30)
     expect(pingsS2[0].ms).toBe(120)
   })
+
+  it('caps xr_pings_* in sessionStorage to max 20 servers with LRU eviction', () => {
+    for (let i = 1; i <= 20; i++) {
+      saveServerPingHistory(`srv_${i}`, [i])
+    }
+    // Обновляем srv_1, чтобы самым старым стал srv_2
+    saveServerPingHistory('srv_1', [999])
+    saveServerPingHistory('srv_21', [21])
+
+    expect(loadServerPingHistory('srv_1')).toEqual([999])
+    expect(loadServerPingHistory('srv_21')).toEqual([21])
+    expect(loadServerPingHistory('srv_2')).toEqual([])
+    expect(sessionStorage.getItem('xr_pings_srv_2')).toBeNull()
+  })
+
+  it('caps xr_dash_pings_* in localStorage and sessionStorage to max 20 servers with LRU eviction', () => {
+    localStorage.clear()
+    for (let i = 1; i <= 20; i++) {
+      saveDashPingHistory(`dash_${i}`, [{ ms: i * 10, ok: true }])
+    }
+    // Обновляем dash_1, затем добавляем 21-й сервер -> dash_2 должен вытесниться
+    saveDashPingHistory('dash_1', [{ ms: 777, ok: true }])
+    saveDashPingHistory('dash_21', [{ ms: 210, ok: true }])
+
+    expect(loadDashPingHistory('dash_1')).toEqual([{ ms: 777, ok: true }])
+    expect(loadDashPingHistory('dash_21')).toEqual([{ ms: 210, ok: true }])
+    expect(loadDashPingHistory('dash_2')).toEqual([])
+    expect(localStorage.getItem('xr_dash_pings_dash_2')).toBeNull()
+    expect(sessionStorage.getItem('xr_dash_pings_dash_2')).toBeNull()
+  })
 })

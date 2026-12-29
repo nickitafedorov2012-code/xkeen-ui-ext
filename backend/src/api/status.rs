@@ -40,6 +40,23 @@ pub(crate) fn resolve_effective_zapret_engine(
     }
 }
 
+/// Реальная проверка активности цепочки Zapret в iptables mangle (точка входа + NFQUEUE).
+pub(crate) async fn probe_zapret_iptables_active() -> bool {
+    let ipt = crate::system::iptables_cmd_str();
+    let cmd = format!(
+        "({ipt} -t mangle -S POSTROUTING 2>/dev/null | grep -q zapret || {ipt} -t mangle -S PREROUTING 2>/dev/null | grep -q zapret) && {ipt} -t mangle -nL zapret 2>/dev/null | grep -q NFQUEUE"
+    );
+    tokio::time::timeout(
+        STATUS_PROBE_TIMEOUT,
+        tokio::process::Command::new("sh").arg("-c").arg(&cmd).output(),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .map(|o| o.status.success())
+    .unwrap_or(false)
+}
+
 /// GET /api/status — сводка: панель + роутер + активный сервер Mihomo.
 pub async fn status(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().await.clone();
@@ -111,6 +128,11 @@ pub async fn status(State(state): State<AppState>) -> Response {
     let zapret_installed = std::path::Path::new("/opt/etc/init.d/S51zapret").exists()
         && (zapret_v2 || zapret_v1);
     let zapret_pid_alive = zapret_installed && crate::zapret::find_our_zapret_pid().await.is_some();
+    let zapret_iptables_active = if zapret_installed {
+        probe_zapret_iptables_active().await
+    } else {
+        false
+    };
     let service_stopped = crate::watchdog::is_service_stopped();
     let service_running = !service_stopped && mihomo_ver.is_some();
     let (service_state, service_progress, service_phase_label) =
@@ -180,6 +202,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
         "label": zapret_label,
         "installed": zapret_installed,
         "running": zapret_pid_alive,
+        "iptables_active": zapret_iptables_active,
         "v1_installed": is_nfqws1_available(),
         "v2_installed": is_nfqws2_available(),
         "update_available": cfg.zapret.update_available
@@ -284,15 +307,12 @@ pub async fn get_system_diagnostics(
 ) -> Response {
     let cfg = state.config.read().await.clone();
 
-    // Mihomo
+    // Mihomo + Zapret + AdGuard + RCI пробы выполняем параллельно с таймаутами (BUG-187)
     let mihomo_installed = std::path::Path::new("/opt/sbin/mihomo").exists()
         || (!cfg.system.mihomo_bin.is_empty() && std::path::Path::new(&cfg.system.mihomo_bin).exists());
-    let mihomo_ver = crate::mihomo::get_version(&state.http, &cfg).await;
     let service_stopped = crate::watchdog::is_service_stopped();
-    let mihomo_running = !service_stopped && mihomo_ver.is_some();
     let tun_active = crate::system::is_tun_active();
 
-    // Zapret
     let z_v1 = is_nfqws1_available();
     let z_v2 = is_nfqws2_available();
     let mut z_bins = Vec::new();
@@ -300,27 +320,88 @@ pub async fn get_system_diagnostics(
     if z_v2 { z_bins.push("nfqws2".to_string()); }
     if std::path::Path::new("/opt/sbin/tpws").exists() { z_bins.push("tpws".to_string()); }
     let zapret_installed = std::path::Path::new("/opt/etc/init.d/S51zapret").exists() && (z_v1 || z_v2);
-    let zapret_running = zapret_installed && crate::zapret::find_our_zapret_pid().await.is_some();
     let zapret_engine = resolve_effective_zapret_engine(&cfg.zapret.engine, z_v1, z_v2);
-    let zapret_ver = if zapret_engine == "v2" {
-        detect_installed_zapret2_version().await
-    } else {
-        detect_installed_zapret1_version().await
-    };
-
-    // AdGuard
     let agh_installed = std::path::Path::new("/opt/bin/AdGuardHome").exists()
         || std::path::Path::new("/opt/etc/AdGuardHome/AdGuardHome.yaml").exists()
         || std::path::Path::new("/opt/etc/AdGuardHome.yaml").exists();
-    let agh_status = crate::adguard::get_status(&state.http, &cfg.adguard).await;
-    let agh_running = agh_status.running;
-    let agh_port = if agh_status.dns_port > 0 {
-        agh_status.dns_port
-    } else {
-        cfg.adguard.dns_port
-    };
-    let agh_health = crate::adguard::get_health(&state.http, &cfg.adguard, Some(&cfg.rci.host)).await;
-    let agh_loop = agh_health.loop_risk;
+
+    let probe_dur = std::time::Duration::from_secs(3);
+    let (
+        mihomo_ver,
+        zapret_running,
+        zapret_chain_active,
+        zapret_ver,
+        agh_status_opt,
+        agh_health_opt,
+        cpu_total_percent,
+    ) = tokio::join!(
+        async {
+            tokio::time::timeout(probe_dur, crate::mihomo::get_version(&state.http, &cfg))
+                .await
+                .ok()
+                .flatten()
+        },
+        async {
+            if zapret_installed {
+                tokio::time::timeout(probe_dur, crate::zapret::find_our_zapret_pid())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            } else {
+                false
+            }
+        },
+        async {
+            if zapret_installed {
+                tokio::time::timeout(probe_dur, async { probe_zapret_iptables_active().await })
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        },
+        async {
+            if zapret_engine == "v2" {
+                tokio::time::timeout(probe_dur, detect_installed_zapret2_version())
+                    .await
+                    .unwrap_or_default()
+            } else {
+                tokio::time::timeout(probe_dur, detect_installed_zapret1_version())
+                    .await
+                    .unwrap_or_default()
+            }
+        },
+        async {
+            tokio::time::timeout(probe_dur, crate::adguard::get_status(&state.http, &cfg.adguard))
+                .await
+                .ok()
+        },
+        async {
+            tokio::time::timeout(
+                probe_dur,
+                crate::adguard::get_health(&state.http, &cfg.adguard, Some(&cfg.rci.host)),
+            )
+            .await
+            .ok()
+        },
+        async {
+            with_probe_timeout(rci::get_system(&state.http, &cfg))
+                .await
+                .ok()
+                .map(|s| s.cpu_percent as f64)
+                .unwrap_or(0.0)
+        }
+    );
+
+    let mihomo_running = !service_stopped && mihomo_ver.is_some();
+    let agh_running = agh_status_opt.as_ref().map(|s| s.running).unwrap_or(false);
+    let agh_port = agh_status_opt
+        .as_ref()
+        .filter(|s| s.dns_port > 0)
+        .map(|s| s.dns_port)
+        .unwrap_or(cfg.adguard.dns_port);
+    let agh_loop = agh_health_opt.as_ref().map(|h| h.loop_risk).unwrap_or(false);
 
     // Порты
     let mihomo_dns_port = crate::routing::mihomo_dns_port(&cfg);
@@ -351,14 +432,9 @@ pub async fn get_system_diagnostics(
     let iptables_diag = crate::system::IptablesDiagnostics {
         redirect_active: agh_ipt_active,
         adguard_chain_active: agh_ipt_active,
-        zapret_chain_active: zapret_running,
+        zapret_chain_active,
     };
     let sys_resources = compute_diagnostics_ram_mb(mem_info.0, mem_info.1);
-    let cpu_total_percent = with_probe_timeout(rci::get_system(&state.http, &cfg))
-        .await
-        .ok()
-        .map(|s| s.cpu_percent as f64)
-        .unwrap_or(0.0);
 
     let match_direct_without_zapret = tokio::fs::read_to_string(&cfg.mihomo.config_path)
         .await
@@ -446,6 +522,14 @@ pub async fn get_system_diagnostics(
 // =====================================================================
 // 2. GET /api/system/logs/recent — кольцевой буфер последних логов
 // =====================================================================
+/// Верхний предел числа строк/записей, запрашиваемых через `/api/logs*` и `/api/system/logs/recent` (BUG-225).
+pub const MAX_LOG_LINES: usize = 2000;
+
+/// Ограничивает query-параметр `lines`/`limit` безопасным диапазоном `[1, MAX_LOG_LINES]`.
+pub fn clamp_log_lines(value: Option<usize>, default: usize) -> usize {
+    value.unwrap_or(default).clamp(1, MAX_LOG_LINES)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RecentLogsQuery {
     pub level: Option<String>,
@@ -453,7 +537,7 @@ pub struct RecentLogsQuery {
 }
 
 pub async fn get_recent_logs(Query(q): Query<RecentLogsQuery>) -> Response {
-    let limit = q.limit.unwrap_or(50);
+    let limit = clamp_log_lines(q.limit, 50);
     let entries = crate::logger::get_recent_logs(q.level.as_deref(), limit);
     api_ok(json!({
         "total": entries.len(),
@@ -471,7 +555,7 @@ pub struct LogsQuery {
 /// GET /api/logs?lines=500 — хвост журнала.
 /// Файловый I/O — в spawn_blocking, чтобы не блокировать tokio-воркеры.
 pub async fn logs_tail(Query(q): Query<LogsQuery>) -> Response {
-    let lines = q.lines.unwrap_or(500);
+    let lines = clamp_log_lines(q.lines, 500);
     match tokio::task::spawn_blocking(move || crate::logger::tail(lines)).await {
         Ok(Ok(text)) => api_ok(json!({
             "text": text,
@@ -522,8 +606,9 @@ pub async fn logs_ws(
         )
             .into_response();
     }
+    let lines = clamp_log_lines(q.lines, 200);
     ws.on_upgrade(move |socket| async move {
-        ws_logs_stream(socket, q.lines.unwrap_or(200)).await
+        ws_logs_stream(socket, lines).await
     })
 }
 
@@ -637,7 +722,7 @@ pub async fn mihomo_logs_tail(
     Query(q): Query<LogsQuery>,
 ) -> Response {
     let cfg = state.config.read().await.clone();
-    let lines_count = q.lines.unwrap_or(200);
+    let lines_count = clamp_log_lines(q.lines, 200);
 
     let log_path_buf = effective_mihomo_log_path(
         &cfg.mihomo.log_path,
@@ -654,8 +739,9 @@ pub async fn mihomo_logs_tail(
                 if seek_pos > 0 {
                     let _ = f.seek(SeekFrom::Start(seek_pos)).await;
                 }
-                let mut buf = Vec::with_capacity((file_len - seek_pos) as usize);
-                if f.read_to_end(&mut buf).await.is_ok() {
+                let mut buf = Vec::with_capacity((file_len - seek_pos).min(max_bytes) as usize);
+                // BUG-187: ограничиваем чтение через AsyncReadExt::take(max_bytes), если файл растёт после metadata()
+                if f.take(max_bytes).read_to_end(&mut buf).await.is_ok() {
                     let content = String::from_utf8_lossy(&buf);
                     let mut lines: Vec<&str> = content.lines().collect();
                     if seek_pos > 0 && !lines.is_empty() {
@@ -674,26 +760,71 @@ pub async fn mihomo_logs_tail(
     }
 
     let url = format!("{}/logs?level=info", cfg.mihomo_url());
-    let mut req = state.http.get(&url);
-    if !cfg.mihomo.secret.is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", cfg.mihomo.secret));
-    }
-
-    match req.timeout(std::time::Duration::from_secs(2)).send().await {
-        Ok(resp) => {
-            let body = resp.text().await.unwrap_or_default();
-            api_ok(json!({
-                "text": body,
-                "source": "api",
-                "path": url
-            }))
-        }
-        Err(_) => api_ok(json!({
+    let text = fetch_mihomo_logs_stream_bounded(
+        &state.http,
+        &url,
+        &cfg.mihomo.secret,
+        std::time::Duration::from_millis(800),
+        64 * 1024,
+        lines_count,
+    )
+    .await;
+    match text {
+        Some(body) if !body.is_empty() => api_ok(json!({
+            "text": body,
+            "source": "api",
+            "path": url
+        })),
+        _ => api_ok(json!({
             "text": "(Журнал ядра Mihomo пуст или пишется в системный консольный лог)",
             "source": "none",
             "path": ""
         })),
     }
+}
+
+/// Чтение потокового эндпоинта Mihomo `/logs?level=info` чанками с жёстким дедлайном и лимитом байт (BUG-187).
+pub(crate) async fn fetch_mihomo_logs_stream_bounded(
+    http: &reqwest::Client,
+    url: &str,
+    secret: &str,
+    deadline_dur: std::time::Duration,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Option<String> {
+    use futures_util::StreamExt;
+    let mut req = http.get(url);
+    if !secret.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", secret));
+    }
+    let resp = tokio::time::timeout(deadline_dur, req.send()).await.ok()?.ok()?;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + deadline_dur;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline || buf.len() >= max_bytes {
+            break;
+        }
+        let rem = deadline - now;
+        match tokio::time::timeout(rem, stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let take = (max_bytes - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= max_bytes {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    let content = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
 }
 
 /// POST /api/logs/mihomo/clear — усечение файла журнала Mihomo
@@ -980,5 +1111,69 @@ mod tests {
     fn test_effective_mihomo_log_path_fallback() {
         let p = effective_mihomo_log_path("/opt/var/log/mihomo.log", false);
         assert_eq!(p, std::path::PathBuf::from("/opt/var/log/mihomo.log"));
+    }
+
+    #[test]
+    fn regression_desync_diagnostics_uses_real_zapret_iptables_probe() {
+        let src = include_str!("status.rs");
+        let diag_start = src.find("pub async fn get_system_diagnostics").expect("get_system_diagnostics");
+        let diag_end = src[diag_start..]
+            .find("pub async fn get_recent_logs")
+            .map(|o| diag_start + o)
+            .unwrap_or(src.len());
+        let body = &src[diag_start..diag_end];
+        assert!(body.contains("probe_zapret_iptables_active().await"));
+        assert!(!body.contains("zapret_chain_active: zapret_running"));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_187_mihomo_logs_stream_returns_collected_chunks_from_open_stream() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let chunk1 = "{\"type\":\"info\",\"payload\":\"line-1\"}\n";
+                let chunk2 = "{\"type\":\"info\",\"payload\":\"line-2\"}\n";
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock
+                    .write_all(format!("{:x}\r\n{}\r\n", chunk1.len(), chunk1).as_bytes())
+                    .await;
+                let _ = sock
+                    .write_all(format!("{:x}\r\n{}\r\n", chunk2.len(), chunk2).as_bytes())
+                    .await;
+                let _ = sock.flush().await;
+                // Keep stream open indefinitely (simulates Mihomo /logs)
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/logs?level=info");
+        let text = fetch_mihomo_logs_stream_bounded(
+            &client,
+            &url,
+            "",
+            std::time::Duration::from_millis(300),
+            64 * 1024,
+            50,
+        )
+        .await
+        .expect("must return collected log lines even when stream stays open");
+        assert!(text.contains("line-1"));
+        assert!(text.contains("line-2"));
+        srv.abort();
+    }
+
+    #[test]
+    fn regression_bug_225_log_lines_clamped_to_max_2000() {
+        assert_eq!(clamp_log_lines(None, 50), 50);
+        assert_eq!(clamp_log_lines(Some(0), 500), 1);
+        assert_eq!(clamp_log_lines(Some(250), 500), 250);
+        assert_eq!(clamp_log_lines(Some(999_999), 500), MAX_LOG_LINES);
+        assert_eq!(clamp_log_lines(Some(10_000_000), 200), 2000);
     }
 }

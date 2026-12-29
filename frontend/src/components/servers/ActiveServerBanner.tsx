@@ -43,6 +43,7 @@ export interface ActiveServerBannerProps {
   measureLiveJitter: () => void
   toggleWhitelist: (id: string) => void
   makeServerNormal: (id: string) => void
+  whitelistBusyIds?: Set<string>
   addToFailover: (serverId: string, position: 'start' | 'end') => void
 }
 
@@ -70,7 +71,7 @@ export function isEmptyOrCompatibleServer(s: ServerInfo | null | undefined): boo
   return false
 }
 
-export function ActiveServerBanner({
+export const ActiveServerBanner = React.memo(function ActiveServerBanner({
   activeServer,
   status,
   providers,
@@ -102,6 +103,7 @@ export function ActiveServerBanner({
   measureLiveJitter,
   toggleWhitelist,
   makeServerNormal,
+  whitelistBusyIds,
   addToFailover,
 }: ActiveServerBannerProps) {
   const isMihomoStopped = Boolean(status?.service_stopped || status?.mihomo_available === false)
@@ -276,7 +278,7 @@ export function ActiveServerBanner({
             }}
           >
             {(() => {
-              const isWl = Boolean(status?.whitelist_mode_active || activeServer.is_whitelist)
+              const isWl = Boolean(liveTraffic?.whitelist_active)
               const downSpeed = isWl ? (liveTraffic?.whitelist?.down ?? 0) : (liveTraffic?.proxy?.down ?? 0)
               const upSpeed = isWl ? (liveTraffic?.whitelist?.up ?? 0) : (liveTraffic?.proxy?.up ?? 0)
               const totalBytes = isWl ? (liveTraffic?.whitelist_bytes ?? 0) : (liveTraffic?.proxy_bytes ?? 0)
@@ -284,14 +286,14 @@ export function ActiveServerBanner({
               return (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
                   <span className="active-node-telemetry-label" style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 600 }}>Live-трафик:</span>
-                  <span style={{ color: '#38bdf8', fontWeight: 700, fontFamily: 'Consolas, monospace' }}>
+                  <span className="tabular-nums" style={{ color: '#38bdf8', fontWeight: 700, fontFamily: 'Consolas, monospace', minWidth: 78, display: 'inline-block' }}>
                     ↓ {formatSpeed(downSpeed)}
                   </span>
-                  <span style={{ color: '#c084fc', fontWeight: 700, fontFamily: 'Consolas, monospace' }}>
+                  <span className="tabular-nums" style={{ color: '#c084fc', fontWeight: 700, fontFamily: 'Consolas, monospace', minWidth: 78, display: 'inline-block' }}>
                     ↑ {formatSpeed(upSpeed)}
                   </span>
                   {totalBytes > 0 && (
-                    <span className="muted" style={{ fontSize: 11, marginLeft: 2 }}>
+                    <span className="muted tabular-nums" style={{ fontSize: 11, marginLeft: 2 }}>
                       (всего {formatBytes(totalBytes)})
                     </span>
                   )}
@@ -359,7 +361,7 @@ export function ActiveServerBanner({
                   }`,
                   fontSize: 11,
                   userSelect: 'none',
-                  transition: 'all 0.2s ease',
+                  transition: 'background-color 0.2s ease, border-color 0.2s ease',
                 }}
                 title={
                   jitterMeasuring
@@ -372,9 +374,13 @@ export function ActiveServerBanner({
                 <span>{jitterMeasuring ? '⏳' : '〰️'}</span>
                 <span style={{ color: 'var(--muted)', fontSize: 10.5 }}>Джиттер:</span>
                 <span
+                  className="tabular-nums"
                   style={{
                     fontFamily: 'Consolas, monospace',
                     fontWeight: 600,
+                    minWidth: 48,
+                    display: 'inline-block',
+                    textAlign: 'right',
                     color: getJitterColor(jitterVal, pingHistory.length),
                   }}
                 >
@@ -462,6 +468,7 @@ export function ActiveServerBanner({
               type="button"
               className={`btn sm btn-whitelist ${activeServer.is_whitelist ? 'is-whitelist' : 'ghost'}`}
               onClick={() => toggleWhitelist(activeServer.id)}
+              disabled={whitelistBusyIds?.has(activeServer.id)}
               title={activeServer.is_whitelist ? 'Удалить из белого списка' : 'Включить в белый список (аварийный туннель)'}
             >
               <span style={{ fontSize: 11 }}>{activeServer.is_whitelist ? '🟣' : '⚪'}</span>
@@ -472,6 +479,7 @@ export function ActiveServerBanner({
                 type="button"
                 className="btn sm ghost"
                 onClick={() => makeServerNormal(activeServer.id)}
+                disabled={whitelistBusyIds?.has(activeServer.id)}
                 title="Сделать узел обычным: перекрыть тег БС и убрать из аварийного туннеля"
               >
                 <span style={{ fontSize: 11 }}>Сделать обычным</span>
@@ -547,4 +555,4 @@ export function ActiveServerBanner({
     )}
   </div>
   )
-}
+})

@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import type { ServerInfo } from '../types'
 import { exportServerToLink } from '../utils/nodeParser'
 import { generateQrSvg } from '../utils/qrCode'
@@ -19,6 +19,19 @@ export default function ShareNodeModal({
   notify,
 }: ShareNodeModalProps) {
   const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (!isOpen || !server) return
@@ -70,10 +83,15 @@ export default function ShareNodeModal({
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(link)
+    if (!mountedRef.current) return
     if (ok) {
       setCopied(true)
       notify('Ссылка подключения скопирована в буфер обмена')
-      setTimeout(() => setCopied(false), 2500)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null
+        if (mountedRef.current) setCopied(false)
+      }, 2500)
     } else {
       notify('Не удалось скопировать в буфер обмена', true)
     }

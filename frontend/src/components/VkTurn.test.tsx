@@ -191,6 +191,7 @@ describe('VkTurn 4-tab UI (focsq)', () => {
   let container: HTMLDivElement
   let root: Root
   let notify: ReturnType<typeof vi.fn>
+  const originalInstallPollMs = vkTurnTiming.installPollMs
 
   beforeEach(() => {
     vi.clearAllMocks()
@@ -218,6 +219,7 @@ describe('VkTurn 4-tab UI (focsq)', () => {
   })
 
   afterEach(async () => {
+    vkTurnTiming.installPollMs = originalInstallPollMs
     await act(async () => {
       root.unmount()
     })
@@ -315,7 +317,6 @@ describe('VkTurn 4-tab UI (focsq)', () => {
     })
     expect(mockApi.saveVkTurnConfig).toHaveBeenCalledWith({
       vk_auth_mode: 'auto_js',
-      vk_hash_mode: 'auto_js',
       ban_disclaimer_accepted: true,
     })
   })

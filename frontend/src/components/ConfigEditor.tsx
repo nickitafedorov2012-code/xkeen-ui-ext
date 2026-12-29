@@ -7,6 +7,7 @@ import { useDirtyGuard } from '../utils/dirtyGuard'
 import { HelpTip } from './ui/HelpTip'
 import { ToggleSwitch } from './ui/ToggleSwitch'
 import { IconAlert, IconCopy, IconSearch } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface ConfigEditorProps {
   isOpen?: boolean
@@ -43,22 +44,43 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
   const lineNumbersRef = useRef<HTMLDivElement>(null)
   const currentRequestIdRef = useRef<number>(0)
   const loadedFileIdRef = useRef<string | null>(null)
+  const selectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (selectionTimerRef.current) {
+        clearTimeout(selectionTimerRef.current)
+        selectionTimerRef.current = null
+      }
+    }
+  }, [])
 
   // Загрузка списка файлов
   useEffect(() => {
+    if (!isOpen) return
+    const controller = new AbortController()
     const fetchList = async () => {
       try {
-        const list = await apiGet<ConfigFile[]>('config-files/list')
+        const list = await apiGet<ConfigFile[]>('config-files/list', controller.signal)
+        if (!mountedRef.current || controller.signal.aborted) return
         setFiles(list)
-      } catch (err: any) {
-        notify('Ошибка загрузки списка файлов: ' + err.message, true)
+      } catch (err: unknown) {
+        if (!mountedRef.current || controller.signal.aborted) return
+        const msg = err instanceof Error ? err.message : String(err)
+        notify('Ошибка загрузки списка файлов: ' + msg, true)
       }
     }
-    fetchList()
-  }, [notify])
+    void fetchList()
+    return () => controller.abort()
+  }, [isOpen, notify])
 
   // Загрузка содержимого выбранного файла (UI-01: привязка к requestId и fileId)
   useEffect(() => {
+    if (!isOpen) return
+    const controller = new AbortController()
     const requestId = ++currentRequestIdRef.current
     const targetFile = selectedFile
 
@@ -68,10 +90,11 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
       setLoadError(null)
       try {
         const res = await apiGet<{ file: string; path: string; content: string }>(
-          `config-files/read?file=${encodeURIComponent(targetFile)}`
+          `config-files/read?file=${encodeURIComponent(targetFile)}`,
+          controller.signal
         )
         // UI-01: Отбрасываем запоздалый ответ, если пользователь уже переключил файл
-        if (requestId !== currentRequestIdRef.current) {
+        if (!mountedRef.current || controller.signal.aborted || requestId !== currentRequestIdRef.current) {
           return
         }
         setContent(res.content)
@@ -79,20 +102,23 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
         setFilePath(res.path)
         loadedFileIdRef.current = targetFile
         setLoadError(null)
-      } catch (err: any) {
+      } catch (err: unknown) {
+        if (!mountedRef.current || controller.signal.aborted) return
         if (requestId === currentRequestIdRef.current) {
-          setLoadError(err.message || 'Ошибка чтения файла')
+          const msg = err instanceof Error ? err.message : String(err)
+          setLoadError(msg || 'Ошибка чтения файла')
           loadedFileIdRef.current = null
-          notify('Ошибка чтения файла: ' + err.message, true)
+          notify('Ошибка чтения файла: ' + msg, true)
         }
       } finally {
-        if (requestId === currentRequestIdRef.current) {
+        if (mountedRef.current && !controller.signal.aborted && requestId === currentRequestIdRef.current) {
           setLoading(false)
         }
       }
     }
-    loadFile()
-  }, [selectedFile, notify])
+    void loadFile()
+    return () => controller.abort()
+  }, [isOpen, selectedFile, notify])
 
   // Проверка синтаксиса YAML/JSON
   useEffect(() => {
@@ -106,8 +132,8 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
       try {
         JSON.parse(content)
         setSyntaxError(null)
-      } catch (e: any) {
-        setSyntaxError('Ошибка JSON: ' + e.message)
+      } catch (e: unknown) {
+        setSyntaxError('Ошибка JSON: ' + getErrorMessage(e))
       }
     } else if (curFile?.syntax === 'yaml') {
       const res = validateYaml(content)
@@ -162,18 +188,24 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
           allLines[currentLineIdx] = currentLine.substring(2)
           const newContent = allLines.join('\n')
           setContent(newContent)
-          setTimeout(() => {
-            textarea.selectionStart = Math.max(0, start - 2)
-            textarea.selectionEnd = Math.max(0, end - 2)
+          if (selectionTimerRef.current) clearTimeout(selectionTimerRef.current)
+          selectionTimerRef.current = setTimeout(() => {
+            selectionTimerRef.current = null
+            if (!mountedRef.current || !textareaRef.current) return
+            textareaRef.current.selectionStart = Math.max(0, start - 2)
+            textareaRef.current.selectionEnd = Math.max(0, end - 2)
           }, 0)
         }
       } else {
         // Tab: Вставить 2 пробела
         const newContent = content.substring(0, start) + '  ' + content.substring(end)
         setContent(newContent)
-        setTimeout(() => {
-          textarea.selectionStart = start + 2
-          textarea.selectionEnd = start + 2
+        if (selectionTimerRef.current) clearTimeout(selectionTimerRef.current)
+        selectionTimerRef.current = setTimeout(() => {
+          selectionTimerRef.current = null
+          if (!mountedRef.current || !textareaRef.current) return
+          textareaRef.current.selectionStart = start + 2
+          textareaRef.current.selectionEnd = start + 2
         }, 0)
       }
     }
@@ -220,8 +252,8 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
     if (curFile?.syntax === 'json' || filePath.endsWith('.json')) {
       try {
         JSON.parse(content)
-      } catch (e: any) {
-        notify('Ошибка JSON: ' + (e?.message || 'некорректный синтаксис'), true)
+      } catch (e: unknown) {
+        notify('Ошибка JSON: ' + getErrorMessage(e, 'некорректный синтаксис'), true)
         return
       }
     }
@@ -245,8 +277,8 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
           notify(`Файл успешно сохранён${reloadMihomo ? ' и применён в ядре' : ''}`)
         }
       }
-    } catch (err: any) {
-      notify('Ошибка сохранения: ' + err.message, true)
+    } catch (err: unknown) {
+      notify('Ошибка сохранения: ' + getErrorMessage(err), true)
     } finally {
       setSaving(false)
     }
@@ -257,17 +289,27 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
   const linesCount = content ? content.split('\n').length : 1
   const lineNumbers = Array.from({ length: linesCount }, (_, i) => i + 1)
 
+  const confirmClose = () => {
+    if (isDirty && !window.confirm('У вас есть несохранённые изменения. Закрыть редактор без сохранения?')) {
+      return
+    }
+    onClose()
+  }
+
   useEffect(() => {
     if (!isOpen) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
+        if (isDirty && !window.confirm('У вас есть несохранённые изменения. Закрыть редактор без сохранения?')) {
+          return
+        }
         onClose()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [isOpen, onClose])
+  }, [isOpen, isDirty, onClose])
 
   if (!isOpen) return null
 
@@ -275,7 +317,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
     <div
       className="modal-backdrop editor-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose()
+        if (e.target === e.currentTarget) confirmClose()
       }}
     >
       <div className="modal-card editor-card" onClick={(e) => e.stopPropagation()}>
@@ -354,8 +396,12 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
               className="btn btn-sm btn-secondary"
               title="Копировать всё в буфер"
               onClick={async () => {
-                await copyToClipboard(content)
-                notify('Скопировано в буфер обмена')
+                const ok = await copyToClipboard(content)
+                if (ok) {
+                  notify('Скопировано в буфер обмена')
+                } else {
+                  notify('Не удалось скопировать в буфер обмена', true)
+                }
               }}
             >
               <IconCopy size={15} />
@@ -365,7 +411,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
               type="button"
               className="btn btn-sm ghost"
               title="Закрыть"
-              onClick={onClose}
+              onClick={confirmClose}
               style={{ fontSize: 16, width: 32, height: 32, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: 8, padding: 0 }}
             >
               ✕
@@ -455,7 +501,7 @@ export default function ConfigEditor({ isOpen = true, onClose, notify }: ConfigE
           </div>
 
           <div className="editor-footer-buttons">
-            <button type="button" className="btn btn-secondary" onClick={onClose}>
+            <button type="button" className="btn btn-secondary" onClick={confirmClose}>
               Отмена
             </button>
             <button

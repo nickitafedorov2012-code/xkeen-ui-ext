@@ -34,10 +34,10 @@ const mockStatus = {
   },
   mihomo_version: "Mihomo Meta v1.19.31",
   active_server: {
-    id: "de_vless",
-    name: "🇩🇪 Германия Frankfurt [VLESS-Reality]",
+    id: "nl_vless",
+    name: "🇳🇱 Нидерланды Amsterdam [VLESS-Reality]",
     protocol: "VLESS",
-    host: "fra-node.vless.net",
+    host: "ams-node.vless.net",
     port: 443,
     ping_ms: 34,
     provider: "sub1",
@@ -64,7 +64,7 @@ const mockStatus = {
 };
 
 const mockServers = [
-  { id: "de_vless", name: "🇩🇪 Германия Frankfurt [VLESS-Reality]", protocol: "VLESS", host: "fra-node.vless.net", port: 443, is_active: true, is_priority: true, flow_status: "ok", ping_ms: 34, provider: "sub1", provider_name: "FastProxy VIP", resolved_ip: "185.190.140.22" },
+  { id: "nl_vless", name: "🇳🇱 Нидерланды Amsterdam [VLESS-Reality]", protocol: "VLESS", host: "ams-node.vless.net", port: 443, is_active: true, is_priority: true, flow_status: "ok", ping_ms: 34, provider: "sub1", provider_name: "FastProxy VIP", resolved_ip: "185.190.140.22" },
   { id: "nl_vless", name: "🇳🇱 Нидерланды Amsterdam [VLESS]", protocol: "VLESS", host: "ams-node.vless.net", port: 443, is_active: false, is_priority: false, flow_status: "ok", ping_ms: 38, provider: "sub1", provider_name: "FastProxy VIP" },
   { id: "fi_trojan", name: "🇫🇮 Финляндия Helsinki [Trojan]", protocol: "Trojan", host: "hel-node.trojan.net", port: 443, is_active: false, is_priority: false, flow_status: "blocked", ping_ms: 44, provider: "sub1", provider_name: "FastProxy VIP" },
   { id: "pl_vless", name: "🇵🇱 Польша Warsaw [Reality]", protocol: "VLESS", host: "waw-node.vless.net", port: 443, is_active: false, is_priority: false, flow_status: "ok", ping_ms: 49, provider: "sub1", provider_name: "FastProxy VIP" },
@@ -129,12 +129,12 @@ const mockConnections = {
   downloadTotal: 48520000,
   uploadTotal: 6240000,
   connections: [
-    { id: "c1", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.100", sourcePort: "54210", destinationIP: "142.250.186.206", destinationPort: "443", host: "rr2---sn-4g5ednle.googlevideo.com", dnsMode: "fake-ip" }, upload: 124000, download: 34500000, start: "2026-09-24T05:10:00Z", chains: ["🇩🇪 Германия Frankfurt", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "googlevideo.com" },
-    { id: "c2", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.100", sourcePort: "54232", destinationIP: "140.82.121.4", destinationPort: "443", host: "github.com", dnsMode: "fake-ip" }, upload: 45000, download: 890000, start: "2026-09-24T05:12:15Z", chains: ["🇩🇪 Германия Frankfurt", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "github.com" },
+    { id: "c1", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.100", sourcePort: "54210", destinationIP: "142.250.186.206", destinationPort: "443", host: "rr2---sn-4g5ednle.googlevideo.com", dnsMode: "fake-ip" }, upload: 124000, download: 34500000, start: "2026-09-24T05:10:00Z", chains: ["🇳🇱 Нидерланды Amsterdam", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "googlevideo.com" },
+    { id: "c2", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.100", sourcePort: "54232", destinationIP: "140.82.121.4", destinationPort: "443", host: "github.com", dnsMode: "fake-ip" }, upload: 45000, download: 890000, start: "2026-09-24T05:12:15Z", chains: ["🇳🇱 Нидерланды Amsterdam", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "github.com" },
     { id: "c3", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.112", sourcePort: "58920", destinationIP: "104.18.37.228", destinationPort: "443", host: "chatgpt.com", dnsMode: "fake-ip" }, upload: 89000, download: 2450000, start: "2026-09-24T05:11:40Z", chains: ["🇫🇮 Финляндия Helsinki", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "chatgpt.com" },
     { id: "c4", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.105", sourcePort: "49120", destinationIP: "157.240.247.174", destinationPort: "443", host: "instagram.com", dnsMode: "fake-ip" }, upload: 320000, download: 7600000, start: "2026-09-24T05:13:02Z", chains: ["🇵🇱 Польша Warsaw", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "instagram.com" },
     { id: "c5", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.120", sourcePort: "60114", destinationIP: "54.154.120.89", destinationPort: "443", host: "netflix.com", dnsMode: "fake-ip" }, upload: 11000, download: 18400000, start: "2026-09-24T05:08:44Z", chains: ["🇳🇱 Нидерланды Amsterdam", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "netflix.com" },
-    { id: "c6", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.100", sourcePort: "54300", destinationIP: "149.154.167.50", destinationPort: "443", host: "web.telegram.org", dnsMode: "fake-ip" }, upload: 21000, download: 540000, start: "2026-09-24T05:14:00Z", chains: ["🇩🇪 Германия Frankfurt", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "telegram.org" }
+    { id: "c6", metadata: { network: "tcp", type: "HTTPS", sourceIP: "192.168.1.100", sourcePort: "54300", destinationIP: "149.154.167.50", destinationPort: "443", host: "web.telegram.org", dnsMode: "fake-ip" }, upload: 21000, download: 540000, start: "2026-09-24T05:14:00Z", chains: ["🇳🇱 Нидерланды Amsterdam", "PROXY"], rule: "DOMAIN-SUFFIX", rulePayload: "telegram.org" }
   ]
 };
 
@@ -202,7 +202,7 @@ const mockSettings = {
 const mockLogs = `2026-09-28 07:58:04 [INFO] XKeen Route v1.5.25 готов к работе на порту 1001
 2026-09-28 07:58:05 [INFO] [RCI] Соединение с роутером Keenetic KN-4110 (KeeneticOS 5.0.11) установлено
 2026-09-28 07:58:05 [INFO] [Mihomo] Конфиг /opt/etc/mihomo/config.yaml прочитан (успешно, 10 серверов)
-2026-09-28 07:58:07 [INFO] [Failover] Активный сервер: 🇩🇪 Германия Frankfurt [VLESS-Reality] (пинг 34 мс < 250 мс)
+2026-09-28 07:58:07 [INFO] [Failover] Активный сервер: 🇳🇱 Нидерланды Amsterdam [VLESS-Reality] (пинг 34 мс < 250 мс)
 2026-09-28 07:58:12 [INFO] [Per-Device] 5 устройств привязаны к персональным серверам маршрутизации
 2026-09-28 07:58:15 [INFO] [SmartDNS] DNS cache warmed up (240 записей, Fake-IP режим активен)
 2026-09-28 07:58:40 [INFO] [Failover] Проверка по расписанию: все узлы доступны, статус OK`;
@@ -277,7 +277,7 @@ const server = http.createServer((req, res) => {
   const pathname = url.pathname;
 
   const jsonOk = (data) => {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': `http://127.0.0.1:${PORT}` });
     res.end(JSON.stringify({ success: true, data }));
   };
 
@@ -299,8 +299,8 @@ const server = http.createServer((req, res) => {
     });
     if (apiPath === 'failover/events') return jsonOk({
       events: [
-        { time: "05:14:22", message: "🇩🇪 Германия Frankfurt (34 мс) — в норме", switched: false },
-        { time: "04:58:10", message: "Восстановление на приоритетный сервер: 🇩🇪 Германия Frankfurt (32 мс)", switched: true },
+        { time: "05:14:22", message: "🇳🇱 Нидерланды Amsterdam (34 мс) — в норме", switched: false },
+        { time: "04:58:10", message: "Восстановление на приоритетный сервер: 🇳🇱 Нидерланды Amsterdam (32 мс)", switched: true },
         { time: "04:52:05", message: "Превышен порог (290 мс > 250 мс) -> автопереключение на 🇳🇱 Нидерланды Amsterdam (38 мс)", switched: true },
         { time: "04:00:00", message: "Плановая синхронизация подписок Mihomo: обновлено 10 серверов", switched: false }
       ]
@@ -331,7 +331,7 @@ const server = http.createServer((req, res) => {
       matched_rule: "DOMAIN-SUFFIX, youtube.com, PROXY",
       rule_type: "DOMAIN-SUFFIX",
       target_group: "PROXY",
-      resolved_server: "🇩🇪 Германия Frankfurt [VLESS-Reality]",
+      resolved_server: "🇳🇱 Нидерланды Amsterdam [VLESS-Reality]",
       reason: "Совпадение по суффиксу домена youtube.com"
     });
     if (apiPath === 'system/diagnostics') return jsonOk(mockSystemDiagnostics);
@@ -344,10 +344,10 @@ const server = http.createServer((req, res) => {
       http_direct_ok: false,
       http_proxy_ok: true,
       verdict: "Домен доступен через PROXY",
-      recommendation: "Маршрутизация работает корректно через узел 🇩🇪 Германия Frankfurt"
+      recommendation: "Маршрутизация работает корректно через узел 🇳🇱 Нидерланды Amsterdam"
     });
     if (apiPath === 'servers/google-check') return jsonOk({
-      server_name: "🇩🇪 Германия Frankfurt [VLESS-Reality]",
+      server_name: "🇳🇱 Нидерланды Amsterdam [VLESS-Reality]",
       is_clean: true,
       google_country: "United States (US)",
       google_domain: "google.com",
@@ -425,9 +425,19 @@ async function main() {
   await new Promise(res => server.listen(PORT, res));
   console.log(`Mock server running at http://localhost:${PORT}`);
 
-  const chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-  const edgePath = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-  const browserBin = fs.existsSync(chromePath) ? chromePath : edgePath;
+  const candidates = [
+    process.env.CHROME_PATH,
+    process.env.EDGE_PATH,
+    process.platform === 'win32' && path.join(process.env.PROGRAMFILES || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    process.platform === 'win32' && path.join(process.env['PROGRAMFILES(X86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+  ].filter(Boolean);
+  const browserBin = candidates.find((p) => fs.existsSync(p));
+  if (!browserBin) {
+    throw new Error('Browser binary not found; set CHROME_PATH environment variable');
+  }
 
   const tmpDir = path.join(os.tmpdir(), 'cdp_scr_' + Date.now());
   fs.mkdirSync(tmpDir, { recursive: true });
@@ -491,7 +501,7 @@ async function main() {
       expression: `
         localStorage.setItem('xr_theme', 'dark');
         localStorage.setItem('xr_google_geo', JSON.stringify({
-          server_name: "🇩🇪 Германия Frankfurt [VLESS-Reality]",
+          server_name: "🇳🇱 Нидерланды Amsterdam [VLESS-Reality]",
           is_clean: true,
           google_country: "United States (US)",
           google_domain: "google.com",

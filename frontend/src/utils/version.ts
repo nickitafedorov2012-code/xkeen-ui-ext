@@ -14,8 +14,14 @@ export function parseVersion(ver: string): ParsedVersion | null {
   const cleaned = ver.trim().replace(/^[vV]/, '')
   if (!cleaned) return null
 
-  // Split prerelease if any: e.g. "1.17.0-alpha" or "1.19.0-rc1"
-  const [mainPart, prePart] = cleaned.split('-', 2)
+  // Strip SemVer build metadata (+...) before parsing numeric & prerelease parts
+  const noBuild = cleaned.split('+')[0]
+  if (!noBuild) return null
+
+  // Split prerelease on the FIRST hyphen only: e.g. "1.18.1-beta-2" -> ["1.18.1", "beta-2"]
+  const dashIdx = noBuild.indexOf('-')
+  const mainPart = dashIdx === -1 ? noBuild : noBuild.slice(0, dashIdx)
+  const prePart = dashIdx === -1 ? undefined : noBuild.slice(dashIdx + 1)
   const segments = mainPart.split('.')
   if (segments.length === 0 || segments.some((s) => !/^\d+$/.test(s))) {
     return null

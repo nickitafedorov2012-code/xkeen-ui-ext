@@ -17,13 +17,22 @@ static LAST_MANUAL_CHECK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Проверяет rate-limit ручной проверки (1 раз в 60 секунд).
 pub fn try_acquire_manual_check_slot(now_epoch: u64) -> Result<(), u64> {
-    let prev = LAST_MANUAL_CHECK_EPOCH.load(Ordering::Relaxed);
-    if prev > 0 && now_epoch < prev.saturating_add(MANUAL_CHECK_COOLDOWN_SECS) {
-        let wait = prev.saturating_add(MANUAL_CHECK_COOLDOWN_SECS) - now_epoch;
-        return Err(wait);
+    let mut prev = LAST_MANUAL_CHECK_EPOCH.load(Ordering::SeqCst);
+    loop {
+        if prev > 0 && now_epoch < prev.saturating_add(MANUAL_CHECK_COOLDOWN_SECS) {
+            let wait = prev.saturating_add(MANUAL_CHECK_COOLDOWN_SECS) - now_epoch;
+            return Err(wait);
+        }
+        match LAST_MANUAL_CHECK_EPOCH.compare_exchange(
+            prev,
+            now_epoch,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(actual) => prev = actual,
+        }
     }
-    LAST_MANUAL_CHECK_EPOCH.store(now_epoch, Ordering::Relaxed);
-    Ok(())
 }
 
 /// GET /api/fleet/status
@@ -138,5 +147,24 @@ mod tests {
         assert!(try_acquire_manual_check_slot(1_020).is_err());
         assert!(try_acquire_manual_check_slot(1_060).is_ok());
         LAST_MANUAL_CHECK_EPOCH.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn regression_bug_163_manual_check_slot_atomic_under_contention() {
+        LAST_MANUAL_CHECK_EPOCH.store(0, Ordering::SeqCst);
+        let barrier = std::sync::Barrier::new(8);
+        let acquired = portable_atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    barrier.wait();
+                    if try_acquire_manual_check_slot(2_000).is_ok() {
+                        acquired.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(acquired.load(Ordering::SeqCst), 1, "exactly one caller must acquire the slot");
+        LAST_MANUAL_CHECK_EPOCH.store(0, Ordering::SeqCst);
     }
 }

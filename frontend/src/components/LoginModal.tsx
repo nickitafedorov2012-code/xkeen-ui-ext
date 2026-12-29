@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { apiPost } from '../api'
 import { HelpTip } from './ui/HelpTip'
 import { IconAlert, IconEye, IconEyeOff, IconLock } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface LoginModalProps {
   isOpen?: boolean
@@ -40,8 +41,8 @@ export default function LoginModal({ isOpen = true, onSuccess, notify }: LoginMo
       } else {
         setError('Неверный пароль')
       }
-    } catch (err: any) {
-      setError(err?.message || 'Ошибка входа')
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Ошибка входа'))
     } finally {
       setLoading(false)
     }

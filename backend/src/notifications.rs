@@ -11,7 +11,14 @@ pub fn validate_telegram_bot_token(token: &str) -> Result<String, String> {
         return Err("Указана ссылка или юзернейм вместо токена. Скопируйте токен целиком из сообщения от @BotFather (вид: 123456789:ABCdef...)".to_string());
     }
     let parts: Vec<&str> = clean.splitn(2, ':').collect();
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || !parts[0].chars().all(|c| c.is_ascii_digit()) {
+    if parts.len() != 2
+        || parts[0].is_empty()
+        || parts[1].is_empty()
+        || !parts[0].chars().all(|c| c.is_ascii_digit())
+        || !parts[1]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
         return Err("Некорректный формат токена бота. Токен должен начинаться с числового ID бота и двоеточия (например: 123456789:ABCdefGhI...)".to_string());
     }
     Ok(clean.to_string())
@@ -37,7 +44,7 @@ pub fn validate_telegram_chat_id(chat_id: &str, bot_token: Option<&str>) -> Resu
     }
     // Проверка на допустимые символы для числового chat_id
     if let Some(rest) = clean.strip_prefix('-') {
-        if !rest.chars().all(|c| c.is_ascii_digit()) {
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
             return Err("Chat ID группы должен состоять только из знака минус и цифр (например, -1001234567890)".to_string());
         }
     } else if !clean.chars().all(|c| c.is_ascii_digit()) {
@@ -77,7 +84,8 @@ pub fn translate_telegram_error(status: reqwest::StatusCode, body: &str) -> Stri
             return format!("Telegram API ошибка {}: {}", err_code, desc);
         }
     }
-    format!("Telegram API вернул ошибку {}: {}", status, body)
+    let safe_body: String = body.chars().take(512).collect();
+    format!("Telegram API вернул ошибку {}: {}", status, safe_body)
 }
 
 /// Отправка форматированного уведомления в Telegram через Bot API с поддержкой локального прокси Mihomo.
@@ -114,10 +122,10 @@ pub async fn send_telegram_with_proxy(
                         .build()
                     {
                         Ok(c) => clients.push(("Mihomo Proxy", c)),
-                        Err(e) => log_w!("[NOTIF] Ошибка создания HTTP-клиента с прокси {}: {}", p_trimmed, e),
+                        Err(e) => log_w!("[NOTIF] Ошибка создания HTTP-клиента с прокси: {}", e.without_url()),
                     }
                 }
-                Err(e) => log_w!("[NOTIF] Ошибка создания reqwest::Proxy({}): {}", p_trimmed, e),
+                Err(e) => log_w!("[NOTIF] Ошибка создания reqwest::Proxy: {}", e.without_url()),
             }
         }
     }
@@ -173,30 +181,9 @@ pub fn escape_html(input: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Проверка, относится ли IP адрес к небезопасным (локальным, приватным, loopback, multicast) для SSRF
+/// Проверка, относится ли IP адрес к небезопасным (локальным, приватным, CGNAT, Fake-IP, loopback, multicast) для SSRF
 pub fn is_unsafe_ip(ip: &std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast()
-        }
-        std::net::IpAddr::V6(v6) => {
-            if v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0 == 0xfe80)
-                || (v6.segments()[0] & 0xfe00 == 0xfc00)
-            {
-                true
-            } else if let Some(mapped_v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                mapped_v4.is_loopback()
-                    || mapped_v4.is_private()
-                    || mapped_v4.is_link_local()
-                    || mapped_v4.is_unspecified()
-                    || mapped_v4.is_broadcast()
-            } else {
-                false
-            }
-        }
-    }
+    crate::safe_http::is_disallowed_ip(*ip)
 }
 
 /// Валидация webhook URL для защиты от SSRF во внутреннюю сеть роутера (SEC-14 / баг 89).
@@ -263,12 +250,16 @@ pub async fn resolve_and_pin_webhook_target(url_str: &str) -> Result<Option<(Str
         return Ok(None);
     }
 
-    // Резолвим DNS имя хоста (ошибка DNS = отказ отправки, баг 89)
+    // Резолвим DNS имя хоста с ограниченным таймаутом (BUG-138 / баг 89)
     let addr_str = format!("{}:{}", host, port);
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&addr_str)
-        .await
-        .map_err(|e| format!("Ошибка DNS при проверке хоста вебхука {host}: {e}"))?
-        .collect();
+    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host(&addr_str),
+    )
+    .await
+    .map_err(|_| format!("Таймаут DNS при проверке хоста вебхука {host}"))?
+    .map_err(|e| format!("Ошибка DNS при проверке хоста вебхука {host}: {e}"))?
+    .collect();
     let pinned = validated_target(host, |_| Ok(addrs))?;
     Ok(Some((host.to_string(), pinned)))
 }
@@ -320,6 +311,10 @@ pub async fn send_webhook(
     }
 }
 
+/// BUG-138: ограничение числа одновременно выполняемых фоновых уведомлений (защита от утечки задач/клиентов).
+static NOTIFY_SEM: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+
 /// Уведомление о событии Failover. Не блокирует вызывающего (баг 88): доставка идёт фоновой задачей,
 /// иначе failover ждал бы до 30 с сетевых таймаутов, пока LAN сидит на мёртвом сервере.
 pub async fn notify_failover(
@@ -334,6 +329,10 @@ pub async fn notify_failover(
     if !telegram && cfg.webhook_url.is_empty() {
         return;
     }
+    let Ok(permit) = NOTIFY_SEM.clone().try_acquire_owned() else {
+        crate::log_w!("[NOTIFY] Очередь фоновых уведомлений переполнена (лимит 4), событие '{event_type}' пропущено");
+        return;
+    };
     let http = http.clone();
     let proxy_url = proxy_url.map(|p| p.to_string());
     let cfg = cfg.clone();
@@ -341,6 +340,7 @@ pub async fn notify_failover(
     let title = title.to_string();
     let details = details.to_string();
     tokio::spawn(async move {
+        let _permit = permit;
         deliver_failover_notification(&http, proxy_url.as_deref(), &cfg, &event_type, &title, &details).await;
     });
 }
@@ -648,5 +648,34 @@ mod tests {
         let pub_addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
         let pinned = validated_target("hook.example.com", |_| Ok(vec![pub_addr])).unwrap();
         assert_eq!(pinned, pub_addr);
+    }
+
+    #[test]
+    fn regression_bug_138_notifications_dns_timeout_and_bounded_semaphore() {
+        let src = include_str!("notifications.rs");
+        assert!(src.contains("tokio::time::timeout(") && src.contains("lookup_host"));
+        assert!(NOTIFY_SEM.available_permits() <= 4);
+    }
+
+    #[test]
+    fn regression_br30_br31_ssrf_cgnat_fakeip_and_bot_token_chars() {
+        assert!(validate_webhook_url("http://100.64.0.1/hook").is_err());
+        assert!(validate_webhook_url("http://198.18.0.1/hook").is_err());
+        assert!(validate_webhook_url("http://0.0.0.1/hook").is_err());
+        assert!(validate_webhook_url("http://240.0.0.1/hook").is_err());
+        assert!(validate_telegram_bot_token("123456:abc/def?x=1").is_err());
+        assert!(validate_telegram_bot_token("123456:abc#frag").is_err());
+        assert!(validate_telegram_bot_token("123456:ABC_def-123").is_ok());
+        let long_err = translate_telegram_error(reqwest::StatusCode::BAD_GATEWAY, &"x".repeat(2000));
+        assert!(long_err.len() < 600, "raw error body must be truncated, got len={}", long_err.len());
+    }
+
+    #[test]
+    fn regression_bug_231_validate_telegram_chat_id_rejects_bare_minus() {
+        assert!(validate_telegram_chat_id("-", None).is_err());
+        assert!(validate_telegram_chat_id(" - ", None).is_err());
+        assert!(validate_telegram_chat_id("\u{0022}-\u{0022}", None).is_err());
+        assert_eq!(validate_telegram_chat_id("-1001234567890", None).unwrap(), "-1001234567890");
+        assert_eq!(validate_telegram_chat_id("123456789", None).unwrap(), "123456789");
     }
 }

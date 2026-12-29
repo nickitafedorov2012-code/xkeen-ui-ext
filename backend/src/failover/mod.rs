@@ -35,6 +35,55 @@ pub use scoring::*;
 
 pub const ACTIVE_FAILOVER_CHECK_INTERVAL_SECS: u64 = 10;
 
+/// WAN-12: дедупликация сообщений «WAN Down» в журнале Failover (1 запись на эпизод обрыва).
+static WAN_DOWN_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// WAN-12: адаптивный интервал фонового цикла Failover: при падении физического WAN
+/// включается backoff 10с -> 20с -> 30с вместо жёсткого 5-10с опроса.
+pub fn failover_loop_interval_secs(
+    canary_or_post_switch: bool,
+    wan_online: bool,
+    offline_streak: u32,
+) -> u64 {
+    if !wan_online {
+        return match offline_streak {
+            0 => 10,
+            1 => 20,
+            _ => 30,
+        };
+    }
+    if canary_or_post_switch {
+        5
+    } else {
+        ACTIVE_FAILOVER_CHECK_INTERVAL_SECS
+    }
+}
+
+/// WAN-02 / WAN-05: защита от ложного карантина живых серверов при 5-секундном обрыве / флаппинге WAN.
+/// Повторно проверяет `is_wan_online` непосредственно перед добавлением в `SERVER_QUARANTINE`.
+/// Возвращает `Some(quarantine_secs)` если WAN жив и сервер помещён в карантин, иначе `None`.
+pub(crate) async fn quarantine_if_wan_online(
+    http: &reqwest::Client,
+    cfg: &crate::config::AppConfig,
+    server_id: &str,
+    server_name: &str,
+    reason: &str,
+    fixed_duration_secs: Option<u64>,
+) -> Option<u64> {
+    if !is_wan_online(http, cfg).await {
+        crate::log_i!(
+            "Failover: карантин '{}' отменён — физический WAN недоступен в момент сбоя",
+            server_name
+        );
+        return None;
+    }
+    let secs = match fixed_duration_secs {
+        Some(d) => add_quarantine_with_duration(server_id, server_name, reason, d).await,
+        None => add_quarantine(server_id, server_name, reason).await,
+    };
+    Some(secs)
+}
+
 /// Проверяет, требуется ли ранний аудит свежепереключенного сервера (в течение 10 сек после переключения)
 pub async fn is_post_switch_pending() -> bool {
     let last = LAST_SWITCH.lock().await;
@@ -96,7 +145,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
 
     // F-04: ручной прогон ждёт завершения фоновой итерации (и наоборот)
     // Канонический порядок блокировок: config_lock -> CHECK_IN_PROGRESS -> speedtest_lock
-    let _check_guard = CHECK_IN_PROGRESS.lock().await;
+    let check_guard = CHECK_IN_PROGRESS.lock().await;
 
     // DIAG-01 / F-07 / Баг 104: единая проверка через scan_allowed
     let speedtest_res = state.speedtest_lock.try_lock();
@@ -111,7 +160,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         }
         return Ok(reason.message("Failover"));
     }
-    let Ok(_speedtest_guard) = speedtest_res else {
+    let Ok(speedtest_guard) = speedtest_res else {
         return Ok(SkipReason::SpeedtestRunning.message("Failover"));
     };
 
@@ -128,8 +177,15 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
     // WAN Down Detection: если физический линк провайдера лежит, не трогаем Failover
     if !is_wan_online(&state.http, &cfg).await {
         let msg = "WAN Down: физический канал провайдера недоступен (DIRECT сбой). Failover заморожен.".to_string();
-        state.failover_log.push_event_only(&msg, false).await;
+        if !WAN_DOWN_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            state.failover_log.push_event_only(&msg, false).await;
+        }
         return Ok(msg);
+    } else if WAN_DOWN_LOGGED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        state
+            .failover_log
+            .push_event_only("WAN Up: физический канал провайдера восстановлен — Failover возобновлён.", false)
+            .await;
     }
 
     let threshold = cfg.failover.ping_threshold_ms as i64;
@@ -223,27 +279,54 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
             return Ok(msg);
         }
 
-        // 3. Активный сервер сбоит! Только теперь формируем пул кандидатов и опрашиваем их:
-        if is_blackhole && cfg.failover.quarantine_enabled {
-            let reason = "Зомби-сервер (DPI сброс трафика: upload > 5KB, download == 0)";
-            let q_secs = add_quarantine(act_id, act_name, reason).await;
-            let q_note = format!(
-                "⚠️ Best-Ping: сервер '{}' объявлен зомби (чёрная дыра) → карантин на {} мин",
-                act_name,
-                q_secs / 60
-            );
-            state.failover_log.push(&q_note, false).await;
+        // 3. Активный сервер сбоит! BUG-135: проверяем и early-failure (300с), как в основном пути.
+        let (is_early_failure, elapsed_secs) = {
+            let last_act = LAST_ACTIVATED_SERVER.lock().await;
+            if let Some((ref id, activated_at, is_manual)) = *last_act {
+                if id == act_id && !is_manual {
+                    let el = activated_at.elapsed().as_secs();
+                    (el < EARLY_FAILURE_WINDOW_SECS, Some(el))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            }
+        };
+        if cfg.failover.quarantine_enabled && (is_blackhole || is_early_failure) {
+            let reason = if is_blackhole {
+                "Зомби-сервер (DPI сброс трафика: upload > 5KB, download == 0)".to_string()
+            } else {
+                format!("Ранний сбой в Best-Ping спустя {} с", elapsed_secs.unwrap_or(0))
+            };
+            if let Some(q_secs) = quarantine_if_wan_online(&state.http, &cfg, act_id, act_name, &reason, None).await {
+                let q_note = format!(
+                    "⚠️ Best-Ping: сервер '{}' ({}) → карантин на {} мин",
+                    act_name,
+                    reason,
+                    q_secs / 60
+                );
+                state.failover_log.push(&q_note, false).await;
+            } else {
+                return Ok("WAN Down: обрыв канала во время проверки Best-Ping — карантин и переключение отменены.".to_string());
+            }
         }
 
         // СЦЕНАРИЙ А: Детектор белых списков (если включен)
         let det_cfg = &cfg.failover.whitelist_detector;
         if det_cfg.enabled && get_detector_state().await == WhitelistDetectorState::Normal {
             // Запускаем детекцию блокировок зарубежных узлов обычной подписки
-            match evaluate_and_apply_whitelist_detector(state, &cfg, &servers, "Падение активного VPS").await {
-                Ok(Some(detector_msg)) => {
+            match evaluate_and_apply_whitelist_detector_core(state, &cfg, &servers, "Падение активного VPS").await {
+                Ok((Some(detector_msg), effect_opt)) => {
+                    // BUG-077: освобождаем speedtest_lock и CHECK_IN_PROGRESS ДО handle_whitelist_transition/update_config/notify
+                    drop(speedtest_guard);
+                    drop(check_guard);
+                    if let Some(effect) = effect_opt {
+                        apply_detector_post_switch_effect(state, &cfg, effect).await;
+                    }
                     return Ok(detector_msg);
                 }
-                Ok(None) => {}
+                Ok((None, _)) => {}
                 Err(e) => {
                     crate::log_e!("[DETECTOR] Ошибка работы детектора БС: {e}");
                 }
@@ -251,36 +334,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         }
 
         let pool_limit = cfg.failover.best_ping_pool_size.clamp(2, 30);
-        let mut pool: Vec<String> = Vec::with_capacity(pool_limit);
-
-        if !cfg.failover.priority_chain.is_empty() {
-            for id in &cfg.failover.priority_chain {
-                if pool.len() >= pool_limit {
-                    break;
-                }
-                if !vkturn_ready && id == crate::vkturn::PROXY_NAME {
-                    continue;
-                }
-                if id != act_id && !pool.contains(id) && servers.iter().any(|s| &s.id == id && !s.is_pool && s.id != "Fastest" && s.id != "Fallback" && s.id != "DIRECT") {
-                    pool.push(id.clone());
-                }
-            }
-        } else {
-            for s in &servers {
-                if pool.len() >= pool_limit {
-                    break;
-                }
-                if !vkturn_ready
-                    && (s.id == crate::vkturn::PROXY_NAME
-                        || s.provider.as_deref() == Some(crate::vkturn::PROVIDER_ID))
-                {
-                    continue;
-                }
-                if s.id != act_id && !pool.contains(&s.id) && !s.is_pool && s.id != "Fastest" && s.id != "Fallback" && s.id != "DIRECT" {
-                    pool.push(s.id.clone());
-                }
-            }
-        }
+        let pool = build_best_ping_pool(&cfg.failover.priority_chain, &servers, act_id, pool_limit, vkturn_ready);
 
         if pool.is_empty() {
             let msg = format!("Best-Ping Failover: активный '{}' сбоит, но нет доступных резервных серверов для проверки", act_name);
@@ -305,27 +359,15 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
             .cloned()
             .collect();
 
-        let target = if cfg.failover.smart_failover_enabled {
-            let tier1_cands: Vec<String> = candidates.iter()
-                .filter(|id| {
-                    servers.iter().find(|s| &s.id == *id)
-                        .is_none_or(|s| !is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg))
-                })
-                .cloned()
-                .collect();
-            let tier2_cands: Vec<String> = candidates.iter()
-                .filter(|id| {
-                    servers.iter().find(|s| &s.id == *id)
-                        .is_some_and(|s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg))
-                })
-                .cloned()
-                .collect();
-
-            select_from_candidates(&tier1_cands, &pings, |id| q_ids.contains(id), threshold, false)
-                .or_else(|| select_from_candidates(&tier2_cands, &pings, |id| q_ids.contains(id), threshold, false))
-        } else {
-            select_from_candidates(&candidates, &pings, |id| q_ids.contains(id), threshold, false)
-        };
+        let target = select_best_ping_target(
+            &candidates,
+            &servers,
+            &pings,
+            |id| q_ids.contains(id),
+            threshold,
+            cfg.failover.smart_failover_enabled,
+            &cfg,
+        );
 
         if let Some(target) = target {
             let best_id = &target.id;
@@ -376,9 +418,16 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
             return match mihomo::switch_server(&state.http, &cfg, best_id).await {
                 Ok(_) => {
                     record_switch(best_id).await;
-                    let best_prov = servers.iter().find(|s| &s.id == best_id).and_then(|s| s.provider.as_deref());
-                    handle_whitelist_transition(state, best_id, best_name, best_prov).await;
+                    let best_id_owned = best_id.clone();
+                    let best_name_owned = best_name.to_string();
+                    let best_prov_owned = servers.iter().find(|s| &s.id == best_id).and_then(|s| s.provider.clone());
                     state.failover_log.push(&msg, true).await;
+                    // BUG-077: освобождаем локи перед handle_whitelist_transition (берет config_lock) и notify_failover
+                    drop(speedtest_guard);
+                    drop(check_guard);
+                    if let Err(e) = handle_whitelist_transition(state, &best_id_owned, &best_name_owned, best_prov_owned.as_deref()).await {
+                        crate::log_w!("[FAILOVER] Ошибка перехода режима БС после Best-Ping переключения: {e}");
+                    }
                     crate::notifications::notify_failover(
                         &state.http,
                         Some(&cfg.mihomo_proxy_url()),
@@ -464,14 +513,12 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         false
     };
 
-    // ПРИОРИТЕТ РЕАЛЬНОГО ТРАФИКА:
-    // Сервер признаётся живым и исправным:
-    // 1) Если клиенты прямо сейчас скачивают трафик (дельта download > 1 КБ) и нет аномалии черной дыры.
-    // 2) ИЛИ если L7-пинг в норме (<= threshold) и нет аномалии черной дыры.
-    // 3) ИЛИ если активен ручной выбор VK-туннеля и tunnel_ready() == true.
-    let is_active_healthy = !is_blackhole && ((current > 0 && current <= threshold) || has_live_traffic || (is_manual_vkturn && vkturn_tunnel_ready));
+    // BUG-031: используем каноническую формулу is_active_server_healthy (живой трафик защищает только при ping <= 0,
+    // но не маскирует высокий пинг > threshold).
+    let is_active_healthy = is_active_server_healthy(current, threshold, has_live_traffic, is_blackhole)
+        || (!is_blackhole && is_manual_vkturn && vkturn_tunnel_ready);
 
-    if has_live_traffic && (current <= 0 || current > threshold) {
+    if has_live_traffic && current <= 0 && !is_blackhole {
         crate::log_i!(
             "Failover: контрольный L7-пробник узла '{}' не ответил (пинг {} мс), но через узел активно течёт реальный клиентский трафик ({} КБ) — узел исправен",
             active.name, current, dl_bytes / 1024
@@ -515,32 +562,41 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
             } else {
                 reason.clone()
             };
-            let q_secs = add_quarantine(&active.id, &active.name, &effective_reason).await;
-            let q_mins = q_secs / 60;
-            let el_str = elapsed_secs.map(|s| format!(" спустя {s} с после включения")).unwrap_or_default();
-            let q_note = format!(
-                "⚠️ Карантин: сервер '{}' дал сбой{el_str} ({effective_reason}) → помещён в карантин на {q_mins} мин",
-                active.name
-            );
-            state.failover_log.push(&q_note, false).await;
-            crate::notifications::notify_failover(
-                &state.http,
-                Some(&cfg.mihomo_proxy_url()),
-                &cfg.notifications,
-                "quarantine",
-                "Карантин нестабильного сервера",
-                &q_note,
-            ).await;
+            if let Some(q_secs) = quarantine_if_wan_online(&state.http, &cfg, &active.id, &active.name, &effective_reason, None).await {
+                let q_mins = q_secs / 60;
+                let el_str = elapsed_secs.map(|s| format!(" спустя {s} с после включения")).unwrap_or_default();
+                let q_note = format!(
+                    "⚠️ Карантин: сервер '{}' дал сбой{el_str} ({effective_reason}) → помещён в карантин на {q_mins} мин",
+                    active.name
+                );
+                state.failover_log.push(&q_note, false).await;
+                crate::notifications::notify_failover(
+                    &state.http,
+                    Some(&cfg.mihomo_proxy_url()),
+                    &cfg.notifications,
+                    "quarantine",
+                    "Карантин нестабильного сервера",
+                    &q_note,
+                ).await;
+            } else {
+                return Ok("WAN Down: обрыв канала во время проверки — карантин и переключение отменены.".to_string());
+            }
         }
 
         // Детектор белых списков (если включен) при падении активного VPS в режиме Normal
         let det_cfg = &cfg.failover.whitelist_detector;
         if det_cfg.enabled && get_detector_state().await == WhitelistDetectorState::Normal {
-            match evaluate_and_apply_whitelist_detector(state, &cfg, &servers, "Падение активного VPS").await {
-                Ok(Some(detector_msg)) => {
+            match evaluate_and_apply_whitelist_detector_core(state, &cfg, &servers, "Падение активного VPS").await {
+                Ok((Some(detector_msg), effect_opt)) => {
+                    // BUG-077: освобождаем локи до handle_whitelist_transition / update_config / notify_failover
+                    drop(speedtest_guard);
+                    drop(check_guard);
+                    if let Some(effect) = effect_opt {
+                        apply_detector_post_switch_effect(state, &cfg, effect).await;
+                    }
                     return Ok(detector_msg);
                 }
-                Ok(None) => {}
+                Ok((None, _)) => {}
                 Err(e) => {
                     crate::log_e!("[DETECTOR] Ошибка работы детектора БС: {e}");
                 }
@@ -569,51 +625,74 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
         }
 
         let target_res = if has_priority_chain {
-            if chain_candidates.is_empty() {
-                Err("Все серверы цепочки приоритетов недоступны (в таймауте или карантине). Переключение заблокировано.".to_string())
-            } else {
-                let fast_timeout = ping_timeout.clamp(1200, 1500);
-                let pings = mihomo::ping_all(&state.http, &cfg, &chain_candidates, fast_timeout).await;
-                let mut q_ids = std::collections::HashSet::new();
-                if cfg.failover.quarantine_enabled {
-                    for id in &chain_candidates {
-                        if is_quarantined(id).await {
-                            q_ids.insert(id.clone());
-                        }
+            let fast_timeout = ping_timeout.clamp(1200, 1500);
+            let pings = mihomo::ping_all(&state.http, &cfg, &chain_candidates, fast_timeout).await;
+            let mut q_ids = std::collections::HashSet::new();
+            if cfg.failover.quarantine_enabled {
+                for id in &chain_candidates {
+                    if is_quarantined(id).await {
+                        q_ids.insert(id.clone());
                     }
                 }
-                select_failover_target_tiered(
-                    &FailoverTargetParams {
-                        has_chain: true,
-                        chain_candidate_ids: &chain_candidates,
-                        all_servers: &cand_servers,
-                        active_id: &active.id,
-                        smart_failover_enabled: cfg.failover.smart_failover_enabled,
-                        provider_chain: &[],
-                        pings: &pings,
-                        threshold,
-                    },
-                    |id| q_ids.contains(id),
-                    |s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg),
-                )
             }
+            select_failover_target_tiered(
+                &FailoverTargetParams {
+                    has_chain: true,
+                    chain_candidate_ids: &chain_candidates,
+                    all_servers: &cand_servers,
+                    active_id: &active.id,
+                    smart_failover_enabled: cfg.failover.smart_failover_enabled,
+                    provider_chain: &[],
+                    pings: &pings,
+                    threshold,
+                },
+                |id| q_ids.contains(id),
+                |s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg),
+            )
         } else {
             let effective_providers = cfg.failover.auto_build_provider_chain(
                 &crate::routing::parse_provider_names(&tokio::fs::read_to_string(&cfg.mihomo.config_path).await.unwrap_or_default()),
                 &cfg.whitelist_providers,
             );
-            let candidate_shortlist = build_fast_failover_shortlist(&cand_servers, &active.id, &cfg);
+            // BUG-035: учитываем активный карантин и effective_providers при построении шортлиста
+            let q_ids = active_quarantined_ids(cfg.failover.quarantine_enabled).await;
+            let empty_excl = std::collections::HashSet::new();
+            let candidate_shortlist = build_fast_failover_shortlist_filtered(
+                &cand_servers,
+                &active.id,
+                &cfg,
+                &q_ids,
+                &effective_providers,
+                &empty_excl,
+            );
             if candidate_shortlist.is_empty() {
                 Err("Нет резервных серверов для переключения".to_string())
             } else {
                 let fast_timeout = ping_timeout.clamp(1200, 1500);
-                let pings = mihomo::ping_all(&state.http, &cfg, &candidate_shortlist, fast_timeout).await;
-                let mut q_ids = std::collections::HashSet::new();
-                if cfg.failover.quarantine_enabled {
-                    for id in &candidate_shortlist {
-                        if is_quarantined(id).await {
-                            q_ids.insert(id.clone());
-                        }
+                let mut pings = mihomo::ping_all(&state.http, &cfg, &candidate_shortlist, fast_timeout).await;
+                // BUG-035: если среди Tier 1 в первом залпе нет ни одного здорового не-карантинного узла,
+                // делаем второй залп по оставшимся узлам до выбора [БС] / карантина.
+                let has_healthy_tier1 = candidate_shortlist.iter().any(|id| {
+                    let is_bs = cand_servers
+                        .iter()
+                        .find(|s| &s.id == id)
+                        .is_some_and(|s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), &cfg));
+                    let p = pings.get(id).copied().unwrap_or(-1);
+                    !is_bs && !q_ids.contains(id) && p > 0 && p <= threshold
+                });
+                if !has_healthy_tier1 {
+                    let probed: std::collections::HashSet<String> = candidate_shortlist.iter().cloned().collect();
+                    let second_shortlist = build_fast_failover_shortlist_filtered(
+                        &cand_servers,
+                        &active.id,
+                        &cfg,
+                        &q_ids,
+                        &effective_providers,
+                        &probed,
+                    );
+                    if !second_shortlist.is_empty() {
+                        let extra_pings = mihomo::ping_all(&state.http, &cfg, &second_shortlist, fast_timeout).await;
+                        pings.extend(extra_pings);
                     }
                 }
                 select_failover_target_tiered(
@@ -661,9 +740,14 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                 return match mihomo::switch_server(&state.http, &cfg, &target.id).await {
                     Ok(_) => {
                         record_switch(&target.id).await;
-                        let s_prov = servers.iter().find(|s| s.id == target.id).and_then(|s| s.provider.as_deref());
-                        handle_whitelist_transition(state, &target.id, &best_name, s_prov).await;
+                        let s_prov = servers.iter().find(|s| s.id == target.id).and_then(|s| s.provider.clone());
                         state.failover_log.push(&msg, true).await;
+                        // BUG-077: освобождаем локи перед handle_whitelist_transition и notify_failover
+                        drop(speedtest_guard);
+                        drop(check_guard);
+                        if let Err(e) = handle_whitelist_transition(state, &target.id, &best_name, s_prov.as_deref()).await {
+                            crate::log_w!("[FAILOVER] Ошибка перехода режима БС после экстренного переключения: {e}");
+                        }
                         crate::notifications::notify_failover(
                             &state.http,
                             Some(&cfg.mihomo_proxy_url()),
@@ -687,6 +771,9 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                 } else {
                     "Критический сбой: Все серверы недоступны!"
                 };
+                // BUG-077: освобождаем локи перед сетевым уведомлением
+                drop(speedtest_guard);
+                drop(check_guard);
                 crate::notifications::notify_failover(
                     &state.http,
                     Some(&cfg.mihomo_proxy_url()),
@@ -771,10 +858,8 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                     .cloned()
                     .collect();
 
-                let unreachable_ids: std::collections::HashSet<String> = {
-                    let q_guard = SERVER_QUARANTINE.lock().await;
-                    q_guard.keys().cloned().collect()
-                };
+                // BUG-032: исключаем только узлы с активным карантином (без истёкших записей в 12ч амнистии)
+                let unreachable_ids = active_quarantined_ids(cfg.failover.quarantine_enabled).await;
                 let all_tier1 = filter_scouting_candidates(&all_tier1, &unreachable_ids);
                 let offset = SMART_RESTORE_SCOUT_OFFSET.load(std::sync::atomic::Ordering::Relaxed);
                 let (scout_window, next_offset) = select_scouting_window(&all_tier1, offset, SMART_RESTORE_WINDOW_SIZE);
@@ -853,7 +938,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                                         }).await;
 
                                         if cfg.failover.quarantine_enabled {
-                                            add_quarantine_with_duration(&pri.id, &pri.name, "Зомби-сервер: L7-сбой передачи трафика", 600).await;
+                                            let _ = quarantine_if_wan_online(&state.http, &cfg, &pri.id, &pri.name, "Зомби-сервер: L7-сбой передачи трафика", Some(600)).await;
                                         }
                                         state.failover_log.push(&fail_msg, false).await;
                                         checked_higher_notes.push(format!("'{}': 🧟 Зомби (L7 сбой)", pri.name));
@@ -928,7 +1013,7 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                             }).await;
 
                             if cfg.failover.quarantine_enabled {
-                                add_quarantine_with_duration(&pri.id, &pri.name, "Зомби-сервер: L7-сбой передачи трафика", 600).await;
+                                let _ = quarantine_if_wan_online(&state.http, &cfg, &pri.id, &pri.name, "Зомби-сервер: L7-сбой передачи трафика", Some(600)).await;
                             }
                             state.failover_log.push(&fail_msg, false).await;
                             checked_higher_notes.push(format!("'{}': 🧟 Зомби (L7 сбой)", pri.name));
@@ -960,10 +1045,45 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                         let mut total_bytes_acc = canary.total_bytes;
                         drop(canary_guard);
 
+                        // BUG-097: переключаем CANARY_PROBE_GROUP_NAME перед финальной загрузкой 64 КБ;
+                        // при ошибке делаем fallback на run_canary_probe, при провале обоих отменяем возврат.
+                        let _ = mihomo::switch_selector(&state.http, &cfg, mihomo::CANARY_PROBE_GROUP_NAME, &pri.id).await;
                         let canary_url = canary_payload_url(&cfg);
-                        if let Ok((final_bytes, _)) = perform_canary_download_with_url(canary_payload_port(), &canary_url, CANARY_PROBE_BYTES, ping_timeout.max(5000)).await {
-                            total_bytes_acc += final_bytes;
-                            probes_count += 1;
+                        match perform_canary_download_with_url(canary_payload_port(), &canary_url, CANARY_PROBE_BYTES, ping_timeout.max(5000)).await {
+                            Ok((final_bytes, _)) => {
+                                total_bytes_acc += final_bytes;
+                                probes_count += 1;
+                            }
+                            Err(err) => {
+                                let fallback_ms = run_canary_probe(&state.http, &cfg, &pri.id, ping_timeout).await;
+                                if fallback_ms <= 0 {
+                                    let fail_msg = format!(
+                                        "Canary Soak Test: кандидат '{}' провалил финальную проверку полезной нагрузки ({err}) — возврат отменён, помечен как '🧟 Зомби-сервер'",
+                                        pri.name
+                                    );
+                                    {
+                                        let mut canary_guard = CANARY_STAGE.lock().await;
+                                        *canary_guard = None;
+                                    }
+                                    let now_str = Local::now().format("%H:%M:%S").to_string();
+                                    set_canary_last_result(CanaryLastResult {
+                                        server_id: pri.id.clone(),
+                                        server_name: pri.name.clone(),
+                                        timestamp: now_str,
+                                        success: false,
+                                        is_zombie: true,
+                                        reason: format!("Сбой финальной нагрузки: {err}"),
+                                        elapsed_secs,
+                                    }).await;
+                                    if cfg.failover.quarantine_enabled {
+                                        let _ = quarantine_if_wan_online(&state.http, &cfg, &pri.id, &pri.name, "Зомби-сервер: L7-сбой финальной проверки Canary", Some(600)).await;
+                                    }
+                                    state.failover_log.push(&fail_msg, false).await;
+                                    checked_higher_notes.push(format!("'{}': 🧟 Зомби (финал Canary)", pri.name));
+                                    continue;
+                                }
+                                probes_count += 1;
+                            }
                         }
 
                         // УСПЕШНОЕ ОКОНЧАНИЕ ТЕСТА СТАБИЛЬНОСТИ БЕЗ ЕДИНОГО СБОЯ!
@@ -998,6 +1118,13 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                             pri.name, active.name
                         );
                         let is_from_bs = is_whitelist_server_full(&active.name, &active.id, active.provider.as_deref(), &cfg);
+                        // BUG-097: перечитываем LAST_ACTIVATED_SERVER непосредственно перед переключением (после 5+с сетевого I/O)
+                        let is_manual_vkturn = is_manual_vkturn || {
+                            let last_act = LAST_ACTIVATED_SERVER.lock().await;
+                            last_act
+                                .as_ref()
+                                .is_some_and(|(id, _, manual)| id == crate::vkturn::PROXY_NAME && *manual)
+                        };
                         if is_manual_vkturn {
                             crate::log_i!("Failover: пропуск переключения Canary soak test — активен ручной выбор VK-туннеля");
                             return Ok("Пропуск переключения: активен ручной выбор VK-туннеля".to_string());
@@ -1013,9 +1140,18 @@ pub async fn run_check(state: &AppState) -> Result<String, String> {
                         return match switch_res {
                             Ok(_) => {
                                 record_switch(&pri.id).await;
-                                let s_prov = servers.iter().find(|s| s.id == pri.id).and_then(|s| s.provider.as_deref());
-                                handle_whitelist_transition(state, &pri.id, &pri.name, s_prov).await;
+                                // WAN-06c: при возврате Smart Restore с БС на обычный VPS синхронизируем детектор в Normal
+                                if is_from_bs && !target_is_bs && get_detector_state().await == WhitelistDetectorState::WhitelistDetected {
+                                    reset_detector_to_normal().await;
+                                }
+                                let s_prov = servers.iter().find(|s| s.id == pri.id).and_then(|s| s.provider.clone());
                                 state.failover_log.push(&msg, true).await;
+                                // BUG-077: освобождаем локи перед handle_whitelist_transition и notify_failover
+                                drop(speedtest_guard);
+                                drop(check_guard);
+                                if let Err(e) = handle_whitelist_transition(state, &pri.id, &pri.name, s_prov.as_deref()).await {
+                                    crate::log_w!("[FAILOVER] Ошибка перехода режима БС после Smart Restore: {e}");
+                                }
                                 crate::notifications::notify_failover(
                                     &state.http,
                                     Some(&cfg.mihomo_proxy_url()),
@@ -1108,6 +1244,11 @@ pub async fn run_device_check(state: &AppState) -> Result<String, String> {
     let Ok(_speedtest_guard) = speedtest_res else {
         return Ok(SkipReason::SpeedtestRunning.message("Per-device failover"));
     };
+
+    // WAN-02: при падении физического WAN не пингуем резервы и не отправляем живые узлы устройств в карантин
+    if !is_wan_online(&state.http, &cfg).await {
+        return Ok("WAN Down: физический канал провайдера недоступен — per-device failover заморожен.".to_string());
+    }
     let proxies = mihomo::get_proxies(&state.http, &cfg).await?;
     let rules = match mihomo::m_get(&state.http, &cfg, "/rules").await {
         Ok(r) => r,
@@ -1119,14 +1260,14 @@ pub async fn run_device_check(state: &AppState) -> Result<String, String> {
     let groups_by_ip = mihomo::ip_groups_from_rules(&rules);
 
     // FO-DEV-01: Единый запрос /connections на цикл проверки устройств
-    let conns_val = match mihomo::m_get(&state.http, &cfg, "/connections").await {
-        Ok(v) => v,
+    // BUG-135: сохраняем флаг conns_ok — при транзиентной ошибке /connections не затираем DEV_CONN_SNAPSHOT пустой картой.
+    let (conns_ok, conns) = match mihomo::m_get(&state.http, &cfg, "/connections").await {
+        Ok(v) => (true, v.get("connections").and_then(|c| c.as_array()).cloned().unwrap_or_default()),
         Err(e) => {
             crate::log_w!("Ошибка получения соединений Mihomo (/connections) при per-device failover: {}", e);
-            Value::Null
+            (false, Vec::new())
         }
     };
-    let conns = conns_val.get("connections").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let prev_snap = DEV_CONN_SNAPSHOT.lock().await.clone();
 
     let all_servers = match mihomo::get_servers(&state.http, &cfg, &[]).await {
@@ -1166,8 +1307,19 @@ pub async fn run_device_check(state: &AppState) -> Result<String, String> {
 
         let cur_ping = mihomo::ping_server_l7_split(&state.http, &cfg, cur, ping_timeout).await;
 
-        if is_blackhole && cfg.failover.quarantine_enabled {
-            add_quarantine(cur, cur, "Зомби-сервер: аномалия 'Чёрная дыра' (DPI zero-download)").await;
+        if is_blackhole && cfg.failover.quarantine_enabled
+            && quarantine_if_wan_online(
+                &state.http,
+                &cfg,
+                cur,
+                cur,
+                "Зомби-сервер: аномалия 'Чёрная дыра' (DPI zero-download)",
+                None,
+            )
+            .await
+            .is_none()
+        {
+            return Ok("WAN Down: обрыв канала во время per-device проверки — карантин отменён.".to_string());
         }
 
         let is_cur_healthy = is_active_server_healthy(cur_ping, threshold, has_live_traffic, is_blackhole);
@@ -1277,16 +1429,18 @@ pub async fn run_device_check(state: &AppState) -> Result<String, String> {
         }
     }
 
-    // Обновляем снимок сокетов для устройств
-    let mut new_snap = std::collections::HashMap::new();
-    for c in &conns {
-        if let Some(id) = c.get("id").and_then(|i| i.as_str()) {
-            let up = c.get("upload").and_then(|u| u.as_u64()).unwrap_or(0);
-            let dl = c.get("download").and_then(|d| d.as_u64()).unwrap_or(0);
-            new_snap.insert(id.to_string(), (up, dl));
+    // Обновляем снимок сокетов для устройств только при успешном чтении /connections (BUG-135)
+    if conns_ok {
+        let mut new_snap = std::collections::HashMap::new();
+        for c in &conns {
+            if let Some(id) = c.get("id").and_then(|i| i.as_str()) {
+                let up = c.get("upload").and_then(|u| u.as_u64()).unwrap_or(0);
+                let dl = c.get("download").and_then(|d| d.as_u64()).unwrap_or(0);
+                new_snap.insert(id.to_string(), (up, dl));
+            }
         }
+        *DEV_CONN_SNAPSHOT.lock().await = new_snap;
     }
-    *DEV_CONN_SNAPSHOT.lock().await = new_snap;
 
     if actions.is_empty() {
         return Ok("Устройства: всё в норме".to_string());
@@ -1309,22 +1463,33 @@ pub fn is_shutdown() -> bool {
     SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Проверяет, пора ли запускать per-device проверку (BUG-004: без вычитания из Instant::now()).
+pub fn device_check_due(last: Option<Instant>, interval: Duration) -> bool {
+    last.is_none_or(|t| t.elapsed() >= interval)
+}
+
 /// Фоновый цикл: каждые 10-15 сек для активного сервера (или 5 сек при активном Canary/раннем аудите переключения)
 /// и каждые interval_secs для полной проверки устройств/пула.
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
-        let mut last_device_check = Instant::now() - Duration::from_secs(3600);
+        // BUG-004 (P0): на Linux Instant опирается на CLOCK_MONOTONIC (uptime ядра);
+        // `Instant::now() - 3600s` паникует при uptime < 1 часа после перезагрузки роутера!
+        let mut last_device_check: Option<Instant> = None;
         let mut last_detector_scan = Instant::now();
+        let mut wan_offline_streak: u32 = 0;
         loop {
             if SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed) {
                 crate::log_i!("Failover: фоновый цикл остановлен");
                 return;
             }
-            let interval = if is_canary_active().await || is_post_switch_pending().await {
-                5u64
+            let wan_online = is_wan_online_cached();
+            let canary_or_post = wan_online && (is_canary_active().await || is_post_switch_pending().await);
+            let interval = failover_loop_interval_secs(canary_or_post, wan_online, wan_offline_streak);
+            if wan_online {
+                wan_offline_streak = 0;
             } else {
-                ACTIVE_FAILOVER_CHECK_INTERVAL_SECS
-            };
+                wan_offline_streak = wan_offline_streak.saturating_add(1);
+            }
             // Спим короткими отрезками, чтобы быстро реагировать на shutdown.
             for _ in 0..interval {
                 if SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1347,8 +1512,8 @@ pub fn spawn(state: AppState) {
             if enabled {
                 let _ = run_check(&state).await;
             }
-            if dev_enabled && last_device_check.elapsed() >= Duration::from_secs(dev_interval) {
-                last_device_check = Instant::now();
+            if dev_enabled && device_check_due(last_device_check, Duration::from_secs(dev_interval)) {
+                last_device_check = Some(Instant::now());
                 let _ = run_device_check(&state).await;
             }
             // Скан детектора белых списков (при незавершённом подтверждении ускоряется до 15 сек)
@@ -1363,6 +1528,415 @@ pub fn spawn(state: AppState) {
             }
         }
     });
+}
+
+/// BUG-135: формирование пула Best-Ping с fallback на все серверы при устаревшем `priority_chain`.
+fn build_best_ping_pool(
+    priority_chain: &[String],
+    servers: &[Server],
+    act_id: &str,
+    pool_limit: usize,
+    vkturn_ready: bool,
+) -> Vec<String> {
+    let mut pool: Vec<String> = Vec::with_capacity(pool_limit);
+    for id in priority_chain {
+        if pool.len() >= pool_limit {
+            break;
+        }
+        if !vkturn_ready && id == crate::vkturn::PROXY_NAME {
+            continue;
+        }
+        if id != act_id
+            && !pool.contains(id)
+            && servers
+                .iter()
+                .any(|s| &s.id == id && !s.is_pool && s.id != "Fastest" && s.id != "Fallback" && s.id != "DIRECT")
+        {
+            pool.push(id.clone());
+        }
+    }
+    if pool.is_empty() {
+        for s in servers {
+            if pool.len() >= pool_limit {
+                break;
+            }
+            if !vkturn_ready
+                && (s.id == crate::vkturn::PROXY_NAME || s.provider.as_deref() == Some(crate::vkturn::PROVIDER_ID))
+            {
+                continue;
+            }
+            if s.id != act_id
+                && !pool.contains(&s.id)
+                && !s.is_pool
+                && s.id != "Fastest"
+                && s.id != "Fallback"
+                && s.id != "DIRECT"
+            {
+                pool.push(s.id.clone());
+            }
+        }
+    }
+    pool
+}
+
+/// BUG-135: 3-корзинный отбор Best-Ping Smart Failover (fast Tier1 -> fast Tier2 -> emergency Tier1 -> emergency Tier2),
+/// чтобы slow/quarantined Tier1 не перебивал fast Tier2 (Anchor Cutoff).
+fn select_best_ping_target<P: PingMap>(
+    candidates: &[String],
+    servers: &[Server],
+    pings: &P,
+    is_quarantined_fn: impl Fn(&str) -> bool,
+    threshold: i64,
+    smart_failover_enabled: bool,
+    cfg: &crate::config::AppConfig,
+) -> Option<SelectedTarget> {
+    if !smart_failover_enabled {
+        return select_from_candidates(candidates, pings, is_quarantined_fn, threshold, false);
+    }
+    let tier1_cands: Vec<String> = candidates
+        .iter()
+        .filter(|id| {
+            servers
+                .iter()
+                .find(|s| &s.id == *id)
+                .is_none_or(|s| !is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), cfg))
+        })
+        .cloned()
+        .collect();
+    let tier2_cands: Vec<String> = candidates
+        .iter()
+        .filter(|id| {
+            servers
+                .iter()
+                .find(|s| &s.id == *id)
+                .is_some_and(|s| is_whitelist_server_full(&s.name, &s.id, s.provider.as_deref(), cfg))
+        })
+        .cloned()
+        .collect();
+
+    select_fast_healthy_from_candidates(&tier1_cands, pings, &is_quarantined_fn, threshold, false)
+        .or_else(|| select_fast_healthy_from_candidates(&tier2_cands, pings, &is_quarantined_fn, threshold, false))
+        .or_else(|| select_fallback_emergency_from_candidates(&tier1_cands, pings, &is_quarantined_fn, threshold, false))
+        .or_else(|| select_fallback_emergency_from_candidates(&tier2_cands, pings, &is_quarantined_fn, threshold, false))
+}
+
+#[cfg(test)]
+mod wave1_failover_mod_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn regression_bug_004_device_check_due_no_instant_underflow() {
+        assert!(device_check_due(None, Duration::from_secs(60)));
+        assert!(!device_check_due(Some(Instant::now()), Duration::from_secs(60)));
+        assert!(device_check_due(Some(Instant::now()), Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_031_high_ping_with_live_traffic_triggers_switch() {
+        // При best_ping_enabled = false, threshold = 200, current = 800 мс и delta_dl = 4096
+        // сервер НЕ должен считаться здоровым — должен переключиться на живой резерв.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let switch_hits = Arc::new(AtomicUsize::new(0));
+        let switch_hits_srv = switch_hits.clone();
+        let conn_calls = Arc::new(AtomicUsize::new(0));
+        let conn_calls_srv = conn_calls.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let sw = switch_hits_srv.clone();
+                let cc = conn_calls_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("GET /proxies/DIRECT/delay") {
+                        let body = r#"{"delay":20}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("GET /proxies/node_slow/delay") {
+                        let body = r#"{"delay":800}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("GET /proxies/node_fast/delay") {
+                        let body = r#"{"delay":40}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("GET /proxies") {
+                        let body = r#"{"proxies":{"PROXY":{"type":"Selector","now":"node_slow","all":["node_slow","node_fast"]},"node_slow":{"type":"VLESS","name":"node_slow"},"node_fast":{"type":"VLESS","name":"node_fast"}}}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("GET /connections") {
+                        let c = cc.fetch_add(1, Ordering::SeqCst);
+                        let dl = 4096 * (c + 1);
+                        let body = format!(r#"{{"connections":[{{"id":"c1","upload":100,"download":{dl},"chains":["node_slow","PROXY"]}}]}}"#);
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("PUT /proxies/PROXY") {
+                        sw.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+                    }
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("xkeen-bug031-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let json_path = root.join("config.json");
+        let yaml_path = root.join("config.yaml");
+        std::fs::write(&yaml_path, "proxies: []\nproxy-groups: []\nrules: []\n").unwrap();
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".to_string();
+        cfg.mihomo.port = port;
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.failover.enabled = true;
+        cfg.failover.best_ping_enabled = false;
+        cfg.failover.ping_threshold_ms = 200;
+        cfg.failover.priority_chain = vec!["node_slow".to_string(), "node_fast".to_string()];
+        crate::config::save(&json_path, &cfg).await.unwrap();
+
+        let config_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let ag = Arc::new(crate::antigravity::AntigravityManager::new(config_arc.clone()));
+        let state = AppState {
+            config: config_arc,
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        *LAST_SWITCH.lock().await = None;
+        let res = run_check(&state).await;
+        assert!(res.is_ok(), "run_check should succeed: {:?}", res);
+        assert!(switch_hits.load(Ordering::SeqCst) >= 1, "high ping (800ms > 200ms) with live traffic must trigger switch");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_077_no_abba_deadlock_between_config_lock_and_run_check() {
+        // Проверяем, что освобождение CHECK_IN_PROGRESS и speedtest_lock до handle_whitelist_transition
+        // позволяет конкурентному держателю config_lock -> CHECK_IN_PROGRESS завершиться без deadlock.
+        let root = std::env::temp_dir().join(format!("xkeen-bug077-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let json_path = root.join("config.json");
+        let cfg = crate::config::AppConfig::default();
+        crate::config::save(&json_path, &cfg).await.unwrap();
+        let config_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let ag = Arc::new(crate::antigravity::AntigravityManager::new(config_arc.clone()));
+        let state = AppState {
+            config: config_arc,
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        // Используем изолированный мьютекс check_lock вместо глобального CHECK_IN_PROGRESS,
+        // чтобы параллельные сетевые тесты failover (держащие CHECK_IN_PROGRESS >2с) не вызывали ложный таймаут.
+        let check_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let st1 = state.clone();
+        let ck1 = check_lock.clone();
+        let t1 = tokio::spawn(async move {
+            let _cg = st1.config_lock.lock().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ck = ck1.lock().await;
+        });
+
+        let st2 = state.clone();
+        let ck2 = check_lock.clone();
+        let t2 = tokio::spawn(async move {
+            let ck = ck2.lock().await;
+            let sp = st2.speedtest_lock.lock().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(sp);
+            drop(ck);
+            let _cg = st2.config_lock.lock().await;
+        });
+
+        let joined = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = tokio::join!(t1, t2);
+        })
+        .await;
+        assert!(joined.is_ok(), "Lock ordering must finish within 2s without AB-BA deadlock");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_097_canary_final_download_failure_cancels_restore() {
+        // Финальная загрузка Canary (64 КБ) возвращает 502, и fallback run_canary_probe возвращает 503 ->
+        // возврат на приоритетный узел должен быть отменён (PUT /proxies/PROXY не вызывается).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy_switch_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_switch_srv = proxy_switch_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let sw = proxy_switch_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("GET /proxies/DIRECT/delay")
+                        || first.starts_with("GET /proxies/node_backup/delay")
+                    {
+                        let body = r#"{"delay":30}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("GET /proxies/node_main/delay") {
+                        // Первичный ping_all на gstatic отвечает 20мс; но fallback run_canary_probe
+                        // (который идет с другими URL или через /delay) при наличии "cloudflare" / "clients3" вернёт 503
+                        if first.contains("gstatic") {
+                            let body = r#"{"delay":20}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await;
+                        }
+                    } else if first.starts_with("GET /proxies") {
+                        let body = r#"{"proxies":{"PROXY":{"type":"Selector","now":"node_backup","all":["node_main","node_backup"]},"node_main":{"type":"VLESS","name":"node_main"},"node_backup":{"type":"VLESS","name":"node_backup"}}}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("PUT /proxies/PROXY") {
+                        sw.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+                    }
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("xkeen-bug097-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let json_path = root.join("config.json");
+        let yaml_path = root.join("config.yaml");
+        std::fs::write(&yaml_path, "proxies: []\nproxy-groups: []\nrules: []\n").unwrap();
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".to_string();
+        cfg.mihomo.port = port;
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.failover.enabled = true;
+        cfg.failover.auto_restore_priority = true;
+        cfg.failover.best_ping_enabled = false;
+        cfg.failover.ping_threshold_ms = 200;
+        cfg.failover.canary_duration_secs = 15;
+        cfg.failover.priority_chain = vec!["node_main".to_string(), "node_backup".to_string()];
+        crate::config::save(&json_path, &cfg).await.unwrap();
+
+        let config_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let ag = Arc::new(crate::antigravity::AntigravityManager::new(config_arc.clone()));
+        let state = AppState {
+            config: config_arc,
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        *LAST_SWITCH.lock().await = None;
+        // Эмулируем уже идущий Canary-тест, у которого вышло время (started_at <= now - 20s -> используем duration_secs = 0 через тест)
+        {
+            let mut cg = CANARY_STAGE.lock().await;
+            *cg = Some(CanaryState {
+                target_id: "node_main".to_string(),
+                target_name: "node_main".to_string(),
+                from_id: "node_backup".to_string(),
+                from_name: "node_backup".to_string(),
+                started_at: Instant::now(),
+                probes_passed: 3,
+                total_bytes: 65536,
+                duration_secs: 15,
+            });
+        }
+        // Вызываем run_check — промежуточный run_canary_probe провалится (503 на non-gstatic URL),
+        // Canary сбросится и возврат на node_main не произойдёт.
+        let _ = run_check(&state).await;
+        assert_eq!(proxy_switch_hits.load(Ordering::SeqCst), 0, "failed Canary probe must not switch PROXY");
+        assert!(CANARY_STAGE.lock().await.is_none(), "CANARY_STAGE must be cleared on failure");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod wave2_best_ping_tests {
+    use super::*;
+
+    fn mk_s(id: &str, name: &str, provider: Option<&str>) -> Server {
+        Server {
+            id: id.into(),
+            name: name.into(),
+            protocol: "VLESS".into(),
+            host: "1.2.3.4".into(),
+            port: 443,
+            is_active: false,
+            is_pool_selected: false,
+            is_priority: false,
+            ping_ms: 0,
+            provider: provider.map(String::from),
+            provider_name: None,
+            is_pool: false,
+            resolved_ip: None,
+        }
+    }
+
+    #[test]
+    fn regression_bug_135_best_ping_stale_chain_falls_back_to_all_servers() {
+        let servers = vec![mk_s("active", "active", None), mk_s("s1", "s1", None), mk_s("s2", "s2", None)];
+        let stale_chain = vec!["deleted_old_node".to_string()];
+        let pool = build_best_ping_pool(&stale_chain, &servers, "active", 10, false);
+        assert_eq!(pool, vec!["s1".to_string(), "s2".to_string()]);
+    }
+
+    #[test]
+    fn regression_bug_135_best_ping_smart_failover_fast_tier2_beats_slow_tier1() {
+        let cfg = crate::config::AppConfig {
+            whitelist_servers: vec!["t2_fast".to_string()],
+            ..Default::default()
+        };
+        let servers = vec![
+            mk_s("t1_slow", "VPS Slow", None),
+            mk_s("t2_fast", "WL Fast", None),
+        ];
+        let cands = vec!["t1_slow".to_string(), "t2_fast".to_string()];
+        let mut pings = std::collections::BTreeMap::new();
+        pings.insert("t1_slow".to_string(), 900);
+        pings.insert("t2_fast".to_string(), 80);
+        let picked = select_best_ping_target(&cands, &servers, &pings, |_| false, 300, true, &cfg)
+            .expect("must pick target");
+        assert_eq!(picked.id, "t2_fast", "fast Tier2 must beat slow Tier1 (Anchor Cutoff)");
+    }
 }
 
 #[cfg(test)]

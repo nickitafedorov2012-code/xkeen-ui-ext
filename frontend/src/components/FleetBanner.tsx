@@ -17,19 +17,30 @@ export default function FleetBanner({ initialStatus }: FleetBannerProps) {
       return
     }
     let cancelled = false
+    let inFlight = false
+    let activeController: AbortController | null = null
     const load = async () => {
-      if (typeof document !== 'undefined' && document.hidden) return
+      if ((typeof document !== 'undefined' && document.hidden) || inFlight) return
+      inFlight = true
+      const controller = new AbortController()
+      activeController = controller
       try {
-        const data = await apiGet<FleetStatus>('fleet/status')
-        if (!cancelled) setFleet(data)
+        const data = await apiGet<FleetStatus>('fleet/status', controller.signal, 8000)
+        if (!cancelled && data) setFleet(data)
       } catch {
         // Игнорируем временную недоступность API
+      } finally {
+        if (activeController === controller) {
+          activeController = null
+        }
+        inFlight = false
       }
     }
     load()
     const timer = setInterval(load, 60_000)
     return () => {
       cancelled = true
+      activeController?.abort()
       clearInterval(timer)
     }
   }, [initialStatus])

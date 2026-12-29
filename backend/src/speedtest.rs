@@ -192,6 +192,8 @@ fn pick_virtual_provider_leaf(
 }
 
 /// Выполнение замера скорости загрузки через выбранный прокси-сервер.
+/// Сериализовано через `mihomo::canary_probe_lock()` (BUG-078), чтобы два параллельных
+/// замера скорости не перезаписывали единую группу `Canary Probe` друг у друга.
 pub async fn run_speedtest(
     _http: &reqwest::Client,
     _cfg: &AppConfig,
@@ -201,6 +203,10 @@ pub async fn run_speedtest(
     if raw_server.is_empty() {
         return Err("Идентификатор сервера для Speedtest не может быть пустым".to_string());
     }
+
+    let _speedtest_guard = crate::mihomo::canary_probe_lock()
+        .try_lock()
+        .map_err(|_| "Тест скорости уже выполняется для другого сервера — дождитесь завершения".to_string())?;
 
     // 1. Баг 84: замер изолирован — переключается только группа Canary Probe (слушатель 127.0.0.1:7894),
     // трафик LAN, группа БС и остальные selector-группы не трогаются.
@@ -336,20 +342,31 @@ pub async fn run_speedtest(
 
                 let transfer_start = Instant::now();
                 let mut chunk_bytes = 0u64;
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    if is_speedtest_aborted(my_gen) {
-                        log_i!("Speedtest: замер прерван пользователем во время потока, отменяем скачивание");
-                        guard.defuse();
-                        return Err("Тест скорости прерван пользователем".to_string());
-                    }
-                    chunk_bytes += chunk.len() as u64;
-                    // Если скачали больше 5 МБ или прошло больше 8 секунд — завершаем замер
-                    if chunk_bytes >= 5 * 1024 * 1024 || transfer_start.elapsed().as_secs() >= 8 {
-                        break;
+                let mut stream_had_error = false;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if is_speedtest_aborted(my_gen) {
+                                log_i!("Speedtest: замер прерван пользователем во время потока, отменяем скачивание");
+                                guard.defuse();
+                                return Err("Тест скорости прерван пользователем".to_string());
+                            }
+                            chunk_bytes += chunk.len() as u64;
+                            // Если скачали больше 5 МБ или прошло больше 8 секунд — завершаем замер
+                            if chunk_bytes >= 5 * 1024 * 1024 || transfer_start.elapsed().as_secs() >= 8 {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            log_w!("Speedtest: обрыв потока скачивания с {}: {}", url, e);
+                            stream_had_error = true;
+                            break;
+                        }
                     }
                 }
                 let elapsed = transfer_start.elapsed().as_secs_f64().max(0.001);
-                if chunk_bytes > 100_000 {
+                if is_chunk_transfer_valid(chunk_bytes, stream_had_error) {
                     total_bytes = chunk_bytes;
                     transfer_duration_secs = elapsed;
                     success = true;
@@ -401,6 +418,12 @@ pub async fn run_speedtest(
 pub fn calculate_speed(total_bytes: u64, duration_secs: f64) -> f64 {
     let dur = duration_secs.max(0.001);
     ((total_bytes as f64 * 8.0) / (dur * 1_000_000.0) * 100.0).round() / 100.0
+}
+
+/// Валидация результата потоковой загрузки чанков в speedtest (BUG-222):
+/// обрыв потока (`stream_had_error = true`) не должен засчитываться как успешный замер даже при >100 КБ.
+pub(crate) fn is_chunk_transfer_valid(chunk_bytes: u64, stream_had_error: bool) -> bool {
+    !stream_had_error && chunk_bytes > 100_000
 }
 
 #[cfg(test)]
@@ -523,5 +546,26 @@ mod tests {
 
         let err_vpn = pick_virtual_provider_leaf(crate::free_sub::FREE_VPN_PROVIDER_ID, &proxies, &providers).unwrap_err();
         assert!(err_vpn.contains("не подключена"), "пустой пул должен давать понятную ошибку: {err_vpn}");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_078_concurrent_run_speedtest_rejected_while_busy() {
+        let _guard = crate::mihomo::canary_probe_lock().lock().await;
+        let http = reqwest::Client::new();
+        let cfg = AppConfig::default();
+        let Err(err) = run_speedtest(&http, &cfg, "NodeA").await else {
+            panic!("second concurrent run_speedtest must fail fast while Canary Probe lock is held");
+        };
+        assert!(
+            err.contains("уже выполняется"),
+            "expected busy speedtest error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn regression_bug_222_speedtest_rejects_errored_chunk_stream() {
+        assert!(is_chunk_transfer_valid(150_000, false));
+        assert!(!is_chunk_transfer_valid(150_000, true));
+        assert!(!is_chunk_transfer_valid(50_000, false));
     }
 }

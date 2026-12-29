@@ -6,6 +6,7 @@ use super::*;
 /// 1) По ID из `cfg.whitelist_servers`
 /// 2) По провайдеру/подписке из `cfg.whitelist_providers`
 /// 3) По тегам в названии `[БС]`, `(БС)`, `[WL]`, `(WL)`, `whitelist` (case-insensitive).
+#[cfg(test)]
 pub fn is_whitelist_server(node_name: &str, node_id: &str, cfg: &crate::config::AppConfig) -> bool {
     is_whitelist_server_full(node_name, node_id, None, cfg)
 }
@@ -70,11 +71,22 @@ pub async fn sync_whitelist_on_switch(
     node_id: &str,
     node_name: &str,
 ) {
+    sync_whitelist_on_switch_with_provider(http, cfg, node_id, node_name, None).await;
+}
+
+/// Синхронизация селекторной группы '🛡️ Whitelist' с учётом провайдера узла (BUG-231).
+pub async fn sync_whitelist_on_switch_with_provider(
+    http: &reqwest::Client,
+    cfg: &crate::config::AppConfig,
+    node_id: &str,
+    node_name: &str,
+    provider: Option<&str>,
+) {
     if !cfg.whitelist.enabled {
         return;
     }
 
-    let is_auto = is_whitelist_server(node_name, node_id, cfg);
+    let is_auto = is_whitelist_server_full(node_name, node_id, provider, cfg);
     let target_trimmed = cfg.whitelist.target_server.as_deref().map(str::trim).unwrap_or("");
     let should_follow = cfg.whitelist.follow_failover
         || target_trimmed == "follow_failover"
@@ -234,7 +246,7 @@ pub async fn handle_whitelist_transition(
     node_id: &str,
     node_name: &str,
     provider: Option<&str>,
-) {
+) -> Result<(), String> {
     let cfg = state.config.read().await.clone();
     let is_bs = is_whitelist_server_full(node_name, node_id, provider, &cfg);
 
@@ -278,30 +290,22 @@ pub async fn handle_whitelist_transition(
                 }
                 Err(e) => {
                     crate::log_e!("[FAILOVER] Режим Белых списков не переключён — ядро не приняло конфигурацию: {e}");
+                    let current_cfg_now = state.config.read().await.clone();
+                    let is_wl_now = crate::api::compute_whitelist_mode_active(&current_cfg_now, node_id, node_name, provider);
+                    crate::traffic::set_whitelist_active(is_wl_now);
+                    return Err(e);
                 }
             }
         }
 
         if is_bs {
-            let resolved_id = if crate::mihomo::is_virtual_free_sub_pool(node_id) {
-                crate::mihomo::resolve_virtual_pool_target(&state.http, &cfg, node_id)
-                    .await
-                    .unwrap_or_else(|_| node_id.to_string())
-            } else {
-                node_id.to_string()
-            };
-            let _ = crate::mihomo::switch_selector(&state.http, &cfg, crate::routing::WHITELIST_GROUP_NAME, &resolved_id).await;
+            let cur_cfg = state.config.read().await.clone();
+            sync_whitelist_on_switch_with_provider(&state.http, &cur_cfg, node_id, node_name, provider).await;
         }
     } else if cfg.whitelist.enabled {
-        // Селектор без сброса сокетов: решение о сбросе принимает вызывающий switch_server(_graceful)
-        let resolved_id = if crate::mihomo::is_virtual_free_sub_pool(node_id) {
-            crate::mihomo::resolve_virtual_pool_target(&state.http, &cfg, node_id)
-                .await
-                .unwrap_or_else(|_| node_id.to_string())
-        } else {
-            node_id.to_string()
-        };
-        let _ = crate::mihomo::switch_selector(&state.http, &cfg, crate::routing::WHITELIST_GROUP_NAME, &resolved_id).await;
+        // BUG-115: делегируем в sync_whitelist_on_switch, чтобы уважать follow_failover и закреплённый target_server
+        let cur_cfg = state.config.read().await.clone();
+        sync_whitelist_on_switch_with_provider(&state.http, &cur_cfg, node_id, node_name, provider).await;
     }
 
     // FO-WL-03: Instant telemetry channel sync: актуализируем статус телеметрии сразу,
@@ -309,4 +313,83 @@ pub async fn handle_whitelist_transition(
     let current_cfg_now = state.config.read().await.clone();
     let is_wl_now = crate::api::compute_whitelist_mode_active(&current_cfg_now, node_id, node_name, provider);
     crate::traffic::set_whitelist_active(is_wl_now);
+    Ok(())
+}
+
+#[cfg(test)]
+mod wave1_switcher_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn regression_bug_115_handle_whitelist_transition_respects_pinned_target_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let wl_put_hits = Arc::new(AtomicUsize::new(0));
+        let wl_put_hits_srv = wl_put_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let hits = wl_put_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("PUT /proxies/") && first_line.contains("Whitelist") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                    } else if first_line.starts_with("GET /proxies") {
+                        let body = r#"{"proxies":{"🛡️ Whitelist":{"now":"pinned_bs"}}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+                    }
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("xkeen-bug115-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let json_path = root.join("config.json");
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".to_string();
+        cfg.mihomo.port = port;
+        cfg.whitelist.enabled = true;
+        cfg.whitelist.auto_by_failover = false;
+        cfg.whitelist.follow_failover = false;
+        cfg.whitelist.target_server = Some("pinned_bs".to_string());
+        crate::config::save(&json_path, &cfg).await.unwrap();
+
+        let config_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let ag = Arc::new(crate::antigravity::AntigravityManager::new(config_arc.clone()));
+        let state = AppState {
+            config: config_arc,
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        // Переключение обычного VPS при закреплённом target_server не должно трогать группу 🛡️ Whitelist
+        handle_whitelist_transition(&state, "de_vps", "DE VPS", None).await.unwrap();
+        assert_eq!(wl_put_hits.load(Ordering::SeqCst), 0, "PUT /proxies/🛡️ Whitelist не должен вызываться при follow_failover=false и target_server=Some(pinned_bs)");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

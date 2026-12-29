@@ -373,6 +373,7 @@
 
 .ag-code-row code {
   flex: 1;
+  min-width: 0;
   background: #090d16;
   border: 1px solid rgba(255, 255, 255, 0.08);
   padding: 4px 8px;

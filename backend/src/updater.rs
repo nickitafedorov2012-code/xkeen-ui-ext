@@ -1,4 +1,10 @@
 // Самообновление панели: проверка релиза на GitHub + установка бинаря.
+mod checksum;
+mod version;
+
+pub use checksum::*;
+pub use version::*;
+
 use crate::VERSION;
 use axum::extract::State;
 use axum::response::Response;
@@ -396,198 +402,10 @@ where
     Err(errors.join("; "))
 }
 
-/// Вычисляет SHA-256 хеш байтового массива в шестнадцатеричном формате (hex)
-pub fn compute_sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-/// Проверяет совпадение вычисленного SHA-256 хеша с ожидаемым (case-insensitive)
-pub fn verify_sha256(actual_hex: &str, expected_hex: &str) -> bool {
-    let actual = actual_hex.trim().to_lowercase();
-    let expected = expected_hex.trim().to_lowercase();
-    !actual.is_empty() && actual == expected
-}
-
-/// Строгая верификация контрольной суммы релиза (баг 68)
-pub fn verify_release_checksum(
-    calculated_sha256: &str,
-    expected_sha256: Option<&str>,
-) -> Result<(), String> {
-    let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) else {
-        return Err("Контрольная сумма SHA-256 не опубликована в релизе — установка отменена в целях безопасности".to_string());
-    };
-    if !verify_sha256(calculated_sha256, exp) {
-        return Err(format!("Ошибка верификации SHA-256: ожидалось {exp}, получено {calculated_sha256}"));
-    }
-    Ok(())
-}
-
-/// Строгая верификация SHA-256 архива ядра Mihomo (баг 68): при отсутствии хеша установка отменяется.
-pub fn verify_core_checksum(expected: Option<&str>, actual: &str) -> Result<(), String> {
-    verify_release_checksum(actual, expected)
-}
-
-/// Проверяет, что строка является валидным 64-символьным SHA-256 hex.
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// Извлекает SHA-256 из поля `asset.digest` GitHub Releases API (формат `sha256:<64hex>`, регистронезависимо).
-pub fn extract_sha256_from_digest(digest: Option<&str>) -> Option<String> {
-    let raw = digest?.trim();
-    if raw.len() < 7 {
-        return None;
-    }
-    let (prefix, rest) = raw.split_at(7);
-    if !prefix.eq_ignore_ascii_case("sha256:") {
-        return None;
-    }
-    let hex_part = rest.trim();
-    if is_valid_sha256_hex(hex_part) {
-        Some(hex_part.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
-
-/// Определяет, является ли ассет GitHub Release файлом контрольных сумм SHA-256.
-pub fn is_checksum_asset_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    for bad_ext in [".gz", ".tgz", ".zip", ".xz", ".bz2", ".sig", ".asc", ".deb", ".rpm", ".ipk"] {
-        if lower.ends_with(bad_ext) {
-            return false;
-        }
-    }
-    lower.ends_with(".sha256")
-        || lower.ends_with(".sha256sum")
-        || lower.ends_with(".sha256sums")
-        || lower.contains("sha256sum")
-        || lower.contains("sha256sums")
-        || lower.contains("checksums")
-        || lower.contains("checksum")
-}
-
-/// Выбирает до 4 checksum-ассетов из релиза, приоритизируя точный `<target_filename>.sha256*`.
-pub fn select_checksum_assets<'a>(
-    assets: &'a [MihomoReleaseAsset],
-    target_filename: &str,
-) -> Vec<&'a MihomoReleaseAsset> {
-    const MAX_CHECKSUM_ASSETS: usize = 4;
-    let target_lower = target_filename.trim().to_ascii_lowercase();
-    let mut exact: Vec<&MihomoReleaseAsset> = Vec::new();
-    let mut generic: Vec<&MihomoReleaseAsset> = Vec::new();
-
-    for asset in assets {
-        if !is_checksum_asset_name(&asset.name) {
-            continue;
-        }
-        let name_lower = asset.name.trim().to_ascii_lowercase();
-        if !target_lower.is_empty() && name_lower.starts_with(&target_lower) {
-            exact.push(asset);
-        } else {
-            generic.push(asset);
-        }
-    }
-
-    exact.into_iter().chain(generic).take(MAX_CHECKSUM_ASSETS).collect()
-}
-
-fn strip_checksum_token_wrappers(token: &str) -> &str {
-    token.trim_matches(|c: char| {
-        matches!(
-            c,
-            '`' | '*' | '"' | '\'' | '(' | ')' | '[' | ']' | '|' | ',' | ';' | ':' | '<' | '>'
-        )
-    })
-}
-
-fn token_as_sha256_hex(token: &str) -> Option<String> {
-    let cleaned = strip_checksum_token_wrappers(token);
-    if is_valid_sha256_hex(cleaned) {
-        return Some(cleaned.to_ascii_lowercase());
-    }
-    extract_sha256_from_digest(Some(cleaned))
-}
-
-fn token_matches_target_filename(token: &str, target_base: &str) -> bool {
-    let cleaned = strip_checksum_token_wrappers(token)
-        .trim_start_matches('*')
-        .trim_start_matches("./");
-    if cleaned.is_empty() {
-        return false;
-    }
-    let base = cleaned.rsplit('/').next().unwrap_or(cleaned);
-    base == target_base || base.eq_ignore_ascii_case(target_base)
-}
-
-/// Извлекает ожидаемый SHA-256 хеш из текста чексуммы:
-/// GNU (`<hex>  file`, `<hex> *file`), BSD (`SHA256 (file) = <hex>`), `file: <hex>`,
-/// markdown-таблиц (`| file | `<hex>` |`), списков с бэктиками и plain single-hash файлов.
-pub fn extract_hash_from_checksum_text(text: &str, target_filename: &str) -> Option<String> {
-    let clean_target = target_filename.trim();
-    let target_base = clean_target.rsplit('/').next().unwrap_or(clean_target);
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        // Plain single-hash файл (например, `foo.tar.gz.sha256` содержит только 64 hex)
-        let ws_parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if ws_parts.len() == 1 {
-            if let Some(hex) = token_as_sha256_hex(ws_parts[0]) {
-                return Some(hex);
-            }
-        }
-
-        // Разбиваем строку по пробелам и разделителям markdown-таблицы `|`
-        let mut tokens: Vec<&str> = Vec::new();
-        for seg in trimmed.split(|c: char| c.is_whitespace() || c == '|') {
-            let s = seg.trim();
-            if s.is_empty() {
-                continue;
-            }
-            tokens.push(s);
-            // Поддержка склеенных пар `file:hex` и `file=hex` (но не `sha256:hex`, его разберёт token_as_sha256_hex)
-            if let Some((lhs, rhs)) = s.split_once('=') {
-                if !lhs.is_empty() && !rhs.is_empty() {
-                    tokens.push(lhs);
-                    tokens.push(rhs);
-                }
-            }
-            if let Some((lhs, rhs)) = s.split_once(':') {
-                if !lhs.eq_ignore_ascii_case("sha256") && !lhs.is_empty() && !rhs.is_empty() {
-                    tokens.push(lhs);
-                    tokens.push(rhs);
-                }
-            }
-        }
-
-        let found_hash = tokens.iter().find_map(|t| token_as_sha256_hex(t));
-        let Some(hash) = found_hash else {
-            continue;
-        };
-
-        if target_base.is_empty() {
-            return Some(hash);
-        }
-
-        let file_matched = tokens
-            .iter()
-            .any(|t| token_matches_target_filename(t, target_base));
-        if file_matched {
-            return Some(hash);
-        }
-    }
-    None
-}
+/// Максимальный размер скачиваемого бинарника обновления (40 МиБ).
+pub const MAX_UPDATER_DOWNLOAD_BYTES: u64 = 40 * 1024 * 1024;
+/// Максимальный размер распакованного ядра Mihomo (64 МиБ, защита от gzip-бомбы).
+pub const MAX_MIHOMO_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Лимиты скачивания. Общий таймаут на весь файл обрывал медленную, но живую загрузку:
 /// 10 МБ при 150 КБ/с не успевали за 60 с ни через прокси, ни напрямую. Теперь загрузка
@@ -615,11 +433,12 @@ impl Default for DownloadLimits {
 /// Прогресс скачивания: (скачано байт, размер файла, если сервер его сообщил).
 pub type DownloadProgress<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
 
-/// Скачивает тело ответа порциями с контролем «зависания» вместо общего таймаута.
-pub async fn fetch_body(
+/// Скачивает тело ответа порциями с контролем «зависания» и жёстким лимитом `max_bytes`.
+pub async fn fetch_body_bounded(
     client: &reqwest::Client,
     url: &str,
     limits: DownloadLimits,
+    max_bytes: u64,
     progress: DownloadProgress<'_>,
 ) -> Result<Vec<u8>, String> {
     let started = std::time::Instant::now();
@@ -638,7 +457,14 @@ pub async fn fetch_body(
         return Err(format!("HTTP статус {}", res.status()));
     }
     let total = res.content_length();
-    let mut body: Vec<u8> = Vec::with_capacity(total.unwrap_or(0).min(64 << 20) as usize);
+    if let Some(t) = total {
+        if t > max_bytes {
+            return Err(format!(
+                "размер файла ({t} байт) превышает допустимый лимит ({max_bytes} байт)"
+            ));
+        }
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(total.unwrap_or(0).min(max_bytes).min(64 << 20) as usize);
     let over_total = |got: usize| {
         format!(
             "загрузка не уложилась в {} с (скачано {got} из {} байт)",
@@ -666,6 +492,11 @@ pub async fn fetch_body(
             Ok(Err(e)) => return Err(format!("ошибка чтения данных: {e}")),
             Ok(Ok(None)) => break,
             Ok(Ok(Some(chunk))) => {
+                if (body.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                    return Err(format!(
+                        "размер загрузки превысил допустимый лимит ({max_bytes} байт)"
+                    ));
+                }
                 body.extend_from_slice(&chunk);
                 progress(body.len() as u64, total);
             }
@@ -679,18 +510,30 @@ pub async fn fetch_body(
     Ok(body)
 }
 
+/// Скачивает тело ответа порциями с контролем «зависания» вместо общего таймаута (лимит `MAX_UPDATER_DOWNLOAD_BYTES`).
+pub async fn fetch_body(
+    client: &reqwest::Client,
+    url: &str,
+    limits: DownloadLimits,
+    progress: DownloadProgress<'_>,
+) -> Result<Vec<u8>, String> {
+    fetch_body_bounded(client, url, limits, MAX_UPDATER_DOWNLOAD_BYTES, progress).await
+}
+
+#[derive(Debug)]
 struct StreamedFileResult {
     total_bytes: usize,
     header: [u8; 20],
     sha256_hex: String,
 }
 
-/// Потоково скачивает файл на диск с контролем response/stall/total таймаутов и вычислением SHA-256.
-async fn stream_url_to_file(
+/// Потоково скачивает файл на диск с контролем response/stall/total таймаутов, лимитом `max_bytes` и вычислением SHA-256.
+async fn stream_url_to_file_bounded(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     limits: DownloadLimits,
+    max_bytes: u64,
 ) -> Result<StreamedFileResult, String> {
     use tokio::io::AsyncWriteExt;
 
@@ -712,6 +555,13 @@ async fn stream_url_to_file(
     }
 
     let expected_len = res.content_length();
+    if let Some(t) = expected_len {
+        if t > max_bytes {
+            return Err(format!(
+                "размер файла ({t} байт) превышает допустимый лимит ({max_bytes} байт)"
+            ));
+        }
+    }
     let mut file = open_private_staging_file(dest)
         .await
         .map_err(|e| format!("Создание временного файла: {e}"))?;
@@ -779,6 +629,16 @@ async fn stream_url_to_file(
             }
             Ok(Ok(None)) => break,
             Ok(Ok(Some(chunk))) => {
+                if (total_bytes as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                    drop(file);
+                    return cleanup_err(
+                        format!(
+                            "размер загрузки превысил допустимый лимит ({max_bytes} байт)"
+                        ),
+                        dest,
+                    )
+                    .await;
+                }
                 if header_len < 20 {
                     let needed = 20 - header_len;
                     let take = chunk.len().min(needed);
@@ -813,6 +673,15 @@ async fn stream_url_to_file(
         header,
         sha256_hex: hex::encode(sha2::Digest::finalize(hasher)),
     })
+}
+
+async fn stream_url_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    limits: DownloadLimits,
+) -> Result<StreamedFileResult, String> {
+    stream_url_to_file_bounded(client, url, dest, limits, MAX_UPDATER_DOWNLOAD_BYTES).await
 }
 
 /// Пробует потоково скачать `url` по списку клиентов; при обрыве посреди тела или stall
@@ -888,166 +757,6 @@ pub async fn download_file_verified_with_progress(
     crate::log_i!("[download_file_verified] Хеш SHA-256 успешно верифицирован: {calculated_hash}");
 
     Ok(bytes)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PreSegment {
-    Num(u64),
-    Text(String),
-}
-
-pub fn version_tuple(v: &str) -> (Vec<u64>, bool, Vec<PreSegment>) {
-    let clean = v.trim_start_matches('v');
-    let mut split = clean.splitn(2, '-');
-    let main_part = split.next().unwrap_or(clean);
-    let pre_part = split.next();
-    let mut parts: Vec<u64> = main_part
-        .split('.')
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<u64>().ok())
-        .collect();
-    while parts.len() > 1 && parts.last() == Some(&0) {
-        parts.pop();
-    }
-    let mut pre_segs = Vec::new();
-    if let Some(pre) = pre_part {
-        let mut buf = String::new();
-        let mut is_digits: Option<bool> = None;
-        for ch in pre.chars() {
-            if !ch.is_ascii_alphanumeric() {
-                if !buf.is_empty() {
-                    if is_digits == Some(true) {
-                        if let Ok(n) = buf.parse::<u64>() {
-                            pre_segs.push(PreSegment::Num(n));
-                        }
-                    } else {
-                        pre_segs.push(PreSegment::Text(buf.to_ascii_lowercase()));
-                    }
-                    buf.clear();
-                    is_digits = None;
-                }
-                continue;
-            }
-            let d = ch.is_ascii_digit();
-            if let Some(prev_d) = is_digits {
-                if prev_d != d && !buf.is_empty() {
-                    if prev_d {
-                        if let Ok(n) = buf.parse::<u64>() {
-                            pre_segs.push(PreSegment::Num(n));
-                        }
-                    } else {
-                        pre_segs.push(PreSegment::Text(buf.to_ascii_lowercase()));
-                    }
-                    buf.clear();
-                }
-            }
-            is_digits = Some(d);
-            buf.push(ch);
-        }
-        if !buf.is_empty() {
-            if is_digits == Some(true) {
-                if let Ok(n) = buf.parse::<u64>() {
-                    pre_segs.push(PreSegment::Num(n));
-                }
-            } else {
-                pre_segs.push(PreSegment::Text(buf.to_ascii_lowercase()));
-            }
-        }
-    }
-    (parts, pre_part.is_none(), pre_segs)
-}
-
-pub fn is_newer(latest: &str, current: &str) -> bool {
-    version_tuple(latest) > version_tuple(current)
-}
-
-/// Первые строки release notes (список изменений) для UI.
-fn notes_lines(body: &str, max: usize) -> Vec<String> {
-    body.lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with("<!--"))
-        // Срезаем только маркер списка; markdown-выделение (**жирный**) не трогаем.
-        .map(|l| {
-            l.strip_prefix("- ")
-                .or_else(|| l.strip_prefix("* "))
-                .unwrap_or(l)
-                .trim()
-                .to_string()
-        })
-        .filter(|l| !l.is_empty())
-        .take(max)
-        .collect()
-}
-
-pub fn extract_notes_from_markdown(text: &str, tag: &str) -> String {
-    let clean_tag = tag.trim_start_matches('v');
-    let v_tag = format!("v{clean_tag}");
-    let mut lines = Vec::new();
-    let mut in_section = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with("### ") || t.starts_with("## ") {
-            if in_section {
-                break;
-            }
-            let heading_ver = t
-                .trim_start_matches('#')
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            if heading_ver == v_tag || heading_ver == tag {
-                in_section = true;
-            }
-            continue;
-        }
-        if in_section && (t.starts_with("- ") || t.starts_with("* ")) {
-            lines.push(t[2..].trim().to_string());
-        }
-    }
-    // Если точный тег не найден, берём самую верхнюю секцию ### v... или ## v...
-    if lines.is_empty() {
-        for line in text.lines() {
-            let t = line.trim();
-            if t.starts_with("### ") || t.starts_with("## ") {
-                if in_section {
-                    break;
-                }
-                if t.contains("v1.") || t.contains("v2.") {
-                    in_section = true;
-                }
-                continue;
-            }
-            if in_section && (t.starts_with("- ") || t.starts_with("* ")) {
-                lines.push(t[2..].trim().to_string());
-            }
-        }
-    }
-    lines.join("\n")
-}
-
-/// Извлекает теги релизов из GitHub Atom feed (`/releases.atom`), включая pre-release.
-pub fn parse_releases_atom_tags(xml: &str) -> Vec<String> {
-    let mut tags = Vec::new();
-    let marker = "/releases/tag/";
-    let mut rest = xml;
-    while let Some(pos) = rest.find(marker) {
-        let after = &rest[pos + marker.len()..];
-        let end = after
-            .find(|c: char| c == '"' || c == '\'' || c == '<' || c.is_whitespace())
-            .unwrap_or(after.len());
-        let tag = after[..end].trim().to_string();
-        if !tag.is_empty() && !tags.contains(&tag) {
-            tags.push(tag);
-        }
-        rest = &after[end..];
-    }
-    tags
-}
-/// Отсеивает draft, а для stable-канала — также prerelease.
-pub fn select_best_release(list: Vec<GhRelease>, include_beta: bool) -> Option<GhRelease> {
-    list.into_iter()
-        .filter(|r| !r.draft && (include_beta || !r.prerelease))
-        .max_by(|a, b| version_tuple(&a.tag_name).cmp(&version_tuple(&b.tag_name)))
 }
 
 /// Проверяет, загружены ли бинарник и .sha256 для целевой архитектуры в ассетах релиза.
@@ -1579,41 +1288,6 @@ pub fn current_arch() -> &'static str {
     }
 }
 
-pub fn validate_elf_header(header: &[u8], target_arch: &str) -> Result<(), String> {
-    if header.len() < 20 || header[0..4] != [0x7F, b'E', b'L', b'F'] {
-        let prefix = String::from_utf8_lossy(&header[..header.len().min(16)]).to_lowercase();
-        if prefix.contains("<!doc") || prefix.contains("<html") || prefix.contains("{\"") || prefix.contains("error") {
-            return Err("Скачанный артефакт является HTML-страницей или текстом ошибки вместо исполняемого ELF-бинарника".to_string());
-        }
-        return Err("Файл не является ELF-бинарём".to_string());
-    }
-
-    let ei_class = header[4]; // 1 = 32-bit, 2 = 64-bit
-    let ei_data = header[5];  // 1 = LSB, 2 = MSB
-    let e_machine = if ei_data == 2 {
-        u16::from_be_bytes([header[18], header[19]])
-    } else {
-        u16::from_le_bytes([header[18], header[19]])
-    };
-
-    let valid_arch = match target_arch {
-        "aarch64" => ei_class == 2 && e_machine == 183,
-        "arm" | "armv7" | "armv7-v7a" => ei_class == 1 && e_machine == 40,
-        "mipsel" | "mips32le" => ei_class == 1 && ei_data == 1 && e_machine == 8,
-        "mips" | "mips32" => ei_class == 1 && ei_data == 2 && e_machine == 8,
-        "x86_64" => ei_class == 2 && e_machine == 62,
-        "x86" => ei_class == 1 && e_machine == 3,
-        _ => true,
-    };
-
-    if !valid_arch {
-        return Err(format!(
-            "Архитектура скачанного ELF-файла (class={ei_class}, data={ei_data}, machine={e_machine:#x}) не соответствует целевой системе ({target_arch})"
-        ));
-    }
-    Ok(())
-}
-
 /// Список кандидатов на имя ассета в релизах GitHub для заданной архитектуры и редакции.
 pub fn get_asset_candidates_for_edition(arch: &str, is_lite: bool) -> Vec<&'static str> {
     if is_lite {
@@ -1638,28 +1312,56 @@ pub fn get_asset_candidates(arch: &str) -> Vec<&'static str> {
     get_asset_candidates_for_edition(arch, crate::system::is_lite_edition())
 }
 
-/// Генерирует атомарный скрипт обновления для `flash_safe_mode` (RAM + UBIFS):
-/// 1) останавливает запущенный процесс (освобождает orphan inode на UBIFS),
-/// 2) удаляет старый бинарник и копирует новый из `/tmp` с `chmod 755` и `sync`,
-/// 3) обновляет `create-init` и запускает сервис,
-/// 4) ждёт до 25с стабильной работы и при сбое откатывает бэкап из `/tmp`.
-pub fn build_flash_safe_update_script(
+/// Безопасное POSIX single-quote экранирование строки для вставки в shell-скрипт.
+pub fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Генерирует атомарный скрипт обновления для `flash_safe_mode` (RAM + UBIFS) с заданным портом healthcheck:
+/// 1) проверяет наличие непустого `$NEW` ДО остановки процесса и удаления `$BIN`,
+/// 2) останавливает запущенный процесс (освобождает orphan inode на UBIFS),
+/// 3) удаляет старый бинарник и копирует новый из `/tmp` с `chmod 755` и `sync`,
+/// 4) сохраняет `$BAK`, если откат завершился ошибкой (не затирает последний шанс восстановления),
+/// 5) обновляет `create-init`, запускает сервис и ждёт здоровья на указанном `port`.
+pub fn build_flash_safe_update_script_for_port(
     bin_path: &str,
     new_bin: &str,
     bak_bin: &str,
     init_script: &str,
+    port: u16,
 ) -> String {
+    let bin_q = shell_single_quote(bin_path);
+    let new_q = shell_single_quote(new_bin);
+    let bak_q = shell_single_quote(bak_bin);
+    let init_q = shell_single_quote(init_script);
+    let safe_port = if port == 0 { 1001 } else { port };
     format!(
         r#"#!/bin/sh
 set -u
-BIN="{bin_path}"
-NEW="{new_bin}"
-BAK="{bak_bin}"
-INIT="{init_script}"
+BIN={bin_q}
+NEW={new_q}
+BAK={bak_q}
+INIT={init_q}
+PORT={safe_port}
 
 cleanup() {{
-  rm -f "$NEW" "$BAK" /tmp/xkeen-route-apply-update.sh 2>/dev/null || true
+  rm -f "$NEW" "$BAK" "$0" 2>/dev/null || true
 }}
+
+if [ ! -s "$NEW" ]; then
+  echo "[UPDATE] Abort: staging binary $NEW is missing or empty" >&2
+  exit 1
+fi
 
 sleep 1
 if [ -x "$INIT" ]; then
@@ -1675,21 +1377,25 @@ sleep 1
 sync
 
 rm -f "$BIN"
-if ! cp "$NEW" "$BIN" || ! chmod 755 "$BIN"; then
+if ! cp "$NEW" "$BIN" || ! chmod 755 "$BIN" || [ ! -s "$BIN" ]; then
   rm -f "$BIN"
-  cp "$BAK" "$BIN" && chmod 755 "$BIN"
-  sync
-  [ -x "$INIT" ] && sh "$INIT" start >/dev/null 2>&1 || true
-  cleanup
+  if [ -s "$BAK" ] && cp "$BAK" "$BIN" && chmod 755 "$BIN" && [ -s "$BIN" ]; then
+    sync
+    [ -x "$INIT" ] && sh "$INIT" start >/dev/null 2>&1 || true
+    cleanup
+  else
+    sync
+    echo "[UPDATE] CRITICAL: rollback copy from $BAK failed; preserving $BAK and $NEW" >&2
+  fi
   exit 1
 fi
 sync
 
-"$BIN" create-init >/dev/null 2>&1 || true
+"$BIN" -p "$PORT" create-init >/dev/null 2>&1 || true
 if [ -x "$INIT" ]; then
   sh "$INIT" start >/dev/null 2>&1 || true
 else
-  nohup "$BIN" -p 1001 >/tmp/xkeen-route/xkeen-route.log 2>&1 &
+  nohup "$BIN" -p "$PORT" >/tmp/xkeen-route/xkeen-route.log 2>&1 &
 fi
 
 healthy=0
@@ -1704,9 +1410,9 @@ while [ "$wait_i" -lt 25 ]; do
     proc_ok=1
   fi
   http_ok=0
-  if wget -q -O /dev/null --timeout=2 http://127.0.0.1:1001/api/health >/dev/null 2>&1; then
+  if wget -q -O /dev/null --timeout=2 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
     http_ok=1
-  elif nc -z 127.0.0.1 1001 >/dev/null 2>&1; then
+  elif nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1; then
     http_ok=1
   fi
   if [ "$proc_ok" -eq 1 ] && [ "$http_ok" -eq 1 ]; then
@@ -1721,15 +1427,196 @@ if [ "$healthy" -lt 3 ]; then
   [ -x "$INIT" ] && sh "$INIT" stop >/dev/null 2>&1 || true
   killall -9 xkeen-route >/dev/null 2>&1 || true
   rm -f "$BIN"
-  cp "$BAK" "$BIN" && chmod 755 "$BIN"
-  sync
-  [ -x "$INIT" ] && sh "$INIT" start >/dev/null 2>&1 || true
+  if [ -s "$BAK" ] && cp "$BAK" "$BIN" && chmod 755 "$BIN" && [ -s "$BIN" ]; then
+    sync
+    [ -x "$INIT" ] && sh "$INIT" start >/dev/null 2>&1 || true
+  else
+    sync
+    echo "[UPDATE] CRITICAL: healthcheck rollback from $BAK failed; preserving $BAK and $NEW" >&2
+    exit 1
+  fi
 fi
 
 cleanup
 exit 0
 "#
     )
+}
+
+/// Возвращает приватный каталог обновления (`runtime_tmp_dir()/update`) с правами `0o700`.
+fn flash_safe_update_dir() -> Result<PathBuf, String> {
+    let dir = crate::system::runtime_tmp_dir().join("update");
+    ensure_private_dir_sync(&dir)
+        .map_err(|e| format!("Не удалось создать приватный каталог обновления {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Копирует `src` в `dst` через приватный файл (`O_NOFOLLOW | create_new`), вызывает `sync_all()` и выставляет права `mode`.
+async fn copy_file_private_synced(src: &Path, dst: &Path, _mode: u32) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut reader = tokio::fs::File::open(src)
+        .await
+        .map_err(|e| format!("Открытие {}: {e}", src.display()))?;
+    let mut writer = open_private_staging_file(dst)
+        .await
+        .map_err(|e| format!("Создание {}: {e}", dst.display()))?;
+    if let Err(e) = tokio::io::copy(&mut reader, &mut writer).await {
+        drop(writer);
+        let _ = tokio::fs::remove_file(dst).await;
+        return Err(format!("Копирование в {}: {e}", dst.display()));
+    }
+    if let Err(e) = writer.flush().await {
+        drop(writer);
+        let _ = tokio::fs::remove_file(dst).await;
+        return Err(format!("Flush {}: {e}", dst.display()));
+    }
+    if let Err(e) = writer.sync_all().await {
+        drop(writer);
+        let _ = tokio::fs::remove_file(dst).await;
+        return Err(format!("sync_all {}: {e}", dst.display()));
+    }
+    drop(writer);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(dst, std::fs::Permissions::from_mode(_mode))
+            .await
+            .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
+    }
+    Ok(())
+}
+
+/// Записывает скрипт в приватный файл (`O_NOFOLLOW | create_new`), вызывает `sync_all()` и выставляет `0o700`.
+async fn write_private_script_synced(dst: &Path, body: &str) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut f = open_private_staging_file(dst)
+        .await
+        .map_err(|e| format!("Создание скрипта {}: {e}", dst.display()))?;
+    if let Err(e) = f.write_all(body.as_bytes()).await {
+        drop(f);
+        let _ = tokio::fs::remove_file(dst).await;
+        return Err(format!("Запись скрипта {}: {e}", dst.display()));
+    }
+    if let Err(e) = f.sync_all().await {
+        drop(f);
+        let _ = tokio::fs::remove_file(dst).await;
+        return Err(format!("sync_all скрипта {}: {e}", dst.display()));
+    }
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|e| format!("chmod скрипта {}: {e}", dst.display()))?;
+    }
+    Ok(())
+}
+
+/// Синхронизирует родительский каталог на Unix (`fsync` на fd директории) для устойчивости `rename` к потере питания.
+fn sync_parent_dir_best_effort(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Потоково распаковывает `.gz` в приватный файл с жёстким лимитом `max_bytes` (защита от gzip-бомбы).
+pub(crate) fn decompress_gzip_file_bounded(
+    gz_path: &Path,
+    out_path: &Path,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    let gz_file = std::fs::File::open(gz_path)
+        .map_err(|e| format!("Открытие архива {}: {e}", gz_path.display()))?;
+    let mut decoder = flate2::read::GzDecoder::new(gz_file);
+    let mut out_file = open_private_staging_file_sync(out_path)
+        .map_err(|e| format!("Создание {}: {e}", out_path.display()))?;
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(out_file);
+                let _ = std::fs::remove_file(out_path);
+                return Err(format!("Ошибка распаковки gzip: {e}"));
+            }
+        };
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            drop(out_file);
+            let _ = std::fs::remove_file(out_path);
+            return Err(format!(
+                "Распакованный архив превысил допустимый лимит ({max_bytes} байт)"
+            ));
+        }
+        if let Err(e) = out_file.write_all(&buf[..n]) {
+            drop(out_file);
+            let _ = std::fs::remove_file(out_path);
+            return Err(format!("Ошибка записи распакованного файла: {e}"));
+        }
+    }
+    if let Err(e) = out_file.sync_all() {
+        drop(out_file);
+        let _ = std::fs::remove_file(out_path);
+        return Err(format!("sync_all распакованного файла: {e}"));
+    }
+    Ok(total)
+}
+
+/// Атомарная замена рабочего бинарника: бэкап `.bak` + staging в той же директории + `sync_all` + `0o755` + `rename` + `fsync(dir)`.
+/// При ошибке `rename` НЕ выполняет неатомарный fallback `copy` поверх работающего бинарника (BUG-101).
+pub(crate) async fn atomic_replace_binary_synced(
+    source_bin: &Path,
+    target_bin: &Path,
+    bak_bin: &Path,
+    staged_dest: &Path,
+    before_rename: Option<(&Path, &UpdateGuardState)>,
+) -> Result<(), String> {
+    if target_bin.exists() {
+        copy_file_private_synced(target_bin, bak_bin, 0o755)
+            .await
+            .map_err(|e| format!("Не удалось создать бэкап {}: {e}", bak_bin.display()))?;
+    }
+
+    copy_file_private_synced(source_bin, staged_dest, 0o755)
+        .await
+        .map_err(|e| format!("Ошибка подготовки staging {}: {e}", staged_dest.display()))?;
+
+    if let Some((marker, state)) = before_rename {
+        if let Err(e) = write_update_guard_marker(marker, state) {
+            let _ = tokio::fs::remove_file(staged_dest).await;
+            return Err(format!("Не удалось записать маркер отката: {e}"));
+        }
+    }
+
+    if let Err(e) = tokio::fs::rename(staged_dest, target_bin).await {
+        let _ = tokio::fs::remove_file(staged_dest).await;
+        if let Some((marker, _)) = before_rename {
+            clear_update_guard_marker(marker);
+        }
+        return Err(format!(
+            "Ошибка атомарной замены бинарника {} -> {}: {e}",
+            staged_dest.display(),
+            target_bin.display()
+        ));
+    }
+
+    let target_owned = target_bin.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || sync_parent_dir_best_effort(&target_owned)).await;
+    Ok(())
 }
 
 /// Устанавливает обновление панели `xkeen-route` из уже проверенного локального staging-файла (Fleet OTA).
@@ -1773,34 +1660,65 @@ pub async fn install_from_staged(
     } else {
         cfg.system.xkeen_route_init.clone()
     };
+    if !crate::config::is_valid_xkeen_bin_path(&bin_path_str) {
+        return Err(format!("Недопустимый путь к исполняемому файлу '{bin_path_str}'"));
+    }
+    if !crate::config::is_valid_init_script_path(&init_script_str) {
+        return Err(format!("Недопустимый путь к init-скрипту '{init_script_str}'"));
+    }
+    let staged_path_str = staged_path.to_string_lossy();
+    if staged_path_str.chars().any(|c| matches!(c, '\0' | '\n' | '\r')) {
+        return Err("Недопустимый путь к staging-файлу".into());
+    }
     let target_bin = Path::new(&bin_path_str);
     let flash_safe = crate::system::is_flash_safe_mode();
+    let active_port = crate::active_panel_port();
 
     if flash_safe {
-        let bak_tmp = Path::new("/tmp/xkeen-route.bak");
+        let upd_dir = flash_safe_update_dir()?;
+        let nonce = crate::auth::random_hex(8);
+        let bak_tmp = upd_dir.join(format!("xkeen-route.{nonce}.bak"));
         if target_bin.exists() {
-            let _ = tokio::fs::remove_file(bak_tmp).await;
-            tokio::fs::copy(target_bin, bak_tmp)
+            copy_file_private_synced(target_bin, &bak_tmp, 0o700)
                 .await
-                .map_err(|e| format!("Не удалось создать бэкап /tmp/xkeen-route.bak: {e}"))?;
+                .map_err(|e| format!("Не удалось создать бэкап {}: {e}", bak_tmp.display()))?;
         }
-        let apply_script_path = Path::new("/tmp/xkeen-route-apply-update.sh");
-        let script_body = build_flash_safe_update_script(
+        let guard_marker = update_guard_marker_path(&state.config_path);
+        let guard_state = UpdateGuardState {
+            version: version.to_string(),
+            bin_path: target_bin.to_string_lossy().to_string(),
+            bak_path: bak_tmp.to_string_lossy().to_string(),
+            init_script: init_script_str.clone(),
+            started_at: current_unix_secs(),
+            attempts: 0,
+        };
+        if let Err(e) = write_update_guard_marker(&guard_marker, &guard_state) {
+            let _ = tokio::fs::remove_file(&bak_tmp).await;
+            return Err(format!("Не удалось записать маркер отката: {e}"));
+        }
+        let apply_script_path = upd_dir.join(format!("apply-update-{nonce}.sh"));
+        #[cfg(unix)]
+        let log_path = upd_dir.join("update.log");
+        let script_body = build_flash_safe_update_script_for_port(
             &bin_path_str,
-            &staged_path.to_string_lossy(),
+            &staged_path_str,
             &bak_tmp.to_string_lossy(),
             &init_script_str,
+            active_port,
         );
-        tokio::fs::write(apply_script_path, &script_body)
-            .await
-            .map_err(|e| format!("Не удалось записать скрипт обновления: {e}"))?;
+        if let Err(e) = write_private_script_synced(&apply_script_path, &script_body).await {
+            let _ = tokio::fs::remove_file(&bak_tmp).await;
+            clear_update_guard_marker(&guard_marker);
+            return Err(format!("Не удалось записать скрипт обновления: {e}"));
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = tokio::fs::set_permissions(apply_script_path, std::fs::Permissions::from_mode(0o755)).await;
             let mut child = tokio::process::Command::new("sh")
                 .arg("-c")
-                .arg("nohup sh /tmp/xkeen-route-apply-update.sh >/tmp/xkeen-route-update.log 2>&1 &")
+                .arg("nohup sh \"$1\" >\"$2\" 2>&1 &")
+                .arg("_")
+                .arg(&apply_script_path)
+                .arg(&log_path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1815,27 +1733,7 @@ pub async fn install_from_staged(
     }
 
     let bak_bin = target_bin.with_extension("bak");
-    if target_bin.exists() {
-        let _ = tokio::fs::remove_file(&bak_bin).await;
-        tokio::fs::copy(target_bin, &bak_bin)
-            .await
-            .map_err(|e| format!("Не удалось создать бэкап {}: {e}", bak_bin.display()))?;
-    }
-
     let staged_dest = target_bin.with_extension("staged");
-    let _ = tokio::fs::remove_file(&staged_dest).await;
-    tokio::fs::copy(staged_path, &staged_dest)
-        .await
-        .map_err(|e| format!("Ошибка копирования в {}: {e}", staged_dest.display()))?;
-    if let Ok(f) = tokio::fs::OpenOptions::new().write(true).open(&staged_dest).await {
-        let _ = f.sync_all().await;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&staged_dest, std::fs::Permissions::from_mode(0o755)).await;
-    }
-
     let guard_marker = update_guard_marker_path(&state.config_path);
     let guard_state = UpdateGuardState {
         version: version.to_string(),
@@ -1845,25 +1743,21 @@ pub async fn install_from_staged(
         started_at: current_unix_secs(),
         attempts: 0,
     };
-    write_update_guard_marker(&guard_marker, &guard_state)
-        .map_err(|e| format!("Не удалось записать маркер отката: {e}"))?;
+    atomic_replace_binary_synced(
+        staged_path,
+        target_bin,
+        &bak_bin,
+        &staged_dest,
+        Some((&guard_marker, &guard_state)),
+    )
+    .await?;
 
-    if let Err(e) = tokio::fs::rename(&staged_dest, target_bin).await {
-        if let Err(copy_err) = tokio::fs::copy(&staged_dest, target_bin).await {
-            let _ = tokio::fs::remove_file(&staged_dest).await;
-            clear_update_guard_marker(&guard_marker);
-            return Err(format!("Ошибка установки бинарника: {copy_err} (rename: {e})"));
-        }
-        let _ = tokio::fs::remove_file(&staged_dest).await;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(target_bin, std::fs::Permissions::from_mode(0o755)).await;
-    }
-
-    let _ = tokio::process::Command::new(target_bin).arg("create-init").output().await;
+    let _ = tokio::process::Command::new(target_bin)
+        .arg("-p")
+        .arg(active_port.to_string())
+        .arg("create-init")
+        .output()
+        .await;
     crate::log_i!("[Fleet OTA] Установлена {version} из staging, запуск перезапуска службы");
 
     if crate::config::is_valid_init_script_path(&init_script_str) && Path::new(&init_script_str).exists() {
@@ -1909,7 +1803,7 @@ pub struct InstallReq {
 }
 
 /// Проверяет, что в указанном каталоге (или его родителе) свободно не менее `min_bytes` байт.
-async fn check_free_space_mb(path: &Path, min_bytes: u64) -> Result<(), String> {
+pub(crate) async fn check_free_space_mb(path: &Path, min_bytes: u64) -> Result<(), String> {
     let target = if path.exists() {
         path.to_path_buf()
     } else if let Some(p) = path.parent().filter(|p| p.exists()) {
@@ -1986,15 +1880,10 @@ pub async fn install(
 
     let flash_safe = crate::system::is_flash_safe_mode();
 
-    // Удаляем устаревший .bak до проверки места, чтобы он не занимал лишние ~11 МБ на флеше
-    let old_bak = Path::new(&bin_path_str).with_extension("bak");
-    if old_bak.exists() {
-        let _ = tokio::fs::remove_file(&old_bak).await;
-    }
-
     // Проверка свободного места:
     // В flash_safe_mode (NAND ubifs) требуется >= 25 МБ в /tmp (RAM) и >= 5 МБ в /opt/sbin,
     // т.к. старый файл удаляется после остановки процесса до записи нового.
+    // Существующий .bak НЕ удаляем до завершения загрузки и верификации нового артефакта (BR-04).
     if flash_safe {
         const MIN_TMP_FLASH_SAFE: u64 = 25 * 1024 * 1024;
         const MIN_BIN_FLASH_SAFE: u64 = 5 * 1024 * 1024;
@@ -2081,19 +1970,18 @@ pub async fn install(
         .map(|c| (c.label, c.client))
         .collect();
 
+    let nonce = crate::auth::random_hex(8);
     let tmp_dir = if flash_safe {
-        PathBuf::from("/tmp")
+        match flash_safe_update_dir() {
+            Ok(d) => d,
+            Err(e) => return api_err(e),
+        }
     } else {
         let priv_dir = Path::new("/opt/tmp").join("xkeen-route-staging");
         let _ = ensure_private_dir_sync(&priv_dir);
         priv_dir
     };
-    let _ = tokio::fs::create_dir_all(&tmp_dir).await;
-    let tmp = if flash_safe {
-        tmp_dir.join("xkeen-route.new")
-    } else {
-        tmp_dir.join(format!("xkeen-route.{}.staging", std::process::id()))
-    };
+    let tmp = tmp_dir.join(format!("xkeen-route.{}.{nonce}.staging", std::process::id()));
 
     let limits = DownloadLimits {
         response: Duration::from_secs(20),
@@ -2132,7 +2020,7 @@ pub async fn install(
     // Источники ожидаемого хеша: 1) checksum-текст в описании релиза, 2) файл
     // <asset>.sha256 из релиза (публикуется workflow). Совпадение — обязательное;
     // при отсутствии обоих источников апдейт идёт с явным предупреждением в лог.
-    let mut expected_sha = extract_hash_from_checksum_text(&rel.body, chosen_asset);
+    let mut expected_sha = extract_hash_from_release_body(&rel.body, chosen_asset);
     if expected_sha.is_none() {
         let sums_url = format!("{GITHUB_RELEASE}/{ver}/{chosen_asset}.sha256");
         for (_chan_label, http) in &download_clients {
@@ -2219,41 +2107,41 @@ pub async fn install(
     }
 
     // Резервное копирование и замена:
-    // В flash_safe_mode (NAND ubifs) делаем бэкап в /tmp/xkeen-route.bak и запускаем атомарный скрипт,
-    // который останавливает текущий процесс (освобождая orphan inode), удаляет старый бинарник и копирует новый.
+    // В flash_safe_mode (NAND ubifs) используем приватный 0700-каталог и случайные имена файлов,
+    // чтобы исключить symlink-атаки в /tmp (BUG-014).
     let target_bin = Path::new(&bin_path_str);
     if flash_safe {
-        let bak_tmp = Path::new("/tmp/xkeen-route.bak");
+        let bak_tmp = tmp_dir.join(format!("xkeen-route.{nonce}.bak"));
         if target_bin.exists() {
-            let _ = tokio::fs::remove_file(bak_tmp).await;
-            if let Err(e) = tokio::fs::copy(target_bin, bak_tmp).await {
+            if let Err(e) = copy_file_private_synced(target_bin, &bak_tmp, 0o700).await {
                 let _ = tokio::fs::remove_file(&tmp).await;
-                return api_err(format!("Не удалось создать резервную копию в /tmp/xkeen-route.bak: {e}"));
+                return api_err(format!("Не удалось создать резервную копию {}: {e}", bak_tmp.display()));
             }
         }
-        let apply_script_path = Path::new("/tmp/xkeen-route-apply-update.sh");
-        let script_body = build_flash_safe_update_script(
+        let apply_script_path = tmp_dir.join(format!("apply-update-{nonce}.sh"));
+        #[cfg(unix)]
+        let log_path = tmp_dir.join("update.log");
+        let script_body = build_flash_safe_update_script_for_port(
             &bin_path_str,
             &tmp.to_string_lossy(),
             &bak_tmp.to_string_lossy(),
             &init_script_str,
+            crate::active_panel_port(),
         );
-        if let Err(e) = tokio::fs::write(apply_script_path, &script_body).await {
+        if let Err(e) = write_private_script_synced(&apply_script_path, &script_body).await {
             let _ = tokio::fs::remove_file(&tmp).await;
-            let _ = tokio::fs::remove_file(bak_tmp).await;
+            let _ = tokio::fs::remove_file(&bak_tmp).await;
             return api_err(format!("Не удалось записать скрипт обновления: {e}"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = tokio::fs::set_permissions(apply_script_path, std::fs::Permissions::from_mode(0o755)).await;
         }
         crate::log_i!("[UPDATE] Flash-safe обновление {ver} ({chosen_asset}): запуск фонового скрипта замены");
         #[cfg(unix)]
         {
             let spawn_res = tokio::process::Command::new("sh")
                 .arg("-c")
-                .arg("nohup sh /tmp/xkeen-route-apply-update.sh >/tmp/xkeen-route-update.log 2>&1 &")
+                .arg("nohup sh \"$1\" >\"$2\" 2>&1 &")
+                .arg("_")
+                .arg(&apply_script_path)
+                .arg(&log_path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -2265,6 +2153,7 @@ pub async fn install(
                     });
                 }
                 Err(e) => {
+                    let _ = tokio::fs::remove_file(&apply_script_path).await;
                     return api_err(format!("Не удалось запустить скрипт обновления: {e}"));
                 }
             }
@@ -2274,31 +2163,10 @@ pub async fn install(
 
     let bak_bin_buf = target_bin.with_extension("bak");
     let bak_bin = bak_bin_buf.as_path();
-    if target_bin.exists() {
-        let _ = tokio::fs::remove_file(bak_bin).await;
-        if let Err(e) = tokio::fs::copy(target_bin, bak_bin).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return api_err(format!("Не удалось создать резервную копию xkeen-route.bak: {e}"));
-        }
-    }
-
-    // Атомарная замена рабочего бинарника (через staging-файл в том же каталоге во избежание cross-device rename)
     let staged_dest_buf = target_bin.with_extension("staged");
     let staged_dest = staged_dest_buf.as_path();
-    let _ = tokio::fs::remove_file(staged_dest).await;
-    if let Err(e) = tokio::fs::copy(&tmp, staged_dest).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return api_err(format!("Ошибка перемещения бинарника в каталог {}: {e}", target_bin.display()));
-    }
-    let _ = tokio::fs::remove_file(&tmp).await;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(staged_dest, std::fs::Permissions::from_mode(0o755)).await;
-    }
-
-    // AUD-29: Записываем update-guard.json + sync_all() ДО rename, чтобы при мгновенном сбое/потере питания откат был гарантирован
+    // AUD-29 / BR-03 / BUG-101: sync_all() для .bak и .staged, запись update-guard.json ДО rename, без fallback copy.
     let guard_marker = update_guard_marker_path(&state.config_path);
     let guard_state = UpdateGuardState {
         version: ver.clone(),
@@ -2308,29 +2176,25 @@ pub async fn install(
         started_at: current_unix_secs(),
         attempts: 0,
     };
-    if let Err(e) = write_update_guard_marker(&guard_marker, &guard_state) {
-        crate::log_w!("[UPDATE] Не удалось записать маркер отката: {e}");
-    }
-
-    if let Err(e) = tokio::fs::rename(staged_dest, target_bin).await {
-        // Не удаляем target_bin при ошибке rename — пробуем copy
-        if let Err(copy_err) = tokio::fs::copy(staged_dest, target_bin).await {
-            let _ = tokio::fs::remove_file(staged_dest).await;
-            clear_update_guard_marker(&guard_marker);
-            return api_err(format!("Ошибка установки бинарника: {copy_err} (rename: {e})"));
-        }
-        let _ = tokio::fs::remove_file(staged_dest).await;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(target_bin, std::fs::Permissions::from_mode(0o755)).await;
+    let replace_res = atomic_replace_binary_synced(
+        &tmp,
+        target_bin,
+        bak_bin,
+        staged_dest,
+        Some((&guard_marker, &guard_state)),
+    )
+    .await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    if let Err(e) = replace_res {
+        crate::log_e!("[UPDATE] Ошибка установки обновления панели: {e}");
+        return api_err(e);
     }
 
     // Новый бинарник может содержать исправленный шаблон S99xkeen-route. Регенерируем
     // init-скрипт до перезапуска, чтобы UI-обновление исправляло автозапуск без запуска setup.sh.
     match tokio::process::Command::new(target_bin)
+        .arg("-p")
+        .arg(crate::active_panel_port().to_string())
         .arg("create-init")
         .output()
         .await
@@ -2793,8 +2657,8 @@ pub(crate) async fn resolve_release_asset_sha256(
             }
         }
 
-        // 3. Приоритет 3: описание релиза release.body
-        if let Some(hash) = extract_hash_from_checksum_text(&r.body, target_filename) {
+        // 3. Приоритет 3: описание релиза release.body (BR-14 / BUG-015: запрещаем bare single-hash без имени файла)
+        if let Some(hash) = extract_hash_from_release_body(&r.body, target_filename) {
             return Ok((hash, format!("release.body ({})", r.tag_name)));
         }
         checked_sources.push(format!("release.body({})", r.tag_name));
@@ -2993,14 +2857,6 @@ pub async fn mihomo_releases(
     let cfg = state.cfg_snapshot().await;
     let proxy_url = cfg.mihomo_proxy_url();
     let wan_ips = state.multiwan.live_wan_ips().await;
-    // L-01: ревалидируем пути xkeen_init и mihomo_bin ДО замены бинарника на диске
-    if !crate::config::is_valid_init_script_path(&cfg.system.xkeen_init) {
-        return api_err(format!("Недопустимый путь к init-скрипту xkeen_init: '{}'", cfg.system.xkeen_init));
-    }
-    let target_bin_str = if cfg.system.mihomo_bin.is_empty() { "/opt/sbin/mihomo" } else { &cfg.system.mihomo_bin };
-    if !target_bin_str.starts_with("/opt/") || target_bin_str.contains("..") {
-        return api_err(format!("Недопустимый путь к бинарнику mihomo_bin: '{target_bin_str}'"));
-    }
 
     let arch = detect_mihomo_arch().await;
 
@@ -3351,6 +3207,12 @@ pub async fn mihomo_install(
             loop {
                 match tokio::time::timeout(Duration::from_secs(15), res.chunk()).await {
                     Ok(Ok(Some(chunk))) => {
+                        if (total_bytes as u64).saturating_add(chunk.len() as u64) > MAX_UPDATER_DOWNLOAD_BYTES {
+                            stream_err = Some(format!(
+                                "Архив ядра превысил допустимый лимит ({MAX_UPDATER_DOWNLOAD_BYTES} байт)"
+                            ));
+                            break;
+                        }
                         total_bytes += chunk.len();
                         sha2::Digest::update(&mut hasher, &chunk);
                         if let Err(e) = file.write_all(&chunk).await {
@@ -3373,6 +3235,7 @@ pub async fn mihomo_install(
             drop(file);
 
             if let Some(err_msg) = stream_err {
+                let _ = tokio::fs::remove_file(&gz_path).await;
                 crate::log_w!("[Mihomo Update] {err_msg}");
                 last_err = err_msg;
                 continue;
@@ -3403,19 +3266,25 @@ pub async fn mihomo_install(
         return api_err(format!("Не удалось загрузить ядро Mihomo: {last_err}"));
     }
 
-    // Распаковка .gz
-    let decompress_status = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("gunzip -c '{}' > '{}' || gzip -dc '{}' > '{}'", gz_path.display(), bin_path.display(), gz_path.display(), bin_path.display()))
-        .status()
-        .await;
-
+    // Потоковая распаковка .gz в Rust с жёстким лимитом размера (защита от gzip-бомбы, BUG-111)
+    let gz_src = gz_path.clone();
+    let bin_dst = bin_path.clone();
+    let decompress_res = tokio::task::spawn_blocking(move || {
+        decompress_gzip_file_bounded(&gz_src, &bin_dst, MAX_MIHOMO_DECOMPRESSED_BYTES)
+    })
+    .await;
     let _ = tokio::fs::remove_file(&gz_path).await;
 
-    let decompress_ok = matches!(decompress_status, Ok(ref s) if s.success());
-    if !decompress_ok || !bin_path.exists() {
-        let _ = tokio::fs::remove_file(&bin_path).await;
-        return api_err("Ошибка распаковки архива ядра Mihomo (gunzip)");
+    match decompress_res {
+        Ok(Ok(_)) if bin_path.exists() => {}
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(&bin_path).await;
+            return api_err(format!("Ошибка распаковки архива ядра Mihomo: {e}"));
+        }
+        _ => {
+            let _ = tokio::fs::remove_file(&bin_path).await;
+            return api_err("Ошибка распаковки архива ядра Mihomo");
+        }
     }
 
     let meta = match tokio::fs::metadata(&bin_path).await {
@@ -3493,49 +3362,17 @@ pub async fn mihomo_install(
         }
     }
 
-    // Бэкап и атомарная замена mihomo (через .new в той же директории во избежание ETXTBSY)
+    // Бэкап и атомарная замена mihomo (через .new в той же директории с sync_all и без fallback copy, BUG-101)
     let target_bin = Path::new(target_bin_str);
     let staged_bin_buf = target_bin.with_extension("new");
     let bak_bin_buf = target_bin.with_extension("bak");
     let staged_bin = staged_bin_buf.as_path();
     let bak_bin = bak_bin_buf.as_path();
 
-    if target_bin.exists() {
-        let _ = tokio::fs::remove_file(bak_bin).await;
-        if let Err(e) = tokio::fs::copy(target_bin, bak_bin).await {
-            let _ = tokio::fs::remove_file(&bin_path).await;
-            return api_err(format!("Не удалось создать резервную копию {}: {e}", target_bin.display()));
-        }
-    }
-
-    let _ = tokio::fs::remove_file(staged_bin).await;
-    if tokio::fs::rename(&bin_path, staged_bin).await.is_err() {
-        if let Err(copy_err) = tokio::fs::copy(&bin_path, staged_bin).await {
-            let _ = tokio::fs::remove_file(&bin_path).await;
-            return api_err(format!("Ошибка копирования бинарника в {}: {copy_err}", staged_bin.display()));
-        }
-        let _ = tokio::fs::remove_file(&bin_path).await;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(staged_bin, std::fs::Permissions::from_mode(0o755)).await;
-    }
-
-    if let Err(e) = tokio::fs::rename(staged_bin, target_bin).await {
-        // Не удаляем target_bin при ошибке rename — безопасно копируем поверх
-        if let Err(copy_err) = tokio::fs::copy(staged_bin, target_bin).await {
-            let _ = tokio::fs::remove_file(staged_bin).await;
-            return api_err(format!("Ошибка установки бинарника в {}: {copy_err} (rename: {e})", target_bin.display()));
-        }
-        let _ = tokio::fs::remove_file(staged_bin).await;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(target_bin, std::fs::Permissions::from_mode(0o755)).await;
+    let replace_res = atomic_replace_binary_synced(&bin_path, target_bin, bak_bin, staged_bin, None).await;
+    let _ = tokio::fs::remove_file(&bin_path).await;
+    if let Err(e) = replace_res {
+        return api_err(e);
     }
 
     let restart_status = tokio::process::Command::new("sh")
@@ -3625,1067 +3462,14 @@ pub fn mihomo_version_matches_target(live_version: &str, requested_tag: &str) ->
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum TransportChannel {
-        Direct,
-        Proxy,
-    }
-
-    async fn race_direct_and_proxy<T, F, Fut>(
-        direct: &reqwest::Client,
-        proxied: Option<&reqwest::Client>,
-        op: F,
-    ) -> Result<(T, TransportChannel), String>
-    where
-        F: Fn(reqwest::Client) -> Fut,
-        Fut: std::future::Future<Output = Result<T, String>>,
-    {
-        let Some(proxy_client) = proxied else {
-            let res = op(direct.clone()).await?;
-            return Ok((res, TransportChannel::Direct));
-        };
-
-        let direct_fut = std::pin::pin!(op(direct.clone()));
-        let proxy_fut = std::pin::pin!(op(proxy_client.clone()));
-        match futures_util::future::select(direct_fut, proxy_fut).await {
-            futures_util::future::Either::Left((res, second_fut)) => match res {
-                Ok(v) => Ok((v, TransportChannel::Direct)),
-                Err(e1) => match second_fut.await {
-                    Ok(v) => Ok((v, TransportChannel::Proxy)),
-                    Err(e2) => Err(format!("{e1}; {e2}")),
-                },
-            },
-            futures_util::future::Either::Right((res, second_fut)) => match res {
-                Ok(v) => Ok((v, TransportChannel::Proxy)),
-                Err(e1) => match second_fut.await {
-                    Ok(v) => Ok((v, TransportChannel::Direct)),
-                    Err(e2) => Err(format!("{e1}; {e2}")),
-                },
-            },
-        }
-    }
-
-    #[test]
-    fn test_beta_version_comparison() {
-        assert!(is_newer("v1.3.0-beta.2", "1.3.0-beta.1"));
-        assert!(is_newer("v1.3.0-beta.10", "1.3.0-beta.2"));
-        assert!(is_newer("v1.3.0", "1.3.0-beta.2"));
-        assert!(!is_newer("v1.3.0-beta.2", "1.3.0"));
-        assert!(is_newer("v1.3.0-beta.1", "1.2.9"));
-    }
-
-    /// HTTP-сервер, отдающий `chunks` порций по `chunk_len` байт с паузой `gap` между ними;
-    /// после `stall_after` порций замолкает на `stall` (имитация оборвавшейся связи).
-    async fn slow_server(
-        chunks: usize,
-        chunk_len: usize,
-        gap: Duration,
-        stall_after: Option<(usize, Duration)>,
-    ) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let mut req = Vec::new();
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = sock.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    return;
-                }
-                req.extend_from_slice(&buf[..n]);
-            }
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                chunks * chunk_len
-            );
-            if sock.write_all(head.as_bytes()).await.is_err() {
-                return;
-            }
-            for i in 0..chunks {
-                if let Some((after, pause)) = stall_after {
-                    if i == after {
-                        tokio::time::sleep(pause).await;
-                    }
-                }
-                if sock.write_all(&vec![b'x'; chunk_len]).await.is_err() {
-                    return;
-                }
-                let _ = sock.flush().await;
-                tokio::time::sleep(gap).await;
-            }
-        });
-        format!("http://{addr}/core")
-    }
-
-    fn plain_client() -> reqwest::Client {
-        reqwest::Client::builder().no_proxy().build().unwrap()
-    }
-
-    // Регрессия: ядро VK-туннеля (10 МБ) на медленном канале не успевало скачаться за общий
-    // таймаут 60 с. Медленная, но живая загрузка дольше `stall` должна завершаться целиком.
-    #[tokio::test]
-    async fn slow_but_alive_download_completes_with_progress() {
-        let url = slow_server(15, 1024, Duration::from_millis(100), None).await;
-        let limits = DownloadLimits {
-            response: Duration::from_secs(5),
-            stall: Duration::from_millis(700),
-            total: Duration::from_secs(30),
-        };
-        let seen = std::sync::Mutex::new(Vec::new());
-        let started = std::time::Instant::now();
-        let body = fetch_body(&plain_client(), &url, limits, &|done, total| {
-            seen.lock().unwrap().push((done, total));
-        })
-        .await
-        .expect("медленная живая загрузка должна завершиться");
-        assert!(started.elapsed() > limits.stall, "загрузка шла дольше stall-таймаута");
-        assert_eq!(body.len(), 15 * 1024);
-        let seen = seen.into_inner().unwrap();
-        assert_eq!(seen.first(), Some(&(0, Some(15 * 1024))));
-        assert_eq!(seen.last(), Some(&(15 * 1024, Some(15 * 1024))));
-    }
-
-    #[tokio::test]
-    async fn stalled_download_is_aborted() {
-        let url = slow_server(6, 1024, Duration::from_millis(20), Some((3, Duration::from_secs(5)))).await;
-        let limits = DownloadLimits {
-            response: Duration::from_secs(5),
-            stall: Duration::from_millis(400),
-            total: Duration::from_secs(30),
-        };
-        let started = std::time::Instant::now();
-        let err = fetch_body(&plain_client(), &url, limits, &|_, _| {}).await.unwrap_err();
-        assert!(err.contains("перестали приходить"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(3));
-    }
-
-    #[tokio::test]
-    async fn download_respects_total_limit() {
-        let url = slow_server(40, 512, Duration::from_millis(100), None).await;
-        let limits = DownloadLimits {
-            response: Duration::from_secs(5),
-            stall: Duration::from_secs(2),
-            total: Duration::from_millis(600),
-        };
-        let err = fetch_body(&plain_client(), &url, limits, &|_, _| {}).await.unwrap_err();
-        assert!(err.contains("не уложилась"), "{err}");
-    }
-
-    #[test]
-    fn test_is_newer_versions() {
-        assert!(is_newer("v1.2.6", "v1.2.5"));
-        assert!(!is_newer("v1.2.5", "v1.2.6"));
-        assert!(!is_newer("v1.2.5", "v1.2.5"));
-        assert!(is_newer("1.3.0", "1.2.9"));
-        assert!(is_newer("v2.0.0", "v1.99.99"));
-        assert!(!is_newer("v1.2.4", "v1.2.5"));
-        assert!(is_newer("v1.12.2.0", "v1.12.1.9"), "patch releases must outrank prior patch hotfixes");
-        assert!(is_newer("v1.12.1.2", "v1.12.1.1"), "hotfix versions must be compared as a fourth component");
-        assert!(!is_newer("v1.12.2.0", "v1.12.2.1"), "an older hotfix must not be offered as an update");
-    }
-
-    #[test]
-    fn test_prerelease_comparison() {
-        // Стабильный релиз всегда новее пререлиза с тем же номером
-        assert!(is_newer("v1.2.5", "v1.2.5-beta.1"));
-        assert!(!is_newer("v1.2.5-beta.1", "v1.2.5"));
-        // Более старшая версия даже в виде pre-release новее старого релиза
-        assert!(is_newer("v1.2.6-rc1", "v1.2.5"));
-    }
-
-    #[test]
-    fn test_notes_lines_formatting() {
-        let body = "<!-- Comment -->\n- **Первое**: изменение\n* Второе: исправление\nОбычная строка\n\n- Еще пункт";
-        let lines = notes_lines(body, 3);
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], "**Первое**: изменение");
-        assert_eq!(lines[1], "Второе: исправление");
-        assert_eq!(lines[2], "Обычная строка");
-    }
-
-    #[test]
-    fn test_find_mihomo_asset() {
-        let assets = vec![
-            MihomoReleaseAsset {
-                name: "mihomo-linux-amd64-v1.19.31.gz".into(),
-                browser_download_url: "https://example.com/amd64".into(),
-                size: 10000000,
-                digest: None,
-            },
-            MihomoReleaseAsset {
-                name: "mihomo-linux-arm64-v1.19.31.gz".into(),
-                browser_download_url: "https://example.com/arm64".into(),
-                size: 10000000,
-                digest: None,
-            },
-            MihomoReleaseAsset {
-                name: "mihomo-linux-mipsle-softfloat-v1.19.31.gz".into(),
-                browser_download_url: "https://example.com/mipsle".into(),
-                size: 10000000,
-                digest: None,
-            },
-        ];
-
-        let arm = find_mihomo_asset(&assets, "arm64");
-        assert!(arm.is_some());
-        assert_eq!(arm.unwrap().name, "mihomo-linux-arm64-v1.19.31.gz");
-
-        let mips = find_mihomo_asset(&assets, "mipsle");
-        assert!(mips.is_some());
-        assert_eq!(mips.unwrap().name, "mihomo-linux-mipsle-softfloat-v1.19.31.gz");
-    }
-
-    #[test]
-    fn test_validate_elf_header_architectures() {
-        // Valid AARCH64 (class=2, data=1, machine=183 / 0x00B7)
-        let mut arm64_hdr = [0u8; 20];
-        arm64_hdr[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-        arm64_hdr[4] = 2; // 64-bit
-        arm64_hdr[5] = 1; // little endian
-        arm64_hdr[18] = 0xB7; // 183 LE
-        arm64_hdr[19] = 0x00;
-        assert!(validate_elf_header(&arm64_hdr, "aarch64").is_ok());
-
-        // Alien test: arm64 header on arm32 (target "arm") -> MUST fail
-        assert!(validate_elf_header(&arm64_hdr, "arm").is_err());
-
-        // Valid ARM32 (class=1, data=1, machine=40 / 0x0028)
-        let mut arm32_hdr = [0u8; 20];
-        arm32_hdr[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-        arm32_hdr[4] = 1; // 32-bit
-        arm32_hdr[5] = 1; // little endian
-        arm32_hdr[18] = 40;
-        arm32_hdr[19] = 0;
-        assert!(validate_elf_header(&arm32_hdr, "arm").is_ok());
-        // Alien test: arm32 on aarch64 -> MUST fail
-        assert!(validate_elf_header(&arm32_hdr, "aarch64").is_err());
-
-        // Valid MIPSEL (class=1, data=1, machine=8)
-        let mut mipsel_hdr = [0u8; 20];
-        mipsel_hdr[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-        mipsel_hdr[4] = 1;
-        mipsel_hdr[5] = 1; // LSB
-        mipsel_hdr[18] = 8;
-        assert!(validate_elf_header(&mipsel_hdr, "mipsel").is_ok());
-        assert!(validate_elf_header(&mipsel_hdr, "mips32le").is_ok());
-        // Alien test: mipsel on mips (MSB) -> MUST fail
-        assert!(validate_elf_header(&mipsel_hdr, "mips").is_err());
-        assert!(validate_elf_header(&mipsel_hdr, "mips32").is_err());
-
-        // Valid MIPS (MSB, class=1, data=2, machine=8)
-        let mut mips_hdr = [0u8; 20];
-        mips_hdr[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-        mips_hdr[4] = 1;
-        mips_hdr[5] = 2; // MSB
-        mips_hdr[18] = 0;
-        mips_hdr[19] = 8;
-        assert!(validate_elf_header(&mips_hdr, "mips").is_ok());
-        assert!(validate_elf_header(&mips_hdr, "mips32").is_ok());
-        assert!(validate_elf_header(&mips_hdr, "mipsel").is_err());
-        assert!(validate_elf_header(&mips_hdr, "mips32le").is_err());
-
-        // Corrupted / non-ELF header
-        let text_hdr = b"<!DOCTYPE html><html>";
-        assert!(validate_elf_header(text_hdr, "aarch64").is_err());
-    }
-
-    #[test]
-    fn test_get_asset_candidates_mips_and_archs() {
-        assert_eq!(get_asset_candidates_for_edition("mipsel", false), vec!["xkeen-route-mipsel", "xkeen-route-mips32le"]);
-        assert_eq!(get_asset_candidates_for_edition("mips32le", false), vec!["xkeen-route-mipsel", "xkeen-route-mips32le"]);
-        assert_eq!(get_asset_candidates_for_edition("mips", false), vec!["xkeen-route-mips", "xkeen-route-mips32"]);
-        assert_eq!(get_asset_candidates_for_edition("mips32", false), vec!["xkeen-route-mips", "xkeen-route-mips32"]);
-        assert_eq!(get_asset_candidates_for_edition("aarch64", false), vec!["xkeen-route-arm64-v8a"]);
-        assert_eq!(get_asset_candidates_for_edition("arm", false), vec!["xkeen-route-armv7-v7a", "xkeen-route-armv7"]);
-
-        assert_eq!(get_asset_candidates_for_edition("aarch64", true), vec!["xkeen-route-lite-arm64-v8a"]);
-        assert_eq!(get_asset_candidates_for_edition("mipsel", true), vec!["xkeen-route-lite-mipsel", "xkeen-route-lite-mips32le"]);
-        assert_eq!(get_asset_candidates_for_edition("armv7-v7a", true), vec!["xkeen-route-lite-armv7-v7a"]);
-        assert!(get_asset_candidates_for_edition("mips", true).is_empty());
-
-        if crate::system::is_lite_edition() {
-            assert_eq!(get_asset_candidates("aarch64"), vec!["xkeen-route-lite-arm64-v8a"]);
-        } else {
-            assert_eq!(get_asset_candidates("aarch64"), vec!["xkeen-route-arm64-v8a"]);
-        }
-    }
-
-    #[test]
-    fn regression_flash_safe_update_script_stops_replaces_and_rolls_back() {
-        let s = build_flash_safe_update_script(
-            "/opt/sbin/xkeen-route",
-            "/tmp/xkeen-route.new",
-            "/tmp/xkeen-route.bak",
-            "/opt/etc/init.d/S99xkeen-route",
-        );
-        assert!(s.contains("sh \"$INIT\" stop"));
-        assert!(s.contains("rm -f \"$BIN\""));
-        assert!(s.contains("cp \"$NEW\" \"$BIN\""));
-        assert!(s.contains("\"$BIN\" create-init"));
-        assert!(s.contains("sh \"$INIT\" start"));
-        assert!(s.contains("cp \"$BAK\" \"$BIN\""));
-    }
-
-    #[test]
-    fn test_extract_notes_from_markdown_h2_and_h3() {
-        let md = r#"
-# Changelog
-
-## v1.5.25 (Restore Zapret button, Gaming Switch & DPI Audit)
-- Restored Zapret button with active glowing state
-- Added per-device gaming toggle
-- Fast parallel DPI test
-
-## v1.5.24 (Previous release)
-- Old feature
-"#;
-        let notes_exact = extract_notes_from_markdown(md, "v1.5.25");
-        assert!(notes_exact.contains("Restored Zapret button with active glowing state"));
-        assert!(notes_exact.contains("Added per-device gaming toggle"));
-        assert!(!notes_exact.contains("Old feature"));
-
-        let notes_fallback = extract_notes_from_markdown(md, "v9.9.9");
-        assert!(notes_fallback.contains("Restored Zapret button with active glowing state"));
-    }
-
-    #[test]
-    fn test_mihomo_custom_url_whitelist() {
-        // AUDIT-001: реальный валидатор URL вместо локальной лямбды
-        assert!(validate_mihomo_download_url(
-            "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo-linux-amd64-v1.19.31.gz"
-        ).is_ok());
-        assert!(validate_mihomo_download_url("https://evil-mirror.com/mihomo.gz").is_err());
-        assert!(validate_mihomo_download_url("http://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo-linux-amd64.gz").is_err());
-        assert!(validate_mihomo_download_url("https://github.com/attacker/mihomo/releases/download/v1.0/mihomo.gz").is_err());
-        assert!(validate_mihomo_download_url("https://github.com/MetaCubeX/mihomo/releases/download/../../../../attacker/evil/mihomo.gz").is_err());
-        assert!(validate_mihomo_download_url("https://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo.gz?token=evil").is_err());
-        assert!(validate_mihomo_download_url("https://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo.gz#frag").is_err());
-        assert!(validate_mihomo_download_url("https://user@github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo.gz").is_err());
-    }
-
-    #[test]
-    fn test_sec01_sha256_verification_and_checksum_parsing() {
-        let sample_bytes = b"Hello XKeen Route Secure Updater!";
-        let hash = compute_sha256(sample_bytes);
-        assert_eq!(hash.len(), 64);
-        assert!(verify_sha256(&hash, &hash));
-        assert!(verify_sha256(&hash, &hash.to_uppercase()));
-        assert!(!verify_sha256(&hash, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
-
-        // GNU format: <hash>  <filename>
-        let gnu_checksum = format!("{hash}  xkeen-route-arm64-v8a\n1111111111111111111111111111111111111111111111111111111111111111  other-file");
-        assert_eq!(extract_hash_from_checksum_text(&gnu_checksum, "xkeen-route-arm64-v8a"), Some(hash.clone()));
-
-        // BSD format: SHA256 (filename) = <hash>
-        let bsd_checksum = format!("SHA256 (xkeen-route-arm64-v8a) = {hash}");
-        assert_eq!(extract_hash_from_checksum_text(&bsd_checksum, "xkeen-route-arm64-v8a"), Some(hash.clone()));
-
-        // Plain hash format
-        let plain_checksum = hash.clone();
-        assert_eq!(extract_hash_from_checksum_text(&plain_checksum, "anything"), Some(hash));
-    }
-
-    #[test]
-    fn regression_bug_68_mandatory_sha256_verification() {
-        // Баг 68: Проверка SHA-256 подписана как обязательная, но пропускается, если контрольная сумма не опубликована
-        let fake_calc_hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-
-        // 1. При отсутствии опубликованной контрольной суммы (None) установка ДОЛЖНА отклоняться
-        let res_none = verify_release_checksum(fake_calc_hash, None);
-        assert!(res_none.is_err(), "Отсутствие опубликованной контрольной суммы должно прерывать установку бинарника");
-
-        // 2. При несовпадении контрольной суммы установка должна отклоняться
-        let res_mismatch = verify_release_checksum(fake_calc_hash, Some("1111111111111111111111111111111111111111111111111111111111111111"));
-        assert!(res_mismatch.is_err());
-
-        // 3. При совпадении установка разрешается
-        let res_ok = verify_release_checksum(fake_calc_hash, Some(fake_calc_hash));
-        assert!(res_ok.is_ok());
-    }
-
-    #[test]
-    fn release_1_10_1_notes_and_version_order() {
-        // Релиз 1.10.1: «Что нового» находится в встроенном DEVELOPMENT.md, а 1.10.x новее 1.9.x (числовое сравнение)
-        let notes = extract_notes_from_markdown(EMBEDDED_DEV_MD, &format!("v{VERSION}"));
-        assert!(!notes.trim().is_empty(), "для текущей версии {VERSION} должна быть секция в DEVELOPMENT.md");
-        assert!(is_newer("v1.10.1", "1.9.63"));
-        assert!(!is_newer("v1.9.63", "1.10.1"));
-    }
-
-    #[test]
-    fn regression_bug_68b_core_update_requires_checksum() {
-        let actual = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-        assert!(verify_core_checksum(None, actual).is_err(), "missing checksum must reject core update");
-        assert!(verify_core_checksum(Some("   "), actual).is_err(), "blank checksum must reject core update");
-        assert!(
-            verify_core_checksum(
-                Some("0000000000000000000000000000000000000000000000000000000000000000"),
-                actual
-            )
-            .is_err(),
-            "mismatched checksum must reject"
-        );
-        assert!(
-            verify_core_checksum(Some(&actual.to_uppercase()), actual).is_ok(),
-            "matching checksum (case-insensitive) must succeed"
-        );
-    }
-
-    #[test]
-    fn regression_bug_127b_failed_update_rolls_back() {
-        assert_eq!(update_guard_decision(None, 1000, 30), UpdateGuardAction::Nothing);
-
-        let guard = UpdateGuardState {
-            version: "1.17.0".to_string(),
-            bin_path: "/opt/sbin/xkeen-route".to_string(),
-            bak_path: "/opt/sbin/xkeen-route.bak".to_string(),
-            init_script: "/opt/etc/init.d/S99xkeen-route".to_string(),
-            started_at: 1000,
-            attempts: 1,
-        };
-        assert_eq!(update_guard_decision(Some(&guard), 1010, 30), UpdateGuardAction::Wait);
-        // AUDIT-002: даже если с момента started_at прошло >= 30с (например, перезапуск через 5-мин cron),
-        // на старте маркер не должен очищаться — иначе откат не сработает на 3-й попытке.
-        assert_eq!(update_guard_decision(Some(&guard), 1300, 30), UpdateGuardAction::Wait);
-
-        let crashed = UpdateGuardState { attempts: 3, ..guard.clone() };
-        assert_eq!(update_guard_decision(Some(&crashed), 1005, 30), UpdateGuardAction::Rollback);
-
-        // Запись, чтение и удаление маркера + атомарный откат во временной папке
-        let dir = std::env::temp_dir().join(format!("xkeen-bug127-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let cfg_path = dir.join("config.json");
-        let marker = update_guard_marker_path(&cfg_path);
-        write_update_guard_marker(&marker, &guard).unwrap();
-        let read_back = read_update_guard_marker(&marker).expect("marker must be readable");
-        assert_eq!(read_back, guard);
-        clear_update_guard_marker(&marker);
-        assert!(read_update_guard_marker(&marker).is_none());
-
-        let bak_file = dir.join("xkeen-route.bak");
-        let bin_file = dir.join("xkeen-route");
-        std::fs::write(&bak_file, b"old-working-binary").unwrap();
-        std::fs::write(&bin_file, b"broken-new-binary").unwrap();
-        rollback_binary_atomic(&bak_file, &bin_file).expect("atomic rollback must succeed");
-        assert_eq!(std::fs::read(&bin_file).unwrap(), b"old-working-binary");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_dual_channel_version_padding_and_prerelease() {
-        assert_eq!(version_tuple("1.16.18"), version_tuple("1.16.18.0"));
-        assert!(!is_newer("1.16.18.0", "1.16.18"));
-        assert!(!is_newer("1.16.18", "1.16.18.0"));
-        assert!(is_newer("1.17.0-beta.1", "1.17.0-alpha.1"));
-        assert!(is_newer("1.17.0-beta.10", "1.17.0-beta.2"));
-        assert!(!is_newer("1.17.0-beta.2", "1.17.0-beta.10"));
-        assert!(is_newer("1.17.0-rc1", "1.17.0-beta.10"));
-        assert!(is_newer("1.17.0-rc10", "1.17.0-rc2"));
-        assert!(is_newer("1.17.0", "1.17.0-beta.10"));
-        assert!(!is_newer("1.17.0-beta.10", "1.17.0"));
-    }
-
-    #[test]
-    fn test_select_best_release_filters_draft_and_prerelease() {
-        let releases = vec![
-            GhRelease { tag_name: "v1.18.0-beta.1".into(), draft: true, prerelease: true, ..Default::default() },
-            GhRelease { tag_name: "v1.17.0-beta.2".into(), draft: false, prerelease: true, ..Default::default() },
-            GhRelease { tag_name: "v1.16.18".into(), draft: false, prerelease: false, ..Default::default() },
-            GhRelease { tag_name: "v1.16.19".into(), draft: false, prerelease: false, ..Default::default() },
-            GhRelease { tag_name: "v1.15.9".into(), draft: false, prerelease: false, ..Default::default() },
-        ];
-        let best_stable = select_best_release(releases.clone(), false).unwrap();
-        assert_eq!(best_stable.tag_name, "v1.16.19");
-
-        let best_beta = select_best_release(releases, true).unwrap();
-        assert_eq!(best_beta.tag_name, "v1.17.0-beta.2");
-    }
-
-    #[test]
-    fn test_is_release_asset_ready() {
-        let bin_name = if crate::system::is_lite_edition() {
-            "xkeen-route-lite-arm64-v8a"
-        } else {
-            "xkeen-route-arm64-v8a"
-        };
-        let incomplete = GhRelease {
-            tag_name: "v1.17.0-beta.1".into(),
-            assets: vec![GhReleaseAsset { name: bin_name.into() }],
-            ..Default::default()
-        };
-        assert!(!is_release_asset_ready(&incomplete, "aarch64"));
-
-        let complete = GhRelease {
-            tag_name: "v1.17.0-beta.1".into(),
-            assets: vec![
-                GhReleaseAsset { name: bin_name.into() },
-                GhReleaseAsset { name: format!("{bin_name}.sha256") },
-            ],
-            ..Default::default()
-        };
-        assert!(is_release_asset_ready(&complete, "aarch64"));
-    }
-
-    #[test]
-    fn test_system_config_update_channel_default_and_compat() {
-        let cfg: crate::config::SystemConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(cfg.update_channel, "stable");
-        let cfg_unknown: crate::config::SystemConfig =
-            serde_json::from_str(r#"{"update_channel":"beta","future_field":123}"#).unwrap();
-        assert_eq!(cfg_unknown.update_channel, "beta");
-    }
-
-    #[test]
-    fn test_parse_releases_atom_tags() {
-        let xml = r#"
-            <entry><link rel="alternate" href="https://github.com/u/r/releases/tag/v1.17.0-beta.2"/></entry>
-            <entry><link rel="alternate" href="https://github.com/u/r/releases/tag/v1.16.19"/></entry>
-        "#;
-        let tags = parse_releases_atom_tags(xml);
-        assert_eq!(tags, vec!["v1.17.0-beta.2", "v1.16.19"]);
-    }
-
-    #[test]
-    fn regression_r49_r50_r51_mihomo_core_update_safety() {
-        // R49: extract_hash_from_checksum_text находит sha256 по имени ассета из custom_url
-        let body = "SHA256:\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  mihomo-linux-arm64-v1.19.2.gz";
-        let asset_name = "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.2/mihomo-linux-arm64-v1.19.2.gz"
-            .rsplit('/')
-            .next()
-            .unwrap();
-        assert_eq!(
-            extract_hash_from_checksum_text(body, asset_name).as_deref(),
-            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-        );
-
-        // R50: ненулевой exit code команды должен считаться ошибкой
-        #[cfg(windows)]
-        let status = std::process::Command::new("cmd").args(["/C", "exit 1"]).status();
-        #[cfg(not(windows))]
-        let status = std::process::Command::new("sh").args(["-c", "exit 1"]).status();
-        assert!(!matches!(status, Ok(ref s) if s.success()));
-
-        // R51: старая версия процесса не должна засчитываться как успешное обновление
-        assert!(!mihomo_version_matches_target("v1.18.0", "v1.19.2"));
-        assert!(mihomo_version_matches_target("v1.19.2", "v1.19.2"));
-        assert!(mihomo_version_matches_target("Mihomo Meta v1.19.2", "1.19.2"));
-        assert!(mihomo_version_matches_target("alpha-12345", "Prerelease-Alpha"));
-    }
-
-    #[test]
-    fn regression_updater_singleflight_negative_cache_and_light_mihomo_releases() {
-        const _: () = {
-            assert!(UPDATE_CHECK_TTL_SECS >= 600);
-            assert!(UPDATE_CHECK_NEG_TTL_SECS >= 120);
-            assert!(MIHOMO_RELEASES_TTL_SECS >= 900);
-            assert!(MIHOMO_RELEASES_NEG_TTL_SECS >= 180);
-        };
-        assert!(MIHOMO_REPO_RELEASES.contains("per_page=8"));
-        let src = include_str!("updater.rs");
-        assert!(src.contains("CHECK_STABLE_FETCH_LOCK") && src.contains("MIHOMO_RELEASES_FETCH_LOCK"));
-        assert!(src.contains("query.is_light()") && src.contains("MIHOMO_LATEST_REDIRECT"));
-        assert!(MihomoReleasesQuery { light: Some("1".into()) }.is_light());
-        assert!(MihomoReleasesQuery { light: Some("true".into()) }.is_light());
-        assert!(!MihomoReleasesQuery { light: Some("0".into()) }.is_light());
-        assert!(!MihomoReleasesQuery { light: None }.is_light());
-        let q1: axum::extract::Query<MihomoReleasesQuery> =
-            axum::extract::Query::try_from_uri(&"http://localhost/api/mihomo/releases?light=1".parse::<axum::http::Uri>().unwrap()).unwrap();
-        assert!(q1.0.is_light());
-        let q2: axum::extract::Query<MihomoReleasesQuery> =
-            axum::extract::Query::try_from_uri(&"http://localhost/api/mihomo/releases?light=true".parse::<axum::http::Uri>().unwrap()).unwrap();
-        assert!(q2.0.is_light());
-    }
-
-    #[tokio::test]
-    async fn regression_race_direct_and_proxy_returns_fastest_healthy_channel() {
-        use axum::{routing::get, Router};
-
-        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let slow_addr = slow_listener.local_addr().unwrap();
-        let slow_app = Router::new().route(
-            "/ping",
-            get(|| async {
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                "slow"
-            }),
-        );
-        let slow_srv = tokio::spawn(async move {
-            axum::serve(slow_listener, slow_app).await.ok();
-        });
-
-        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fast_addr = fast_listener.local_addr().unwrap();
-        let fast_app = Router::new().route("/ping", get(|| async { "fast" }));
-        let fast_srv = tokio::spawn(async move {
-            axum::serve(fast_listener, fast_app).await.ok();
-        });
-
-        let client = reqwest::Client::new();
-        let started = std::time::Instant::now();
-        let slow_url = format!("http://{slow_addr}/ping");
-        let fast_url = format!("http://{fast_addr}/ping");
-
-        // Симулируем direct=slow, proxy=fast (через параметр клиента не требуется прокси для теста гонки)
-        let (val, chan) = race_direct_and_proxy(&client, Some(&client), |http| {
-            let su = slow_url.clone();
-            let fu = fast_url.clone();
-            // Первый вызов в race_direct_and_proxy — direct, второй — proxy
-            static CALL_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let idx = CALL_IDX.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async move {
-                let url = if idx.is_multiple_of(2) { su } else { fu };
-                let txt = http
-                    .get(&url)
-                    .timeout(Duration::from_secs(3))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .text()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(txt)
-            }
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(val, "fast");
-        assert_eq!(chan, TransportChannel::Proxy);
-        assert!(started.elapsed() < Duration::from_millis(500), "Гонка не должна ждать медленный канал");
-
-        slow_srv.abort();
-        fast_srv.abort();
-    }
-
-    #[tokio::test]
-    async fn regression_stream_url_to_file_succeeds_past_client_20s_timeout_and_detects_stall() {
-        use axum::{routing::get, Router};
-        use futures_util::stream;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new()
-            .route(
-                "/slow-ok",
-                get(|| async {
-                    let s = stream::unfold(0u8, |step| async move {
-                        if step >= 4 {
-                            return None;
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        Some((Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"chunk")), step + 1))
-                    });
-                    axum::body::Body::from_stream(s)
-                }),
-            )
-            .route(
-                "/stalled",
-                get(|| async {
-                    let s = stream::unfold(0u8, |step| async move {
-                        if step == 0 {
-                            Some((Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"head")), 1))
-                        } else {
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            None
-                        }
-                    });
-                    axum::body::Body::from_stream(s)
-                }),
-            );
-        let srv = tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
-        });
-
-        // Клиент с коротким общим timeout(400ms), но stream_url_to_file переопределяет .timeout(limits.total)
-        let short_client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(400))
-            .build()
-            .unwrap();
-
-        let dir = std::env::temp_dir().join(format!("xkeen_updater_stream_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let ok_path = dir.join("ok.bin");
-        let stall_path = dir.join("stall.bin");
-
-        let res = stream_url_to_file(
-            &short_client,
-            &format!("http://{addr}/slow-ok"),
-            &ok_path,
-            DownloadLimits {
-                response: Duration::from_secs(2),
-                stall: Duration::from_secs(2),
-                total: Duration::from_secs(5),
-            },
-        )
-        .await
-        .expect("stream_url_to_file должен перекрывать клиентский timeout(400ms) через limits.total");
-        assert_eq!(res.total_bytes, 20);
-        assert!(ok_path.exists());
-
-        let err = stream_url_to_file(
-            &short_client,
-            &format!("http://{addr}/stalled"),
-            &stall_path,
-            DownloadLimits {
-                response: Duration::from_secs(2),
-                stall: Duration::from_millis(300),
-                total: Duration::from_secs(5),
-            },
-        )
-        .await
-        .err()
-        .expect("зависший поток должен отвалиться по stall-таймауту");
-        assert!(err.contains("данные перестали приходить"), "unexpected err: {err}");
-        assert!(!stall_path.exists(), "при stall временный файл должен удаляться");
-
-        srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn regression_updater_uses_stream_download_and_parallel_race() {
-        let src = include_str!("updater.rs");
-        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
-        assert!(prod.contains("race_candidates("), "updater.rs должен гонять кандидатов параллельно");
-        assert!(prod.contains("stream_url_with_fallback("), "install() должен качать бинарник через stream_url_with_fallback");
-        assert!(prod.contains(".timeout(limits.total)"), "stream/fetch_body должны перекрывать 20s таймаут state.http");
-    }
-
-    #[tokio::test]
-    async fn regression_updater_mid_body_drop_fails_over_to_second_channel_and_verifies_sha256() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let payload = vec![b'A'; 4096];
-        let expected_sha = compute_sha256(&payload);
-
-        // Сервер 1: отдаёт 200 OK + Content-Length: 4096 + первые 512 байт, затем рвёт TCP-соединение посреди тела
-        let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let drop_addr = drop_listener.local_addr().unwrap();
-        let drop_srv = tokio::spawn(async move {
-            let (mut sock, _) = drop_listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await;
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 4096);
-            let _ = sock.write_all(head.as_bytes()).await;
-            let _ = sock.write_all(&vec![b'A'; 512]).await;
-            let _ = sock.shutdown().await;
-            drop(sock);
-        });
-
-        // Сервер 2: отдаёт полный файл 4096 байт
-        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ok_addr = ok_listener.local_addr().unwrap();
-        let payload_c = payload.clone();
-        let ok_srv = tokio::spawn(async move {
-            let (mut sock, _) = ok_listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await;
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload_c.len());
-            let _ = sock.write_all(head.as_bytes()).await;
-            let _ = sock.write_all(&payload_c).await;
-            let _ = sock.shutdown().await;
-        });
-
-        // Используем локальный реверс-прокси? Проще: проверяем stream_url_with_fallback с двумя URL через
-        // двух локальных клиентов нельзя подменить URL, поэтому тестируем через HTTP-прокси на drop_addr/ok_addr
-        // или через два последовательных URL: первый падает, второй качает целиком в тот же staging-файл.
-        let dir = std::env::temp_dir().join(format!("xkeen_mid_drop_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let staging = dir.join("xkeen-route.staging");
-        let client = plain_client();
-
-        let err = stream_url_to_file(
-            &client,
-            &format!("http://{drop_addr}/bin"),
-            &staging,
-            DownloadLimits {
-                response: Duration::from_secs(2),
-                stall: Duration::from_secs(2),
-                total: Duration::from_secs(5),
-            },
-        )
-        .await
-        .err()
-        .expect("обрыв посреди тела должен возвращать ошибку");
-        assert!(
-            err.contains("не полностью") || err.contains("Загрузка прервана"),
-            "unexpected err: {err}"
-        );
-        assert!(!staging.exists(), "при обрыве посреди тела staging-файл должен удаляться");
-
-        // Фоллбэк через stream_url_with_fallback (первый клиент с нерабочим портом, второй живой)
-        let dead_client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::http("http://127.0.0.1:1").unwrap())
-            .connect_timeout(Duration::from_millis(200))
-            .build()
-            .unwrap();
-        let clients = vec![
-            ("wan:192.168.10.22".to_string(), dead_client),
-            ("wan:192.168.2.52".to_string(), client),
-        ];
-        let (res, winner) = stream_url_with_fallback(
-            &clients,
-            &format!("http://{ok_addr}/bin"),
-            &staging,
-            DownloadLimits {
-                response: Duration::from_secs(2),
-                stall: Duration::from_secs(2),
-                total: Duration::from_secs(5),
-            },
-        )
-        .await
-        .expect("второй канал должен докачать файл");
-        assert_eq!(winner, "wan:192.168.2.52");
-        assert_eq!(res.total_bytes, 4096);
-        assert!(verify_release_checksum(&res.sha256_hex, Some(&expected_sha)).is_ok());
-        assert!(staging.exists());
-
-        drop_srv.abort();
-        ok_srv.abort();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn regression_race_candidates_cancels_slow_wan_and_returns_fastest() {
-        use axum::{routing::get, Router};
-
-        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let slow_addr = slow_listener.local_addr().unwrap();
-        let slow_srv = tokio::spawn(async move {
-            let app = Router::new().route(
-                "/check",
-                get(|| async {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    "slow"
-                }),
-            );
-            axum::serve(slow_listener, app).await.ok();
-        });
-
-        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fast_addr = fast_listener.local_addr().unwrap();
-        let fast_srv = tokio::spawn(async move {
-            let app = Router::new().route("/check", get(|| async { "fast" }));
-            axum::serve(fast_listener, app).await.ok();
-        });
-
-        let c = plain_client();
-        let candidates = vec![
-            TransportCandidate { label: "wan:apcli0".into(), client: c.clone() },
-            TransportCandidate { label: "wan:apcli1".into(), client: c.clone() },
-            TransportCandidate { label: "direct".into(), client: c },
-        ];
-        let idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let slow_url = format!("http://{slow_addr}/check");
-        let fast_url = format!("http://{fast_addr}/check");
-
-        let started = std::time::Instant::now();
-        let (val, winner) = race_candidates(candidates, move |http| {
-            let i = idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let su = slow_url.clone();
-            let fu = fast_url.clone();
-            async move {
-                if i == 0 {
-                    return Err("wan0 timeout".to_string());
-                }
-                let url = if i == 1 { fu } else { su };
-                http.get(url)
-                    .timeout(Duration::from_secs(4))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .text()
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(val, "fast");
-        assert_eq!(winner, "wan:apcli1");
-        assert!(started.elapsed() < Duration::from_millis(600), "Гонка должна завершаться мгновенно по самому быстрому WAN");
-
-        slow_srv.abort();
-        fast_srv.abort();
-    }
-
-    #[test]
-    fn aud_11_29_semver_and_private_staging_file() {
-        assert!(is_valid_semver_tag("v1.17.2-beta.1"));
-        assert!(is_valid_semver_tag("1.19.0"));
-        assert!(!is_valid_semver_tag("v1.0;rm -rf /"));
-        assert!(!is_valid_semver_tag("../evil"));
-        assert!(!is_valid_semver_tag(""));
-
-        let dir = std::env::temp_dir().join(format!("xr-aud11-staging-{}", std::process::id()));
-        ensure_private_dir_sync(&dir).unwrap();
-        let file = dir.join("test.staging");
-        {
-            use std::io::Write;
-            let mut f = open_private_staging_file_sync(&file).unwrap();
-            f.write_all(b"ok").unwrap();
-        }
-        assert!(file.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_find_mihomo_asset_mipsle_rejects_hardfloat_alphabetical_trap() {
-        let make_asset = |name: &str| MihomoReleaseAsset {
-            name: name.to_string(),
-            browser_download_url: format!("https://example.com/{name}"),
-            size: 1024,
-            digest: None,
-        };
-        // В реальном GitHub API ассеты отсортированы по алфавиту: hardfloat идёт ПЕРЕД softfloat!
-        let assets = vec![
-            make_asset("mihomo-linux-mipsle-hardfloat-v1.19.31.gz"),
-            make_asset("mihomo-linux-mipsle-softfloat-v1.19.31.gz"),
-            make_asset("mihomo-linux-mips-hardfloat-v1.19.31.gz"),
-            make_asset("mihomo-linux-mips-softfloat-v1.19.31.gz"),
-        ];
-
-        let picked_default = find_mihomo_asset_with_variant(&assets, "mipsle-softfloat", false)
-            .expect("must pick softfloat asset");
-        assert_eq!(picked_default.name, "mihomo-linux-mipsle-softfloat-v1.19.31.gz");
-
-        let picked_alias = find_mihomo_asset_with_variant(&assets, "mipsle", false)
-            .expect("mipsle alias must also pick softfloat");
-        assert_eq!(picked_alias.name, "mihomo-linux-mipsle-softfloat-v1.19.31.gz");
-
-        let picked_no_gvisor = find_mihomo_asset_with_variant(&assets, "mipsle-softfloat", true)
-            .expect("without_gvisor must still pick softfloat");
-        assert_eq!(picked_no_gvisor.name, "mihomo-linux-mipsle-softfloat-v1.19.31.gz");
-
-        let picked_be = find_mihomo_asset_with_variant(&assets, "mips", false)
-            .expect("mips big-endian must pick softfloat");
-        assert_eq!(picked_be.name, "mihomo-linux-mips-softfloat-v1.19.31.gz");
-
-        // Если в релизе только hardfloat — возвращаем None, а не несовместимый бинарник
-        let only_hardfloat = vec![make_asset("mihomo-linux-mipsle-hardfloat-v1.19.31.gz")];
-        assert!(find_mihomo_asset_with_variant(&only_hardfloat, "mipsle-softfloat", false).is_none());
-        assert!(find_mihomo_asset_with_variant(&only_hardfloat, "mipsle", true).is_none());
-    }
-
-    #[test]
-    fn regression_12_extract_sha256_from_digest_and_markdown_checksum_variants() {
-        let h_upper = "A".repeat(64);
-        let h_lower = "a".repeat(64);
-        let h_other = "b".repeat(64);
-
-        // 1. asset.digest (sha256:<64hex>, регистронезависимо)
-        assert_eq!(
-            extract_sha256_from_digest(Some(&format!("SHA256:{h_upper}"))).as_deref(),
-            Some(h_lower.as_str())
-        );
-        assert_eq!(
-            extract_sha256_from_digest(Some(&format!("  sha256:{h_lower}  "))).as_deref(),
-            Some(h_lower.as_str())
-        );
-        assert!(extract_sha256_from_digest(Some("md5:1234")).is_none());
-        assert!(extract_sha256_from_digest(Some("sha256:short")).is_none());
-        assert!(extract_sha256_from_digest(None).is_none());
-
-        // 2. Markdown-таблица с бэктиками
-        let md_table = format!(
-            "| File | SHA256 |\n|---|---|\n| `mihomo-linux-amd64-v1.19.0.gz` | `{h_other}` |\n| `mihomo-linux-arm64-v1.19.0.gz` | `{h_upper}` |\n"
-        );
-        assert_eq!(
-            extract_hash_from_checksum_text(&md_table, "mihomo-linux-arm64-v1.19.0.gz").as_deref(),
-            Some(h_lower.as_str())
-        );
-
-        // 3. Формат `name: hex` и бэктики
-        let colon_fmt = format!("- `mihomo-linux-arm64-v1.19.0.gz`: `{h_upper}`\n");
-        assert_eq!(
-            extract_hash_from_checksum_text(&colon_fmt, "mihomo-linux-arm64-v1.19.0.gz").as_deref(),
-            Some(h_lower.as_str())
-        );
-
-        // 4. Не путаем `file.gz` с `file.gz.sha256`
-        let similar_names = format!("{h_other}  mihomo-linux-arm64-v1.19.0.gz.sha256\n");
-        assert!(extract_hash_from_checksum_text(&similar_names, "mihomo-linux-arm64-v1.19.0.gz").is_none());
-
-        // 5. Отбор checksum-ассетов (лимит 4 и приоритет точного имени)
-        let mk = |name: &str| MihomoReleaseAsset {
-            name: name.into(),
-            browser_download_url: format!("https://github.com/MetaCubeX/mihomo/releases/download/v1/{name}"),
-            size: 100,
-            digest: None,
-        };
-        let assets = vec![
-            mk("mihomo-linux-arm64-v1.gz"),
-            mk("SHA256SUMS"),
-            mk("checksums.txt"),
-            mk("extra1.sha256"),
-            mk("extra2.sha256"),
-            mk("mihomo-linux-arm64-v1.gz.sha256"),
-        ];
-        let picked = select_checksum_assets(&assets, "mihomo-linux-arm64-v1.gz");
-        assert_eq!(picked.len(), 4);
-        assert_eq!(picked[0].name, "mihomo-linux-arm64-v1.gz.sha256");
-    }
-
-    #[tokio::test]
-    async fn regression_12_resolve_release_asset_sha256_priority_and_fail_closed() {
-        let digest_hash = "1".repeat(64);
-        let body_hash = "2".repeat(64);
-        let target = "mihomo-linux-arm64-v1.19.10.gz";
-
-        // 1. Приоритет asset.digest выше release.body
-        let asset_with_digest = MihomoReleaseAsset {
-            name: target.into(),
-            browser_download_url: format!("https://github.com/MetaCubeX/mihomo/releases/download/v1.19.10/{target}"),
-            size: 1024,
-            digest: Some(format!("sha256:{digest_hash}")),
-        };
-        let rel = MihomoRelease {
-            tag_name: "v1.19.10".into(),
-            name: None,
-            published_at: None,
-            prerelease: false,
-            body: format!("| `{target}` | `{body_hash}` |"),
-            assets: vec![asset_with_digest.clone()],
-        };
-        let (resolved, src) = resolve_release_asset_sha256(Some(&rel), Some(&asset_with_digest), target, None, &[])
-            .await
-            .expect("digest must resolve");
-        assert_eq!(resolved, digest_hash);
-        assert!(src.contains("asset.digest"));
-
-        // 2. Fallback на release.body (markdown-таблица) при отсутствии digest
-        let asset_no_digest = MihomoReleaseAsset { digest: None, ..asset_with_digest.clone() };
-        let rel_body_only = MihomoRelease {
-            assets: vec![asset_no_digest.clone()],
-            ..rel.clone()
-        };
-        let (resolved_body, src_body) =
-            resolve_release_asset_sha256(Some(&rel_body_only), Some(&asset_no_digest), target, None, &[])
-                .await
-                .expect("body markdown must resolve");
-        assert_eq!(resolved_body, body_hash);
-        assert!(src_body.contains("release.body"));
-
-        // 3. Fail-closed при отсутствии хеша во всех источниках (с перечислением проверенных источников)
-        let rel_empty = MihomoRelease {
-            body: "No checksums here".into(),
-            assets: vec![asset_no_digest.clone()],
-            ..rel
-        };
-        let err = resolve_release_asset_sha256(Some(&rel_empty), Some(&asset_no_digest), target, None, &[])
-            .await
-            .expect_err("missing sha256 must fail closed");
-        assert!(err.contains("asset.digest"));
-        assert!(err.contains("release.body"));
-
-        // 4. Несовпадение хеша отклоняется verify_core_checksum
-        assert!(verify_core_checksum(Some(&digest_hash), &body_hash).is_err());
-        assert!(verify_core_checksum(None, &body_hash).is_err());
-    }
+pub fn build_flash_safe_update_script(
+    bin_path: &str,
+    new_bin: &str,
+    bak_bin: &str,
+    init_script: &str,
+) -> String {
+    build_flash_safe_update_script_for_port(bin_path, new_bin, bak_bin, init_script, 1001)
 }
+
+#[cfg(test)]
+mod tests;

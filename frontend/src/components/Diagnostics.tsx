@@ -11,6 +11,7 @@ import {
   IconSearch,
   IconStethoscope,
 } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface DiagnosticCheck {
   id: string
@@ -77,9 +78,9 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
       }
       setLastHealthCheckTime(new Date())
       setHealthError(null)
-    } catch (e: any) {
-      setHealthError(e.message || 'Ошибка выполнения диагностики')
-      notify('Ошибка диагностики: ' + e.message, true)
+    } catch (e: unknown) {
+      setHealthError(getErrorMessage(e, 'Ошибка выполнения диагностики'))
+      notify('Ошибка диагностики: ' + getErrorMessage(e), true)
     } finally {
       setLoadingHealth(false)
     }
@@ -102,10 +103,10 @@ export default function Diagnostics({ notify }: DiagnosticsProps) {
       setDnsResult(res)
       setLastDnsTestTime(new Date())
       setDnsError(null)
-    } catch (e: any) {
-      setDnsError(e.message || 'Ошибка DNS-теста')
+    } catch (e: unknown) {
+      setDnsError(getErrorMessage(e, 'Ошибка DNS-теста'))
       setDnsResult(null)
-      notify('Ошибка DNS-теста: ' + e.message, true)
+      notify('Ошибка DNS-теста: ' + getErrorMessage(e), true)
     } finally {
       setTestingDns(false)
     }

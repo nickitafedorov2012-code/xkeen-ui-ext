@@ -42,10 +42,49 @@ pub fn is_override_eligible_v6(ip: &Ipv6Addr) -> bool {
 }
 
 
-/// Асинхронно резолвит каждый домен в список его валидных публичных IP.
+/// Лимит одновременных DNS-запросов в `resolve_domains_map` (BUG-039b: предотвращает исчерпание blocking pool).
+const RESOLVE_DOMAINS_MAX_CONCURRENCY: usize = 12;
+
+/// Асинхронно резолвит каждый домен в список его валидных публичных IP с ограничением параллелизма.
 pub async fn resolve_domains_map(
     domains: &[String],
 ) -> (std::collections::HashMap<String, Vec<IpAddr>>, usize) {
+    resolve_domains_map_with_resolver(domains, RESOLVE_DOMAINS_MAX_CONCURRENCY, |host| async move {
+        let mut ips = Vec::new();
+        let addr = format!("{host}:443");
+        let res = tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(addr)).await;
+        if let Ok(Ok(iter)) = res {
+            for sa in iter {
+                match sa.ip() {
+                    IpAddr::V4(ip) => {
+                        if is_override_eligible_v4(&ip) {
+                            ips.push(IpAddr::V4(ip));
+                        }
+                    }
+                    IpAddr::V6(ip) => {
+                        if is_override_eligible_v6(&ip) {
+                            ips.push(IpAddr::V6(ip));
+                        }
+                    }
+                }
+            }
+        }
+        ips
+    })
+    .await
+}
+
+async fn resolve_domains_map_with_resolver<F, Fut>(
+    domains: &[String],
+    max_concurrency: usize,
+    resolver: F,
+) -> (std::collections::HashMap<String, Vec<IpAddr>>, usize)
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<IpAddr>> + Send + 'static,
+{
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let resolver = std::sync::Arc::new(resolver);
     let mut set = tokio::task::JoinSet::new();
 
     for (idx, d) in domains.iter().enumerate() {
@@ -55,27 +94,15 @@ pub async fn resolve_domains_map(
         }
         let domain_orig = d.clone();
         for host in [clean.clone(), format!("www.{clean}")] {
+            let permit = match sem.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
             let orig = domain_orig.clone();
+            let res_fn = resolver.clone();
             set.spawn(async move {
-                let mut ips = Vec::new();
-                let addr = format!("{host}:443");
-                let res = tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(addr)).await;
-                if let Ok(Ok(iter)) = res {
-                    for sa in iter {
-                        match sa.ip() {
-                            IpAddr::V4(ip) => {
-                                if is_override_eligible_v4(&ip) {
-                                    ips.push(IpAddr::V4(ip));
-                                }
-                            }
-                            IpAddr::V6(ip) => {
-                                if is_override_eligible_v6(&ip) {
-                                    ips.push(IpAddr::V6(ip));
-                                }
-                            }
-                        }
-                    }
-                }
+                let _permit = permit;
+                let ips = res_fn(host).await;
                 (idx, orig, ips)
             });
         }
@@ -110,12 +137,28 @@ pub const DEFAULT_OVERRIDE_CACHE_FILE: &str = "xkeen-route.override_cache.json";
 
 static OVERRIDE_CACHE_PATH_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
+pub const MAX_OVERRIDE_CACHE_ENTRIES: usize = 512;
+pub const MAX_AUTO_CDN_ENTRIES: usize = 512;
+pub const MAX_AUTO_CDN_SOURCES_PER_ENTRY: usize = 64;
+const AUTO_CDN_REFRESH_DEBOUNCE_SECS: u64 = 3600;
+
+pub fn override_cache_path_for(flash_safe: bool) -> std::path::PathBuf {
+    if flash_safe {
+        let dir = crate::system::runtime_tmp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("override_cache.json")
+    } else {
+        std::path::PathBuf::from(DEFAULT_OVERRIDE_CACHE_FILE)
+    }
+}
+
 pub fn get_override_cache_path() -> std::path::PathBuf {
     let guard = OVERRIDE_CACHE_PATH_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref p) = *guard {
         p.clone()
     } else {
-        std::path::PathBuf::from(DEFAULT_OVERRIDE_CACHE_FILE)
+        let flash_safe = !cfg!(test) && crate::system::is_flash_protected_storage();
+        override_cache_path_for(flash_safe)
     }
 }
 
@@ -277,12 +320,23 @@ const DEFAULT_AUTO_CDNS_CACHE_FILE: &str = "/opt/etc/xkeen-route.auto_cdns.json"
 static AUTO_CDNS_CACHE_PATH_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
     std::sync::Mutex::new(None);
 
+pub fn auto_cdns_cache_path_for(flash_safe: bool) -> std::path::PathBuf {
+    if flash_safe {
+        let dir = crate::system::runtime_tmp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("xkeen-route.auto_cdns.json")
+    } else {
+        std::path::PathBuf::from(DEFAULT_AUTO_CDNS_CACHE_FILE)
+    }
+}
+
 fn get_auto_cdns_cache_path() -> std::path::PathBuf {
     let guard = AUTO_CDNS_CACHE_PATH_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref p) = *guard {
         p.clone()
     } else {
-        std::path::PathBuf::from(DEFAULT_AUTO_CDNS_CACHE_FILE)
+        let flash_safe = !cfg!(test) && crate::system::is_flash_protected_storage();
+        auto_cdns_cache_path_for(flash_safe)
     }
 }
 
@@ -400,23 +454,32 @@ pub fn sync_cached_auto_cdns_for_sources(cdns: &[String], sources: &[String]) {
             }
             if let Some(existing) = cache.iter_mut().find(|e| e.cdn == clean) {
                 for s in &clean_sources {
-                    if !existing.source_domains.contains(s) {
+                    if !existing.source_domains.contains(s)
+                        && existing.source_domains.len() < MAX_AUTO_CDN_SOURCES_PER_ENTRY
+                    {
                         existing.source_domains.push(s.clone());
                         changed = true;
                     }
                 }
-                if now > existing.updated_at {
+                if now.saturating_sub(existing.updated_at) >= AUTO_CDN_REFRESH_DEBOUNCE_SECS {
                     existing.updated_at = now;
                     changed = true;
                 }
             } else {
+                let mut bounded_sources = clean_sources.clone();
+                bounded_sources.truncate(MAX_AUTO_CDN_SOURCES_PER_ENTRY);
                 cache.push(AutoCdnEntry {
                     cdn: clean,
-                    source_domains: clean_sources.clone(),
+                    source_domains: bounded_sources,
                     updated_at: now,
                 });
                 changed = true;
             }
+        }
+        if cache.len() > MAX_AUTO_CDN_ENTRIES {
+            cache.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+            cache.truncate(MAX_AUTO_CDN_ENTRIES);
+            changed = true;
         }
         if changed {
             Some(cache.clone())
@@ -500,11 +563,15 @@ pub async fn sync_geo_override(domains: &[String]) -> Result<usize, String> {
             *cache_guard = load_override_cache(&cache_path);
         }
 
+        let prev_cache = cache_guard.clone();
         let ips = merge_with_last_good(&requested_domains, &resolved_map, &mut cache_guard);
+        prune_and_cap_override_cache(&mut cache_guard, &requested_domains, MAX_OVERRIDE_CACHE_ENTRIES);
 
-        // Сохраняем обновлённый кэш на диск
-        if let Err(e) = save_override_cache(&cache_path, &cache_guard) {
-            crate::log_w!("[OVERRIDE] Не удалось сохранить кэш geo_override: {e}");
+        // Сохраняем обновлённый кэш на диск только при фактических изменениях (Flash Protection)
+        if *cache_guard != prev_cache {
+            if let Err(e) = save_override_cache(&cache_path, &cache_guard) {
+                crate::log_w!("[OVERRIDE] Не удалось сохранить кэш geo_override: {e}");
+            }
         }
         ips
     };
@@ -536,7 +603,10 @@ pub async fn sync_geo_override(domains: &[String]) -> Result<usize, String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_file = format!("{OVERRIDE_FILE}.{}.{nonce}.tmp", std::process::id());
-    write_override_file_streaming(OVERRIDE_FILE, &tmp_file, &v4, &v6).await?;
+    if let Err(e) = write_override_file_streaming(OVERRIDE_FILE, &tmp_file, &v4, &v6).await {
+        let _ = tokio::fs::remove_file(&tmp_file).await;
+        return Err(e);
+    }
     if let Err(e) = tokio::fs::rename(&tmp_file, OVERRIDE_FILE).await {
         let _ = tokio::fs::remove_file(&tmp_file).await;
         return Err(format!("Не удалось переименовать {tmp_file}: {e}"));
@@ -623,6 +693,19 @@ async fn write_override_file_streaming(
     v4_ips: &BTreeSet<Ipv4Addr>,
     v6_ips: &BTreeSet<Ipv6Addr>,
 ) -> Result<(), String> {
+    let res = write_override_file_streaming_inner(src_path, dst_path, v4_ips, v6_ips).await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(dst_path).await;
+    }
+    res
+}
+
+async fn write_override_file_streaming_inner(
+    src_path: &str,
+    dst_path: &str,
+    v4_ips: &BTreeSet<Ipv4Addr>,
+    v6_ips: &BTreeSet<Ipv6Addr>,
+) -> Result<(), String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let dst_file = tokio::fs::File::create(dst_path)
@@ -691,9 +774,26 @@ async fn write_ips_block(
     Ok(())
 }
 
+const IPSET_CMD_TIMEOUT_SECS: u64 = 15;
+
 async fn run_ipset(args: &[&str]) -> Result<(), String> {
-    match tokio::process::Command::new("ipset").args(args).output().await {
-        Ok(out) => {
+    let child = tokio::process::Command::new("ipset")
+        .args(args)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            crate::log_w!("[OVERRIDE] Ошибка вызова ipset {:?}: {}", args, e);
+            format!("Ошибка вызова ipset {:?}: {e}", args)
+        })?;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(IPSET_CMD_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) => {
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
                 crate::log_d!("[OVERRIDE] ipset {:?} завершился с кодом {:?}: {}", args, out.status.code(), err.trim());
@@ -702,9 +802,13 @@ async fn run_ipset(args: &[&str]) -> Result<(), String> {
                 Ok(())
             }
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             crate::log_w!("[OVERRIDE] Ошибка вызова ipset {:?}: {}", args, e);
             Err(format!("Ошибка вызова ipset {:?}: {e}", args))
+        }
+        Err(_) => {
+            crate::log_w!("[OVERRIDE] Таймаут ipset {:?} ({}s)", args, IPSET_CMD_TIMEOUT_SECS);
+            Err(format!("Таймаут ipset {:?} ({}s)", args, IPSET_CMD_TIMEOUT_SECS))
         }
     }
 }
@@ -713,15 +817,21 @@ async fn run_ipset_restore(script: &str) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new("ipset")
         .args(["restore", "-exist"])
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("Ошибка вызова ipset restore: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes()).await.map_err(|e| format!("ipset restore stdin: {e}"))?;
-    }
-    let out = child.wait_with_output().await.map_err(|e| format!("ipset restore: {e}"))?;
+    let io_fut = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes()).await.map_err(|e| format!("ipset restore stdin: {e}"))?;
+        }
+        child.wait_with_output().await.map_err(|e| format!("ipset restore: {e}"))
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(IPSET_CMD_TIMEOUT_SECS), io_fut)
+        .await
+        .map_err(|_| format!("Таймаут ipset restore ({}s)", IPSET_CMD_TIMEOUT_SECS))??;
     if out.status.success() {
         Ok(())
     } else {
@@ -764,6 +874,31 @@ pub fn sync_cached_auto_cdns(cdns: &[String]) {
     sync_cached_auto_cdns_for_sources(cdns, &[]);
 }
 
+/// Удаляет из `OVERRIDE_CACHE` домены, которых больше нет в `requested`, и ограничивает размер `max_entries`.
+pub fn prune_and_cap_override_cache(
+    cache: &mut std::collections::HashMap<String, Vec<IpAddr>>,
+    requested: &[String],
+    max_entries: usize,
+) {
+    let active: std::collections::HashSet<String> = requested
+        .iter()
+        .flat_map(|d| {
+            let trimmed = d.trim();
+            let clean = trimmed.trim_start_matches("www.").to_lowercase();
+            [d.clone(), clean]
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    cache.retain(|k, _| active.contains(k) || active.contains(&k.trim().trim_start_matches("www.").to_lowercase()));
+    if cache.len() > max_entries {
+        let mut keys: Vec<String> = cache.keys().cloned().collect();
+        keys.sort();
+        for k in keys.into_iter().skip(max_entries) {
+            cache.remove(&k);
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn get_cached_auto_cdns() -> Vec<String> {
     let now = auto_cdn_now_secs();
@@ -781,3 +916,67 @@ pub fn get_cached_auto_cdns() -> Vec<String> {
 #[cfg(test)]
 #[path = "override_sync_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod bug_039_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn regression_bug_039_resolve_domains_map_bounds_concurrency() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let domains: Vec<String> = (0..40).map(|i| format!("d{i}.example.test")).collect();
+
+        let in_f = in_flight.clone();
+        let max_s = max_seen.clone();
+        let (map, count) = resolve_domains_map_with_resolver(
+            &domains,
+            RESOLVE_DOMAINS_MAX_CONCURRENCY,
+            move |_host| {
+                let in_f = in_f.clone();
+                let max_s = max_s.clone();
+                async move {
+                    let cur = in_f.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_s.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    in_f.fetch_sub(1, Ordering::SeqCst);
+                    vec![IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))]
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(count, 40);
+        assert_eq!(map.len(), 40);
+        let peak = max_seen.load(Ordering::SeqCst);
+        assert!(
+            peak <= RESOLVE_DOMAINS_MAX_CONCURRENCY,
+            "peak concurrent DNS tasks ({peak}) exceeded cap ({RESOLVE_DOMAINS_MAX_CONCURRENCY})"
+        );
+    }
+
+    #[test]
+    fn regression_desync_override_cache_flash_safe_prune_and_cap() {
+        let tmp_p = override_cache_path_for(true);
+        let flash_p = override_cache_path_for(false);
+        assert!(tmp_p.to_string_lossy().contains("xkeen-route"));
+        assert_ne!(tmp_p, flash_p);
+
+        let auto_tmp = auto_cdns_cache_path_for(true);
+        let auto_flash = auto_cdns_cache_path_for(false);
+        assert_ne!(auto_tmp, auto_flash);
+
+        let mut cache = std::collections::HashMap::new();
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+        cache.insert("removed.example.com".to_string(), vec![ip]);
+        for i in 0..10 {
+            cache.insert(format!("keep{i}.example.com"), vec![ip]);
+        }
+        let req: Vec<String> = (0..10).map(|i| format!("keep{i}.example.com")).collect();
+        prune_and_cap_override_cache(&mut cache, &req, 4);
+        assert!(!cache.contains_key("removed.example.com"));
+        assert_eq!(cache.len(), 4);
+    }
+}

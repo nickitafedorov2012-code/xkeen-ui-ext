@@ -108,14 +108,37 @@ pub fn classify_server_whitelist_suitability(
         if let Ok(re) = regex_lite::Regex::new(&format!(r#"(?i)name:\s*['"]?{}['"]?"#, escaped_name)) {
             if let Some(m) = re.find(content) {
                 let start = m.start();
-                let snippet = utf8_safe_slice(content, start, 1500);
-                for sni_cand in ["sni:", "server-name:"] {
-                    if let Some(sni_pos) = snippet.to_lowercase().find(sni_cand) {
-                        let line = snippet[sni_pos..].lines().next().unwrap_or_default();
+                let raw_snippet = utf8_safe_slice(content, start, 1500);
+                // BUG-033: ограничиваем окно до следующего элемента `- name:` (чтобы не захватывать SNI соседней ноды)
+                let bounded_snippet = if let Some(first_nl) = raw_snippet.find('\n') {
+                    let rest = &raw_snippet[first_nl + 1..];
+                    if let Ok(next_re) = regex_lite::Regex::new(r"(?m)^\s*-\s+name:") {
+                        if let Some(nm) = next_re.find(rest) {
+                            &raw_snippet[..first_nl + 1 + nm.start()]
+                        } else {
+                            raw_snippet
+                        }
+                    } else {
+                        raw_snippet
+                    }
+                } else {
+                    raw_snippet
+                };
+                // BUG-033: ищем и режем строго внутри `snippet_lower` (избегаем panic на UTF-8 вроде `İ`),
+                // а также поддерживаем `servername:` (VLESS/Trojan/Reality).
+                let snippet_lower = bounded_snippet.to_lowercase();
+                let mut matched_domestic = false;
+                for sni_cand in ["servername:", "sni:", "server-name:"] {
+                    if matched_domestic {
+                        break;
+                    }
+                    if let Some(sni_pos) = snippet_lower.find(sni_cand) {
+                        let line_lower = snippet_lower[sni_pos..].lines().next().unwrap_or_default();
                         for domestic in ["gosuslugi.ru", "sberbank.ru", "yandex.ru", "vk.com", "mail.ru", "ozon.ru", "wildberries.ru", "tinkoff.ru", "mos.ru"] {
-                            if line.to_lowercase().contains(domestic) {
+                            if line_lower.contains(domestic) {
                                 score += 35;
                                 reasons.push(format!("Domestic Whitelist SNI ('{domestic}')"));
+                                matched_domestic = true;
                                 break;
                             }
                         }
@@ -157,6 +180,22 @@ pub struct DetectedBsResult {
     pub suggested_target_bs_provider: Option<String>,
 }
 
+/// Безопасная проверка имени провайдера перед чтением `<prov_dir>/<prov_name>.yaml` (BUG-198).
+pub(crate) fn is_safe_provider_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+    {
+        return false;
+    }
+    let mut comps = std::path::Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 /// Комплексный поиск и классификация серверов и провайдеров белых списков
 pub async fn detect_whitelist_servers_and_providers(state: &AppState) -> Result<DetectedBsResult, String> {
     let cfg = state.config.read().await.clone();
@@ -187,7 +226,7 @@ pub async fn detect_whitelist_servers_and_providers(state: &AppState) -> Result<
         }
 
         let prov_name = s.provider.as_deref().unwrap_or("").to_string();
-        let yaml_content = if !prov_name.is_empty() {
+        let yaml_content = if is_safe_provider_name(&prov_name) {
             if let Some(c) = provider_yaml_cache.get(&prov_name) {
                 Some(c.as_str())
             } else {
@@ -249,6 +288,7 @@ pub async fn detect_whitelist_servers_and_providers(state: &AppState) -> Result<
     provider_stats.sort_by(|a, b| a.provider.cmp(&b.provider));
     detected_bs_providers.sort();
     detected_bs_servers.sort();
+    regular_providers.sort();
 
     let suggested_monitored_provider = regular_providers.first().cloned();
     let suggested_target_bs_provider = detected_bs_providers.first().cloned();
@@ -300,6 +340,13 @@ static DETECTOR_LAST_STATUS: tokio::sync::Mutex<Option<WhitelistDetectorStatus>>
 static DETECTOR_CONSECUTIVE_ISOLATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static DETECTOR_CONSECUTIVE_RECOVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static DETECTOR_MANUAL_COOLDOWN_UNTIL: tokio::sync::Mutex<Option<std::time::Instant>> = tokio::sync::Mutex::const_new(None);
+
+/// WAN-06c: сброс детектора в `Normal` и обнуление счётчиков подтверждений (например, после Smart Restore с БС на обычный VPS).
+pub async fn reset_detector_to_normal() {
+    set_detector_state(WhitelistDetectorState::Normal).await;
+    DETECTOR_CONSECUTIVE_ISOLATION.store(0, std::sync::atomic::Ordering::Relaxed);
+    DETECTOR_CONSECUTIVE_RECOVERY.store(0, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Зафиксировать ручное переключение сервера пользователем (включает паузу детектора, чтобы не воевать с пользователем)
 pub async fn record_manual_server_switch(cooldown_mins: u64) {
@@ -371,16 +418,51 @@ pub fn classify_network_isolation(
     }
 }
 
+static DIRECT_BEACON_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+static DETECTOR_TMP_SEQ: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+
+fn direct_beacon_client() -> Option<reqwest::Client> {
+    DIRECT_BEACON_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_millis(2500))
+                .build()
+                .ok()
+        })
+        .clone()
+}
+
+pub(crate) async fn check_direct_beacons_with_client(
+    client: &reqwest::Client,
+    beacons: &[&str],
+) -> bool {
+    let mut set = tokio::task::JoinSet::new();
+    for &url in beacons {
+        let c = client.clone();
+        let url_owned = url.to_string();
+        set.spawn(async move {
+            match c.head(&url_owned).send().await {
+                Ok(resp) => resp.status().as_u16() < 500,
+                Err(_) => false,
+            }
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if matches!(res, Ok(true)) {
+            set.abort_all();
+            return true;
+        }
+    }
+    false
+}
+
 /// Проверка прямой доступности российских маяков (DIRECT, мимо прокси),
 /// чтобы отличать режим белых списков ТСПУ от полного падения мобильного интернета (WAN offline).
 pub async fn check_domestic_direct_beacons() -> bool {
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_millis(2500))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return true, // При невозможности собрать клиент не блокируем детектор
+    let Some(client) = direct_beacon_client() else {
+        return true; // При невозможности собрать клиент не блокируем детектор
     };
 
     let beacons = [
@@ -389,23 +471,7 @@ pub async fn check_domestic_direct_beacons() -> bool {
         "https://www.gosuslugi.ru/",
     ];
 
-    let mut handles = Vec::with_capacity(beacons.len());
-    for url in beacons {
-        let c = client.clone();
-        handles.push(tokio::spawn(async move {
-            match c.head(url).send().await {
-                Ok(resp) => resp.status().as_u16() < 500,
-                Err(_) => false,
-            }
-        }));
-    }
-
-    for h in handles {
-        if let Ok(true) = h.await {
-            return true;
-        }
-    }
-    false
+    check_direct_beacons_with_client(&client, &beacons).await
 }
 
 pub fn detector_state_path_for(flash_safe: bool) -> std::path::PathBuf {
@@ -437,9 +503,16 @@ pub fn persist_detector_state(path: &std::path::Path, state: WhitelistDetectorSt
         }
     }
     let json = serde_json::to_string(&state).map_err(|e| format!("serialize detector state: {e}"))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, json).map_err(|e| format!("write tmp detector state: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename detector state: {e}"))?;
+    let seq = DETECTOR_TMP_SEQ.fetch_add(1, portable_atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
+    if let Err(e) = std::fs::write(&tmp, json) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write tmp detector state: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename detector state: {e}"));
+    }
     Ok(())
 }
 
@@ -472,9 +545,15 @@ pub async fn get_detector_state() -> WhitelistDetectorState {
 }
 
 pub async fn set_detector_state(state: WhitelistDetectorState) {
-    *DETECTOR_STATE.lock().await = state;
-    if let Err(e) = persist_detector_state(&detector_state_path(), state) {
-        crate::log_w!("[DETECTOR] Не удалось сохранить состояние детектора БС: {e}");
+    let mut guard = DETECTOR_STATE.lock().await;
+    *guard = state;
+    let path = detector_state_path();
+    let res = tokio::task::spawn_blocking(move || persist_detector_state(&path, state)).await;
+    drop(guard);
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => crate::log_w!("[DETECTOR] Не удалось сохранить состояние детектора БС: {e}"),
+        Err(e) => crate::log_w!("[DETECTOR] Сбой фоновой задачи сохранения состояния детектора БС: {e}"),
     }
 }
 
@@ -654,13 +733,79 @@ pub(crate) fn sample_candidates<T: Clone>(items: &[T], sample_size: usize, seed:
     indices.into_iter().map(|i| items[i].clone()).collect()
 }
 
+/// Отложенные побочные эффекты детектора БС, которые должны выполняться
+/// ПОСЛЕ освобождения `CHECK_IN_PROGRESS` и `speedtest_lock` (BUG-077),
+/// чтобы соблюсти канонический порядок блокировок `config_lock -> CHECK_IN_PROGRESS -> speedtest_lock`.
+#[derive(Debug, Clone)]
+pub(crate) struct DetectorPostSwitchEffect {
+    pub target_id: String,
+    pub target_name: String,
+    pub provider: Option<String>,
+    pub update_bs_config: Option<Option<String>>, // Some(last_good) при переходе на БС
+    pub notify_kind: Option<(&'static str, &'static str, String)>,
+}
+
+pub(crate) async fn apply_detector_post_switch_effect(
+    state: &AppState,
+    cfg: &crate::config::AppConfig,
+    effect: DetectorPostSwitchEffect,
+) {
+    if let Err(e) = handle_whitelist_transition(state, &effect.target_id, &effect.target_name, effect.provider.as_deref()).await {
+        crate::log_w!("[DETECTOR] Ошибка перехода режима БС: {e}");
+    }
+    if let Some(last_good) = effect.update_bs_config {
+        let target_id = effect.target_id.clone();
+        if let Err(e) = state
+            .update_config(|mut_cfg| {
+                mut_cfg.failover.last_good_regular_vps = last_good.clone();
+                if let Some(pos) = mut_cfg.failover.bs_priority_chain.iter().position(|s| s == &target_id) {
+                    mut_cfg.failover.bs_priority_chain.remove(pos);
+                }
+                mut_cfg.failover.bs_priority_chain.insert(0, target_id.clone());
+                if mut_cfg.whitelist.enabled {
+                    mut_cfg.whitelist.target_server = Some(target_id.clone());
+                }
+            })
+            .await
+        {
+            crate::log_e!("[DETECTOR] Ошибка сохранения конфига: {e}");
+        }
+    }
+    if let Some((event_key, title, body)) = effect.notify_kind {
+        crate::notifications::notify_failover(
+            &state.http,
+            Some(&cfg.mihomo_proxy_url()),
+            &cfg.notifications,
+            event_key,
+            title,
+            &body,
+        )
+        .await;
+    }
+}
+
 /// Выполняет единичную проверку детектора белых списков и, если порог превышен, переключает режим
+#[cfg(test)]
 pub async fn evaluate_and_apply_whitelist_detector(
     state: &AppState,
     cfg: &crate::config::AppConfig,
     servers: &[Server],
     trigger_reason: &str,
 ) -> Result<Option<String>, String> {
+    let (msg_opt, effect_opt) =
+        evaluate_and_apply_whitelist_detector_core(state, cfg, servers, trigger_reason).await?;
+    if let Some(effect) = effect_opt {
+        apply_detector_post_switch_effect(state, cfg, effect).await;
+    }
+    Ok(msg_opt)
+}
+
+pub(crate) async fn evaluate_and_apply_whitelist_detector_core(
+    state: &AppState,
+    cfg: &crate::config::AppConfig,
+    servers: &[Server],
+    trigger_reason: &str,
+) -> Result<(Option<String>, Option<DetectorPostSwitchEffect>), String> {
     let det_cfg = &cfg.failover.whitelist_detector;
     let confirm_required = det_cfg.confirm_checks.clamp(1, 5);
     let is_manual = trigger_reason == "manual" || trigger_reason == "Ручной запуск из API";
@@ -678,17 +823,43 @@ pub async fn evaluate_and_apply_whitelist_detector(
         detector_warning = Some(format!("Контролируемый провайдер '{}' отключён в настройках", det_cfg.monitored_provider));
     }
 
-    // Двухконтурный маяк: параллельно с опросом узлов (или перед переключением) проверяем РФ-маяки через DIRECT
-    let domestic_future = async {
-        if det_cfg.check_domestic_beacons {
-            Some(check_domestic_direct_beacons().await)
-        } else {
-            None
-        }
+    // WAN-06a: сначала проверяем РФ-маяки через DIRECT (ДО опроса зарубежных нод),
+    // чтобы не устраивать шторм пингов при падении WAN и исключить гонку при флаппинге.
+    let mut domestic_ok = if det_cfg.check_domestic_beacons {
+        Some(check_domestic_direct_beacons().await)
+    } else {
+        None
     };
-    let nodes_future = check_whitelist_detector_nodes(&state.http, cfg, servers);
-    let (domestic_ok, check_res) = tokio::join!(domestic_future, nodes_future);
-    let wan_offline = domestic_ok == Some(false);
+
+    if domestic_ok == Some(false) {
+        set_wan_online_cached(false);
+        DETECTOR_CONSECUTIVE_ISOLATION.store(0, std::sync::atomic::Ordering::Relaxed);
+        DETECTOR_CONSECUTIVE_RECOVERY.store(0, std::sync::atomic::Ordering::Relaxed);
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let current_state = if det_cfg.enabled { get_detector_state().await } else { WhitelistDetectorState::Normal };
+        let wan_warn = Some("Нет связи с интернетом (РФ-маяки DIRECT тоже недоступны) — опрос узлов и переключение на [БС] отменены".to_string());
+        *DETECTOR_LAST_STATUS.lock().await = Some(WhitelistDetectorStatus {
+            state: current_state,
+            monitored_provider: det_cfg.monitored_provider.clone(),
+            total_nodes: 0,
+            monitored_total_nodes: 0,
+            offline_nodes: 0,
+            online_nodes: 0,
+            offline_percent: 0,
+            last_checked: Some(now_str),
+            last_event: None,
+            warning: wan_warn,
+            domestic_ok,
+            wan_offline: true,
+            pending_confirmations: 0,
+            confirm_required,
+            cooldown_remaining_secs: cooldown_remaining,
+        });
+        return Ok((None, None));
+    }
+
+    let check_res = check_whitelist_detector_nodes(&state.http, cfg, servers).await;
+    let wan_offline = false;
 
     let (sample_total, offline, online, offline_pct, pings, total_candidates) = match check_res {
         Ok(res) => res,
@@ -713,7 +884,7 @@ pub async fn evaluate_and_apply_whitelist_detector(
                 confirm_required,
                 cooldown_remaining_secs: cooldown_remaining,
             });
-            return Ok(None);
+            return Ok((None, None));
         }
     };
 
@@ -743,7 +914,7 @@ pub async fn evaluate_and_apply_whitelist_detector(
             confirm_required,
             cooldown_remaining_secs: cooldown_remaining,
         });
-        return Ok(None);
+        return Ok((None, None));
     }
 
     // Если действует пауза после ручного переключения сервера — обновляем метрики, но не переключаем
@@ -769,13 +940,19 @@ pub async fn evaluate_and_apply_whitelist_detector(
             confirm_required,
             cooldown_remaining_secs: cooldown_remaining,
         });
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let is_trigger_hit = match det_cfg.threshold_mode.as_str() {
         "count" => offline >= det_cfg.trigger_offline_count,
         _ => offline_pct >= det_cfg.trigger_offline_percent,
     };
+
+    // WAN-06a: защита от флаппинга — если зарубежные узлы упали, повторно подтверждаем РФ-маяки ПОСЛЕ опроса узлов
+    if det_cfg.check_domestic_beacons && is_trigger_hit && !check_domestic_direct_beacons().await {
+        domestic_ok = Some(false);
+        set_wan_online_cached(false);
+    }
 
     let is_exit_hit = match det_cfg.threshold_mode.as_str() {
         "count" => offline <= det_cfg.exit_offline_count,
@@ -806,7 +983,7 @@ pub async fn evaluate_and_apply_whitelist_detector(
             confirm_required,
             cooldown_remaining_secs: 0,
         });
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let vkturn_ready = state.vkturn.rt.read().await.tunnel_ready();
@@ -840,12 +1017,12 @@ pub async fn evaluate_and_apply_whitelist_detector(
                         confirm_required,
                         cooldown_remaining_secs: 0,
                     });
-                    return Ok(None);
+                    return Ok((None, None));
                 }
 
-                // Порог подтверждён! Сбрасываем счётчик и переключаем в режим WHITELIST_DETECTED
+                // Порог подтверждён! Сбрасываем счётчик; состояние WhitelistDetected фиксируем
+                // ТОЛЬКО после успешного switch_server (BUG-098).
                 DETECTOR_CONSECUTIVE_ISOLATION.store(0, std::sync::atomic::Ordering::Relaxed);
-                set_detector_state(WhitelistDetectorState::WhitelistDetected).await;
 
                 // Сохраняем активный сервер как last_good_regular_vps, если он обычный VPS
                 let active = servers.iter().find(|s| s.is_active && s.id != "Fastest" && s.id != "Fallback");
@@ -861,10 +1038,18 @@ pub async fn evaluate_and_apply_whitelist_detector(
 
                 // Защитный отбор кандидатов БС:
                 // Формируем пул кандидатов (приоритет bs_priority_chain, затем target_bs_provider/whitelist)
+                let known_server_ids: std::collections::HashSet<&str> =
+                    servers.iter().map(|s| s.id.as_str()).collect();
                 let mut bs_candidate_ids: Vec<String> = Vec::new();
                 let mut seen_cand: std::collections::HashSet<String> = std::collections::HashSet::new();
 
                 for bs_id in &cfg.failover.bs_priority_chain {
+                    if bs_candidate_ids.len() >= 12 {
+                        break;
+                    }
+                    if !known_server_ids.contains(bs_id.as_str()) {
+                        continue;
+                    }
                     if !vkturn_ready && bs_id == crate::vkturn::PROXY_NAME {
                         continue;
                     }
@@ -951,8 +1136,33 @@ pub async fn evaluate_and_apply_whitelist_detector(
                     }
                 }
 
-                // Fallback: если все кандидаты не ответили по пингу, берем первого не находящегося в карантине из цепочки БС или пула кандидатов БС
+                // Fallback: если все кандидаты не ответили по пингу, сначала перепроверяем РФ-маяки (WAN-06b),
+                // чтобы не переключаться вслепую на [БС] при внезапном обрыве модема/WAN.
                 if bs_target_id.is_none() {
+                    if det_cfg.check_domestic_beacons && !check_domestic_direct_beacons().await {
+                        set_wan_online_cached(false);
+                        DETECTOR_CONSECUTIVE_ISOLATION.store(0, std::sync::atomic::Ordering::Relaxed);
+                        DETECTOR_CONSECUTIVE_RECOVERY.store(0, std::sync::atomic::Ordering::Relaxed);
+                        let wan_warn = Some("Все кандидаты [БС] и РФ-маяки DIRECT недоступны (обрыв WAN) — переключение отменено".to_string());
+                        *DETECTOR_LAST_STATUS.lock().await = Some(WhitelistDetectorStatus {
+                            state: WhitelistDetectorState::Normal,
+                            monitored_provider: det_cfg.monitored_provider.clone(),
+                            total_nodes: sample_total,
+                            monitored_total_nodes: total_candidates,
+                            offline_nodes: offline,
+                            online_nodes: online,
+                            offline_percent: offline_pct,
+                            last_checked: Some(now_str),
+                            last_event: None,
+                            warning: wan_warn,
+                            domestic_ok: Some(false),
+                            wan_offline: true,
+                            pending_confirmations: 0,
+                            confirm_required,
+                            cooldown_remaining_secs: 0,
+                        });
+                        return Ok((None, None));
+                    }
                     for bs_id in cfg.failover.bs_priority_chain.iter().chain(bs_candidate_ids.iter()) {
                         if !vkturn_ready && bs_id == crate::vkturn::PROXY_NAME {
                             continue;
@@ -969,35 +1179,32 @@ pub async fn evaluate_and_apply_whitelist_detector(
                     }
                 }
 
+                let mut switched_ok = false;
+                let mut post_effect: Option<DetectorPostSwitchEffect> = None;
                 let event_msg = if let (Some(target_id), Some(target_name)) = (bs_target_id, bs_target_name) {
                     let switch_res = mihomo::switch_server(&state.http, cfg, &target_id).await;
                     match switch_res {
                         Ok(_) => {
+                            switched_ok = true;
+                            set_detector_state(WhitelistDetectorState::WhitelistDetected).await;
                             record_switch(&target_id).await;
-                            let s_prov = servers.iter().find(|s| s.id == target_id).and_then(|s| s.provider.as_deref());
-                            handle_whitelist_transition(state, &target_id, &target_name, s_prov).await;
-
-                            // Обновляем конфиг с last_good_regular_vps и bs_priority_chain
-                            if let Err(e) = state
-                                .update_config(|mut_cfg| {
-                                    mut_cfg.failover.last_good_regular_vps = last_good.clone();
-                                    if let Some(pos) = mut_cfg.failover.bs_priority_chain.iter().position(|s| s == &target_id) {
-                                        mut_cfg.failover.bs_priority_chain.remove(pos);
-                                    }
-                                    mut_cfg.failover.bs_priority_chain.insert(0, target_id.clone());
-                                    if mut_cfg.whitelist.enabled {
-                                        mut_cfg.whitelist.target_server = Some(target_id.clone());
-                                    }
-                                })
-                                .await
-                            {
-                                crate::log_e!("[DETECTOR] Ошибка сохранения конфига: {e}");
-                            }
-
-                            format!(
+                            let s_prov = servers.iter().find(|s| s.id == target_id).and_then(|s| s.provider.clone());
+                            let msg = format!(
                                 "🚨 Детектор Белых Списков: обнаружена блокировка ТСПУ ({}% оффлайн: {}/{} узлов). Аварийный переход на сервер [БС] '{}'",
                                 offline_pct, offline, sample_total, target_name
-                            )
+                            );
+                            post_effect = Some(DetectorPostSwitchEffect {
+                                target_id,
+                                target_name,
+                                provider: s_prov,
+                                update_bs_config: Some(last_good.clone()),
+                                notify_kind: Some((
+                                    "whitelist_detected",
+                                    "Детектор Белых Списков: Активация [БС]",
+                                    msg.clone(),
+                                )),
+                            });
+                            msg
                         }
                         Err(e) => {
                             format!(
@@ -1013,18 +1220,15 @@ pub async fn evaluate_and_apply_whitelist_detector(
                     )
                 };
 
-                state.failover_log.push(&event_msg, true).await;
-                crate::notifications::notify_failover(
-                    &state.http,
-                    Some(&cfg.mihomo_proxy_url()),
-                    &cfg.notifications,
-                    "whitelist_detected",
-                    "Детектор Белых Списков: Активация [БС]",
-                    &event_msg,
-                ).await;
+                state.failover_log.push(&event_msg, switched_ok).await;
+                let new_state = if switched_ok {
+                    WhitelistDetectorState::WhitelistDetected
+                } else {
+                    WhitelistDetectorState::Normal
+                };
 
                 *DETECTOR_LAST_STATUS.lock().await = Some(WhitelistDetectorStatus {
-                    state: WhitelistDetectorState::WhitelistDetected,
+                    state: new_state,
                     monitored_provider: det_cfg.monitored_provider.clone(),
                     total_nodes: sample_total,
                     monitored_total_nodes: total_candidates,
@@ -1041,7 +1245,7 @@ pub async fn evaluate_and_apply_whitelist_detector(
                     cooldown_remaining_secs: 0,
                 });
 
-                return Ok(Some(event_msg));
+                return Ok((Some(event_msg), post_effect));
             } else {
                 DETECTOR_CONSECUTIVE_ISOLATION.store(0, std::sync::atomic::Ordering::Relaxed);
                 *DETECTOR_LAST_STATUS.lock().await = Some(WhitelistDetectorStatus {
@@ -1091,14 +1295,16 @@ pub async fn evaluate_and_apply_whitelist_detector(
                         confirm_required,
                         cooldown_remaining_secs: 0,
                     });
-                    return Ok(None);
+                    return Ok((None, None));
                 }
 
-                // Блокировка снята и подтверждена! Сбрасываем счётчик и возвращаем Normal
+                // Блокировка снята и подтверждена! Сбрасываем счётчик; состояние Normal фиксируем
+                // только при успешном возврате (или если auto_restore_vps == false) (BUG-098).
                 DETECTOR_CONSECUTIVE_RECOVERY.store(0, std::sync::atomic::Ordering::Relaxed);
-                set_detector_state(WhitelistDetectorState::Normal).await;
 
                 let mut restored_msg: Option<String> = None;
+                let mut post_effect: Option<DetectorPostSwitchEffect> = None;
+                let mut transition_to_normal = !det_cfg.auto_restore_vps;
                 if det_cfg.auto_restore_vps {
                     // Защитный отбор кандидата для возврата на обычный VPS:
                     // 1) Не должен быть сервером белых списков (!is_whitelist_server_full).
@@ -1181,23 +1387,26 @@ pub async fn evaluate_and_apply_whitelist_detector(
                         let switch_res = mihomo::switch_server(&state.http, cfg, &vps_id).await;
                         match switch_res {
                             Ok(_) => {
+                                transition_to_normal = true;
                                 record_switch(&vps_id).await;
-                                let s_prov = target_server.and_then(|s| s.provider.as_deref());
-                                handle_whitelist_transition(state, &vps_id, &vps_name, s_prov).await;
+                                let s_prov = target_server.and_then(|s| s.provider.clone());
 
                                 let msg = format!(
                                     "🟢 Детектор Белых Списков: блокировка ТСПУ снята (доступно {}/{} узлов, оффлайн {}%). Мягкий возврат на обычный VPS '{}'",
                                     online, sample_total, offline_pct, vps_name
                                 );
                                 state.failover_log.push(&msg, true).await;
-                                crate::notifications::notify_failover(
-                                    &state.http,
-                                    Some(&cfg.mihomo_proxy_url()),
-                                    &cfg.notifications,
-                                    "whitelist_restored",
-                                    "Детектор Белых Списков: Возврат на VPS",
-                                    &msg,
-                                ).await;
+                                post_effect = Some(DetectorPostSwitchEffect {
+                                    target_id: vps_id,
+                                    target_name: vps_name,
+                                    provider: s_prov,
+                                    update_bs_config: None,
+                                    notify_kind: Some((
+                                        "whitelist_restored",
+                                        "Детектор Белых Списков: Возврат на VPS",
+                                        msg.clone(),
+                                    )),
+                                });
                                 restored_msg = Some(msg);
                             }
                             Err(e) => {
@@ -1212,6 +1421,13 @@ pub async fn evaluate_and_apply_whitelist_detector(
                     }
                 }
 
+                let new_state = if transition_to_normal {
+                    set_detector_state(WhitelistDetectorState::Normal).await;
+                    WhitelistDetectorState::Normal
+                } else {
+                    WhitelistDetectorState::WhitelistDetected
+                };
+
                 let final_msg = restored_msg.unwrap_or_else(|| {
                     format!(
                         "🟢 Детектор Белых Списков: блокировка снята (доступно {}/{} узлов, оффлайн {}%)",
@@ -1220,7 +1436,7 @@ pub async fn evaluate_and_apply_whitelist_detector(
                 });
 
                 *DETECTOR_LAST_STATUS.lock().await = Some(WhitelistDetectorStatus {
-                    state: WhitelistDetectorState::Normal,
+                    state: new_state,
                     monitored_provider: det_cfg.monitored_provider.clone(),
                     total_nodes: sample_total,
                     monitored_total_nodes: total_candidates,
@@ -1237,7 +1453,7 @@ pub async fn evaluate_and_apply_whitelist_detector(
                     cooldown_remaining_secs: 0,
                 });
 
-                return Ok(Some(final_msg));
+                return Ok((Some(final_msg), post_effect));
             } else {
                 DETECTOR_CONSECUTIVE_RECOVERY.store(0, std::sync::atomic::Ordering::Relaxed);
                 *DETECTOR_LAST_STATUS.lock().await = Some(WhitelistDetectorStatus {
@@ -1261,7 +1477,7 @@ pub async fn evaluate_and_apply_whitelist_detector(
         }
     }
 
-    Ok(None)
+    Ok((None, None))
 }
 
 /// Ручной или таймерный запуск проверки детектора белых списков
@@ -1282,15 +1498,26 @@ pub async fn run_whitelist_detector_check(state: &AppState, reason: &str) -> Res
     if let Err(skip) = crate::failover::scan_allowed(flags) {
         return Ok(skip.message("Детектор БС"));
     }
-    let Ok(_check_guard) = check_res else {
+    let Ok(check_guard) = check_res else {
         return Ok(crate::failover::SkipReason::CheckInProgress.message("Детектор БС"));
     };
-    let Ok(_speedtest_guard) = speedtest_res else {
+    let Ok(speedtest_guard) = speedtest_res else {
         return Ok(crate::failover::SkipReason::SpeedtestRunning.message("Детектор БС"));
     };
 
     let servers = mihomo::get_servers(&state.http, &cfg, &cfg.failover.priority_chain).await?;
-    match evaluate_and_apply_whitelist_detector(state, &cfg, &servers, reason).await? {
+    let (msg_opt, effect_opt) =
+        evaluate_and_apply_whitelist_detector_core(state, &cfg, &servers, reason).await?;
+
+    // BUG-077: освобождаем speedtest_lock и CHECK_IN_PROGRESS ДО handle_whitelist_transition / update_config / notify_failover
+    drop(speedtest_guard);
+    drop(check_guard);
+
+    if let Some(effect) = effect_opt {
+        apply_detector_post_switch_effect(state, &cfg, effect).await;
+    }
+
+    match msg_opt {
         Some(msg) => Ok(msg),
         None => {
             let status = get_whitelist_detector_status().await;
@@ -1354,4 +1581,257 @@ pub fn utf8_safe_slice(s: &str, start: usize, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[safe_start..end]
+}
+
+#[cfg(test)]
+mod wave1_probe_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn mk_srv(id: &str, name: &str) -> Server {
+        Server {
+            id: id.into(),
+            name: name.into(),
+            protocol: "VLESS".into(),
+            host: "1.2.3.4".into(),
+            port: 443,
+            is_active: false,
+            is_pool_selected: false,
+            is_priority: false,
+            ping_ms: 0,
+            provider: None,
+            provider_name: None,
+            is_pool: false,
+            resolved_ip: None,
+        }
+    }
+
+    #[test]
+    fn regression_bug_033_classify_sni_utf8_servername_and_node_boundary() {
+        // 1. Турецкая `İ` (расширяется при to_lowercase()) до `sni:` не должна паниковать
+        let srv_istanbul = mk_srv("tr1", "İstanbul Node");
+        let yaml_istanbul = "proxies:\n  - name: \"İstanbul Node\"\n    type: vless\n    sni: gosuslugi.ru\n";
+        let res_tr = classify_server_whitelist_suitability(&srv_istanbul, Some(yaml_istanbul), false);
+        assert!(res_tr.score >= 35, "domestic sni after İ must be detected without panic");
+
+        // 2. Стандартное поле Mihomo `servername:` должно давать +35 баллов
+        let srv_reality = mk_srv("rel1", "Reality Node");
+        let yaml_reality = "proxies:\n  - name: \"Reality Node\"\n    type: vless\n    servername: gosuslugi.ru\n";
+        let res_rel = classify_server_whitelist_suitability(&srv_reality, Some(yaml_reality), false);
+        assert!(res_rel.score >= 35, "servername: gosuslugi.ru must grant domestic SNI score");
+
+        // 3. SNI соседней ноды не должен утекать в предыдущую ноду
+        let srv_plain = mk_srv("de1", "Germany Plain");
+        let yaml_two = concat!(
+            "proxies:\n",
+            "  - name: \"Germany Plain\"\n",
+            "    type: vless\n",
+            "    servername: example.com\n",
+            "  - name: \"Next BS Node\"\n",
+            "    type: vless\n",
+            "    servername: gosuslugi.ru\n",
+        );
+        let res_plain = classify_server_whitelist_suitability(&srv_plain, Some(yaml_two), false);
+        assert_eq!(res_plain.score, 0, "SNI of next node must not bleed into previous node");
+    }
+
+    #[tokio::test]
+    async fn regression_bug_098_detector_state_unchanged_on_switch_500() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("PUT /proxies/") {
+                        let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail").await;
+                    } else if first.contains("/delay") {
+                        // Зарубежный узел оффлайн (503), БС узел онлайн (50мс)
+                        if first.contains("bs_node") {
+                            let body = r#"{"delay":50}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await;
+                        }
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+                    }
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("xkeen-bug098-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let json_path = root.join("config.json");
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".to_string();
+        cfg.mihomo.port = port;
+        cfg.failover.whitelist_detector.enabled = true;
+        cfg.failover.whitelist_detector.confirm_checks = 1;
+        cfg.failover.whitelist_detector.check_domestic_beacons = false;
+        cfg.failover.whitelist_detector.trigger_offline_percent = 50;
+        cfg.whitelist_servers = vec!["bs_node".to_string()];
+        crate::config::save(&json_path, &cfg).await.unwrap();
+
+        let config_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg.clone())));
+        let ag = Arc::new(crate::antigravity::AntigravityManager::new(config_arc.clone()));
+        let state = AppState {
+            config: config_arc,
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: ag,
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        set_detector_state(WhitelistDetectorState::Normal).await;
+        DETECTOR_CONSECUTIVE_ISOLATION.store(0, std::sync::atomic::Ordering::Relaxed);
+        *DETECTOR_MANUAL_COOLDOWN_UNTIL.lock().await = None;
+
+        let mut foreign = mk_srv("de_1", "Germany 1");
+        foreign.is_active = true;
+        let bs = mk_srv("bs_node", "RU [БС]");
+        let servers = vec![foreign, bs];
+
+        let _ = evaluate_and_apply_whitelist_detector(&state, &cfg, &servers, "manual").await;
+        assert_eq!(
+            get_detector_state().await,
+            WhitelistDetectorState::Normal,
+            "DETECTOR_STATE не должен переходить в WhitelistDetected при HTTP 500 на switch_server"
+        );
+        let events = state.failover_log.snapshot().await;
+        assert!(
+            events.first().is_some_and(|e| !e.switched),
+            "при сбое switch_server в failover_log должно писаться switched == false"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regression_bug_198_is_safe_provider_name_blocks_traversal() {
+        assert!(is_safe_provider_name("my_provider-1"));
+        assert!(!is_safe_provider_name(""));
+        assert!(!is_safe_provider_name("."));
+        assert!(!is_safe_provider_name(".."));
+        assert!(!is_safe_provider_name("../../etc/passwd"));
+        assert!(!is_safe_provider_name("sub/prov"));
+        assert!(!is_safe_provider_name("sub\\prov"));
+        assert!(!is_safe_provider_name("prov\0evil"));
+    }
+
+    #[tokio::test]
+    async fn regression_bug_198_beacons_fast_return_and_abort_hanging() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_task = tokio::spawn(async move {
+            if let Ok((_sock, _)) = slow_listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        let fast_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = fast_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(2500))
+            .build()
+            .unwrap();
+        let slow_url = format!("http://{slow_addr}/slow");
+        let fast_url = format!("http://{fast_addr}/fast");
+        let t0 = std::time::Instant::now();
+        let ok = check_direct_beacons_with_client(&client, &[&slow_url, &fast_url]).await;
+        let elapsed = t0.elapsed();
+
+        slow_task.abort();
+        fast_task.abort();
+        assert!(ok, "быстрый маяк должен вернуть true");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "check_direct_beacons_with_client должен возвращаться сразу после первого успешного маяка, заняло {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_bug_198_concurrent_set_detector_state_no_tmp_race() {
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..8u32 {
+            set.spawn(async move {
+                let st = if i % 2 == 0 {
+                    WhitelistDetectorState::Normal
+                } else {
+                    WhitelistDetectorState::WhitelistDetected
+                };
+                set_detector_state(st).await;
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.expect("concurrent set_detector_state must not panic");
+        }
+        set_detector_state(WhitelistDetectorState::Normal).await;
+        assert_eq!(get_detector_state().await, WhitelistDetectorState::Normal);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_198_canary_download_bounded_no_oom() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let chunk = vec![b'A'; 16384];
+                for _ in 0..640 {
+                    if sock.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let res = super::super::perform_canary_download_detailed(
+            port,
+            "http://example.invalid/huge",
+            4096,
+            3000,
+        )
+        .await
+        .expect("bounded canary download must succeed without reading entire 10MB body");
+        srv.abort();
+        assert_eq!(res.bytes_downloaded, 4096);
+    }
 }

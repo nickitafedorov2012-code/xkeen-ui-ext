@@ -12,7 +12,8 @@ pub const FWMARK_RULE_PREF_BASE: u32 = 60;
 pub const ECMP_RULE_PREF: u32 = 68;
 pub const SRC_RULE_PREF_BASE: u32 = 70;
 pub const SINGLE_IP_SET: &str = "xkeen_mw_single_ip";
-pub const PROXY_SERVERS_SET: &str = "xkeen_mw_proxies";
+#[cfg(unix)]
+const LEGACY_PROXY_SERVERS_SET: &str = "xkeen_mw_proxies";
 pub const DEFAULT_MANAGEMENT_PORTS: &[u16] = &[22, 80, 222, 1000, 1001];
 pub const MULTIWAN_NAT_COMMENT: &str = "xkeen-route-multiwan";
 pub const CHAIN_OUT: &str = "XKEEN_MULTIWAN_OUT";
@@ -545,13 +546,18 @@ async fn write_ndm_hooks(plan: &RoutingPlan, port: u16) {
     let nf_script = format_ndm_netfilter_hook_script(plan, port);
     let if_script = format_ndm_hook_script(port);
     for (path, script) in [(NDM_NETFILTER_HOOK, &nf_script), (NDM_IFSTATE_HOOK, &if_script)] {
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        if tokio::fs::write(path, script).await.is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).await;
-        }
+        let p = std::path::PathBuf::from(path);
+        let content = script.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if crate::transaction::sync_atomic_write_or_remove(&p, Some(&content)).is_ok() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
+        })
+        .await;
     }
 }
 
@@ -560,12 +566,19 @@ fn format_iptables_shell_cmd(args: &[String]) -> String {
     let mut out = String::from("mw_ipt");
     for arg in args {
         out.push(' ');
-        if arg.contains(' ') || arg.contains('$') || arg.contains('"') || arg.contains('\'') || arg == "!" {
-            out.push('\'');
-            out.push_str(&arg.replace('\'', "'\\''"));
-            out.push('\'');
-        } else {
+        // BUG-021: строгий whitelist безопасных shell-токенов; любые метасимволы (`;`, `` ` ``, `|`, `&`, `(`, `)`, `<`, `>`, `*`, `?`, `\`, `\n`, пробелы, кавычки, `!`) — в single quotes
+        let safe_unquoted = !arg.is_empty()
+            && arg != "!"
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'+' | b','));
+        if safe_unquoted {
             out.push_str(arg);
+        } else {
+            let clean: String = arg.chars().filter(|&c| c != '\0' && c != '\r' && c != '\n').collect();
+            out.push('\'');
+            out.push_str(&clean.replace('\'', "'\\''"));
+            out.push('\'');
         }
     }
     out
@@ -589,31 +602,33 @@ pub(crate) fn format_ndm_netfilter_hook_script(plan: &RoutingPlan, _port: u16) -
         .iter()
         .map(|args| format_iptables_shell_cmd(args))
         .collect();
+    let ipt = crate::system::iptables_cmd_str();
 
     format!(
         "#!/bin/sh\n\
         [ \"${{type:-iptables}}\" = \"ip6tables\" ] && exit 0\n\
         case \"${{table:-}}\" in \"\"|mangle|nat) ;; *) exit 0 ;; esac\n\
         {lock}\n\
-        mw_ipt() {{ iptables -w \"$@\" 2>/dev/null || true; }}\n\
+        mw_ipt() {{ {ipt} \"$@\" 2>/dev/null || true; }}\n\
         if [ -z \"${{table:-}}\" ] || [ \"${{table:-}}\" = \"mangle\" ]; then\n\
-          if ! iptables -w -t mangle -L {chain_out} -n >/dev/null 2>&1; then\n\
+          if ! {ipt} -t mangle -S {chain_out} 2>/dev/null | grep -q '^-A '; then\n\
             {out_rules}\n\
           fi\n\
-          if ! iptables -w -t mangle -L {chain_pre} -n >/dev/null 2>&1; then\n\
+          if ! {ipt} -t mangle -S {chain_pre} 2>/dev/null | grep -q '^-A '; then\n\
             {pre_rules}\n\
           fi\n\
-          iptables -w -t mangle -C OUTPUT -j {chain_out} 2>/dev/null || mw_ipt -t mangle -A OUTPUT -j {chain_out}\n\
-          iptables -w -t mangle -C PREROUTING -j {chain_pre} 2>/dev/null || mw_ipt -t mangle -A PREROUTING -j {chain_pre}\n\
+          {ipt} -t mangle -C OUTPUT -j {chain_out} 2>/dev/null || mw_ipt -t mangle -A OUTPUT -j {chain_out}\n\
+          {ipt} -t mangle -C PREROUTING -j {chain_pre} 2>/dev/null || mw_ipt -t mangle -A PREROUTING -j {chain_pre}\n\
         fi\n\
         if [ -z \"${{table:-}}\" ] || [ \"${{table:-}}\" = \"nat\" ]; then\n\
-          if ! iptables -w -t nat -L {chain_nat} -n >/dev/null 2>&1; then\n\
+          if ! {ipt} -t nat -S {chain_nat} 2>/dev/null | grep -q '^-A '; then\n\
             {nat_rules}\n\
           fi\n\
-          iptables -w -t nat -C POSTROUTING -j {chain_nat} 2>/dev/null || mw_ipt -t nat -I POSTROUTING 1 -j {chain_nat}\n\
+          {ipt} -t nat -C POSTROUTING -j {chain_nat} 2>/dev/null || mw_ipt -t nat -I POSTROUTING 1 -j {chain_nat}\n\
         fi\n\
         exit 0\n",
         lock = crate::system::NDM_NETFILTER_LOCK_SNIPPET,
+        ipt = ipt,
         chain_out = CHAIN_OUT,
         chain_pre = CHAIN_PRE,
         chain_nat = CHAIN_NAT,
@@ -727,7 +742,14 @@ async fn apply_wan_table_and_rules(item: &ActiveWanRoute) -> Result<(), String> 
 
     let tbl = w.table_id.to_string();
     for route_args in build_wan_table_route_cmds(w) {
-        let _ = run_cmd_str("ip", &route_args).await;
+        if !run_cmd_str("ip", &route_args).await {
+            return Err(format!(
+                "Не удалось применить маршрут ip {} для {} (table {})",
+                route_args.join(" "),
+                w.linux_iface,
+                tbl
+            ));
+        }
     }
 
     // fwmark-маршрутизация (pref 60..67) должна срабатывать ДО source-policy (pref 70..77)
@@ -736,11 +758,14 @@ async fn apply_wan_table_and_rules(item: &ActiveWanRoute) -> Result<(), String> 
     let src_pref = (SRC_RULE_PREF_BASE + u32::from(w.slot)).to_string();
     let src_cidr = format!("{}/32", w.ipv4);
     let _ = run_cmd("ip", &["rule", "del", "pref", &src_pref]).await;
-    let _ = run_cmd(
+    if !run_cmd(
         "ip",
         &["rule", "add", "pref", &src_pref, "from", &src_cidr, "lookup", &tbl],
     )
-    .await;
+    .await
+    {
+        return Err(format!("Не удалось добавить src ip rule для {} ({src_cidr} -> {tbl})", w.linux_iface));
+    }
 
     let pref = (FWMARK_RULE_PREF_BASE + u32::from(w.slot)).to_string();
     let _ = run_cmd("ip", &["rule", "del", "pref", &pref]).await;
@@ -814,25 +839,47 @@ pub async fn apply_routing_plan(plan: &RoutingPlan, panel_port: u16) -> Result<(
         let _ = run_cmd("ip", &["route", "flush", "table", &ECMP_ROUTE_TABLE.to_string()]).await;
     }
 
-    // 3. ipset для защиты платных подписок и балансировки прокси-узлов
+    // 3. ipset для защиты платных подписок (неиспользуемый xkeen_mw_proxies не синхронизируем — BUG-216)
     if plan.use_ipset {
         sync_ipset(SINGLE_IP_SET, &plan.single_ip_targets).await;
-        sync_ipset(PROXY_SERVERS_SET, &plan.proxy_server_targets).await;
     }
 
-    // 4. Цепочки mangle + NAT MASQUERADE + jump-правила
-    for args in build_iptables_mangle_commands(plan) {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _ = crate::system::run_iptables(&refs);
-    }
-    ensure_jump_rule("OUTPUT", CHAIN_OUT).await;
-    ensure_jump_rule("PREROUTING", CHAIN_PRE).await;
-
-    for args in build_iptables_nat_commands(plan) {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _ = crate::system::run_iptables(&refs);
-    }
-    ensure_nat_jump_rule().await;
+    // 4. Цепочки mangle + NAT MASQUERADE + jump-правила (выполняем пакетно в spawn_blocking с проверкой ошибок — BUG-106)
+    let mangle_cmds = build_iptables_mangle_commands(plan);
+    let nat_cmds = build_iptables_nat_commands(plan);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        for args in &mangle_cmds {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let is_create_or_flush = refs.contains(&"-N") || refs.contains(&"-F");
+            if let Err(e) = crate::system::run_iptables(&refs) {
+                if !is_create_or_flush {
+                    return Err(format!("Ошибка mangle iptables ({}): {e}", args.join(" ")));
+                }
+            }
+        }
+        for (chain, target) in [("OUTPUT", CHAIN_OUT), ("PREROUTING", CHAIN_PRE)] {
+            if !crate::system::run_iptables_ok(&["-t", "mangle", "-C", chain, "-j", target]) {
+                crate::system::run_iptables(&["-t", "mangle", "-A", chain, "-j", target])
+                    .map_err(|e| format!("Ошибка jump {chain} -> {target}: {e}"))?;
+            }
+        }
+        for args in &nat_cmds {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let is_create_or_flush = refs.contains(&"-N") || refs.contains(&"-F");
+            if let Err(e) = crate::system::run_iptables(&refs) {
+                if !is_create_or_flush {
+                    return Err(format!("Ошибка nat iptables ({}): {e}", args.join(" ")));
+                }
+            }
+        }
+        if !crate::system::run_iptables_ok(&["-t", "nat", "-C", "POSTROUTING", "-j", CHAIN_NAT]) {
+            crate::system::run_iptables(&["-t", "nat", "-I", "POSTROUTING", "1", "-j", CHAIN_NAT])
+                .map_err(|e| format!("Ошибка jump POSTROUTING -> {CHAIN_NAT}: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Ошибка задачи iptables: {e}"))??;
 
     // 5. NDM-хуки
     write_ndm_hooks(plan, panel_port).await;
@@ -894,7 +941,7 @@ pub async fn teardown_routing() {
     let _ = run_cmd("ip", &["rule", "del", "pref", "68"]).await;
     let _ = run_cmd("ip", &["route", "flush", "table", &ECMP_ROUTE_TABLE.to_string()]).await;
     let _ = run_cmd("ipset", &["destroy", SINGLE_IP_SET]).await;
-    let _ = run_cmd("ipset", &["destroy", PROXY_SERVERS_SET]).await;
+    let _ = run_cmd("ipset", &["destroy", LEGACY_PROXY_SERVERS_SET]).await;
     remove_ndm_hooks().await;
 }
 
@@ -957,7 +1004,7 @@ pub fn check_routing_integrity(
     ip_rule_out: &str,
     ip_route_all_out: &str,
 ) -> RoutingIntegrity {
-    check_routing_integrity_full(
+    check_routing_integrity_inner(
         plan,
         IptablesIntegrityFlags {
             out_jump_ok,
@@ -969,6 +1016,7 @@ pub fn check_routing_integrity(
         },
         ip_rule_out,
         ip_route_all_out,
+        false,
     )
 }
 
@@ -977,6 +1025,16 @@ pub fn check_routing_integrity_full(
     flags: IptablesIntegrityFlags,
     ip_rule_out: &str,
     ip_route_all_out: &str,
+) -> RoutingIntegrity {
+    check_routing_integrity_inner(plan, flags, ip_rule_out, ip_route_all_out, true)
+}
+
+fn check_routing_integrity_inner(
+    plan: &RoutingPlan,
+    flags: IptablesIntegrityFlags,
+    ip_rule_out: &str,
+    ip_route_all_out: &str,
+    require_src_rule: bool,
 ) -> RoutingIntegrity {
     if plan.active_wans.is_empty() {
         return RoutingIntegrity {
@@ -995,14 +1053,19 @@ pub fn check_routing_integrity_full(
     for item in &plan.active_wans {
         let tbl_token = format!("lookup {}", item.wan.table_id);
         let tbl_route_token = format!("table {}", item.wan.table_id);
-        let mark_pref = format!("{}:", 60 + u32::from(item.wan.slot));
+        let mark_pref = format!("{}:", FWMARK_RULE_PREF_BASE + u32::from(item.wan.slot));
+        let src_pref = format!("{}:", SRC_RULE_PREF_BASE + u32::from(item.wan.slot));
         let has_rule = ip_rule_out
             .lines()
             .any(|l| l.contains(&tbl_token) && l.trim_start().starts_with(&mark_pref));
+        let has_src_rule = !require_src_rule
+            || ip_rule_out
+                .lines()
+                .any(|l| l.contains(&tbl_token) && l.trim_start().starts_with(&src_pref));
         let has_route = ip_route_all_out
             .lines()
             .any(|l| l.trim_start().starts_with("default ") && l.contains(&tbl_route_token));
-        if !has_rule || !has_route {
+        if !has_rule || !has_src_rule || !has_route {
             missing_wan_slots.push(item.wan.slot);
         }
     }
@@ -1041,19 +1104,31 @@ async fn run_cmd_stdout_local(cmd: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+/// Проверяет вывод `iptables -t <table> -S <chain>`: цепочка должна содержать хотя бы одно `-A <chain>` правило (BUG-055).
+pub fn iptables_chain_has_rules(stdout: &str, chain: &str) -> bool {
+    let prefix = format!("-A {chain} ");
+    stdout.lines().any(|l| l.trim_start().starts_with(&prefix))
+}
+
 #[cfg(unix)]
 pub async fn inspect_routing_integrity(plan: &RoutingPlan) -> RoutingIntegrity {
     if plan.active_wans.is_empty() {
         return check_routing_integrity_full(plan, IptablesIntegrityFlags::ALL_OK, "", "");
     }
     let ipt_future = tokio::task::spawn_blocking(|| {
+        let chain_non_empty = |table: &str, chain: &str| -> bool {
+            crate::system::run_iptables(&["-t", table, "-S", chain])
+                .ok()
+                .map(|o| iptables_chain_has_rules(&String::from_utf8_lossy(&o.stdout), chain))
+                .unwrap_or(false)
+        };
         (
             crate::system::run_iptables_ok(&["-t", "mangle", "-C", "OUTPUT", "-j", CHAIN_OUT]),
             crate::system::run_iptables_ok(&["-t", "mangle", "-C", "PREROUTING", "-j", CHAIN_PRE]),
-            crate::system::run_iptables_ok(&["-t", "mangle", "-L", CHAIN_OUT, "-n"]),
-            crate::system::run_iptables_ok(&["-t", "mangle", "-L", CHAIN_PRE, "-n"]),
+            chain_non_empty("mangle", CHAIN_OUT),
+            chain_non_empty("mangle", CHAIN_PRE),
             crate::system::run_iptables_ok(&["-t", "nat", "-C", "POSTROUTING", "-j", CHAIN_NAT]),
-            crate::system::run_iptables_ok(&["-t", "nat", "-L", CHAIN_NAT, "-n"]),
+            chain_non_empty("nat", CHAIN_NAT),
         )
     });
     let (ipt_res, ip_rule_out, ip_route_all_out) = tokio::join!(
@@ -1142,4 +1217,115 @@ pub async fn repair_routing_in_place(
     _panel_port: u16,
 ) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod routing_wave1_tests {
+    use super::*;
+    use crate::multiwan::discovery::{DiscoveredWan, WanKind};
+
+    fn sample_plan() -> RoutingPlan {
+        let wan = DiscoveredWan {
+            rci_id: "UsbLte0".to_string(),
+            name: "Modem 1".to_string(),
+            kind: WanKind::Modem,
+            linux_iface: "cdc_br0".to_string(),
+            ipv4: "10.0.0.2".to_string(),
+            gateway: "10.0.0.1".to_string(),
+            keenetic_table: None,
+            slot: 0,
+            table_id: 180,
+            fwmark: 0x1000_0000,
+        };
+        build_routing_plan_full(
+            vec![ActiveWanRoute { wan, weight: 100 }],
+            vec!["192.168.1.0/24".to_string()],
+            vec![],
+            vec![],
+            true,
+            false,
+            vec![1001],
+        )
+    }
+
+    #[test]
+    fn regression_bug_021_shell_quoting_and_iptables_cmd_str() {
+        let cmd = format_iptables_shell_cmd(&[
+            "-t".into(),
+            "nat".into(),
+            "-o".into(),
+            "eth0;id|`whoami`\n".into(),
+        ]);
+        assert!(
+            cmd.contains("'eth0;id|`whoami`'"),
+            "shell metacharacters must be single-quoted and newlines stripped: {cmd}"
+        );
+
+        let plan = sample_plan();
+        let hook = format_ndm_netfilter_hook_script(&plan, 1001);
+        let expected_ipt = crate::system::iptables_cmd_str();
+        assert!(
+            hook.contains(&format!("mw_ipt() {{ {expected_ipt} \"$@\" 2>/dev/null || true; }}")),
+            "NDM hook must use crate::system::iptables_cmd_str():\n{hook}"
+        );
+    }
+
+    #[test]
+    fn regression_bug_055_empty_chain_and_missing_src_rule_detected() {
+        assert!(!iptables_chain_has_rules("-N XKEEN_MULTIWAN_OUT\n", CHAIN_OUT));
+        assert!(iptables_chain_has_rules(
+            "-N XKEEN_MULTIWAN_OUT\n-A XKEEN_MULTIWAN_OUT -j MARK --set-mark 0x10000000\n",
+            CHAIN_OUT
+        ));
+
+        let plan = sample_plan().with_ecmp_supported(false);
+        // Only pref 60 present, pref 70 (src rule) missing -> must NOT be intact
+        let ip_rule_missing_src = "60:\tfrom all fwmark 0x10000000/0xf0000000 lookup 180\n";
+        let ip_route = "default via 10.0.0.1 dev cdc_br0 table 180\n";
+        let integrity = check_routing_integrity_full(
+            &plan,
+            IptablesIntegrityFlags::ALL_OK,
+            ip_rule_missing_src,
+            ip_route,
+        );
+        assert!(!integrity.is_intact(), "missing pref 70 src-rule must mark routing as broken");
+        assert_eq!(integrity.missing_wan_slots, vec![0]);
+
+        let ip_rule_full = "60:\tfrom all fwmark 0x10000000/0xf0000000 lookup 180\n70:\tfrom 10.0.0.2 lookup 180\n";
+        let integrity_ok = check_routing_integrity_full(
+            &plan,
+            IptablesIntegrityFlags::ALL_OK,
+            ip_rule_full,
+            ip_route,
+        );
+        assert!(integrity_ok.is_intact(), "both pref 60 and pref 70 present -> intact");
+    }
+
+    #[test]
+    fn regression_bug_106_apply_routing_plan_checks_errors_in_spawn_blocking() {
+        let src = include_str!("routing.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(
+            !prod.contains("let _ = run_cmd_str(\"ip\", &route_args).await;"),
+            "apply_wan_table_and_rules must not swallow ip route replace errors"
+        );
+        assert!(
+            prod.contains("Ошибка mangle iptables") && prod.contains("Ошибка nat iptables"),
+            "apply_routing_plan must propagate critical iptables errors"
+        );
+    }
+
+    #[test]
+    fn regression_bug_216_no_unused_proxy_servers_ipset_sync() {
+        let src = include_str!("routing.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        assert!(
+            !prod.contains("sync_ipset(PROXY_SERVERS_SET"),
+            "apply_routing_plan must not sync unused PROXY_SERVERS_SET ipset"
+        );
+        assert!(
+            !prod.contains("pub const PROXY_SERVERS_SET"),
+            "dead PROXY_SERVERS_SET constant must be removed"
+        );
+    }
 }

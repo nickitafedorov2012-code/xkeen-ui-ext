@@ -649,13 +649,13 @@ describe('App Component — Top Header Navigation & Settings Tab Relocation', ()
 
       // Without dirty forms, switching tabs does not call confirm
       confirmSpy.mockReturnValue(true)
-      const serversBtn = container!.querySelector('[data-testid="nav-servers"]') as HTMLButtonElement | null
-      if (serversBtn) {
-        await act(async () => {
-          serversBtn.click()
-        })
-      }
+      const serversBtn = container!.querySelector('button[data-tab="servers"]') as HTMLButtonElement | null
+      expect(serversBtn).not.toBeNull()
+      await act(async () => {
+        serversBtn!.click()
+      })
       expect(confirmSpy).not.toHaveBeenCalled()
+      expect(container!.querySelector('[data-testid="servers-view"]')).not.toBeNull()
 
       // Mount a dirty guard alongside App
       const probeRootEl = document.createElement('div')
@@ -870,6 +870,83 @@ describe('App Component — Top Header Navigation & Settings Tab Relocation', ()
     })
     expect(reloadSwitch?.getAttribute('aria-checked')).toBe('false')
     expect(container!.querySelector('.editor-footer .hig-helptip-btn')).not.toBeNull()
+  })
+
+  it('passes AbortSignal and 7s timeout to status polling, shows offline banner on error, and aborts in-flight on unmount', async () => {
+    const capturedCalls: Array<{ path: string; signal?: AbortSignal; timeoutMs?: number }> = []
+    let failFirst = true
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string, signal?: AbortSignal, timeoutMs?: number) => {
+      capturedCalls.push({ path, signal, timeoutMs })
+      if (path === 'status') {
+        if (failFirst) {
+          failFirst = false
+          return Promise.reject(new Error('Network down'))
+        }
+        return new Promise(() => {})
+      }
+      if (path === 'auth/status') {
+        return Promise.resolve({ enabled: false, authenticated: true })
+      }
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      root!.render(<App />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const firstStatusCall = capturedCalls.find((c) => c.path === 'status')
+    expect(firstStatusCall).toBeDefined()
+    expect(firstStatusCall?.signal).toBeInstanceOf(AbortSignal)
+    expect(firstStatusCall?.timeoutMs).toBe(7000)
+    expect(container!.textContent).toContain('Нет связи с роутером — переподключение…')
+
+    // Запускаем новый поллинг (Alt+R) и проверяем отмену in-flight AbortSignal при размонтировании
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', altKey: true, bubbles: true }))
+    })
+    const statusCalls = capturedCalls.filter((c) => c.path === 'status')
+    const inFlightCall = statusCalls[statusCalls.length - 1]
+    expect(inFlightCall?.signal?.aborted).toBe(false)
+
+    await act(async () => {
+      root!.unmount()
+    })
+    root = null
+    expect(inFlightCall?.signal?.aborted).toBe(true)
+  })
+
+  it('clears pending toast timers on App unmount without leaking timers', async () => {
+    vi.useFakeTimers()
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout')
+    vi.spyOn(api, 'apiGet').mockImplementation((path: string) => {
+      if (path === 'auth/status') return Promise.resolve({ enabled: false, authenticated: true })
+      if (path === 'status') return Promise.resolve({ version: '1.0.0', mihomo_running: true, refresh_interval_sec: 10 })
+      return Promise.resolve({})
+    })
+
+    try {
+      await act(async () => {
+        root!.render(<App />)
+        await Promise.resolve()
+      })
+
+      // Триггерим toast через Alt+R
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', altKey: true, bubbles: true }))
+      })
+      expect(container!.querySelector('.toast')?.textContent).toContain('Данные обновлены')
+
+      const callsBeforeUnmount = clearTimeoutSpy.mock.calls.length
+      await act(async () => {
+        root!.unmount()
+      })
+      root = null
+      expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(callsBeforeUnmount)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

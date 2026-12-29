@@ -147,7 +147,7 @@ html, body {
   -webkit-text-fill-color: transparent;
 }
 
-/* 2. ������ �������: ���������� ����� �� ���������� ��������� ����� ��������� */
+/* 2.  :        */
 .header-status-group {
   grid-area: status;
   display: flex;
@@ -217,17 +217,27 @@ html, body {
 
 @keyframes status-pulse-degraded {
   0%, 100% {
-    border-color: rgba(239, 68, 68, 0.45);
-    box-shadow: 0 0 8px rgba(239, 68, 68, 0.18), inset 0 0 6px rgba(239, 68, 68, 0.08);
+    opacity: 0.35;
   }
   50% {
-    border-color: rgba(239, 68, 68, 0.92);
-    box-shadow: 0 0 16px rgba(239, 68, 68, 0.45), inset 0 0 10px rgba(239, 68, 68, 0.18);
+    opacity: 1;
   }
 }
 
 .status-badge-degraded {
-  border-color: rgba(239, 68, 68, 0.65);
+  position: relative;
+  border-color: rgba(239, 68, 68, 0.72);
+}
+
+.status-badge-degraded::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1px solid rgba(239, 68, 68, 0.92);
+  box-shadow: 0 0 14px rgba(239, 68, 68, 0.42), inset 0 0 8px rgba(239, 68, 68, 0.16);
+  pointer-events: none;
+  will-change: opacity;
   animation: status-pulse-degraded 1.5s ease-in-out infinite;
 }
 
@@ -245,7 +255,8 @@ html, body {
   top: 0;
   left: 0;
   bottom: 0;
-  transition: width 0.35s ease;
+  transform-origin: left center;
+  transition: transform 0.35s ease, opacity 0.25s ease;
 }
 
 .status-progress-starting {
@@ -374,7 +385,12 @@ html, body {
   letter-spacing: 0.2px;
 }
 
-/* ����������� Apple-style ���� ���������� � ������� XKeen � �������� ������� */
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/*  Apple-style     XKeen    */
 .header-status-popover {
   display: none;
   position: absolute;
@@ -468,7 +484,7 @@ html, body {
   opacity: 0.85;
 }
 
-/* 3. ������ ������: ��� �������� min-width: 380px */
+/* 3.  :   min-width: 380px */
 .header-versions-group {
   grid-area: versions;
   display: flex;
@@ -587,15 +603,25 @@ html, body {
 }
 
 .skeleton-shimmer {
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.03) 25%, rgba(255, 255, 255, 0.08) 50%, rgba(255, 255, 255, 0.03) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.5s infinite;
+  position: relative;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.04);
   border-radius: 8px;
 }
 
+.skeleton-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.08) 50%, transparent 100%);
+  transform: translateX(-100%);
+  will-change: transform;
+  animation: shimmer 1.5s ease-in-out infinite;
+}
+
 @keyframes shimmer {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
 .sparkline-wrap {
@@ -610,7 +636,8 @@ html, body {
   width: 3px;
   background: var(--accent-blue);
   border-radius: 1px;
-  transition: height 0.2s ease;
+  transform-origin: bottom center;
+  transition: transform 0.2s ease, opacity 0.2s ease;
 }
 
 .jitter-dot {
@@ -623,7 +650,7 @@ html, body {
 .jitter-dot.warn { background-color: #eab308; box-shadow: 0 0 4px #eab308; }
 .jitter-dot.bad { background-color: var(--accent-red); box-shadow: 0 0 4px var(--accent-red); }
 
-/* 4. ������ ������/���������: 82 px (������ ������� 38 px, ���������� 6 px) */
+/* 4.  /: 82 px (  38 px,  6 px) */
 .header-service-actions {
   grid-area: service;
   min-width: 82px;
@@ -681,7 +708,7 @@ html, body {
   height: 38px;
 }
 
-/* ����� ����� ��������� ������ ������� */
+/*      */
 .header-action-btn {
   width: 38px;
   height: 38px;
@@ -710,7 +737,7 @@ html, body {
   cursor: default;
 }
 
-/* ������� �������� ������ ��������� */
+/*     */
 .header-action-btn.header-action-btn-stop {
   border-color: rgba(239, 68, 68, 0.5);
   background: rgba(239, 68, 68, 0.12);
@@ -734,7 +761,7 @@ html, body {
   background: rgba(34, 197, 94, 0.22);
 }
 
-/* 5. ������ ��������� ������: 159 px (������ 38 px, ���������� 5 px) */
+/* 5.   : 159 px ( 38 px,  5 px) */
 .header-utility-actions {
   grid-area: utility;
   width: 159px;
@@ -759,7 +786,7 @@ html, body {
   color: #fff;
 }
 
-/* ����� �������� �������� ���������, � �� ��� ������ ����� */
+/*    ,      */
 .header-utility-actions .header-action-btn.active,
 .header-action-btn.active,
 [data-theme="light"] .header-utility-actions .header-action-btn.active {
@@ -857,7 +884,7 @@ html, body {
   stroke: var(--accent-blue);
 }
 
-/* ������� ��������� ���������� (��� ���� Mihomo � �������) */
+/*    (  Mihomo  ) */
 .header-pill-btn.header-pill-update-green {
   position: relative;
   border-color: rgba(34, 197, 94, 0.7);
@@ -889,7 +916,7 @@ html, body {
   stroke: var(--accent-green);
 }
 
-/* ������� ��������� (��������� ��� ������ / ��������������) */
+/*   (   / ) */
 .header-pill-btn.header-pill-update-red {
   position: relative;
   border-color: rgba(239, 68, 68, 0.7);
@@ -921,7 +948,7 @@ html, body {
   stroke: var(--accent-red);
 }
 
-/* ������� �������������� ������������ ��� ������� ������ ���������� ��� �������������� ��������� */
+/*           */
 .header-pill-btn.header-pill-update .header-pill-subtitle,
 .header-pill-btn.header-pill-update-blue .header-pill-subtitle,
 .header-pill-btn.header-pill-update-green .header-pill-subtitle,
@@ -1003,9 +1030,9 @@ html, body {
   to { transform: rotate(360deg); }
 }
 
-/* ������������: ��� ������ ���� ������ 1140 px ����������� ������ �� ��� ������:
-   � ������ ������ � ������� ����� � ������ ��������� ������ ������;
-   �� ������ ������ � ������, ������ � ������ �����������/���������. */
+/* :     1140 px     :
+             ;
+       ,    /. */
 @media (max-width: 1139.98px) {
   .header-bar,
   .toolbar.header-bar {
@@ -1046,7 +1073,7 @@ html, body {
   }
 }
 
-/* ��������� ����� / ������� < 820px */
+/*   /  < 820px */
 @media (max-width: 819.98px) {
   .header-bar,
   .toolbar.header-bar {
@@ -1085,7 +1112,7 @@ html, body {
   }
 }
 
-/* ���������� ��������� ��������� ��� ����� ������� 390x844 (AUDIT-123) */
+/*       390x844 (AUDIT-123) */
 @media (max-width: 560px) {
   .app {
     width: 100%;

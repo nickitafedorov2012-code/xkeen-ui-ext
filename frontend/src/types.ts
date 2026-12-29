@@ -182,7 +182,7 @@ export interface ServerInfo {
   custom_alias?: string
   is_whitelist?: boolean
   now_node?: string
-  raw?: Record<string, any>
+  raw?: Record<string, unknown>
 }
 
 export interface ProviderInfo {
@@ -553,13 +553,14 @@ export interface DnsMode {
 }
 
 export function pingClass(ms: number): string {
-  if (ms <= 0) return 'ping-none'
+  if (!Number.isFinite(ms) || ms <= 0) return 'ping-none'
   if (ms < 50) return 'ping-good'
   if (ms <= 100) return 'ping-mid'
   return 'ping-bad'
 }
 
 export function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return '0 Б'
   if (n < 1024) return `${n} Б`
   if (n < 1048576) return `${(n / 1024).toFixed(1)} КБ`
   if (n < 1073741824) return `${(n / 1048576).toFixed(1)} МБ`
@@ -567,7 +568,7 @@ export function fmtBytes(n: number): string {
 }
 
 export function fmtSpeed(kbps: number): string {
-  if (!kbps) return '—'
+  if (!Number.isFinite(kbps) || kbps <= 0) return '—'
   if (kbps >= 1024) return `${Math.round(kbps / 1024)} Мбит/с`
   return `${kbps} Кбит/с`
 }
@@ -634,20 +635,33 @@ export const FLOW_BLOCKED_KEYWORDS: readonly string[] = [
   'беларус', 'belarus', 'by ', '[by]', '🇧🇾',
 ]
 
+const FLOW_BLOCKED_SUBSTRINGS: readonly string[] = [
+  'росси', 'russia', '[ru]', '🇷🇺',
+  'беларус', 'belarus', '[by]', '🇧🇾',
+]
+const FLOW_BLOCKED_CODE_RE = /(?:^|[\s[\]()_-])(ru|by)(?:$|[\s[\]()_-])/i
+const FLOW_CA_SUBSTRINGS: readonly string[] = ['канад', 'canada', '[ca]', '🇨🇦']
+const FLOW_CA_CODE_RE = /(?:^|[\s[\]()_-])ca(?:$|[\s[\]()_-])/i
+const FLOW_US_SUBSTRINGS: readonly string[] = [
+  'сша', 'usa', 'united states', '[us]', '🇺🇸',
+  'вашингтон', 'washington', 'chicago', 'чикаго', 'miami', 'майами',
+  'seattle', 'сиэтл', 'лос-анджелес', 'los angeles', 'атланта', 'atlanta',
+  'феникс', 'phoenix',
+]
+const FLOW_US_CODE_RE = /(?:^|[\s[\]()_-])us(?:$|[\s[\]()_-])/i
+
+function hasFlowBlockedKeyword(text: string): boolean {
+  const n = text.toLowerCase()
+  return FLOW_BLOCKED_SUBSTRINGS.some((kw) => n.includes(kw)) || FLOW_BLOCKED_CODE_RE.test(text)
+}
+
 export function getFlowRegion(serverOrName: ServerInfo | string | undefined | null): 'us' | 'ca' | null {
   if (!serverOrName) return null
   const name = typeof serverOrName === 'object' ? `${serverOrName.id} ${serverOrName.name}` : serverOrName
   const n = name.toLowerCase()
-  if (FLOW_BLOCKED_KEYWORDS.some((kw) => n.includes(kw))) return null
-  const caKws = ['канад', 'canada', 'ca ', '[ca]', 'ca-', 'ca_', '🇨🇦']
-  if (caKws.some((kw) => n.includes(kw))) return 'ca'
-  const usKws = [
-    'сша', 'usa', 'united states', 'us ', '[us]', 'us-', 'us_', '🇺🇸',
-    'вашингтон', 'washington', 'chicago', 'чикаго', 'miami', 'майами',
-    'seattle', 'сиэтл', 'лос-анджелес', 'los angeles', 'атланта', 'atlanta',
-    'феникс', 'phoenix',
-  ]
-  if (usKws.some((kw) => n.includes(kw))) return 'us'
+  if (hasFlowBlockedKeyword(name)) return null
+  if (FLOW_CA_SUBSTRINGS.some((kw) => n.includes(kw)) || FLOW_CA_CODE_RE.test(name)) return 'ca'
+  if (FLOW_US_SUBSTRINGS.some((kw) => n.includes(kw)) || FLOW_US_CODE_RE.test(name)) return 'us'
   return null
 }
 
@@ -679,13 +693,12 @@ export function getFlowStatus(serverOrName: ServerInfo | string | undefined | nu
   if (!serverOrName) return 'unknown'
   if (typeof serverOrName === 'object') {
     if (serverOrName.flow_status) return serverOrName.flow_status
-    const fromId = getFlowStatus(serverOrName.id)
-    if (fromId !== 'unknown') return fromId
-    return getFlowStatus(serverOrName.name)
+    const combined = `${serverOrName.id || ''} ${serverOrName.name || ''}`.trim()
+    if (!combined) return 'unknown'
+    return getFlowStatus(combined)
   }
-  const n = serverOrName.toLowerCase()
 
-  if (FLOW_BLOCKED_KEYWORDS.some((kw) => n.includes(kw))) {
+  if (hasFlowBlockedKeyword(serverOrName)) {
     return 'blocked'
   }
   return 'ok'
@@ -855,6 +868,12 @@ export interface AdGuardConfig {
   config_path: string
 }
 
+export interface AghWatchdogStatus {
+  enabled: boolean
+  adblock_enabled: boolean
+  dns_port: number
+}
+
 export interface AghStatus {
   running: boolean
   version: string
@@ -864,6 +883,9 @@ export interface AghStatus {
   http_port: number
   language: string
   start_time?: number
+  iptables_active?: boolean
+  watchdog?: AghWatchdogStatus
+  /** @deprecated Legacy alias kept for compatibility; backend returns `iptables_active`. */
   iptables_redirect_active?: boolean
 }
 

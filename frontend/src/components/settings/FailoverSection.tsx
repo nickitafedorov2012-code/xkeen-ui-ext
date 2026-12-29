@@ -12,6 +12,7 @@ import { HelpTip } from '../ui/HelpTip'
 import { ToggleSwitch } from '../ui/ToggleSwitch'
 import { cleanServerDisplayName } from './settingsHelpers'
 import { WhitelistDetectorSection } from './WhitelistDetectorSection'
+import { getErrorMessage } from '../../utils/errorMessage'
 
 export interface FailoverSectionProps {
   settings: AppSettings
@@ -432,8 +433,8 @@ export function FailoverSection({
                           await apiPost('failover/quarantine/clear', {})
                           notify('Карантин всех серверов сброшен')
                           refresh?.()
-                        } catch (e: any) {
-                          notify(e.message || 'Ошибка снятия карантина', true)
+                        } catch (e: unknown) {
+                          notify(getErrorMessage(e, 'Ошибка снятия карантина'), true)
                         }
                       }}
                       title="Мгновенно амнистировать все серверы и вернуть их в цепочку Failover"
@@ -795,8 +796,8 @@ export function FailoverSection({
                             await apiPost('failover/quarantine/clear', { server_id: id })
                             notify(`Карантин снят с ${cleanServerDisplayName(sv?.name || id)}`)
                             refresh?.()
-                          } catch (e: any) {
-                            notify(e.message || 'Ошибка снятия карантина', true)
+                          } catch (e: unknown) {
+                            notify(getErrorMessage(e, 'Ошибка снятия карантина'), true)
                           }
                         }}
                       >
@@ -829,8 +830,8 @@ export function FailoverSection({
                             await apiPost('servers/switch', { id })
                             notify(`Переключение на ${cleanServerDisplayName(sv?.name || id)}...`)
                             refresh?.()
-                          } catch (e: any) {
-                            notify(e.message || 'Ошибка переключения', true)
+                          } catch (e: unknown) {
+                            notify(getErrorMessage(e, 'Ошибка переключения'), true)
                           }
                         }}
                       >

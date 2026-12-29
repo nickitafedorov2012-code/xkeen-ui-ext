@@ -4,41 +4,34 @@ import { ToggleSwitch } from './ui/ToggleSwitch'
 import { HelpTip } from './ui/HelpTip'
 import {
   IconActivity,
-  IconCheck,
-  IconDevices,
   IconPlus,
   IconRefresh,
   IconRoute,
-  IconShield,
   IconStop,
   IconTrash,
   IconZap,
 } from './ui/Icons'
+import { getErrorMessage } from '../utils/errorMessage'
+import {
+  formatBytes,
+  parseHostPort,
+  registrableDomain,
+  extractCleanDomain,
+  detectAppFromConn,
+  type ConnectionItem,
+  type ForceProxyModalState,
+} from './connections/connectionUtils'
+import { ForceProxyModal } from './connections/ForceProxyModal'
 
-export interface ConnectionMetadata {
-  network: string
-  type: string
-  sourceIP: string
-  sourcePort: string
-  destinationIP: string
-  destinationPort: string
-  host: string
-  dnsMode?: string
-  processPath?: string
-}
-
-export interface ConnectionItem {
-  id: string
-  metadata: ConnectionMetadata
-  upload: number
-  download: number
-  start: string
-  chains: string[]
-  rule: string
-  rulePayload: string
-  isClosed?: boolean
-  closedAt?: number
-}
+export {
+  parseHostPort,
+  registrableDomain,
+  extractCleanDomain,
+  detectAppFromConn,
+  type ConnectionMetadata,
+  type ConnectionItem,
+  type ParsedHostPort,
+} from './connections/connectionUtils'
 
 interface ConnectionsResponse {
   downloadTotal: number
@@ -48,265 +41,6 @@ interface ConnectionsResponse {
 
 interface ConnectionsViewerProps {
   notify: (msg: string, error?: boolean) => void
-}
-
-interface ForceProxyModalState {
-  isOpen: boolean
-  connectionId?: string
-  rawHost: string
-  targetDomain: string
-  rootDomain: string
-  fullHost: string
-  clientIp: string
-  clientName?: string
-  scope: 'global' | 'device'
-  closeCurrent: boolean
-  submitting: boolean
-}
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes < 0) return '0 B'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
-}
-
-export interface ParsedHostPort {
-  host: string
-  port: string | null
-  isIp: boolean
-  ipVersion: 4 | 6 | null
-}
-
-function isValidIPv4(s: string): boolean {
-  const parts = s.split('.')
-  if (parts.length !== 4) return false
-  return parts.every((p) => {
-    if (!/^\d{1,3}$/.test(p)) return false
-    const n = Number(p)
-    return n >= 0 && n <= 255
-  })
-}
-
-function isLikelyIPv6(s: string): boolean {
-  if (!s.includes(':')) return false
-  const noZone = s.split('%')[0]
-  return /^[0-9a-fA-F:]+$/.test(noZone)
-}
-
-/**
- * Корректный разбор host[:port], включая IPv4, IPv6 [2a00::1]:443, [2a00::1], bare IPv6 2a00::1
- */
-export function parseHostPort(rawHost: string): ParsedHostPort {
-  const trimmed = (rawHost || '').trim().toLowerCase()
-  if (!trimmed) return { host: '', port: null, isIp: false, ipVersion: null }
-
-  if (trimmed.startsWith('[')) {
-    const closeIdx = trimmed.indexOf(']')
-    if (closeIdx !== -1) {
-      const inner = trimmed.slice(1, closeIdx)
-      const rest = trimmed.slice(closeIdx + 1)
-      const port = rest.startsWith(':') && /^\d+$/.test(rest.slice(1)) ? rest.slice(1) : null
-      const isV6 = isLikelyIPv6(inner)
-      return {
-        host: inner,
-        port,
-        isIp: isV6,
-        ipVersion: isV6 ? 6 : null,
-      }
-    }
-  }
-
-  const firstColon = trimmed.indexOf(':')
-  const lastColon = trimmed.lastIndexOf(':')
-  if (firstColon !== -1 && firstColon !== lastColon) {
-    // Несколько двоеточий без скобок — голый IPv6 без порта
-    const isV6 = isLikelyIPv6(trimmed)
-    return { host: trimmed, port: null, isIp: isV6, ipVersion: isV6 ? 6 : null }
-  }
-
-  let host = trimmed
-  let port: string | null = null
-  if (lastColon !== -1) {
-    const maybePort = trimmed.slice(lastColon + 1)
-    if (/^\d+$/.test(maybePort)) {
-      host = trimmed.slice(0, lastColon)
-      port = maybePort
-    } else if (isLikelyIPv6(trimmed)) {
-      return { host: trimmed, port: null, isIp: true, ipVersion: 6 }
-    } else {
-      host = trimmed.slice(0, lastColon)
-    }
-  }
-
-  if (isValidIPv4(host)) {
-    return { host, port, isIp: true, ipVersion: 4 }
-  }
-  if (isLikelyIPv6(host)) {
-    return { host, port, isIp: true, ipVersion: 6 }
-  }
-
-  return { host, port, isIp: false, ipVersion: null }
-}
-
-const KNOWN_MULTI_PART_TLDS = new Set([
-  // UK
-  'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk', 'net.uk', 'ltd.uk', 'plc.uk', 'sch.uk',
-  // RU / CIS
-  'com.ru', 'org.ru', 'net.ru', 'msk.ru', 'spb.ru', 'gov.ru', 'edu.ru', 'pp.ru',
-  'com.ua', 'net.ua', 'org.ua', 'kiev.ua', 'kh.ua', 'dp.ua', 'od.ua', 'lviv.ua',
-  'com.by', 'gov.by', 'mil.by', 'com.kz', 'org.kz', 'edu.kz', 'gov.kz',
-  // Asia-Pacific & others
-  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'asn.au', 'id.au',
-  'co.kr', 'or.kr', 'ne.kr', 're.kr', 'pe.kr', 'go.kr', 'ac.kr',
-  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn',
-  'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'ad.jp', 'ed.jp', 'go.jp', 'gr.jp', 'lg.jp',
-  'com.br', 'net.br', 'org.br', 'gov.br', 'edu.br', 'emp.br',
-  'com.tr', 'net.tr', 'org.tr', 'gov.tr', 'edu.tr', 'bel.tr', 'web.tr',
-  'co.il', 'org.il', 'net.il', 'ac.il', 'gov.il',
-  'co.in', 'net.in', 'org.in', 'gov.in', 'ac.in', 'res.in', 'gen.in', 'firm.in', 'ind.in',
-  'co.nz', 'net.nz', 'org.nz', 'govt.nz', 'ac.nz',
-  'co.za', 'org.za', 'net.za', 'gov.za', 'ac.za',
-  'com.sg', 'org.sg', 'net.sg', 'edu.sg', 'gov.sg',
-  'com.hk', 'org.hk', 'net.hk', 'edu.hk', 'gov.hk', 'idv.hk',
-  'com.tw', 'org.tw', 'net.tw', 'edu.tw', 'gov.tw',
-  'com.mx', 'org.mx', 'net.mx', 'edu.mx', 'gob.mx',
-  'com.ar', 'org.ar', 'net.ar', 'gob.ar', 'edu.ar',
-  'com.pl', 'net.pl', 'org.pl', 'edu.pl', 'gov.pl',
-  'co.id', 'or.id', 'web.id', 'go.id', 'ac.id',
-  'co.th', 'in.th', 'ac.th', 'go.th', 'or.th', 'net.th',
-  'com.vn', 'net.vn', 'org.vn', 'edu.vn', 'gov.vn',
-  'com.my', 'net.my', 'org.my', 'edu.my', 'gov.my',
-  'com.ph', 'net.ph', 'org.ph', 'gov.ph', 'edu.ph',
-  'com.eg', 'edu.eg', 'gov.eg', 'net.eg', 'org.eg',
-  'com.sa', 'net.sa', 'org.sa', 'edu.sa', 'gov.sa',
-  'co.ae', 'net.ae', 'org.ae', 'gov.ae', 'ac.ae',
-  'com.ng', 'org.ng', 'gov.ng', 'edu.ng', 'net.ng',
-])
-
-const SHARED_HOSTING_SUFFIXES = [
-  'github.io',
-  'githubusercontent.com',
-  'gitlab.io',
-  'pages.dev',
-  'workers.dev',
-  'cloudfront.net',
-  'amazonaws.com',
-  's3.amazonaws.com',
-  'execute-api.amazonaws.com',
-  'appspot.com',
-  'web.app',
-  'firebaseapp.com',
-  'vercel.app',
-  'netlify.app',
-  'herokuapp.com',
-  'azurewebsites.net',
-  'cloudapp.azure.com',
-  'akamaihd.net',
-  'akamaized.net',
-  'fastly.net',
-  'edgekey.net',
-  'edgesuite.net',
-  'fly.dev',
-  'render.com',
-  'onrender.com',
-  'railway.app',
-  'surge.sh',
-  'glitch.me',
-  'repl.co',
-  'pythonanywhere.com',
-  'duckdns.org',
-  'no-ip.org',
-  'ddns.net',
-  'blogspot.com',
-  'wordpress.com',
-  'tumblr.com',
-  'wixsite.com',
-  'myshopify.com',
-]
-
-/**
- * Вычисляет регистрируемый домен (или полное имя для общих хостингов).
- * Возвращает null для IPv4/IPv6 и пустого ввода.
- */
-export function registrableDomain(rawHost: string): string | null {
-  const { host, isIp } = parseHostPort(rawHost)
-  if (!host || isIp) return null
-
-  const normalized = host.replace(/\.+$/, '')
-  if (!normalized) return null
-
-  for (const suffix of SHARED_HOSTING_SUFFIXES) {
-    if (normalized === suffix || normalized.endsWith(`.${suffix}`)) {
-      return normalized
-    }
-  }
-
-  const parts = normalized.split('.').filter(Boolean)
-  if (parts.length <= 2) return normalized
-
-  const lastTwo = parts.slice(-2).join('.')
-  if (KNOWN_MULTI_PART_TLDS.has(lastTwo)) {
-    return parts.length >= 3 ? parts.slice(-3).join('.') : normalized
-  }
-
-  return lastTwo
-}
-
-/**
- * Очистка и извлечение корневого и полного домена из хоста соединения
- */
-export function extractCleanDomain(rawHost: string): { host: string; rootDomain: string; isIp: boolean } {
-  const { host, isIp } = parseHostPort(rawHost)
-  if (!host) return { host: '', rootDomain: '', isIp: false }
-  if (isIp) {
-    return { host, rootDomain: host, isIp: true }
-  }
-  const rootDomain = registrableDomain(host) || host
-  return { host, rootDomain, isIp: false }
-}
-
-export function detectAppFromConn(c: ConnectionItem): { name: string; icon: string; category: string } {
-  const host = (c.metadata.host || c.metadata.destinationIP || '').toLowerCase()
-  const proc = (c.metadata.processPath || '').toLowerCase()
-
-  if (proc.includes('telegram') || host.includes('telegram') || host.includes('t.me') || host.includes('telesco.pe')) {
-    return { name: 'Telegram', icon: '✈️', category: 'Мессенджеры' }
-  }
-  if (proc.includes('discord') || host.includes('discord') || host.includes('discordapp') || host.includes('discord.gg')) {
-    return { name: 'Discord', icon: '💬', category: 'Мессенджеры' }
-  }
-  if (proc.includes('youtube') || host.includes('youtube') || host.includes('googlevideo') || host.includes('ytimg')) {
-    return { name: 'YouTube', icon: '▶️', category: 'Медиа & Видео' }
-  }
-  if (host.includes('openai') || host.includes('chatgpt') || host.includes('anthropic') || host.includes('claude') || host.includes('gemini') || host.includes('generativelanguage')) {
-    return { name: 'AI / ChatGPT & Claude', icon: '🤖', category: 'Искусственный интеллект' }
-  }
-  if (proc.includes('steam') || host.includes('steam') || host.includes('valve') || host.includes('epicgames') || host.includes('riotgames') || host.includes('playstation') || host.includes('xbox')) {
-    return { name: 'Игры & Платформы', icon: '🎮', category: 'Гейминг' }
-  }
-  if (proc.includes('github') || host.includes('github') || host.includes('gitlab') || host.includes('npmjs') || host.includes('docker')) {
-    return { name: 'GitHub & Разработка', icon: '🐙', category: 'Разработка' }
-  }
-  if (host.includes('netflix') || host.includes('spotify') || host.includes('twitch') || host.includes('tiktok') || host.includes('instagram') || host.includes('facebook') || host.includes('twitter') || host.includes('x.com')) {
-    return { name: 'Медиа & Стриминг', icon: '🎬', category: 'Медиа & Видео' }
-  }
-  if (host.includes('apple') || host.includes('icloud') || host.includes('aaplimg') || host.includes('mzstatic')) {
-    return { name: 'Apple Services', icon: '🍎', category: 'Экосистемы' }
-  }
-  if (host.includes('microsoft') || host.includes('windowsupdate') || host.includes('live.com') || host.includes('office')) {
-    return { name: 'Microsoft / Windows', icon: '🪟', category: 'Экосистемы' }
-  }
-  if (host.includes('google') || host.includes('gstatic') || host.includes('1e100')) {
-    return { name: 'Google Services', icon: '🔍', category: 'Поиск & Сервисы' }
-  }
-  if (host.startsWith('192.168.') || host.startsWith('10.') || host.startsWith('172.16.') || host.includes('keenetic') || host.includes('local')) {
-    return { name: 'Локальная сеть / Keenetic', icon: '📡', category: 'LAN' }
-  }
-
-  const { rootDomain } = extractCleanDomain(host)
-  return { name: rootDomain || host || 'Прочий трафик', icon: '🌐', category: 'Веб-трафик' }
 }
 
 export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
@@ -326,6 +60,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
   // Списки проксируемых и direct доменов
   const [forceDomains, setForceDomains] = useState<string[]>([])
   const [directDomains, setDirectDomains] = useState<string[]>([])
+  const [busyDirectHost, setBusyDirectHost] = useState<string | null>(null)
 
   // Состояние модального окна «Жестко отправить в прокси»
   const [modal, setModal] = useState<ForceProxyModalState>({
@@ -345,12 +80,13 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
   const prevActiveMapRef = useRef<Map<string, ConnectionItem>>(new Map())
 
   // Загрузка вспомогательных данных (устройства и списки доменов)
-  const loadAuxData = useCallback(async () => {
+  const loadAuxData = useCallback(async (signal?: AbortSignal) => {
     try {
       const [devRes, domRes] = await Promise.allSettled([
-        apiGet<{ devices: Array<{ ip: string; name: string }> }>('devices'),
-        apiGet<{ direct: string[]; force: string[] }>('domains'),
+        apiGet<{ devices: Array<{ ip: string; name: string }> }>('devices', signal),
+        apiGet<{ direct: string[]; force: string[] }>('domains', signal),
       ])
+      if (signal?.aborted) return
       if (devRes.status === 'fulfilled' && Array.isArray(devRes.value?.devices)) {
         const map: Record<string, string> = {}
         for (const d of devRes.value.devices) {
@@ -368,20 +104,33 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
   }, [])
 
   useEffect(() => {
-    loadAuxData()
+    const controller = new AbortController()
+    void loadAuxData(controller.signal)
+    return () => controller.abort()
   }, [loadAuxData])
 
   const inFlightRef = useRef(false)
+  const pollControllerRef = useRef<AbortController | null>(null)
+  const [pollStale, setPollStale] = useState(false)
+  const [limit, setLimit] = useState(50)
+  const PAGE = 50
+
+  useEffect(() => {
+    setLimit(50)
+  }, [filterTab, search, sortBy, groupByApp])
 
   // Загрузка активных соединений и расчёт истории закрытых (сериализация по inFlightRef защищает prevActiveMapRef)
   const loadData = useCallback(async (isManual = false) => {
     if (!isManual && document.hidden) return
     if (inFlightRef.current) return
     inFlightRef.current = true
+    const controller = new AbortController()
+    pollControllerRef.current = controller
     try {
       if (isManual) setLoading(true)
-      const res = await apiGet<ConnectionsResponse>('connections')
-      if (!activeRef.current) return
+      const res = await apiGet<ConnectionsResponse>('connections', controller.signal)
+      if (!activeRef.current || controller.signal.aborted) return
+      setPollStale(false)
 
       const live = Array.isArray(res?.connections) ? res.connections : []
       setConnections(live)
@@ -418,11 +167,16 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
       }
       prevActiveMapRef.current = nextMap
     } catch (e: unknown) {
+      if (!activeRef.current || controller.signal.aborted) return
+      setPollStale(true)
       if (isManual) {
         const msg = e instanceof Error ? e.message : String(e)
         notify('Ошибка загрузки соединений: ' + msg, true)
       }
     } finally {
+      if (pollControllerRef.current === controller) {
+        pollControllerRef.current = null
+      }
       inFlightRef.current = false
       if (isManual && activeRef.current) setLoading(false)
     }
@@ -440,6 +194,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
     }
     return () => {
       activeRef.current = false
+      pollControllerRef.current?.abort()
       if (interval) clearInterval(interval)
     }
   }, [loadData, autoRefresh])
@@ -450,8 +205,8 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
       await apiDelete('connections')
       notify('Все соединения закрыты')
       loadData(false)
-    } catch (e: any) {
-      notify('Ошибка закрытия соединений: ' + e.message, true)
+    } catch (e: unknown) {
+      notify('Ошибка закрытия соединений: ' + getErrorMessage(e), true)
     }
   }
 
@@ -460,8 +215,8 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
       await apiDelete(`connections/${encodeURIComponent(id)}`)
       setConnections((prev) => prev.filter((c) => c.id !== id))
       notify('Соединение разорвано')
-    } catch (e: any) {
-      notify('Ошибка: ' + e.message, true)
+    } catch (e: unknown) {
+      notify('Ошибка: ' + getErrorMessage(e), true)
     }
   }
 
@@ -538,8 +293,8 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
       setForceDomains((prev) => (prev.includes(domain) ? prev : [...prev, domain]))
       setModal((prev) => ({ ...prev, isOpen: false, submitting: false }))
       loadData(false)
-    } catch (e: any) {
-      notify('Ошибка отправки в прокси: ' + e.message, true)
+    } catch (e: unknown) {
+      notify('Ошибка отправки в прокси: ' + getErrorMessage(e), true)
       setModal((prev) => ({ ...prev, submitting: false }))
       // Ответ мог потеряться после применения на сервере — показываем фактические списки
       loadAuxData()
@@ -556,14 +311,17 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
     }
     const domain = registrableDomain(cleanHost) || cleanHost
     if (!domain) return
+    if (busyDirectHost === domain) return
+    setBusyDirectHost(domain)
     try {
-      const domRes = await apiGet<{ direct: string[]; force: string[] }>('domains')
+      const domRes = await apiGet<{ direct: string[]; force: string[]; revision?: string }>('domains')
       const curDirect = domRes.direct || []
       const curForce = domRes.force || []
       if (!curDirect.some((d) => d.toLowerCase() === domain)) {
         await apiPost('domains', {
           direct: [...curDirect, domain],
           force: curForce.filter((d) => d.toLowerCase() !== domain),
+          ...(domRes.revision !== undefined ? { expected_revision: domRes.revision } : {}),
         })
       }
       if (!c.isClosed) {
@@ -575,8 +333,10 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
       setForceDomains((prev) => prev.filter((d) => d !== domain))
       notify(`✓ Домен «${domain}» направлен напрямую (Direct)`)
       loadData(false)
-    } catch (e: any) {
-      notify('Ошибка направления напрямую: ' + e.message, true)
+    } catch (e: unknown) {
+      notify('Ошибка направления напрямую: ' + (e instanceof Error ? e.message : String(e)), true)
+    } finally {
+      setBusyDirectHost((prev) => (prev === domain ? null : prev))
     }
   }
 
@@ -662,6 +422,27 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
     return copy
   }, [filtered, sortBy])
 
+  // Пагинированный срез соединений и мемоизация парсинга хостов/доменов
+  const visibleConnections = useMemo(() => sorted.slice(0, limit), [sorted, limit])
+
+  const hostMetaMap = useMemo(() => {
+    const map = new Map<string, { isIp: boolean; directKey: string; isForced: boolean; isDirect: boolean }>()
+    const sourceList = groupByApp ? sorted : visibleConnections
+    for (const c of sourceList) {
+      const host = c.metadata?.host || c.metadata?.destinationIP || 'Неизвестно'
+      if (map.has(host)) continue
+      const parsed = parseHostPort(host)
+      const directKey = registrableDomain(parsed.host) || parsed.host
+      map.set(host, {
+        isIp: parsed.isIp,
+        directKey,
+        isForced: isHostAlreadyForced(host),
+        isDirect: isHostAlreadyDirect(host),
+      })
+    }
+    return map
+  }, [groupByApp, sorted, visibleConnections, isHostAlreadyForced, isHostAlreadyDirect])
+
   // Группировка потоков по приложениям (Live Flow Inspector)
   const groupedApps = useMemo(() => {
     if (!groupByApp) return []
@@ -691,7 +472,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
     const activeCount = connections.length
     const closedCount = closedConnections.length
     const proxyCount = allConnections.filter(
-      (c) => c.chains && c.chains.length > 0 && c.chains[0].toUpperCase() !== 'DIRECT'
+      (c) => Array.isArray(c.chains) && c.chains.length > 0 && String(c.chains[0] ?? '').toUpperCase() !== 'DIRECT'
     ).length
     const directCount = total - proxyCount
     return { total, activeCount, closedCount, proxyCount, directCount }
@@ -709,6 +490,22 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
             Мониторинг сетевых сессий ядра Mihomo в реальном времени и точечное управление маршрутами.
           </p>
         </div>
+        {pollStale && (
+          <span
+            data-testid="connections-stale-badge"
+            style={{
+              padding: '4px 10px',
+              borderRadius: 999,
+              fontSize: 12,
+              fontWeight: 600,
+              background: 'rgba(245, 158, 11, 0.16)',
+              color: '#fbbf24',
+              border: '1px solid rgba(245, 158, 11, 0.4)',
+            }}
+          >
+            Нет связи с роутером — показаны устаревшие данные
+          </span>
+        )}
       </div>
 
       {/* Метрики (плитки в 1/4 ширины) */}
@@ -933,15 +730,15 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                     <span className="badge" style={{ marginLeft: 8, fontSize: 10, background: 'rgba(255,255,255,0.06)' }}>
                       {app.category}
                     </span>
-                    <span className="muted small" style={{ marginLeft: 8, fontSize: 11 }}>
+                    <span className="muted small tabular-nums" style={{ marginLeft: 8, fontSize: 11 }}>
                       {conns.length} сессий
                     </span>
                   </div>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 12, fontFamily: 'monospace', color: '#38bdf8' }}>{formatBytes(download)}</span>
-                  <span style={{ fontSize: 12, fontFamily: 'monospace', color: '#a855f7' }}>{formatBytes(upload)}</span>
+                  <span className="tabular-nums" style={{ fontSize: 12, fontFamily: 'monospace', color: '#38bdf8' }}>{formatBytes(download)}</span>
+                  <span className="tabular-nums" style={{ fontSize: 12, fontFamily: 'monospace', color: '#a855f7' }}>{formatBytes(upload)}</span>
                   <button
                     type="button"
                     className="btn btn-xs"
@@ -953,6 +750,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                       padding: '3px 8px',
                       fontWeight: 600,
                     }}
+                    disabled={busyDirectHost !== null}
                     onClick={() => {
                       if (conns[0]) handleOneClickDirect(conns[0])
                     }}
@@ -978,11 +776,15 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
               <div className="table-responsive">
                 <table className="connections-table" style={{ fontSize: 12 }}>
                   <tbody>
-                    {conns.map((c) => {
+                    {conns.slice(0, PAGE).map((c) => {
                       const host = c.metadata?.host || c.metadata?.destinationIP || 'Неизвестно'
                       const chains = Array.isArray(c.chains) ? c.chains : []
                       const isProxy = chains.length > 0 && String(chains[0] || '').toUpperCase() !== 'DIRECT'
-                      const isForced = isHostAlreadyForced(host)
+                      const hostMeta = hostMetaMap.get(host)
+                      const isForced = hostMeta ? hostMeta.isForced : isHostAlreadyForced(host)
+                      const isDirect = hostMeta ? hostMeta.isDirect : isHostAlreadyDirect(host)
+                      const isIpHost = hostMeta ? hostMeta.isIp : parseHostPort(host).isIp
+                      const directKey = hostMeta ? hostMeta.directKey : ''
                       const net = (c.metadata?.network || 'TCP').toLowerCase()
                       return (
                         <tr key={c.id}>
@@ -999,12 +801,12 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                           <td style={{ width: 100 }}>
                             <span className="chain-badge">{c.chains?.[0] || 'DIRECT'}</span>
                           </td>
-                          <td className="traffic-cell down-color" style={{ width: 90 }}>{formatBytes(c.download)}</td>
-                          <td className="traffic-cell up-color" style={{ width: 90 }}>{formatBytes(c.upload)}</td>
+                          <td className="traffic-cell down-color tabular-nums" style={{ width: 90 }}>{formatBytes(c.download)}</td>
+                          <td className="traffic-cell up-color tabular-nums" style={{ width: 90 }}>{formatBytes(c.upload)}</td>
                           <td style={{ width: 130, textAlign: 'right' }}>
                             <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
                               {isProxy ? (
-                                isHostAlreadyDirect(host) ? (
+                                isDirect ? (
                                   <span
                                     className="badge-already-forced"
                                     style={{
@@ -1030,8 +832,8 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                                       fontSize: 10,
                                       fontWeight: 600,
                                     }}
-                                    disabled={parseHostPort(host).isIp}
-                                    title={parseHostPort(host).isIp ? 'Недоступно для IP-адреса без доменного имени' : 'Направить напрямую (Direct)'}
+                                    disabled={isIpHost || busyDirectHost === directKey}
+                                    title={isIpHost ? 'Недоступно для IP-адреса без доменного имени' : 'Направить напрямую (Direct)'}
                                     onClick={() => handleOneClickDirect(c)}
                                   >
                                     ⚡ Обход
@@ -1106,14 +908,18 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                 </tr>
               </thead>
               <tbody>
-                {sorted.map((c) => {
+                {visibleConnections.map((c) => {
                   const meta: Partial<ConnectionItem['metadata']> = c.metadata ?? {}
                   const host = meta.host || meta.destinationIP || 'Неизвестно'
                   const client = meta.sourceIP || '—'
                   const clientName = deviceNames[client]
                   const chains = Array.isArray(c.chains) ? c.chains : []
                   const chain = chains.length > 0 ? chains.join(' → ') : 'DIRECT'
-                  const isForced = isHostAlreadyForced(host)
+                  const hostMeta = hostMetaMap.get(host)
+                  const isForced = hostMeta ? hostMeta.isForced : isHostAlreadyForced(host)
+                  const isDirect = hostMeta ? hostMeta.isDirect : isHostAlreadyDirect(host)
+                  const isIpHost = hostMeta ? hostMeta.isIp : parseHostPort(host).isIp
+                  const directKey = hostMeta ? hostMeta.directKey : ''
                   const isProxy = chains.length > 0 && String(chains[0] ?? '').toUpperCase() !== 'DIRECT'
                   const net = String(meta.network || 'tcp')
                   const destPort = meta.destinationPort || '—'
@@ -1151,8 +957,8 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                           {c.rule}
                         </span>
                       </td>
-                      <td className="traffic-cell down-color">{formatBytes(c.download)}</td>
-                      <td className="traffic-cell up-color">{formatBytes(c.upload)}</td>
+                      <td className="traffic-cell down-color tabular-nums">{formatBytes(c.download)}</td>
+                      <td className="traffic-cell up-color tabular-nums">{formatBytes(c.upload)}</td>
                       <td style={{ textAlign: 'center' }}>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                           {isForced ? (
@@ -1170,7 +976,7 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                             </button>
                           )}
                           {isProxy && (
-                            isHostAlreadyDirect(host) ? (
+                            isDirect ? (
                               <span
                                 className="badge-already-forced"
                                 style={{
@@ -1198,8 +1004,8 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
                                   fontSize: 11,
                                   fontWeight: 600,
                                 }}
-                                disabled={parseHostPort(host).isIp}
-                                title={parseHostPort(host).isIp ? 'Недоступно для IP-адреса без доменного имени' : 'Направить домен в обход прокси (Direct)'}
+                                disabled={isIpHost || busyDirectHost === directKey}
+                                title={isIpHost ? 'Недоступно для IP-адреса без доменного имени' : 'Направить домен в обход прокси (Direct)'}
                                 onClick={() => handleOneClickDirect(c)}
                               >
                                 ⚡ В обход
@@ -1224,168 +1030,23 @@ export default function ConnectionsViewer({ notify }: ConnectionsViewerProps) {
               </tbody>
             </table>
           </div>
+          {sorted.length > limit && (
+            <div style={{ padding: '10px 12px', textAlign: 'center', borderTop: '1px solid var(--separator, rgba(255,255,255,0.06))' }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                data-testid="connections-show-more-btn"
+                onClick={() => setLimit((prev) => prev + PAGE)}
+              >
+                Показать ещё {Math.min(PAGE, sorted.length - limit)} (осталось {sorted.length - limit})
+              </button>
+            </div>
+          )}
         </div>
       )}
 
       {/* МОДАЛЬНОЕ ОКНО: «ЖЕСТКО ОТПРАВИТЬ СОЕДИНЕНИЕ В ПРОКСИ» */}
-      {modal.isOpen && (
-        <div className="modal-overlay" onClick={() => !modal.submitting && setModal((prev) => ({ ...prev, isOpen: false }))}>
-          <div className="modal force-proxy-modal" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <IconZap size={20} />
-                <h2 style={{ margin: 0, fontSize: 18 }}>Жестко отправить в прокси</h2>
-              </div>
-              <button
-                type="button"
-                className="btn btn-sm ghost"
-                disabled={modal.submitting}
-                onClick={() => setModal((prev) => ({ ...prev, isOpen: false }))}
-              >
-                ✕
-              </button>
-            </div>
-
-            <form onSubmit={handleForceProxySubmit} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {modal.rawHost && (
-                <div className="force-proxy-info-box">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                    <span className="muted small">Исходный хост:</span>
-                    <b style={{ fontFamily: 'monospace', fontSize: 13 }}>{modal.rawHost}</b>
-                  </div>
-                  {modal.clientIp && (
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <span className="muted small">Устройство клиента:</span>
-                      <span style={{ fontSize: 12.5 }}>
-                        {modal.clientName ? `${modal.clientName} (${modal.clientIp})` : modal.clientIp}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Выбор целевого домена */}
-              <div className="form-group" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <label style={{ fontSize: 13, fontWeight: 600 }}>Домен для перенаправления:</label>
-                {modal.rootDomain && modal.fullHost && modal.rootDomain !== modal.fullHost && (
-                  <div style={{ display: 'flex', gap: 8, marginBottom: 4 }}>
-                    <button
-                      type="button"
-                      className={`btn btn-xs ${modal.targetDomain === modal.rootDomain ? 'btn-primary' : 'btn-secondary'}`}
-                      onClick={() => setModal((prev) => ({ ...prev, targetDomain: modal.rootDomain }))}
-                    >
-                      Корневой: <b>{modal.rootDomain}</b> (рекомендуется)
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn btn-xs ${modal.targetDomain === modal.fullHost ? 'btn-primary' : 'btn-secondary'}`}
-                      onClick={() => setModal((prev) => ({ ...prev, targetDomain: modal.fullHost }))}
-                    >
-                      Точный: <b>{modal.fullHost}</b>
-                    </button>
-                  </div>
-                )}
-                <input
-                  type="text"
-                  className="input sm"
-                  style={{ fontFamily: 'Consolas, monospace', fontSize: 13.5 }}
-                  placeholder="например: discord.gg, googlevideo.com, habr.com"
-                  value={modal.targetDomain}
-                  onChange={(e) => setModal((prev) => ({ ...prev, targetDomain: e.target.value }))}
-                  required
-                />
-                <span className="muted small">
-                  Правило <code style={{ color: 'var(--accent)' }}>DOMAIN-SUFFIX</code> охватит указанный домен и все его поддомены.
-                </span>
-              </div>
-
-              {/* Область действия: Глобально или для конкретного устройства */}
-              <div className="form-group" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <label style={{ fontSize: 13, fontWeight: 600 }}>Область применения:</label>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <label className="radio-label" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                    <input
-                      type="radio"
-                      name="proxy_scope"
-                      value="global"
-                      checked={modal.scope === 'global'}
-                      onChange={() => setModal((prev) => ({ ...prev, scope: 'global' }))}
-                    />
-                      <div>
-                        <div style={{ fontWeight: 600, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <IconShield size={14} />
-                          Для всех устройств сети (Глобально)
-                        </div>
-                        <div className="muted small">
-                          Добавляет в «Принудительно через прокси», автоматически находит сопутствующие CDN и синхронизирует с ipset <code style={{ color: 'var(--accent)' }}>geo_override</code> ядра роутера.
-                        </div>
-                      </div>
-                    </label>
-
-                    {modal.clientIp && (
-                      <label className="radio-label" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                        <input
-                          type="radio"
-                          name="proxy_scope"
-                          value="device"
-                          checked={modal.scope === 'device'}
-                          onChange={() => setModal((prev) => ({ ...prev, scope: 'device' }))}
-                        />
-                        <div>
-                          <div style={{ fontWeight: 600, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                            <IconDevices size={14} />
-                            Только для устройства {modal.clientName ? `${modal.clientName} (${modal.clientIp})` : modal.clientIp}
-                          </div>
-                          <div className="muted small">
-                            Создает персональное правило перенаправления для этого клиента без влияния на другие домашние гаджеты.
-                          </div>
-                        </div>
-                      </label>
-                    )}
-                  </div>
-                </div>
-
-                {/* Чекбокс немедленного разрыва текущей сессии */}
-                {modal.connectionId && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <ToggleSwitch
-                      checked={modal.closeCurrent}
-                      onChange={(checked) => setModal((prev) => ({ ...prev, closeCurrent: checked }))}
-                      size="sm"
-                      label="Немедленно разорвать текущее соединение"
-                    />
-                    <span
-                      style={{ fontSize: 13, cursor: 'pointer' }}
-                      onClick={() => setModal((prev) => ({ ...prev, closeCurrent: !prev.closeCurrent }))}
-                    >
-                      Немедленно разорвать текущее соединение (чтобы трафик сразу пошёл через прокси)
-                    </span>
-                  </div>
-                )}
-
-                <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="btn sm secondary"
-                    disabled={modal.submitting}
-                    onClick={() => setModal((prev) => ({ ...prev, isOpen: false }))}
-                  >
-                    Отмена
-                  </button>
-                  <button
-                    type="submit"
-                    className="btn sm primary"
-                    disabled={modal.submitting || !modal.targetDomain.trim()}
-                    style={{ minWidth: 160, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
-                  >
-                    <IconCheck size={14} />
-                    {modal.submitting ? 'Применение...' : 'Отправить жестко в прокси'}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
+      <ForceProxyModal modal={modal} setModal={setModal} onSubmit={handleForceProxySubmit} />
     </div>
   )
 }

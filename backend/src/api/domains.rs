@@ -76,21 +76,30 @@ pub async fn set_domains(State(state): State<AppState>, Json(req): Json<DomainsR
         Ok(y) => y,
         Err(e) => return api_err(e),
     };
-    let mut new_yaml = match routing::apply_domain_rules_for_config(&yaml, tx.config(), &all_force) {
-        Ok(y) => y,
-        Err(e) => return api_err(e),
+    let strict_wl = tx.config().whitelist.enabled
+        && tx.config().whitelist.strategy == config::WhitelistStrategy::StrictXKeen;
+    let mut new_yaml = match routing::apply_zapret_hybrid_rules_with_force(&yaml, &tx.config().zapret, &all_force) {
+        Ok(with_zapret) => with_zapret,
+        Err(_) => yaml,
     };
-    if let Ok(with_zapret) = routing::apply_zapret_hybrid_rules_with_force(&new_yaml, &tx.config().zapret, &all_force) {
-        new_yaml = with_zapret;
-    }
-    if tx.config().whitelist.enabled
-        && tx.config().whitelist.strategy == config::WhitelistStrategy::StrictXKeen
-    {
-        new_yaml = match routing::apply_domain_rules_for_config(&new_yaml, tx.config(), &all_force) {
+    new_yaml = if strict_wl {
+        match routing::apply_domain_rules_with_priority_for_target(
+            &new_yaml,
+            &tx.config().direct_domains,
+            &all_force,
+            &tx.config().device_domain_rules,
+            true,
+            Some(routing::WHITELIST_GROUP_NAME),
+        ) {
             Ok(y) => y,
             Err(e) => return api_err(e),
-        };
-    }
+        }
+    } else {
+        match routing::apply_domain_rules_for_config(&new_yaml, tx.config(), &all_force) {
+            Ok(y) => y,
+            Err(e) => return api_err(e),
+        }
+    };
     if let Err(e) = tx.set_yaml(new_yaml) {
         return api_err(e);
     }
@@ -102,18 +111,12 @@ pub async fn set_domains(State(state): State<AppState>, Json(req): Json<DomainsR
 
     let (n_direct, n_force) = (tx.config().direct_domains.len(), tx.config().force_domains.len());
     let auto_cdns_list: Vec<String> = auto_cdns.into_iter().collect();
-    let cfg_for_override = tx.config().clone();
     let new_rev = calc_domains_revision(&tx.config().direct_domains, &tx.config().force_domains);
     drop(tx);
 
-    // AUDIT-083 (Instant Domain Save < 1s): синхронизацию geo_override выносим в фон,
-    // чтобы не блокировать HTTP-ответ сохранения доменов.
-    let cdns_bg = auto_cdns_list.clone();
-    tokio::spawn(async move {
-        if let Err(e) = crate::override_sync::sync_from_config(&cfg_for_override, &cdns_bg).await {
-            crate::log_w!("[OVERRIDE] Ошибка фоновой синхронизации geo_override: {e}");
-        }
-    });
+    // AUDIT-083 + Atomicity #12: сериализуем фоновый override_sync и перечитываем свежий
+    // cfg_snapshot уже внутри замка, чтобы более старый спавн не затёр новые правки доменов.
+    spawn_override_sync_latest(state.clone());
 
     api_ok(json!({
         "direct": n_direct,
@@ -227,15 +230,10 @@ pub async fn mutate_global_domain_rule(
     tx.set_yaml(new_yaml)?;
     tx.commit_and_reload().await?;
 
-    let cfg_for_override = tx.config().clone();
     drop(tx);
 
-    // Неблокирующая фоновая синхронизация geo_override (AUDIT-083)
-    tokio::spawn(async move {
-        if let Err(e) = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await {
-            crate::log_w!("[OVERRIDE] Ошибка фоновой синхронизации geo_override: {e}");
-        }
-    });
+    // Неблокирующая фоновая синхронизация geo_override по актуальному снапшоту (AUDIT-083, Atomicity #12)
+    spawn_override_sync_latest(state.clone());
 
     Ok(clean)
 }
@@ -346,15 +344,10 @@ pub async fn force_add_domain(
         return api_err(e);
     }
 
-    let cfg_for_override = tx.config().clone();
     drop(tx);
 
     if sync_override {
-        tokio::spawn(async move {
-            if let Err(e) = crate::override_sync::sync_from_config(&cfg_for_override, &[]).await {
-                crate::log_w!("[OVERRIDE] Ошибка фоновой синхронизации geo_override: {e}");
-            }
-        });
+        spawn_override_sync_latest(state.clone());
     }
 
     // Если передан ID конкретного соединения — закрываем его немедленно
@@ -480,18 +473,15 @@ pub async fn get_geo_info(State(state): State<AppState>) -> Response {
     }))
 }
 
-pub fn is_valid_connection_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id != "."
-        && !id.contains("..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
+use super::is_valid_connection_id;
 
-pub fn verify_sha256_sum(bytes: &[u8], sum_text: &str) -> Result<(), String> {
-    use sha2::Digest;
+pub const MIN_GEO_DB_BYTES: u64 = 1_000_000;
+pub const MAX_GEO_DB_BYTES: u64 = 32 * 1024 * 1024;
+
+static GEO_UPDATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+fn parse_expected_sha256(sum_text: &str) -> Result<String, String> {
     let expected = sum_text
         .split_whitespace()
         .next()
@@ -500,8 +490,15 @@ pub fn verify_sha256_sum(bytes: &[u8], sum_text: &str) -> Result<(), String> {
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Некорректный формат .sha256sum".to_string());
     }
+    Ok(expected.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+pub fn verify_sha256_sum(bytes: &[u8], sum_text: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let expected = parse_expected_sha256(sum_text)?;
     let actual = hex::encode(sha2::Sha256::digest(bytes));
-    if !actual.eq_ignore_ascii_case(expected) {
+    if !actual.eq_ignore_ascii_case(&expected) {
         return Err(format!(
             "Контрольная сумма SHA-256 не совпадает (ожидалось {}, получено {})",
             expected, actual
@@ -510,18 +507,95 @@ pub fn verify_sha256_sum(bytes: &[u8], sum_text: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn write_and_sync_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+/// Потоковая загрузка geo-базы напрямую на диск с лимитом размера и проверкой SHA-256 (BUG-110).
+/// Исключает буферизацию 25–30 МБ в RAM и удаляет временный файл при любой ошибке.
+pub async fn stream_response_to_file_verified(
+    mut resp: reqwest::Response,
+    dest_tmp: &std::path::Path,
+    min_bytes: u64,
+    max_bytes: u64,
+    sum_text: &str,
+) -> Result<u64, String> {
+    use sha2::Digest;
     use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::File::create(path)
+
+    let expected = parse_expected_sha256(sum_text)?;
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes {
+            return Err(format!(
+                "Размер файла ({} байт) превышает лимит ({} байт)",
+                cl, max_bytes
+            ));
+        }
+    }
+
+    let file = tokio::fs::File::create(dest_tmp)
         .await
-        .map_err(|e| format!("Ошибка создания {}: {}", path.display(), e))?;
-    file.write_all(bytes)
-        .await
-        .map_err(|e| format!("Ошибка записи {}: {}", path.display(), e))?;
-    file.sync_all()
-        .await
-        .map_err(|e| format!("Ошибка sync_all {}: {}", path.display(), e))?;
-    Ok(())
+        .map_err(|e| format!("Ошибка создания {}: {}", dest_tmp.display(), e))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut hasher = sha2::Sha256::new();
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                if total_bytes > max_bytes {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(dest_tmp).await;
+                    return Err(format!(
+                        "Превышен лимит размера geo-базы ({} байт)",
+                        max_bytes
+                    ));
+                }
+                hasher.update(&chunk);
+                if let Err(e) = writer.write_all(&chunk).await {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(dest_tmp).await;
+                    return Err(format!("Ошибка записи {}: {}", dest_tmp.display(), e));
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(writer);
+                let _ = tokio::fs::remove_file(dest_tmp).await;
+                return Err(format!("Ошибка потоковой загрузки: {}", e.without_url()));
+            }
+        }
+    }
+
+    if total_bytes < min_bytes {
+        drop(writer);
+        let _ = tokio::fs::remove_file(dest_tmp).await;
+        return Err(format!(
+            "Скачанный файл поврежден или имеет неверный размер ({} < {} байт)",
+            total_bytes, min_bytes
+        ));
+    }
+
+    if let Err(e) = writer.flush().await {
+        drop(writer);
+        let _ = tokio::fs::remove_file(dest_tmp).await;
+        return Err(format!("Ошибка flush {}: {}", dest_tmp.display(), e));
+    }
+    let file = writer.into_inner();
+    if let Err(e) = file.sync_all().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(dest_tmp).await;
+        return Err(format!("Ошибка sync_all {}: {}", dest_tmp.display(), e));
+    }
+    drop(file);
+
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(&expected) {
+        let _ = tokio::fs::remove_file(dest_tmp).await;
+        return Err(format!(
+            "Контрольная сумма SHA-256 не совпадает (ожидалось {}, получено {})",
+            expected, actual
+        ));
+    }
+
+    Ok(total_bytes)
 }
 
 async fn sync_parent_dir(dir: &std::path::Path) -> Result<(), String> {
@@ -545,8 +619,9 @@ async fn sync_parent_dir(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// POST /api/system/geo-update — загрузка актуальных GeoIP и GeoSite
+/// POST /api/system/geo-update — загрузка актуальных GeoIP и GeoSite (потоково, с лимитом RAM и блокировкой)
 pub async fn update_geo_databases(State(state): State<AppState>) -> Response {
+    let _geo_guard = GEO_UPDATE_LOCK.lock().await;
     let cfg = state.cfg_snapshot().await;
     let base_dir = std::path::Path::new(&cfg.mihomo.config_path)
         .parent()
@@ -570,15 +645,11 @@ pub async fn update_geo_databases(State(state): State<AppState>) -> Response {
         state.http.clone()
     };
 
-    let geoip_bytes = match client.get(geoip_url).send().await {
-        Ok(r) if r.status().is_success() => match r.bytes().await {
-            Ok(b) if b.len() > 1_000_000 => b,
-            _ => return api_err("Скачанный geoip.dat поврежден или имеет неверный размер (<1 МБ)"),
-        },
-        Err(e) => return api_err(format!("Ошибка загрузки geoip.dat: {}", e.without_url())),
-        Ok(r) => return api_err(format!("Ошибка сервера при загрузке geoip.dat: {}", r.status())),
-    };
+    let nonce = format!("{}.{}", std::process::id(), crate::auth::random_hex(6));
+    let tmp_geoip = base_dir.join(format!("geoip.dat.tmp.{nonce}"));
+    let tmp_geosite = base_dir.join(format!("geosite.dat.tmp.{nonce}"));
 
+    // 1. GeoIP: сначала контрольная сумма, затем потоковая запись во временный файл с проверкой SHA-256
     let geoip_sha_text = match client.get(geoip_sha_url).send().await {
         Ok(r) if r.status().is_success() => match r.text().await {
             Ok(t) => t,
@@ -587,68 +658,157 @@ pub async fn update_geo_databases(State(state): State<AppState>) -> Response {
         Err(e) => return api_err(format!("Ошибка загрузки geoip.dat.sha256sum: {}", e.without_url())),
         Ok(r) => return api_err(format!("Ошибка сервера при загрузке geoip.dat.sha256sum: {}", r.status())),
     };
-    if let Err(e) = verify_sha256_sum(&geoip_bytes, &geoip_sha_text) {
-        return api_err(format!("Проверка geoip.dat: {}", e));
-    }
-
-    let geosite_bytes = match client.get(geosite_url).send().await {
-        Ok(r) if r.status().is_success() => match r.bytes().await {
-            Ok(b) if b.len() > 1_000_000 => b,
-            _ => return api_err("Скачанный geosite.dat поврежден или имеет неверный размер (<1 МБ)"),
-        },
-        Err(e) => return api_err(format!("Ошибка загрузки geosite.dat: {}", e.without_url())),
-        Ok(r) => return api_err(format!("Ошибка сервера при загрузке geosite.dat: {}", r.status())),
+    let geoip_resp = match client.get(geoip_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Err(e) => return api_err(format!("Ошибка загрузки geoip.dat: {}", e.without_url())),
+        Ok(r) => return api_err(format!("Ошибка сервера при загрузке geoip.dat: {}", r.status())),
+    };
+    let geoip_size = match stream_response_to_file_verified(
+        geoip_resp,
+        &tmp_geoip,
+        MIN_GEO_DB_BYTES,
+        MAX_GEO_DB_BYTES,
+        &geoip_sha_text,
+    )
+    .await
+    {
+        Ok(sz) => sz,
+        Err(e) => return api_err(format!("Проверка geoip.dat: {}", e)),
     };
 
+    // 2. GeoSite: последовательно (без пикового удвоения RAM)
     let geosite_sha_text = match client.get(geosite_sha_url).send().await {
         Ok(r) if r.status().is_success() => match r.text().await {
             Ok(t) => t,
-            Err(e) => return api_err(format!("Ошибка чтения geosite.dat.sha256sum: {}", e.without_url())),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_geoip).await;
+                return api_err(format!("Ошибка чтения geosite.dat.sha256sum: {}", e.without_url()));
+            }
         },
-        Err(e) => return api_err(format!("Ошибка загрузки geosite.dat.sha256sum: {}", e.without_url())),
-        Ok(r) => return api_err(format!("Ошибка сервера при загрузке geosite.dat.sha256sum: {}", r.status())),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_geoip).await;
+            return api_err(format!("Ошибка загрузки geosite.dat.sha256sum: {}", e.without_url()));
+        }
+        Ok(r) => {
+            let _ = tokio::fs::remove_file(&tmp_geoip).await;
+            return api_err(format!("Ошибка сервера при загрузке geosite.dat.sha256sum: {}", r.status()));
+        }
     };
-    if let Err(e) = verify_sha256_sum(&geosite_bytes, &geosite_sha_text) {
-        return api_err(format!("Проверка geosite.dat: {}", e));
-    }
+    let geosite_resp = match client.get(geosite_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_geoip).await;
+            return api_err(format!("Ошибка загрузки geosite.dat: {}", e.without_url()));
+        }
+        Ok(r) => {
+            let _ = tokio::fs::remove_file(&tmp_geoip).await;
+            return api_err(format!("Ошибка сервера при загрузке geosite.dat: {}", r.status()));
+        }
+    };
+    let geosite_size = match stream_response_to_file_verified(
+        geosite_resp,
+        &tmp_geosite,
+        MIN_GEO_DB_BYTES,
+        MAX_GEO_DB_BYTES,
+        &geosite_sha_text,
+    )
+    .await
+    {
+        Ok(sz) => sz,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_geoip).await;
+            return api_err(format!("Проверка geosite.dat: {}", e));
+        }
+    };
 
     let geoip_path = base_dir.join("geoip.dat");
     let geosite_path = base_dir.join("geosite.dat");
 
-    let tmp_geoip = base_dir.join("geoip.dat.tmp");
-    let tmp_geosite = base_dir.join("geosite.dat.tmp");
-
-    if let Err(e) = write_and_sync_file(&tmp_geoip, &geoip_bytes).await {
-        let _ = tokio::fs::remove_file(&tmp_geoip).await;
+    if let Err(e) = atomic_swap_geo_pair(&tmp_geoip, &geoip_path, &tmp_geosite, &geosite_path, &nonce).await {
         return api_err(e);
-    }
-    if let Err(e) = write_and_sync_file(&tmp_geosite, &geosite_bytes).await {
-        let _ = tokio::fs::remove_file(&tmp_geoip).await;
-        let _ = tokio::fs::remove_file(&tmp_geosite).await;
-        return api_err(e);
-    }
-
-    if let Err(e) = tokio::fs::rename(&tmp_geoip, &geoip_path).await {
-        let _ = tokio::fs::remove_file(&tmp_geoip).await;
-        let _ = tokio::fs::remove_file(&tmp_geosite).await;
-        return api_err(format!("Ошибка обновления geoip.dat: {}", e));
-    }
-    if let Err(e) = tokio::fs::rename(&tmp_geosite, &geosite_path).await {
-        let _ = tokio::fs::remove_file(&tmp_geosite).await;
-        return api_err(format!("Ошибка обновления geosite.dat: {}", e));
     }
     if let Err(e) = sync_parent_dir(base_dir).await {
         return api_err(e);
     }
 
-    let _ = mihomo::reload_config(&state.http, &cfg).await;
+    // Atomicity #12: сериализуем reload Mihomo под routing_lock, чтобы не гоняться с ConfigTx
+    let reload_res = {
+        let _routing_guard = state.routing_lock.lock().await;
+        let fresh_cfg = state.cfg_snapshot().await;
+        mihomo::reload_config(&state.http, &fresh_cfg).await
+    };
+    if let Err(e) = reload_res {
+        return api_err(format!("Базы GeoIP/GeoSite обновлены, но reload Mihomo не удался: {e}"));
+    }
 
     api_ok(json!({
         "success": true,
-        "geoip_size": geoip_bytes.len(),
-        "geosite_size": geosite_bytes.len(),
+        "geoip_size": geoip_size,
+        "geosite_size": geosite_size,
         "updated_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
     }))
+}
+
+/// Atomicity #12: сериализация фоновых задач `override_sync`, чтобы чтение актуального `cfg_snapshot()`
+/// и запись `geo_override` не перетирали более свежие изменения доменов устаревшим снапшотом.
+static OVERRIDE_BG_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn spawn_override_sync_latest(state: AppState) {
+    tokio::spawn(async move {
+        let _guard = OVERRIDE_BG_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+        let latest_cfg = state.cfg_snapshot().await;
+        let cdns_bg: Vec<String> = crate::cdn_discovery::expand_bundles(&latest_cfg.force_domains)
+            .into_iter()
+            .collect();
+        if let Err(e) = crate::override_sync::sync_from_config(&latest_cfg, &cdns_bg).await {
+            crate::log_w!("[OVERRIDE] Ошибка фоновой синхронизации geo_override: {e}");
+        }
+    });
+}
+
+/// Atomicity #12: парная подмена geoip.dat + geosite.dat с откатом geoip.dat из резервной копии
+/// при сбое переименования geosite.dat.
+async fn atomic_swap_geo_pair(
+    tmp_geoip: &std::path::Path,
+    geoip_path: &std::path::Path,
+    tmp_geosite: &std::path::Path,
+    geosite_path: &std::path::Path,
+    nonce: &str,
+) -> Result<(), String> {
+    let geoip_bak = geoip_path.with_file_name(format!("geoip.dat.bak.{nonce}"));
+    let had_prev_geoip = geoip_path.exists();
+    if had_prev_geoip {
+        if let Err(e) = tokio::fs::rename(geoip_path, &geoip_bak).await {
+            let _ = tokio::fs::remove_file(tmp_geoip).await;
+            let _ = tokio::fs::remove_file(tmp_geosite).await;
+            return Err(format!("Ошибка резервного копирования geoip.dat: {e}"));
+        }
+    }
+
+    if let Err(e) = tokio::fs::rename(tmp_geoip, geoip_path).await {
+        if had_prev_geoip {
+            let _ = tokio::fs::rename(&geoip_bak, geoip_path).await;
+        }
+        let _ = tokio::fs::remove_file(tmp_geoip).await;
+        let _ = tokio::fs::remove_file(tmp_geosite).await;
+        return Err(format!("Ошибка обновления geoip.dat: {e}"));
+    }
+
+    if let Err(e) = tokio::fs::rename(tmp_geosite, geosite_path).await {
+        // Откатываем geoip.dat к прежней версии при частичном сбое
+        if had_prev_geoip {
+            let _ = tokio::fs::rename(&geoip_bak, geoip_path).await;
+        } else {
+            let _ = tokio::fs::remove_file(geoip_path).await;
+        }
+        let _ = tokio::fs::remove_file(tmp_geosite).await;
+        return Err(format!("Ошибка обновления geosite.dat (geoip.dat откатан): {e}"));
+    }
+
+    if had_prev_geoip {
+        let _ = tokio::fs::remove_file(&geoip_bak).await;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -749,6 +909,121 @@ mod tests {
 
         // Invalid domain is rejected
         assert!(apply_domain_rule_mutation(&mut cfg, "not a domain!!", DomainRuleAction::AddForce).is_err());
+    }
+
+    #[tokio::test]
+    async fn regression_bug_110_stream_geo_db_enforces_max_bytes_and_preserves_existing() {
+        use sha2::Digest;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xkeen_bug110_geo_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing_dat = dir.join("geoip.dat");
+        std::fs::write(&existing_dat, b"original-good-geoip").unwrap();
+
+        let big_payload = vec![b'A'; 4096];
+        let small_payload = b"valid-streamed-geoip-payload".to_vec();
+        let small_sha = hex::encode(sha2::Sha256::digest(&small_payload));
+        let big_sha = hex::encode(sha2::Sha256::digest(&big_payload));
+
+        let app = axum::Router::new()
+            .route(
+                "/big",
+                axum::routing::get({
+                    let p = big_payload.clone();
+                    move || {
+                        let p = p.clone();
+                        async move { p }
+                    }
+                }),
+            )
+            .route(
+                "/ok",
+                axum::routing::get({
+                    let p = small_payload.clone();
+                    move || {
+                        let p = p.clone();
+                        async move { p }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Oversized response must fail and clean up temp file without touching existing .dat
+        let tmp_over = dir.join("geoip.dat.tmp.over");
+        let resp_over = client.get(format!("http://127.0.0.1:{port}/big")).send().await.unwrap();
+        let err = stream_response_to_file_verified(resp_over, &tmp_over, 8, 1024, &big_sha)
+            .await
+            .expect_err("oversized geo response must fail");
+        assert!(err.contains("лимит"), "unexpected error: {err}");
+        assert!(!tmp_over.exists(), "temp file must be removed on size limit failure");
+        assert_eq!(std::fs::read(&existing_dat).unwrap(), b"original-good-geoip");
+
+        // 2. Mismatched SHA-256 must fail and remove temp file
+        let tmp_bad_sha = dir.join("geoip.dat.tmp.badsha");
+        let resp_bad = client.get(format!("http://127.0.0.1:{port}/ok")).send().await.unwrap();
+        let wrong_sha = "0".repeat(64);
+        assert!(
+            stream_response_to_file_verified(resp_bad, &tmp_bad_sha, 8, 1024, &wrong_sha)
+                .await
+                .is_err()
+        );
+        assert!(!tmp_bad_sha.exists(), "temp file must be removed on SHA-256 mismatch");
+
+        // 3. Valid streamed payload with matching SHA-256 succeeds
+        let tmp_ok = dir.join("geoip.dat.tmp.ok");
+        let resp_ok = client.get(format!("http://127.0.0.1:{port}/ok")).send().await.unwrap();
+        let written = stream_response_to_file_verified(resp_ok, &tmp_ok, 8, 1024, &small_sha)
+            .await
+            .expect("valid streamed geo payload must succeed");
+        assert_eq!(written, small_payload.len() as u64);
+        assert_eq!(std::fs::read(&tmp_ok).unwrap(), small_payload);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_atomicity_12_atomic_swap_geo_pair_rolls_back_geoip_on_geosite_failure() {
+        let dir = std::env::temp_dir().join(format!("xkeen-geo-swap-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let geoip_path = dir.join("geoip.dat");
+        let geosite_path = dir.join("geosite.dat");
+        let tmp_geoip = dir.join("geoip.dat.tmp.1");
+        let missing_tmp_geosite = dir.join("geosite.dat.tmp.missing");
+
+        std::fs::write(&geoip_path, b"OLD_GEOIP").unwrap();
+        std::fs::write(&geosite_path, b"OLD_GEOSITE").unwrap();
+        std::fs::write(&tmp_geoip, b"NEW_GEOIP").unwrap();
+
+        let err = atomic_swap_geo_pair(&tmp_geoip, &geoip_path, &missing_tmp_geosite, &geosite_path, "1")
+            .await
+            .expect_err("missing tmp_geosite must fail swap and roll back geoip");
+        assert!(err.contains("откатан"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&geoip_path).unwrap(), b"OLD_GEOIP", "geoip.dat must be restored on geosite rename failure");
+        assert_eq!(std::fs::read(&geosite_path).unwrap(), b"OLD_GEOSITE");
+
+        // Now verify happy path cleans up backup
+        std::fs::write(&tmp_geoip, b"NEW_GEOIP_2").unwrap();
+        let tmp_geosite = dir.join("geosite.dat.tmp.2");
+        std::fs::write(&tmp_geosite, b"NEW_GEOSITE_2").unwrap();
+        atomic_swap_geo_pair(&tmp_geoip, &geoip_path, &tmp_geosite, &geosite_path, "2")
+            .await
+            .expect("valid geo swap must succeed");
+        assert_eq!(std::fs::read(&geoip_path).unwrap(), b"NEW_GEOIP_2");
+        assert_eq!(std::fs::read(&geosite_path).unwrap(), b"NEW_GEOSITE_2");
+        assert!(!dir.join("geoip.dat.bak.2").exists(), "backup must be cleaned up on success");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

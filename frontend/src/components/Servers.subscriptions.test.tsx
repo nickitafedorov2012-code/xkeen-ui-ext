@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act } from 'react'
+import { act, type ComponentProps } from 'react'
 import { createRoot } from 'react-dom/client'
 import Servers from './Servers'
 import ShareNodeModal from './ShareNodeModal'
@@ -262,19 +262,39 @@ describe('subscription controls', () => {
     const root = createRoot(container)
     try {
       await act(async () => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const props: any = {
+        const props: ComponentProps<typeof SubscriptionsModal> = {
           providersOpen: true,
           setProvidersOpen: vi.fn(),
           providers: [],
           providersLoading: false,
           providersLoaded: true,
           providersError: false,
+          confirmDeleteSub: null,
+          setConfirmDeleteSub: vi.fn(),
+          deletingSub: false,
+          editingAliases: {},
+          setEditingAliases: vi.fn(),
+          togglingProvider: null,
+          updatingProvider: null,
+          updatingAllProviders: false,
+          urlVisibility: {},
+          setUrlVisibility: vi.fn(),
+          copiedUrlId: null,
+          editingProviderNameId: null,
+          setEditingProviderNameId: vi.fn(),
+          editingHwidId: null,
+          setEditingHwidId: vi.fn(),
+          hwidInput: '',
+          setHwidInput: vi.fn(),
+          copiedHwidId: null,
+          savingHwidId: null,
           addingSub: false,
           providerColorMap: new Map(),
           togglingWhitelistSub: null,
           newSubOpen: false,
           setNewSubOpen: vi.fn(),
+          newSubId: '',
+          setNewSubId: vi.fn(),
           newSubName: '',
           setNewSubName: vi.fn(),
           newSubUrl: '',

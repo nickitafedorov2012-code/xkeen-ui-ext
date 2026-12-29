@@ -23,9 +23,6 @@ export function validateEndpointData(cleanPath: string, data: unknown): void {
   if (data === undefined) {
     throw new Error(`Эндпоинт /api/${base} вернул некорректный ответ (отсутствует поле data)`)
   }
-  if (data === null) {
-    return
-  }
   if (base === 'config-files/read') {
     if (!isRecord(data) || typeof data.content !== 'string') {
       throw new Error(`Некорректная структура данных в ответе /api/${base}: отсутствует обязательное поле content`)
@@ -124,7 +121,7 @@ async function apiFetch<T>(path: string, options: RequestInit & { timeoutMs?: nu
       if (res.status === 204) {
         return {} as T
       }
-      const ct = res.headers?.get?.('content-type') || ''
+      const ct = (res.headers?.get?.('content-type') || '').toLowerCase()
       if (ct && !ct.includes('application/json') && !ct.includes('text/json')) {
         if (res.ok) {
           throw new Error(`Эндпоинт /api/${cleanPath} недоступен на текущей версии бэкенда`)
@@ -178,8 +175,14 @@ async function apiFetch<T>(path: string, options: RequestInit & { timeoutMs?: nu
   return run
 }
 
-export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
-  return apiFetch<T>(path, signal ? { signal } : undefined)
+export async function apiGet<T>(path: string, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
+  if (!signal && timeoutMs === undefined) {
+    return apiFetch<T>(path)
+  }
+  return apiFetch<T>(path, {
+    ...(signal ? { signal } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  })
 }
 
 export async function apiPost<T>(
@@ -197,20 +200,60 @@ export async function apiPost<T>(
   })
 }
 
-export async function apiPut<T>(path: string, body: unknown): Promise<T> {
+export async function apiPut<T>(
+  path: string,
+  body: unknown,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<T> {
   return apiFetch<T>(path, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   })
 }
 
-export async function apiDelete<T>(path: string, body?: unknown): Promise<T> {
+export async function apiDelete<T>(
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<T> {
   return apiFetch<T>(path, {
     method: 'DELETE',
-    headers: { 'Content-Type': 'application/json' },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    ...(body !== undefined
+      ? {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }
+      : {}),
+    ...(signal ? { signal } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   })
+}
+
+const mutationQueues = new Map<string, Promise<unknown>>()
+
+/**
+ * Сериализует мутации для одного логического ключа ресурса (например, `settings:failover`),
+ * чтобы быстрые последовательные клики (true -> false -> true) выполнялись строго в порядке нажатий
+ * и не могли разрешиться на сервере в обратном порядке.
+ */
+export function enqueueApiMutation<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const prev = mutationQueues.get(key) ?? Promise.resolve()
+  const run = prev.then(() => task(), () => task())
+  const tracked = run.then(
+    () => undefined,
+    () => undefined,
+  ).finally(() => {
+    if (mutationQueues.get(key) === tracked) {
+      mutationQueues.delete(key)
+    }
+  })
+  mutationQueues.set(key, tracked)
+  return run
 }
 
 /**
@@ -272,7 +315,9 @@ export function detectWhitelistServers(
  */
 export async function applyDetectedWhitelistServers(
   serverIds: string[],
-  providerIds: string[]
+  providerIds: string[],
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<{ whitelist_servers: string[]; whitelist_providers: string[] }> {
   let resServers: string[] = []
   let resProviders: string[] = []
@@ -282,7 +327,9 @@ export async function applyDetectedWhitelistServers(
     const srvRes = await apiPost<{ whitelist_servers: string[]; whitelist_providers: string[] }>(
       'servers/whitelist',
       // Баг 98: найденные узлы добавляются к ручным пометкам, а не заменяют их
-      { add_servers: serverIds }
+      { add_servers: serverIds },
+      signal,
+      timeoutMs,
     )
     resServers = srvRes.whitelist_servers || serverIds
     if (srvRes.whitelist_providers) resProviders = srvRes.whitelist_providers
@@ -291,7 +338,9 @@ export async function applyDetectedWhitelistServers(
   if (providerIds.length > 0) {
     const provRes = await apiPost<{ whitelist_servers: string[]; whitelist_providers: string[] }>(
       'whitelist/providers',
-      { add_providers: providerIds }
+      { add_providers: providerIds },
+      signal,
+      timeoutMs,
     )
     resProviders = provRes.whitelist_providers || providerIds
     if (provRes.whitelist_servers) resServers = provRes.whitelist_servers
@@ -304,61 +353,88 @@ export async function applyDetectedWhitelistServers(
 // VK-туннель (VK-turn) API
 // ============================================================================
 
-export async function getVkTurnStatus(): Promise<import('./types').VkTurnStatus> {
-  return apiGet<import('./types').VkTurnStatus>('vkturn/status')
+export async function getVkTurnStatus(
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<import('./types').VkTurnStatus> {
+  return apiGet<import('./types').VkTurnStatus>('vkturn/status', signal, timeoutMs)
 }
 
-export async function getVkTurnLogs(): Promise<{ lines: string[] }> {
-  return apiGet<{ lines: string[] }>('vkturn/logs')
+export async function getVkTurnLogs(
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{ lines: string[] }> {
+  return apiGet<{ lines: string[] }>('vkturn/logs', signal, timeoutMs)
 }
 
-export async function decryptCsqttProfile(link: string): Promise<{ link: string }> {
-  return apiPost<{ link: string }>('vkturn/decrypt-profile', { link })
+export async function decryptCsqttProfile(
+  link: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{ link: string }> {
+  return apiPost<{ link: string }>('vkturn/decrypt-profile', { link }, signal, timeoutMs)
 }
 
 export async function saveVkTurnConfig(
-  payload: import('./types').VkTurnConfigPayload
+  payload: import('./types').VkTurnConfigPayload,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<{ success: boolean; message?: string }> {
-  return apiPost<{ success: boolean; message?: string }>('vkturn/config', payload)
+  return apiPost<{ success: boolean; message?: string }>('vkturn/config', payload, signal, timeoutMs)
 }
 
 export async function vkTurnAction(
-  action: string
+  action: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<import('./types').VkTurnActionResponse> {
-  return apiPost<import('./types').VkTurnActionResponse>('vkturn/action', { action })
+  return apiPost<import('./types').VkTurnActionResponse>('vkturn/action', { action }, signal, timeoutMs)
 }
 
-export async function saveVkTurnAuth(payload: {
-  token?: string
-  access_token?: string
-  url?: string
-  user_id?: number
-  auth_mode?: string
-}): Promise<{ success: boolean; user_id?: number; user_name?: string; message?: string }> {
+export async function saveVkTurnAuth(
+  payload: {
+    token?: string
+    access_token?: string
+    url?: string
+    user_id?: number
+    auth_mode?: string
+  },
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{ success: boolean; user_id?: number; user_name?: string; message?: string }> {
   return apiPost<{ success: boolean; user_id?: number; user_name?: string; message?: string }>(
     'vkturn/auth/save',
-    payload
+    payload,
+    signal,
+    timeoutMs,
   )
 }
 
-export async function logoutVkTurnAuth(): Promise<{ success: boolean; message?: string }> {
-  return apiPost<{ success: boolean; message?: string }>('vkturn/auth/logout', {})
+export async function logoutVkTurnAuth(
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{ success: boolean; message?: string }> {
+  return apiPost<{ success: boolean; message?: string }>('vkturn/auth/logout', {}, signal, timeoutMs)
 }
 
-export async function saveVkTurnProfile(payload: {
-  id?: string
-  name?: string
-  csqtt_link?: string
-  peer?: string
-  password?: string
-  power?: number
-  threads_limit?: number
-  token?: string
-  select?: boolean
-  apply_hashes?: boolean
-  auto_connect?: boolean
-  cert_fingerprint?: string
-}): Promise<{
+export async function saveVkTurnProfile(
+  payload: {
+    id?: string
+    name?: string
+    csqtt_link?: string
+    peer?: string
+    password?: string
+    power?: number
+    threads_limit?: number
+    token?: string
+    select?: boolean
+    apply_hashes?: boolean
+    auto_connect?: boolean
+    cert_fingerprint?: string
+  },
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{
   success: boolean
   profile?: import('./types').VkTurnProfile
   active_profile_id?: string
@@ -366,65 +442,84 @@ export async function saveVkTurnProfile(payload: {
   auto_start_hint?: string | null
   message?: string
 }> {
-  return apiPost('vkturn/profiles', payload)
+  return apiPost('vkturn/profiles', payload, signal, timeoutMs)
 }
 
 export async function selectVkTurnProfile(
-  id: string
+  id: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<{ success: boolean; active_profile_id?: string; message?: string }> {
-  return apiPost('vkturn/profiles/select', { id })
+  return apiPost('vkturn/profiles/select', { id }, signal, timeoutMs)
 }
 
 export async function deleteVkTurnProfile(
-  id: string
+  id: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<{ success: boolean; active_switched?: boolean; stopped_no_profiles?: boolean; message?: string }> {
-  return apiDelete(`vkturn/profiles/${encodeURIComponent(id)}`)
+  return apiDelete(`vkturn/profiles/${encodeURIComponent(id)}`, undefined, signal, timeoutMs)
 }
 
-export async function importVkTurnSubscription(payload: {
-  url: string
-  auto_apply_hashes?: boolean
-  auto_connect?: boolean
-}): Promise<{
+export async function importVkTurnSubscription(
+  payload: {
+    url: string
+    auto_apply_hashes?: boolean
+    auto_connect?: boolean
+  },
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{
   success: boolean
   summary?: import('./types').VkTurnSubscriptionSummary
   auto_started?: boolean
   auto_start_hint?: string | null
   message?: string
 }> {
-  return apiPost('vkturn/subscriptions/import', payload)
+  return apiPost('vkturn/subscriptions/import', payload, signal, timeoutMs)
 }
 
 export async function refreshVkTurnSubscription(
-  id: string
+  id: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<{
   success: boolean
   summaries?: import('./types').VkTurnSubscriptionSummary[]
   errors?: Array<{ id: string; title: string; error: string }>
   message?: string
 }> {
-  return apiPost(`vkturn/subscriptions/${encodeURIComponent(id)}/refresh`, {})
+  return apiPost(`vkturn/subscriptions/${encodeURIComponent(id)}/refresh`, {}, signal, timeoutMs)
 }
 
 export async function deleteVkTurnSubscription(
-  id: string
+  id: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<{
   success: boolean
   summary?: { removed_nodes: number; active_switched: boolean; stopped_no_profiles: boolean }
   message?: string
 }> {
-  return apiDelete(`vkturn/subscriptions/${encodeURIComponent(id)}`)
+  return apiDelete(`vkturn/subscriptions/${encodeURIComponent(id)}`, undefined, signal, timeoutMs)
 }
 
-export async function resetVkTurnDeviceId(): Promise<{
+export async function resetVkTurnDeviceId(
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{
   success: boolean
   device_id?: string
   message?: string
 }> {
-  return apiPost('vkturn/device-id/reset', {})
+  return apiPost('vkturn/device-id/reset', {}, signal, timeoutMs)
 }
 
-export async function checkVkTurnLinks(links?: string[]): Promise<{
+export async function checkVkTurnLinks(
+  links?: string[],
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{
   success: boolean
   ok: boolean
   valid_count: number
@@ -433,7 +528,7 @@ export async function checkVkTurnLinks(links?: string[]): Promise<{
   total: number
   message?: string
 }> {
-  return apiPost('vkturn/check-links', links ? { links } : {})
+  return apiPost('vkturn/check-links', links ? { links } : {}, signal, timeoutMs)
 }
 
 export interface VkTurnSubnetProbeResult {
@@ -445,11 +540,14 @@ export interface VkTurnSubnetProbeResult {
   rtt_ms: number | null
 }
 
-export async function testVkTurnSubnets(): Promise<{
+export async function testVkTurnSubnets(
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<{
   success: boolean
   best_subnet_id?: string | null
   results: VkTurnSubnetProbeResult[]
 }> {
-  return apiPost('vkturn/test-subnets', {})
+  return apiPost('vkturn/test-subnets', {}, signal, timeoutMs)
 }
 

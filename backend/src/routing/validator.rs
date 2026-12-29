@@ -93,6 +93,17 @@ pub fn ip_key_from_group(gname: &str) -> Option<String> {
         return Some(cand);
     }
     if token.contains('_') {
+        // BUG-139: IPv6 CIDR (например `2001_db8__1_64` -> `2001:db8::1/64`)
+        if let Some((addr_part, pref_part)) = token.rsplit_once('_') {
+            if let Ok(pref) = pref_part.parse::<u8>() {
+                if pref <= 128 {
+                    let v6_cand = addr_part.replace('_', ":");
+                    if v6_cand.parse::<std::net::Ipv6Addr>().is_ok() {
+                        return Some(format!("{v6_cand}/{pref}"));
+                    }
+                }
+            }
+        }
         Some(token.replace('_', ":"))
     } else {
         None
@@ -284,6 +295,9 @@ pub fn add_provider_to_yaml_full(
     if id.is_empty() || url.is_empty() {
         return Err("ID подписки и URL не могут быть пустыми".into());
     }
+    if !crate::config::is_valid_provider_id(id) {
+        return Err(format!("Некорректный ID подписки '{id}'"));
+    }
 
     // ID подписки и URL не могут содержать переводы строк, кавычки или запятые.
     let forbidden_chars = ['\r', '\n', '"', '\'', ','];
@@ -381,6 +395,9 @@ pub fn add_file_provider_to_yaml(
     if id.is_empty() || file_path.is_empty() {
         return Err("ID подписки и путь к файлу не могут быть пустыми".into());
     }
+    if !crate::config::is_valid_provider_id(id) {
+        return Err(format!("Некорректный ID подписки '{id}'"));
+    }
 
     let existing = parse_provider_names(yaml);
     if existing.iter().any(|p| p.eq_ignore_ascii_case(id)) {
@@ -388,6 +405,7 @@ pub fn add_file_provider_to_yaml(
     }
 
     let hc_url = health_check_url.unwrap_or(PROVIDER_HEALTH_CHECK_URL).trim();
+    validate_provider_health_check_url(hc_url)?;
     let hc_interval = health_check_interval.unwrap_or(PROVIDER_HEALTH_CHECK_INTERVAL_SECS);
 
     let forbidden_chars = ['\r', '\n', '"', '\'', ','];
@@ -1134,13 +1152,20 @@ pub fn add_service_file_provider_to_yaml(yaml: &str, id: &str, file_path: &str) 
     if id.is_empty() || file_path.is_empty() {
         return Err("ID провайдера и путь к файлу не могут быть пустыми".into());
     }
+    if !crate::config::is_valid_provider_id(id) {
+        return Err(format!("Некорректный ID провайдера '{id}'"));
+    }
+    if file_path.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+        return Err("Путь к файлу провайдера содержит недопустимые управляющие символы".into());
+    }
     if parse_provider_names(yaml).iter().any(|p| p.eq_ignore_ascii_case(id)) {
         return Ok(yaml.to_string());
     }
+    let quoted_path = crate::subscription_parser::yaml_quote(file_path);
     let is_crlf = yaml.contains("\r\n");
     let eol = if is_crlf { "\r\n" } else { "\n" };
     let new_block = format!(
-        "  {id}:\n    type: file\n    path: \"{file_path}\"\n    health-check:\n      enable: false\n    override:\n      udp: true\n      tfo: false"
+        "  {id}:\n    type: file\n    path: {quoted_path}\n    health-check:\n      enable: false\n    override:\n      udp: true\n      tfo: false"
     );
     let new_block_formatted = if is_crlf { new_block.replace('\n', "\r\n") } else { new_block };
     let mut out = Vec::new();
@@ -1254,7 +1279,20 @@ pub fn delete_provider_from_yaml(yaml: &str, id: &str) -> Result<String, String>
     let mut in_providers = false;
     let mut skipping_target = false;
     let mut in_use_block = false;
-    let mut use_indent = 0;
+    let mut use_indent = 0usize;
+    let mut use_header_idx: Option<usize> = None;
+    let mut use_kept_items = 0usize;
+
+    let finalize_empty_use = |out: &mut Vec<String>, header_idx: &mut Option<usize>, kept: &mut usize| {
+        // BUG-139: не оставляем пустой `use:` (иначе Mihomo падает при валидации группы);
+        // убираем пустой заголовок `use:`.
+        if let Some(idx) = header_idx.take() {
+            if *kept == 0 && idx < out.len() {
+                out.remove(idx);
+            }
+        }
+        *kept = 0;
+    };
 
     for line in yaml.lines() {
         let trimmed = line.trim();
@@ -1262,9 +1300,12 @@ pub fn delete_provider_from_yaml(yaml: &str, id: &str) -> Result<String, String>
 
         // Отслеживаем вход в proxy-providers
         if line.trim_end() == "proxy-providers:" {
+            if in_use_block {
+                finalize_empty_use(&mut out, &mut use_header_idx, &mut use_kept_items);
+                in_use_block = false;
+            }
             in_providers = true;
             skipping_target = false;
-            in_use_block = false;
             out.push(line.to_string());
             continue;
         }
@@ -1292,10 +1333,16 @@ pub fn delete_provider_from_yaml(yaml: &str, id: &str) -> Result<String, String>
 
         // Отслеживаем блок use: внутри proxy-groups
         if trimmed == "use:" || trimmed.starts_with("use: ") {
+            if in_use_block {
+                finalize_empty_use(&mut out, &mut use_header_idx, &mut use_kept_items);
+                in_use_block = false;
+            }
             let indent = line.len() - line.trim_start().len();
             if trimmed == "use:" {
                 in_use_block = true;
                 use_indent = indent;
+                use_header_idx = Some(out.len());
+                use_kept_items = 0;
                 out.push(line.to_string());
                 continue;
             } else {
@@ -1308,11 +1355,14 @@ pub fn delete_provider_from_yaml(yaml: &str, id: &str) -> Result<String, String>
                         .map(str::trim)
                         .filter(|item| {
                             let clean = item.trim_matches('\'').trim_matches('"').trim();
-                            !clean.eq_ignore_ascii_case(id)
+                            !clean.is_empty() && !clean.eq_ignore_ascii_case(id)
                         })
                         .collect();
-                    let prefix = &line[..indent];
-                    out.push(format!("{prefix}use: [{}]", remaining.join(", ")));
+                    // BUG-139: не оставляем `use: []`, если удалён последний провайдер
+                    if !remaining.is_empty() {
+                        let prefix = &line[..indent];
+                        out.push(format!("{prefix}use: [{}]", remaining.join(", ")));
+                    }
                     continue;
                 }
             }
@@ -1327,12 +1377,17 @@ pub fn delete_provider_from_yaml(yaml: &str, id: &str) -> Result<String, String>
                     // Пропускаем удаляемый провайдер из use:
                     continue;
                 }
+                use_kept_items += 1;
             } else if !trimmed.is_empty() {
+                finalize_empty_use(&mut out, &mut use_header_idx, &mut use_kept_items);
                 in_use_block = false;
             }
         }
 
         out.push(line.to_string());
+    }
+    if in_use_block {
+        finalize_empty_use(&mut out, &mut use_header_idx, &mut use_kept_items);
     }
 
     let is_crlf = yaml.contains("\r\n");
@@ -1365,26 +1420,27 @@ pub fn sync_disabled_providers_in_yaml(yaml: &str, disabled_providers: &[String]
         if trimmed.starts_with("# use-disabled:") || trimmed.contains("# xk-disabled-inline:") {
             let indent_spaces = &line[..line.len() - line.trim_start().len()];
             let mut all_items: Vec<String> = Vec::new();
-            if trimmed.starts_with("# use-disabled:") && trimmed.ends_with(']') {
+            if trimmed.starts_with("# use-disabled:") {
                 let raw_val = trimmed.trim_start_matches("# use-disabled:").trim();
-                let inner = &raw_val[1..raw_val.len() - 1];
-                for s in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    all_items.push(s.to_string());
+                if let Some(inner) = raw_val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    for s in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        all_items.push(s.to_string());
+                    }
                 }
             } else if let Some((left, right)) = trimmed.split_once("# xk-disabled-inline:") {
                 let left_trim = left.trim();
-                if (left_trim.starts_with("use: [") || left_trim.starts_with("use:[")) && left_trim.ends_with(']') {
-                    let raw_val = left_trim.trim_start_matches("use:").trim();
-                    let inner = &raw_val[1..raw_val.len() - 1];
-                    for s in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        if !all_items.iter().any(|x| x.eq_ignore_ascii_case(s)) {
-                            all_items.push(s.to_string());
+                if let Some(after_use) = left_trim.strip_prefix("use:") {
+                    let raw_val = after_use.trim();
+                    if let Some(inner) = raw_val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                        for s in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !all_items.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+                                all_items.push(s.to_string());
+                            }
                         }
                     }
                 }
                 let right_trim = right.trim();
-                if right_trim.starts_with('[') && right_trim.ends_with(']') {
-                    let inner = &right_trim[1..right_trim.len() - 1];
+                if let Some(inner) = right_trim.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                     for s in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                         if !all_items.iter().any(|x| x.eq_ignore_ascii_case(s)) {
                             all_items.push(s.to_string());
@@ -1638,27 +1694,54 @@ pub fn sync_disabled_providers_in_yaml(yaml: &str, disabled_providers: &[String]
     Ok(final_lines.join(eol))
 }
 
-fn replace_hwid_in_url_line(line: &str, new_hwid: &str) -> String {
-    if let Some(pos) = line.find("hwid=") {
+/// Находит позицию query-параметра `hwid=` с проверкой границы `?` или `&` (BUG-041:
+/// не матчит `myhwid=` и безопасен для многобайтового UTF-8 перед `hwid=`).
+fn find_hwid_query_param(line: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = line[offset..].find("hwid=") {
+        let pos = offset + rel;
+        let prefix = &line[..pos];
+        if prefix.ends_with('?') || prefix.ends_with('&') {
+            return Some(pos);
+        }
+        offset = pos + 5;
+    }
+    None
+}
+
+/// Простой percent-encoding значения query-параметра URL (RFC 3986 unreserved).
+fn url_encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    out
+}
+
+fn replace_hwid_in_url_line(line: &str, new_hwid_raw: &str) -> String {
+    if let Some(pos) = find_hwid_query_param(line) {
         let after = &line[pos + 5..];
         let end_pos = after.find(['&', '"', '\'', ' ', '\r', '\n']).unwrap_or(after.len());
-        format!("{}hwid={}{}", &line[..pos], new_hwid, &after[end_pos..])
+        let encoded = url_encode_query_value(new_hwid_raw);
+        format!("{}hwid={}{}", &line[..pos], encoded, &after[end_pos..])
     } else {
         line.to_string()
     }
 }
 
 fn remove_hwid_from_url_line(line: &str) -> String {
-    if let Some(pos) = line.find("hwid=") {
-        let start_pos = if pos > 0 && (&line[pos - 1..pos] == "&" || &line[pos - 1..pos] == "?") {
-            pos - 1
-        } else {
-            pos
-        };
+    if let Some(pos) = find_hwid_query_param(line) {
+        let prefix = &line[..pos];
+        let was_question = prefix.ends_with('?');
+        let start_pos = pos - 1; // безопасно: '?' и '&' — однобайтовые ASCII символы
         let after = &line[pos + 5..];
         let end_pos = after.find(['&', '"', '\'', ' ', '\r', '\n']).unwrap_or(after.len());
         let rest = &after[end_pos..];
-        let was_question = pos > 0 && &line[pos - 1..pos] == "?";
         if was_question && rest.starts_with('&') {
             format!("{}?{}", &line[..start_pos], &rest[1..])
         } else {
@@ -1669,13 +1752,88 @@ fn remove_hwid_from_url_line(line: &str) -> String {
     }
 }
 
+/// Применяет обновление/удаление HWID к буферу строк одного блока провайдера (BUG-041:
+/// не вставляет дублирующий ключ `header:`, если `header:` идёт после `interval:`).
+fn rewrite_provider_block_hwid(
+    block: &[String],
+    raw_hwid: Option<&str>,
+    clean_hwid: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(block.len() + 2);
+    let mut in_header = false;
+    let mut header_indent = 4usize;
+    let mut handled_hwid = false;
+
+    for line in block {
+        let trimmed = line.trim();
+        if trimmed.starts_with("url:") {
+            let url_line = if let Some(hwid_raw) = raw_hwid {
+                replace_hwid_in_url_line(line, hwid_raw)
+            } else {
+                remove_hwid_from_url_line(line)
+            };
+            out.push(url_line);
+            continue;
+        }
+
+        if trimmed == "header:" || trimmed.starts_with("header: ") {
+            in_header = true;
+            header_indent = line.len() - line.trim_start().len();
+            out.push(line.clone());
+            continue;
+        }
+
+        if in_header {
+            let indent = line.len() - line.trim_start().len();
+            if indent > header_indent {
+                if trimmed.starts_with("x-hwid:") {
+                    if let Some(hwid) = clean_hwid {
+                        let prefix = &line[..indent];
+                        out.push(format!("{prefix}x-hwid: [\"{hwid}\"]"));
+                        handled_hwid = true;
+                    }
+                    continue;
+                }
+            } else if !trimmed.is_empty() {
+                in_header = false;
+                if !handled_hwid {
+                    if let Some(hwid) = clean_hwid {
+                        let prefix = " ".repeat(header_indent + 2);
+                        out.push(format!("{prefix}x-hwid: [\"{hwid}\"]"));
+                        handled_hwid = true;
+                    }
+                }
+            }
+        }
+
+        out.push(line.clone());
+    }
+
+    if in_header && !handled_hwid {
+        if let Some(hwid) = clean_hwid {
+            let prefix = " ".repeat(header_indent + 2);
+            out.push(format!("{prefix}x-hwid: [\"{hwid}\"]"));
+            handled_hwid = true;
+        }
+    }
+
+    if !handled_hwid {
+        if let Some(hwid) = clean_hwid {
+            out.push(format!("    header:\n      x-hwid: [\"{hwid}\"]"));
+        }
+    }
+
+    out
+}
+
 /// Обновить или удалить HWID подписки в config.yaml (в блоке header и query string URL)
 pub fn update_provider_hwid_in_yaml(yaml: &str, provider_id: &str, new_hwid: Option<&str>) -> Result<String, String> {
     let id = provider_id.trim();
     if !crate::config::is_valid_provider_id(id) {
         return Err(format!("Некорректный ID подписки '{id}'"));
     }
-    if let Some(h) = new_hwid.map(str::trim).filter(|s| !s.is_empty()) {
+    let raw_hwid = new_hwid.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(h) = raw_hwid {
         if h.contains('\n') || h.contains('\r') || h.chars().any(|c| c.is_control()) {
             return Err("Недопустимые управляющие символы в HWID".into());
         }
@@ -1684,19 +1842,14 @@ pub fn update_provider_hwid_in_yaml(yaml: &str, provider_id: &str, new_hwid: Opt
     let is_crlf = yaml.contains("\r\n");
     let eol = if is_crlf { "\r\n" } else { "\n" };
 
+    let escaped_hwid_owned = raw_hwid.map(|h| h.replace('\\', "\\\\").replace('"', "\\\""));
+    let clean_hwid = escaped_hwid_owned.as_deref();
+
     let mut out: Vec<String> = Vec::new();
     let mut in_providers = false;
     let mut in_target_provider = false;
     let mut found_provider = false;
-    let mut in_header = false;
-    let mut header_indent = 4;
-    let mut handled_hwid = false;
-
-    let escaped_hwid_owned = new_hwid
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(|h| h.replace('\\', "\\\\").replace('"', "\\\""));
-    let clean_hwid = escaped_hwid_owned.as_deref();
+    let mut target_block: Vec<String> = Vec::new();
 
     for line in yaml.lines() {
         let trimmed = line.trim();
@@ -1709,15 +1862,12 @@ pub fn update_provider_hwid_in_yaml(yaml: &str, provider_id: &str, new_hwid: Opt
         }
 
         if in_providers && is_top {
-            if in_target_provider && !handled_hwid {
-                if let Some(hwid) = clean_hwid {
-                    out.push(format!("    header:\n      x-hwid: [\"{hwid}\"]"));
-                    handled_hwid = true;
-                }
+            if in_target_provider {
+                out.extend(rewrite_provider_block_hwid(&target_block, raw_hwid, clean_hwid));
+                target_block.clear();
+                in_target_provider = false;
             }
             in_providers = false;
-            in_target_provider = false;
-            in_header = false;
             out.push(line.to_string());
             continue;
         }
@@ -1725,88 +1875,31 @@ pub fn update_provider_hwid_in_yaml(yaml: &str, provider_id: &str, new_hwid: Opt
         if in_providers {
             if line.starts_with("  ") && !line.starts_with("   ") && trimmed.ends_with(':') && !trimmed.starts_with('-') {
                 let cur = trimmed.trim_end_matches(':').trim();
-                if in_target_provider && !handled_hwid {
-                    if let Some(hwid) = clean_hwid {
-                        out.push(format!("    header:\n      x-hwid: [\"{hwid}\"]"));
-                        handled_hwid = true;
-                    }
+                if in_target_provider {
+                    out.extend(rewrite_provider_block_hwid(&target_block, raw_hwid, clean_hwid));
+                    target_block.clear();
                 }
                 if cur.eq_ignore_ascii_case(id) {
                     in_target_provider = true;
                     found_provider = true;
-                    in_header = false;
-                    handled_hwid = false;
                 } else {
                     in_target_provider = false;
-                    in_header = false;
                 }
                 out.push(line.to_string());
                 continue;
             }
 
             if in_target_provider {
-                if trimmed.starts_with("url:") {
-                    let url_line = if let Some(hwid) = clean_hwid {
-                        if line.contains("hwid=") {
-                            replace_hwid_in_url_line(line, hwid)
-                        } else {
-                            line.to_string()
-                        }
-                    } else if line.contains("hwid=") {
-                        remove_hwid_from_url_line(line)
-                    } else {
-                        line.to_string()
-                    };
-                    out.push(url_line);
-                    continue;
-                }
-
-                if trimmed == "header:" || trimmed.starts_with("header: ") {
-                    in_header = true;
-                    header_indent = line.len() - line.trim_start().len();
-                    out.push(line.to_string());
-                    continue;
-                }
-
-                if in_header {
-                    let indent = line.len() - line.trim_start().len();
-                    if indent > header_indent {
-                        if trimmed.starts_with("x-hwid:") {
-                            if let Some(hwid) = clean_hwid {
-                                let prefix = &line[..indent];
-                                out.push(format!("{prefix}x-hwid: [\"{hwid}\"]"));
-                                handled_hwid = true;
-                            }
-                            continue; // Если None - пропускаем строку (удаляем HWID)
-                        }
-                    } else if !trimmed.is_empty() {
-                        in_header = false;
-                        if !handled_hwid {
-                            if let Some(hwid) = clean_hwid {
-                                let prefix = " ".repeat(header_indent + 2);
-                                out.push(format!("{prefix}x-hwid: [\"{hwid}\"]"));
-                                handled_hwid = true;
-                            }
-                        }
-                    }
-                }
-
-                if (trimmed.starts_with("override:") || trimmed.starts_with("interval:")) && !handled_hwid {
-                    if let Some(hwid) = clean_hwid {
-                        out.push(format!("    header:\n      x-hwid: [\"{hwid}\"]"));
-                        handled_hwid = true;
-                    }
-                }
+                target_block.push(line.to_string());
+                continue;
             }
         }
 
         out.push(line.to_string());
     }
 
-    if in_target_provider && !handled_hwid {
-        if let Some(hwid) = clean_hwid {
-            out.push(format!("    header:\n      x-hwid: [\"{hwid}\"]"));
-        }
+    if in_target_provider {
+        out.extend(rewrite_provider_block_hwid(&target_block, raw_hwid, clean_hwid));
     }
 
     if !found_provider {
@@ -1908,5 +2001,51 @@ mod n13_n14_tests {
         assert!(add_file_provider_to_yaml(yaml, "ok_id", "./p.yaml", Some("https://ex.com\"evil"), None).is_err());
         let ok = add_file_provider_to_yaml(yaml, "ok_id", "./providers\\test.yaml", None, None).unwrap();
         assert!(ok.contains("path: \"./providers\\\\test.yaml\""), "path must use yaml_quote: {ok}");
+    }
+
+    #[test]
+    fn regression_bug_013_add_providers_validate_id_hc_url_and_quote_path() {
+        let base = "proxy-providers:\n";
+        assert!(add_provider_to_yaml_full(base, "sub: bad", "https://example.com", None, None, None, None).is_err());
+        assert!(add_file_provider_to_yaml(base, "sub: bad", "./p.yaml", None, None).is_err());
+        assert!(add_file_provider_to_yaml(base, "ok_sub", "./p.yaml", Some("ftp://bad"), None).is_err());
+        assert!(add_service_file_provider_to_yaml(base, "sub: bad", "./p.yaml").is_err());
+        let svc = add_service_file_provider_to_yaml(base, "svc_ok", "./providers/a\"b.yaml").unwrap();
+        assert!(svc.contains("path: \"./providers/a\\\"b.yaml\""), "service provider path must be yaml_quoted:\n{svc}");
+        assert!(crate::transaction::validate_yaml_syntax(&svc).is_ok(), "service provider YAML must be valid:\n{svc}");
+    }
+
+    #[test]
+    fn regression_bug_041_update_provider_hwid_no_duplicate_header_and_utf8_url_safe() {
+        let base = "proxy-providers:\n";
+        let with_prov = add_provider_to_yaml_full(
+            base,
+            "sub1",
+            "https://example.com/путь?myhwid=keep&hwid=old",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let updated = update_provider_hwid_in_yaml(&with_prov, "sub1", Some("hw 1&2")).unwrap();
+        assert_eq!(updated.matches("    header:").count(), 1, "must not duplicate header: key:\n{updated}");
+        assert!(updated.contains("myhwid=keep"), "must not touch myhwid=:\n{updated}");
+        assert!(updated.contains("hwid=hw%201%262"), "URL hwid must be percent-encoded:\n{updated}");
+        assert!(crate::transaction::validate_yaml_syntax(&updated).is_ok(), "updated YAML must be valid:\n{updated}");
+
+        // Проверка удаления hwid без паники на UTF-8 перед hwid=
+        let utf8_yaml = "proxy-providers:\n  sub2:\n    type: http\n    url: \"https://ex.com/кириллицаhwid=nope&hwid=del\"\n";
+        let removed = update_provider_hwid_in_yaml(utf8_yaml, "sub2", None).unwrap();
+        assert!(removed.contains("кириллицаhwid=nope"));
+        assert!(!removed.contains("&hwid=del"));
+    }
+
+    #[test]
+    fn regression_bug_042_sync_disabled_providers_handles_malformed_use_disabled_no_panic() {
+        let yaml1 = "proxy-groups:\n  - name: PROXY\n    # use-disabled: ]\n";
+        let _ = sync_disabled_providers_in_yaml(yaml1, &[]).expect("must not panic on ']'");
+        let yaml2 = "proxy-groups:\n  - name: PROXY\n    # use-disabled: кириллица]\n";
+        let _ = sync_disabled_providers_in_yaml(yaml2, &[]).expect("must not panic on UTF-8 without '['");
     }
 }

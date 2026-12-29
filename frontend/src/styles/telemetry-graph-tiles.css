@@ -117,7 +117,7 @@
 .traffic-badge .badge-val {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  min-width: 56px;
+  min-width: 72px;
   display: inline-block;
   text-align: right;
 }

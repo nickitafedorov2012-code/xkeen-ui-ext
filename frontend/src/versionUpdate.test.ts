@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
 // @ts-ignore
 import { isUpdateAvailable } from './utils/version'
 // @ts-ignore
@@ -8,6 +8,11 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 
 describe('bug 140: update check & version comparison', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
   it('bug 140: single update poller and numeric version compare', async () => {
     // 1. Numeric version comparison oracle table
     expect(isUpdateAvailable('1.16.5', '1.16.5')).toBe(false)
@@ -52,46 +57,47 @@ describe('bug 140: update check & version comparison', () => {
     const container = document.createElement('div')
     document.body.appendChild(container)
     const root = createRoot(container)
-
-    await act(async () => {
-      root.render(
-        React.createElement('div', null,
-          React.createElement(TestComponent1),
-          React.createElement(TestComponent2)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement('div', null,
+            React.createElement(TestComponent1),
+            React.createElement(TestComponent2)
+          )
         )
-      )
-    })
+      })
 
-    // Let microtasks run
-    await act(async () => {
-      await Promise.resolve()
-    })
+      // Let microtasks run
+      await act(async () => {
+        await Promise.resolve()
+      })
 
-    expect(apiGetSpy).toHaveBeenCalledTimes(1)
-    expect(hook1Result?.updateInfo?.latest).toBe('1.16.5')
-    expect(hook2Result?.updateInfo?.latest).toBe('1.16.5')
+      expect(apiGetSpy).toHaveBeenCalledTimes(1)
+      expect(hook1Result?.updateInfo?.latest).toBe('1.16.5')
+      expect(hook2Result?.updateInfo?.latest).toBe('1.16.5')
 
-    // Advance 60s — still 1 call (poll interval is 15m)
-    await act(async () => {
-      vi.advanceTimersByTime(60_000)
-      await Promise.resolve()
-    })
-    expect(apiGetSpy).toHaveBeenCalledTimes(1)
+      // Advance 60s — still 1 call (poll interval is 15m)
+      await act(async () => {
+        vi.advanceTimersByTime(60_000)
+        await Promise.resolve()
+      })
+      expect(apiGetSpy).toHaveBeenCalledTimes(1)
 
-    // Advance remaining 840s (total 900s = 15m)
-    await act(async () => {
-      vi.advanceTimersByTime(840_000)
-      await Promise.resolve()
-    })
+      // Advance remaining 840s (total 900s = 15m)
+      await act(async () => {
+        vi.advanceTimersByTime(840_000)
+        await Promise.resolve()
+      })
 
-    // Still only 1 call per tick across both consumers
-    expect(apiGetSpy).toHaveBeenCalledTimes(2)
-
-    await act(async () => {
-      root.unmount()
-    })
-    container.remove()
-    vi.useRealTimers()
-    apiGetSpy.mockRestore()
+      // Still only 1 call per tick across both consumers
+      expect(apiGetSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      container.remove()
+      vi.useRealTimers()
+      apiGetSpy.mockRestore()
+    }
   })
 })

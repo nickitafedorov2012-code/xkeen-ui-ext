@@ -3,12 +3,16 @@ use crate::config::VkTurnConfig;
 use super::*;
 
 pub fn parse_call_link(raw: &str) -> Result<String, String> {
+    static HASH_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    static LINK_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
     let s = raw.trim();
-    let hash_re = regex_lite::Regex::new(r"^[A-Za-z0-9_\-]{8,128}$").unwrap();
+    let hash_re = HASH_RE.get_or_init(|| regex_lite::Regex::new(r"^[A-Za-z0-9_\-]{8,128}$").unwrap());
     if s.to_ascii_lowercase().contains("telemost.yandex") {
         return Err("Ядро csqtt работает только со звонками ВКонтакте — ссылка Телемоста не подойдёт".into());
     }
-    let link_re = regex_lite::Regex::new(r"(?i)^(?:https://)?(?:(?:www|m)\.)?vk\.(?:com|ru)/call/join/([^?#/\s]+)/?(?:[?#][^\s]*)?$").unwrap();
+    let link_re = LINK_RE.get_or_init(|| {
+        regex_lite::Regex::new(r"(?i)^(?:https://)?(?:(?:www|m)\.)?vk\.(?:com|ru)/call/join/([^?#/\s]+)/?(?:[?#][^\s]*)?$").unwrap()
+    });
     let hash = if let Some(c) = link_re.captures(s) {
         c[1].to_string()
     } else if hash_re.is_match(s) {
@@ -45,7 +49,8 @@ pub fn with_primary_link(links: &[String], primary: &str) -> Result<Vec<String>,
 
 /// "host:port": IPv4 или домен, порт 1..65535
 pub fn validate_peer(peer: &str) -> Result<(), String> {
-    let re = regex_lite::Regex::new(r"^([A-Za-z0-9\-\.]{1,253}):([0-9]{1,5})$").unwrap();
+    static PEER_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let re = PEER_RE.get_or_init(|| regex_lite::Regex::new(r"^([A-Za-z0-9\-\.]{1,253}):([0-9]{1,5})$").unwrap());
     let caps = re.captures(peer.trim()).ok_or("Адрес сервера должен быть вида host:port")?;
     let port: u32 = caps[2].parse().map_err(|_| "Неверный порт")?;
     if port == 0 || port > 65535 {
@@ -101,8 +106,14 @@ fn decode_csqtt_component(value: &str) -> Option<String> {
 }
 
 fn repair_glued_csqtt_query(query: &str) -> Option<String> {
-    let re = regex_lite::Regex::new(r"(?i)^v=2host=([a-z0-9.-]+)&?peer=([0-9]+)&?password=([^&;]+)$").ok()?;
-    let glued_key_re = regex_lite::Regex::new(r"(?i)(?:v|host|peer|password|client|hashes|token|workers|power)=").ok()?;
+    static RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    static GLUED_KEY_RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex_lite::Regex::new(r"(?i)^v=2host=([a-z0-9.-]+)&?peer=([0-9]+)&?password=([^&;]+)$").unwrap()
+    });
+    let glued_key_re = GLUED_KEY_RE.get_or_init(|| {
+        regex_lite::Regex::new(r"(?i)(?:v|host|peer|password|client|hashes|token|workers|power)=").unwrap()
+    });
     let caps = re.captures(query)?;
     if glued_key_re.is_match(&caps[3]) {
         return None;
@@ -111,6 +122,24 @@ fn repair_glued_csqtt_query(query: &str) -> Option<String> {
 }
 
 const MAX_LINK_DECRYPT_DEPTH: usize = 3;
+
+/// BUG-122: хост пира не должен быть loopback/unspecified (`127.0.0.0/8`, `0.0.0.0/8`) или `localhost`.
+/// Принимает как голый хост, так и `host:port`.
+pub(crate) fn is_disallowed_peer_host(host_or_addr: &str) -> bool {
+    let s = host_or_addr.trim();
+    let host = match s.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => s,
+    };
+    let host = host.trim().trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_unspecified() || ip.octets()[0] == 0;
+    }
+    false
+}
 
 pub fn parse_csqtt_link(raw: &str) -> Option<(String, String)> {
     parse_csqtt_link_depth(raw, 0)
@@ -145,6 +174,8 @@ fn parse_csqtt_link_depth(raw: &str, depth: usize) -> Option<(String, String)> {
         let host = fields.get("host")?;
         let password = fields.get("password")?;
         let port = fields.get("peer")?.parse::<u16>().ok().filter(|p| *p > 0)?;
+        if is_disallowed_peer_host(host) { return None; }
+        if password.chars().any(char::is_whitespace) { return None; }
         let addr = format!("{host}:{port}");
         validate_peer(&addr).ok()?;
         validate_password(password).ok()?;
@@ -153,8 +184,10 @@ fn parse_csqtt_link_depth(raw: &str, depth: usize) -> Option<(String, String)> {
     let rest = s.trim_start_matches("csqtt://");
     if let Some((pw, addr)) = rest.split_once('@') {
         if !pw.is_empty() && !addr.is_empty() {
+            if is_disallowed_peer_host(addr) { return None; }
             validate_peer(addr).ok()?;
             let password = decode_csqtt_component(pw)?;
+            if password.chars().any(char::is_whitespace) { return None; }
             validate_password(&password).ok()?;
             return Some((addr.to_string(), password));
         }
@@ -238,7 +271,7 @@ fn parse_csqtt_profile_depth(raw: &str, depth: usize) -> Option<CsqttProfile> {
     let field = |key: &str| fields.get(key).and_then(|v| decode_csqtt_component(v));
     if field("v")?.as_str() != "2" || fields.contains_key("power") && fields.contains_key("workers") { return None; }
     let host = field("host")?;
-    if host.eq_ignore_ascii_case("localhost") || matches!(host.as_str(), "127.0.0.1" | "0.0.0.0") { return None; }
+    if is_disallowed_peer_host(&host) { return None; }
     let port = field("peer")?.parse::<u16>().ok().filter(|p| *p > 0)?;
     let peer = format!("{host}:{port}");
     validate_peer(&peer).ok()?;
@@ -439,22 +472,36 @@ pub fn selected_vk_token(cfg: &VkTurnConfig) -> Option<&str> {
     }
 }
 
-/// Строгая проверка источника звонков в зависимости от выбранного режима `vk_hash_mode` / `auth_mode`.
-pub fn validate_auth_source(cfg: &VkTurnConfig) -> Result<(), String> {
-    if normalize_vk_auth_mode(&cfg.vk_auth_mode) == "vk_teams" {
-        return Ok(());
+/// Единая функция вычисления эффективных режимов `(vk_auth_mode, vk_hash_mode)` для
+/// `validate_auth_source`, `restart`, `supervise` и `build_client_args_*` (BUG-059).
+/// Исключает рассинхрон при `auth_mode == "manual" && vk_hash_mode == "auto_js"`.
+pub fn resolve_effective_auth_modes(cfg: &VkTurnConfig) -> (&'static str, &'static str) {
+    let am = normalize_vk_auth_mode(&cfg.vk_auth_mode);
+    if am == "vk_teams" {
+        return ("vk_teams", "manual");
     }
     let hm = normalize_vk_hash_mode(&cfg.vk_hash_mode);
     if cfg.auth_mode == "manual" {
         if hm == "auto_js" && (!cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(cfg).is_some()) {
-            return Ok(());
+            return ("auto_js", "auto_js");
         }
-        if call_hashes(cfg).is_empty() {
-            return Err("Выбран ручной режим хешей, но не указано ни одной ссылки на звонок ВКонтакте".into());
-        }
+        let eff_am = if am == "auto_js" { "vkcalls" } else { am };
+        let eff_hm = if hm == "auto_js" { "manual" } else { hm };
+        return (eff_am, eff_hm);
+    }
+    if am == "auto_js" {
+        return ("auto_js", "auto_js");
+    }
+    (am, hm)
+}
+
+/// Строгая проверка источника звонков в зависимости от выбранного режима `vk_hash_mode` / `auth_mode`.
+pub fn validate_auth_source(cfg: &VkTurnConfig) -> Result<(), String> {
+    let (eff_am, eff_hm) = resolve_effective_auth_modes(cfg);
+    if eff_am == "vk_teams" {
         return Ok(());
     }
-    match hm {
+    match eff_hm {
         "auto_js" => {
             if !cfg.vk_js_bootstrap.trim().is_empty() || selected_vk_token(cfg).is_some() {
                 return Ok(());
@@ -1073,6 +1120,28 @@ mod tests {
 
         cfg.links.clear();
         assert!(validate_auth_source(&cfg).is_err());
+    }
+
+    #[test]
+    fn regression_bug_122_csqtt_rejects_loopback_peers_and_whitespace_password() {
+        for bad in [
+            "csqtt://pw@127.0.0.1:46000",
+            "csqtt://pw@127.0.0.2:46000",
+            "csqtt://pw@0.0.0.0:46000",
+            "csqtt://pw@localhost:46000",
+            "csqtt://connect?v=2&host=127.0.0.2&peer=46000&password=pw",
+            "csqtt://connect?v=2&host=localhost&peer=46000&password=pw",
+            "csqtt://connect?v=2&host=0.1.2.3&peer=46000&password=pw",
+        ] {
+            assert!(parse_csqtt_link(bad).is_none(), "link must be rejected: {bad}");
+            assert!(parse_csqtt_profile(bad).is_none(), "profile must be rejected: {bad}");
+        }
+        assert!(parse_csqtt_link("csqtt://pw%20x@95.164.10.20:46000").is_none());
+        assert!(parse_csqtt_link("csqtt://connect?v=2&host=95.164.10.20&peer=46000&password=a%20b").is_none());
+        assert_eq!(
+            parse_csqtt_link("csqtt://pw@95.164.10.20:46000"),
+            Some(("95.164.10.20:46000".to_string(), "pw".to_string()))
+        );
     }
 }
 

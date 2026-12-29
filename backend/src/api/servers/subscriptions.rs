@@ -201,20 +201,25 @@ pub async fn update_provider(State(state): State<AppState>, Json(req): Json<Upda
     if let Some(pid) = req.provider_id.filter(|p| !p.trim().is_empty()) {
         let hwid = provider_hwids.get(&pid).map(|s| s.as_str());
         // 1. Мобильные подписки (зарегистрированные пользователем в mobile_provider_urls)
+        // BUG-220: поддерживаем fallback на fleet.managed_provider_mirrors при обновлении одиночного pid
         if let Some(mobile_url) = cfg.mobile_provider_urls.get(&pid) {
-            match provider_update_action(ProviderKind::MobileFile, SubscriptionBodyKind::Base64OrUri) {
-                ProviderUpdateAction::SaveConvertedFile => {
-                    match refresh_mobile_sub(&state, &pid, mobile_url, hwid).await {
-                        Ok(count) => {
-                            let _ = mihomo::force_update_provider(&state.http, &cfg, &pid).await;
-                            return api_ok(json!({ "updated": 1, "message": format!("Мобильная подписка '{pid}' обновлена ({count} серверов)") }));
-                        }
-                        Err(e) => return api_err(format!("Ошибка обновления мобильной подписки '{pid}': {e}")),
-                    }
+            let candidate_urls =
+                collect_provider_sync_urls(mobile_url, cfg.fleet.managed_provider_mirrors.get(&pid));
+            match try_refresh_provider_urls(&candidate_urls, |url| {
+                let st = state.clone();
+                let pid_owned = pid.clone();
+                let hwid_owned = hwid.map(|s| s.to_string());
+                async move {
+                    refresh_mobile_sub(&st, &pid_owned, &url, hwid_owned.as_deref()).await
                 }
-                ProviderUpdateAction::Reject(reason) => return api_err(reason),
-                #[cfg(test)]
-                ProviderUpdateAction::KeepHttp => {}
+            })
+            .await
+            {
+                Ok((_used_url, count)) => {
+                    let _ = mihomo::force_update_provider(&state.http, &cfg, &pid).await;
+                    return api_ok(json!({ "updated": 1, "message": format!("Мобильная подписка '{pid}' обновлена ({count} серверов)") }));
+                }
+                Err(e) => return api_err(format!("Ошибка обновления мобильной подписки '{pid}': {e}")),
             }
         }
 
@@ -418,12 +423,35 @@ pub async fn refresh_mobile_sub(state: &AppState, id: &str, url: &str, hwid: Opt
         text
     };
 
+    // BUG-220: классифицируем реальное тело подписки перед конвертацией (ветки NativeYaml/Unknown достижимы)
+    let body_kind = detect_subscription_body_kind(&text);
+    match provider_update_action(ProviderKind::MobileFile, body_kind) {
+        ProviderUpdateAction::SaveConvertedFile => {}
+        ProviderUpdateAction::Reject(reason) => return Err(reason),
+        #[cfg(test)]
+        ProviderUpdateAction::KeepHttp => {}
+    }
+
     // Если основной запрос (например, с UA v2rayNG) не вернул заголовок Subscription-Userinfo,
-    // делаем лёгкий запрос (GET с Range: bytes=0-0) с ClashMeta UA для гарантированного получения квоты
-    if header_userinfo.is_none() {
-        if let Ok(safe_client) = crate::safe_http::build_safe_client(6, false) {
+    // делаем лёгкий запрос (GET с Range: bytes=0-0) с ClashMeta UA через активный прокси Mihomo (BUG-220:
+    // на мобильном модеме с белыми списками прямой непроксированный запрос висел 6 секунд).
+    if header_userinfo.is_none() && !crate::ru_cloud::is_ru_cloud_url(url) {
+        let meta_client = if !proxy_url.is_empty() {
+            reqwest::Proxy::all(&proxy_url).ok().and_then(|p| {
+                reqwest::Client::builder()
+                    .proxy(p)
+                    .connect_timeout(std::time::Duration::from_secs(3))
+                    .timeout(std::time::Duration::from_secs(4))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .ok()
+            })
+        } else {
+            crate::safe_http::build_safe_client(3, false).ok()
+        };
+        if let Some(client) = meta_client {
             let clash_ua = "ClashMeta/1.19.24";
-            let mut meta_builder = safe_client
+            let mut meta_builder = client
                 .get(url)
                 .header("User-Agent", clash_ua)
                 .header("Range", "bytes=0-0");
@@ -769,8 +797,10 @@ pub struct DeleteProviderReq {
 /// POST /api/providers/delete — удаление подписки из config.yaml
 pub async fn delete_provider(State(state): State<AppState>, Json(req): Json<DeleteProviderReq>) -> Response {
     let id = req.id.trim();
-    if id.is_empty() {
-        return api_err("ID подписки не может быть пустым");
+    if !crate::config::is_valid_provider_id(id) {
+        return crate::api::api_err_bad_request(
+            "Некорректный ID подписки: допустимы только латиница, цифры, '_' и '-'",
+        );
     }
     if !crate::config::is_valid_provider_id(id) {
         return api_err("Некорректный ID подписки: разрешены только символы [a-zA-Z0-9_-], длина до 64 символов");
@@ -813,21 +843,31 @@ pub async fn delete_provider(State(state): State<AppState>, Json(req): Json<Dele
         return api_err(format!("Ошибка валидации YAML: {e}"));
     }
 
-    // Удаляем псевдоним и фильтры из AppConfig
+    // Удаляем псевдоним, фильтры и все ссылки на подписку из AppConfig (BUG-126)
     tx.config_mut().provider_aliases.remove(id);
     tx.config_mut().provider_filters.remove(id);
     tx.config_mut().mobile_provider_urls.remove(id);
     tx.config_mut().mobile_provider_hwids.remove(id);
+    tx.config_mut().disabled_providers.retain(|p| !p.eq_ignore_ascii_case(id));
+    tx.config_mut().whitelist_providers.retain(|p| !p.eq_ignore_ascii_case(id));
+    tx.config_mut().fleet.managed_provider_mirrors.remove(id);
+
+    // Atomicity #14: вычисляем каталог провайдеров из cfg.mihomo.config_path (а не хардкод /opt/etc/mihomo)
+    // и удаляем кэш-файлы строго ДО освобождения ConfigTx (config_lock + routing_lock), чтобы исключить гонку с add_provider.
+    let prov_dir = std::path::Path::new(&tx.config().mihomo.config_path)
+        .parent()
+        .map(|p| p.join("providers"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/opt/etc/mihomo/providers"));
 
     if let Err(e) = tx.commit_and_reload().await {
         return api_err(format!("Ошибка сохранения config.yaml: {e}"));
     }
 
-    // Удаляем кэш-файлы провайдера с диска (если создавались)
-    let prov_cache_yaml = format!("/opt/etc/mihomo/providers/{id}.yaml");
-    let prov_cache_json = format!("/opt/etc/mihomo/providers/{id}.json");
+    let prov_cache_yaml = prov_dir.join(format!("{id}.yaml"));
+    let prov_cache_json = prov_dir.join(format!("{id}.json"));
     let _ = tokio::fs::remove_file(&prov_cache_yaml).await;
     let _ = tokio::fs::remove_file(&prov_cache_json).await;
+    drop(tx);
 
     api_ok(json!({ "deleted": true, "message": format!("Подписка '{id}' успешно удалена") }))
 }
@@ -844,8 +884,10 @@ pub async fn update_provider_hwid(
     Json(req): Json<UpdateProviderHwidReq>,
 ) -> Response {
     let id = req.id.trim();
-    if id.is_empty() {
-        return api_err("ID подписки не может быть пустым");
+    if !crate::config::is_valid_provider_id(id) {
+        return crate::api::api_err_bad_request(
+            "Некорректный ID подписки: допустимы только латиница, цифры, '_' и '-'",
+        );
     }
 
     let mut tx = match ConfigTx::begin(&state).await {
@@ -885,11 +927,23 @@ pub async fn update_provider_hwid(
         return api_err(format!("Ошибка валидации YAML: {e}"));
     }
 
+    // BUG-127: синхронно обновляем mobile_provider_hwids для мобильных (type: file) провайдеров
+    let cleaned_hwid = req.hwid.as_deref().map(str::trim).filter(|h| !h.is_empty());
+    match cleaned_hwid {
+        Some(h) => {
+            tx.config_mut().mobile_provider_hwids.insert(id.to_string(), h.to_string());
+        }
+        None => {
+            tx.config_mut().mobile_provider_hwids.remove(id);
+        }
+    }
+
     if let Err(e) = tx.commit_and_reload().await {
         return api_err(format!("Ошибка сохранения и применения HWID: {e}"));
     }
+    let cfg = tx.config().clone();
+    drop(tx);
 
-    let cfg = state.config.read().await.clone();
     let _ = mihomo::force_update_provider(&state.http, &cfg, id).await;
 
     let msg = match req.hwid.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
@@ -1210,5 +1264,126 @@ mod tests {
         assert_eq!(mtime1, mtime2, "Unchanged provider YAML must not rewrite file on flash");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_126_and_127_delete_cleans_refs_and_hwid_validates_id_and_updates_mobile() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock_mihomo = axum::Router::new().fallback(|| async { axum::http::StatusCode::NO_CONTENT });
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_mihomo).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("xr-bug126-127-{}", crate::auth::random_hex(6)));
+        let prov_dir = dir.join("providers");
+        std::fs::create_dir_all(&prov_dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+        let cache_file = prov_dir.join("mob_sub.yaml");
+        std::fs::write(&cache_file, "proxies: []\n").unwrap();
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".into();
+        cfg.mihomo.port = port;
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.disabled_providers.push("mob_sub".into());
+        cfg.whitelist_providers.push("mob_sub".into());
+        cfg.fleet.managed_provider_mirrors.insert("mob_sub".into(), vec!["https://example.com/m".into()]);
+        cfg.mobile_provider_urls.insert("mob_sub".into(), "https://example.com/sub".into());
+        let orig_yaml = "mixed-port: 7892\nproxy-providers:\n  mob_sub:\n    type: file\n    path: ./providers/mob_sub.yaml\nproxy-groups:\n  - name: PROXY\n    type: select\n    use:\n      - mob_sub\n    proxies: [DIRECT]\nrules:\n  - MATCH,PROXY\n";
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        std::fs::write(&yaml_path, orig_yaml).unwrap();
+
+        let config_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cfg)));
+        let state = AppState {
+            config: config_arc.clone(),
+            config_path: std::sync::Arc::new(cfg_path),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(config_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        // BUG-127: invalid id -> 400
+        let bad = update_provider_hwid(
+            State(state.clone()),
+            Json(UpdateProviderHwidReq { id: "../evil".into(), hwid: Some("h1".into()) }),
+        )
+        .await;
+        assert_eq!(bad.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        // BUG-127: valid id updates mobile_provider_hwids
+        let ok_hwid = update_provider_hwid(
+            State(state.clone()),
+            Json(UpdateProviderHwidReq { id: "mob_sub".into(), hwid: Some("NEW-HWID-1".into()) }),
+        )
+        .await;
+        assert_eq!(ok_hwid.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            state.cfg_snapshot().await.mobile_provider_hwids.get("mob_sub").map(String::as_str),
+            Some("NEW-HWID-1")
+        );
+
+        // BUG-126: delete removes file in custom providers_dir and clears all 3 lists
+        let del = delete_provider(
+            State(state.clone()),
+            Json(DeleteProviderReq { id: "mob_sub".into() }),
+        )
+        .await;
+        assert_eq!(del.status(), axum::http::StatusCode::OK);
+        assert!(!cache_file.exists(), "provider cache file must be removed");
+        let after = state.cfg_snapshot().await;
+        assert!(!after.disabled_providers.contains(&"mob_sub".to_string()));
+        assert!(!after.whitelist_providers.contains(&"mob_sub".to_string()));
+        assert!(!after.fleet.managed_provider_mirrors.contains_key("mob_sub"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_220_provider_update_action_and_mirror_fallback() {
+        assert_eq!(
+            provider_update_action(
+                ProviderKind::MobileFile,
+                detect_subscription_body_kind("vless://uuid@example.com:443#Node1")
+            ),
+            ProviderUpdateAction::SaveConvertedFile
+        );
+        assert!(matches!(
+            provider_update_action(
+                ProviderKind::MobileFile,
+                detect_subscription_body_kind("proxies:\n  - name: A\n")
+            ),
+            ProviderUpdateAction::Reject(_)
+        ));
+        assert!(matches!(
+            provider_update_action(ProviderKind::MobileFile, detect_subscription_body_kind("   ")),
+            ProviderUpdateAction::Reject(_)
+        ));
+
+        let mirrors = vec![
+            "https://mirror1.example/sub".to_string(),
+            "https://mirror2.example/sub".to_string(),
+        ];
+        let urls = collect_provider_sync_urls("https://primary.example/sub", Some(&mirrors));
+        assert_eq!(urls.len(), 3);
+        let (used, cnt) = try_refresh_provider_urls(&urls, |u| async move {
+            if u.contains("primary") {
+                Err("primary timeout".to_string())
+            } else {
+                Ok(7)
+            }
+        })
+        .await
+        .expect("mirror fallback must succeed when primary fails");
+        assert_eq!(used, "https://mirror1.example/sub");
+        assert_eq!(cnt, 7);
     }
 }

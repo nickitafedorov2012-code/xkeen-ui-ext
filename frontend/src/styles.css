@@ -71,17 +71,17 @@ pre,
   z-index: var(--z-toast);
 }
 
-/* Fixed column widths for Devices table (total 1062px <= 1080px, no horizontal scroll at 1440px) */
+/* Fixed column widths for Devices table (total 1070px <= 1080px, no horizontal scroll at 1440px) */
 table.devices-table th:nth-child(1) { width: 30px; } /* checkbox */
-table.devices-table th:nth-child(2) { width: 185px; } /* device */
+table.devices-table th:nth-child(2) { width: 169px; } /* device */
 table.devices-table th:nth-child(3) { width: 104px; } /* IP */
 table.devices-table th:nth-child(4) { width: 116px; } /* policy */
 table.devices-table th:nth-child(5) { width: 76px; } /* speed */
 table.devices-table th:nth-child(6) { width: 74px; } /* traffic */
-table.devices-table th:nth-child(7) { width: 155px; min-width: 145px; } /* server */
+table.devices-table th:nth-child(7) { width: 145px; min-width: 145px; } /* server */
 table.devices-table th:nth-child(8) { width: 98px; min-width: 96px; text-align: center; } /* zapret */
-table.devices-table th:nth-child(9) { width: 88px; min-width: 86px; text-align: center; } /* gaming */
-table.devices-table th:nth-child(10) { width: 74px; min-width: 72px; text-align: center; } /* whitelist (БС) */
+table.devices-table th:nth-child(9) { width: 106px; min-width: 106px; text-align: center; } /* gaming */
+table.devices-table th:nth-child(10) { width: 90px; min-width: 90px; text-align: center; } /* whitelist (БС) */
 table.devices-table th:nth-child(11) { width: 62px; min-width: 60px; text-align: center; } /* gear & schedule */
 
 /* Antigravity page wrapper invariants */
@@ -559,16 +559,25 @@ select.select,
   animation: xr-popover-enter 140ms cubic-bezier(0.2, 0, 0, 1);
 }
 
+.ping {
+  min-width: 50px;
+  font-variant-numeric: tabular-nums;
+  display: inline-block;
+  text-align: right;
+}
+
 .accordion-grid {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transition: grid-template-rows 180ms cubic-bezier(0.2, 0, 0, 1), opacity 180ms ease;
+  transform: translateY(-2px);
+  transition: opacity 180ms ease, transform 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .accordion-grid.open {
   grid-template-rows: 1fr;
   opacity: 1;
+  transform: translateY(0);
 }
 
 .accordion-grid > .accordion-inner {

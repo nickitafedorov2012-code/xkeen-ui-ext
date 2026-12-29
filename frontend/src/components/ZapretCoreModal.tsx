@@ -28,23 +28,42 @@ export default function ZapretCoreModal({ isOpen, onClose, notify, onUpdated }: 
   const [stage, setStage] = useState('')
 
   const loadData = useCallback(async () => {
-    try {
-      const [st, upd] = await Promise.all([
-        apiGet<ZapretStatus>('zapret/status').catch(() => null),
-        apiGet<ZapretUpdateCheckResp>('zapret/update/check').catch(() => null),
-      ])
-      if (st) setStatus(st)
-      if (upd) setUpdInfo(upd)
-    } catch (e) {
-      notify(e instanceof Error ? e.message : 'Ошибка загрузки данных Zapret', true)
+    const [stRes, updRes] = await Promise.allSettled([
+      apiGet<ZapretStatus>('zapret/status'),
+      apiGet<ZapretUpdateCheckResp>('zapret/update/check'),
+    ])
+    const st = stRes.status === 'fulfilled' ? stRes.value : null
+    const upd = updRes.status === 'fulfilled' ? updRes.value : null
+    if (st) setStatus(st)
+    if (upd) setUpdInfo(upd)
+    if (!st && !upd) {
+      const firstErr =
+        stRes.status === 'rejected'
+          ? stRes.reason
+          : updRes.status === 'rejected'
+          ? updRes.reason
+          : null
+      notify(firstErr instanceof Error ? firstErr.message : 'Ошибка загрузки данных Zapret', true)
     }
   }, [notify])
 
   useEffect(() => {
     if (isOpen) {
-      loadData()
+      void loadData()
     }
   }, [isOpen, loadData])
+
+  useEffect(() => {
+    if (!isOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [isOpen, busy, onClose])
 
   const handleSwitchEngine = async (targetEngine: 'v1' | 'v2') => {
     if (busy) return
@@ -90,14 +109,21 @@ export default function ZapretCoreModal({ isOpen, onClose, notify, onUpdated }: 
         /* ignore */
       }
 
+      let forcedUpd: ZapretUpdateCheckResp | null = null
       try {
-        await apiGet('zapret/update/check?force=1')
+        forcedUpd = await apiGet<ZapretUpdateCheckResp>('zapret/update/check?force=1')
+        if (forcedUpd) setUpdInfo(forcedUpd)
       } catch {
         /* ignore */
       }
 
       const resolvedVersion =
-        updInfo?.latest_version || status?.latest_version || updInfo?.current_version || 'v2'
+        forcedUpd?.current_version ||
+        forcedUpd?.latest_version ||
+        updInfo?.latest_version ||
+        status?.latest_version ||
+        updInfo?.current_version ||
+        'v2'
 
       window.dispatchEvent(
         new CustomEvent('xr:zapret-updated', {

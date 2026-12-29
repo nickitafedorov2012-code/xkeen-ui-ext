@@ -109,9 +109,15 @@ describe('TaskManager (htop-shell) Component', () => {
     })
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount()
+    })
+    vi.useRealTimers()
     vi.restoreAllMocks()
-    document.body.removeChild(container)
+    if (container.parentNode) {
+      document.body.removeChild(container)
+    }
   })
 
   it('renders CPU and RAM gauge bars and system statistics correctly', async () => {
@@ -188,15 +194,18 @@ describe('TaskManager (htop-shell) Component', () => {
     expect(searchInput).not.toBeNull()
 
     await act(async () => {
-      searchInput.value = 'mihomo'
-      searchInput.dispatchEvent(new Event('input', { bubbles: true }))
-      // Also trigger onChange in React
+      // Trigger React controlled input onChange via native setter BEFORE dispatching input
       const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
       nativeInputValueSetter?.call(searchInput, 'mihomo')
       searchInput.dispatchEvent(new Event('input', { bubbles: true }))
     })
 
-    expect(container.innerHTML).toContain('mihomo')
+    const tbody = container.querySelector('tbody')
+    expect(tbody).not.toBeNull()
+    expect(tbody!.innerHTML).toContain('mihomo')
+    expect(tbody!.innerHTML).not.toContain('ndm')
+    expect(tbody!.innerHTML).not.toContain('nfqws')
+    expect(tbody!.innerHTML).not.toContain('xkeen-route')
   })
 
   it('opens confirmation modal when Kill button is clicked on a non-protected process', async () => {

@@ -6,8 +6,8 @@ use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{api_err, api_ok, reapply_canary_routing};
-use crate::{config, failover, log_e, log_i, mihomo, rci, transaction::ConfigTx, AppState};
+use super::{api_err, api_err_bad_request, api_ok, reapply_canary_routing};
+use crate::{config, failover, log_e, log_i, log_w, mihomo, rci, transaction::ConfigTx, AppState};
 /// GET /api/servers — карточки серверов.
 pub async fn get_servers(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().await.clone();
@@ -246,13 +246,16 @@ pub async fn set_server_whitelist(
     log_i!("Обновлён список серверов белых списков (всего БС: {}, обычных: {})", wl.len(), nl.len());
 
     if let Ok(Some(active_srv)) = mihomo::get_active_server(&state.http, &cfg).await {
-        failover::handle_whitelist_transition(
+        if let Err(e) = failover::handle_whitelist_transition(
             &state,
             &active_srv.id,
             &active_srv.name,
             active_srv.provider.as_deref(),
         )
-        .await;
+        .await
+        {
+            log_w!("[WL] Ошибка перехода режима БС для '{}': {e}", active_srv.id);
+        }
         let _ = sync_whitelist_mode_tunnel(&state, &active_srv.id).await;
     }
 
@@ -306,13 +309,16 @@ pub async fn set_provider_whitelist(
     log_i!("Обновлён список подписок белых списков (всего: {})", wl_p.len());
 
     if let Ok(Some(active_srv)) = mihomo::get_active_server(&state.http, &cfg).await {
-        failover::handle_whitelist_transition(
+        if let Err(e) = failover::handle_whitelist_transition(
             &state,
             &active_srv.id,
             &active_srv.name,
             active_srv.provider.as_deref(),
         )
-        .await;
+        .await
+        {
+            log_w!("[WL] Ошибка перехода режима БС для '{}': {e}", active_srv.id);
+        }
         let _ = sync_whitelist_mode_tunnel(&state, &active_srv.id).await;
     }
 
@@ -417,6 +423,14 @@ async fn try_repair_missing_provider_group_wiring(state: &AppState, server_id: &
     true
 }
 
+/// Atomicity #7: сериализация workflow смены сервера, чтобы параллельные `POST /api/servers/switch`
+/// не перемешивали селекторы Mihomo, переход XKEEN_BS и обновление `priority_chain` в `config.json`.
+static SERVER_SWITCH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn server_switch_lock() -> &'static tokio::sync::Mutex<()> {
+    SERVER_SWITCH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Единый обработчик переключения сервера (из API веб-панели и Telegram-бота).
 /// Выполняет полный рабочий процесс:
 /// 1. Отмена активного замера скорости
@@ -426,6 +440,7 @@ async fn try_repair_missing_provider_group_wiring(state: &AppState, server_id: &
 /// 5. Обновление и сохранение приоритета в config.json (чтобы фоновый failover не откатывал узел)
 /// 6. Запуск быстрого фонового замера пингов нового сервера
 pub async fn execute_server_switch_workflow(state: &AppState, server_id: &str) -> Result<String, String> {
+    let _switch_guard = server_switch_lock().lock().await;
     if server_id == crate::free_sub::FREE_VPN_PROVIDER_ID
         || server_id == crate::free_sub::FREE_WL_PROVIDER_ID
     {
@@ -473,6 +488,12 @@ pub async fn execute_server_switch_workflow(state: &AppState, server_id: &str) -
     // Немедленно прерываем запущенный Speedtest и отменяем возврат старого узла
     crate::speedtest::cancel_active_speedtest();
     let cfg = state.config.read().await.clone();
+    // Снимок предыдущего активного узла для отката селектора Mihomo при ошибке handle_whitelist_transition
+    let prev_active_id = mihomo::get_active_server(&state.http, &cfg)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.id);
     let mut switched = mihomo::switch_server(&state.http, &cfg, server_id).await;
     if let Err(ref err_msg) = switched {
         if err_msg.contains("не входит ни в одну переключаемую группу")
@@ -485,8 +506,6 @@ pub async fn execute_server_switch_workflow(state: &AppState, server_id: &str) -
     match switched {
         Ok(msg) => {
             log_i!("Смена сервера: {} — {}", server_id, msg);
-            crate::free_sub::close_active_free_session_on_external_switch(state).await;
-            failover::record_manual_switch(server_id).await;
             let (srv_name, srv_prov) = if to_vkturn {
                 (crate::vkturn::PROXY_NAME.to_string(), Some(crate::vkturn::PROVIDER_ID.to_string()))
             } else if let Ok(servers) = mihomo::get_servers(&state.http, &cfg, &cfg.failover.priority_chain).await {
@@ -494,7 +513,20 @@ pub async fn execute_server_switch_workflow(state: &AppState, server_id: &str) -
             } else {
                 (server_id.to_string(), None)
             };
-            failover::handle_whitelist_transition(state, server_id, &srv_name, srv_prov.as_deref()).await;
+            if let Err(wl_err) = failover::handle_whitelist_transition(state, server_id, &srv_name, srv_prov.as_deref()).await {
+                log_e!(
+                    "Ошибка перехода режима белых списков при смене сервера на {}: {wl_err}. Откат селектора Mihomo.",
+                    server_id
+                );
+                if let Some(ref prev_id) = prev_active_id {
+                    if prev_id != server_id {
+                        let _ = mihomo::switch_server(&state.http, &cfg, prev_id).await;
+                    }
+                }
+                return Err(format!("Не удалось применить режим белых списков для '{}': {wl_err}", server_id));
+            }
+            crate::free_sub::close_active_free_session_on_external_switch(state).await;
+            failover::record_manual_switch(server_id).await;
             // Если переключен конкретный сервер, обновляем его как основной в соответствующей цепочке:
             // - Ручной выбор обычного VPS: обновляет priority_chain и сохраняет last_good_regular_vps
             // - Ручной выбор сервера [БС]: обновляет только bs_priority_chain, никогда не затирая priority_chain обычных VPS
@@ -908,12 +940,13 @@ pub async fn repair_flow(State(state): State<AppState>) -> Response {
         }
     }
 
-    // 4. Переключение селектора группы Flow и подтверждение в runtime (DIAG-04)
+    // 4. Переключение селектора группы Flow и подтверждение в runtime (DIAG-04, Atomicity #14: перечитываем актуальный cfg после ConfigTx)
+    let cfg_after_tx = state.cfg_snapshot().await;
     if let Err(e) = mihomo::switch_flow_server(&state, &plan.target_server).await {
         return api_err(format!("Не удалось переключить маршрут Google AI на сервер '{}': {}", plan.target_server, e));
     }
 
-    let proxies = match mihomo::get_proxies(&state.http, &cfg).await {
+    let proxies = match mihomo::get_proxies(&state.http, &cfg_after_tx).await {
         Ok(p) => p,
         Err(e) => return api_err(format!("Ошибка подтверждения маршрута в ядре Mihomo: {}", e)),
     };
@@ -926,7 +959,7 @@ pub async fn repair_flow(State(state): State<AppState>) -> Response {
     }
 
     // 5. Селективный сброс соединений только для доменов Google Flow (баг 54)
-    let _ = mihomo::close_flow_connections(&state.http, &cfg).await;
+    let _ = mihomo::close_flow_connections(&state.http, &cfg_after_tx).await;
 
     api_ok(json!({
         "success": true,
@@ -998,12 +1031,21 @@ pub async fn auto_select_flow_server(
             }
         }
 
+        let mut switched_target: Option<String> = None;
         if let Some(ref target) = best_server_id {
-            chosen_ping = Some(min_ping);
-            if let Ok(_msg) = mihomo::switch_flow_server(&state, target).await {
-                message = format!("Автоматически выбран лучший сервер для Google AI: '{target}' ({min_ping} мс)");
+            match mihomo::switch_flow_server(&state, target).await {
+                Ok(_msg) => {
+                    chosen_ping = Some(min_ping);
+                    switched_target = Some(target.clone());
+                    message = format!("Автоматически выбран лучший сервер для Google AI: '{target}' ({min_ping} мс)");
+                }
+                Err(e) => {
+                    log_w!("[FLOW] Не удалось переключить Google AI на '{}': {e}", target);
+                    return api_err(format!("Не удалось переключить маршрут Google AI на сервер '{target}': {e}"));
+                }
             }
         }
+        best_server_id = switched_target;
     }
 
     if let Err(e) = state
@@ -1031,9 +1073,15 @@ pub async fn auto_select_flow_server(
 
 /// GET /api/flow/extension.zip — отдача готового запакованного расширения для Chrome/Edge
 pub async fn get_flow_extension() -> Response {
-    let disk_file = std::path::Path::new("/opt/share/xkeen-route/dist/flow-unlock-extension.zip");
-    if let Ok(data) = tokio::fs::read(disk_file).await {
-        return (
+    // BUG-125 (embedded-first, AUDIT-021): встроенный ассет имеет приоритет, диск — только fallback.
+    let embedded = crate::frontend::Assets::get("flow-unlock-extension.zip").map(|a| a.data.into_owned());
+    let disk = if embedded.is_some() {
+        None
+    } else {
+        tokio::fs::read("/opt/share/xkeen-route/dist/flow-unlock-extension.zip").await.ok()
+    };
+    match pick_flow_extension_bytes(embedded, disk) {
+        Some(data) => (
             [
                 ("Content-Type", "application/zip"),
                 ("Content-Disposition", "attachment; filename=\"xkeen-flow-unlock.zip\""),
@@ -1041,20 +1089,29 @@ pub async fn get_flow_extension() -> Response {
             ],
             data,
         )
-            .into_response();
+            .into_response(),
+        None => (axum::http::StatusCode::NOT_FOUND, "flow-unlock-extension.zip not found").into_response(),
     }
-    if let Some(asset) = crate::frontend::Assets::get("flow-unlock-extension.zip") {
-        return (
-            [
-                ("Content-Type", "application/zip"),
-                ("Content-Disposition", "attachment; filename=\"xkeen-flow-unlock.zip\""),
-                ("Cache-Control", "no-cache, no-store, must-revalidate"),
-            ],
-            asset.data,
+}
+
+/// Выбор источника расширения: embedded-first, диск только как fallback (BUG-125).
+pub(crate) fn pick_flow_extension_bytes(embedded: Option<Vec<u8>>, disk: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    embedded.or(disk)
+}
+
+/// Неблокирующий захват speedtest_lock: повторный запуск не ставится в очередь (BUG-168).
+pub(crate) fn try_acquire_speedtest(
+    lock: &tokio::sync::Mutex<()>,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, Box<Response>> {
+    lock.try_lock().map_err(|_| {
+        Box::new(
+            (
+                axum::http::StatusCode::CONFLICT,
+                Json(json!({ "success": false, "error": "Замер скорости уже выполняется" })),
+            )
+                .into_response(),
         )
-            .into_response();
-    }
-    (axum::http::StatusCode::NOT_FOUND, "flow-unlock-extension.zip not found").into_response()
+    })
 }
 
 /// GET /api/policies — политики доступа Keenetic.
@@ -1144,13 +1201,16 @@ pub async fn whitelist_detector_detect_servers(
         log_i!("[DETECTOR] Автоматически применены настройки обнаруженных БС узлов и провайдеров");
 
         if let Ok(Some(active_srv)) = mihomo::get_active_server(&state.http, &cfg).await {
-            failover::handle_whitelist_transition(
+            if let Err(e) = failover::handle_whitelist_transition(
                 &state,
                 &active_srv.id,
                 &active_srv.name,
                 active_srv.provider.as_deref(),
             )
-            .await;
+            .await
+            {
+                log_w!("[DETECTOR] Ошибка перехода режима БС для '{}': {e}", active_srv.id);
+            }
             let _ = sync_whitelist_mode_tunnel(&state, &active_srv.id).await;
         }
     }
@@ -1286,7 +1346,10 @@ pub async fn speedtest_server(
     State(state): State<AppState>,
     Json(body): Json<crate::speedtest::SpeedtestRequest>,
 ) -> Response {
-    let _speedtest_guard = state.speedtest_lock.lock().await;
+    let _speedtest_guard = match try_acquire_speedtest(&state.speedtest_lock) {
+        Ok(g) => g,
+        Err(resp) => return *resp,
+    };
     let cfg = state.config.read().await.clone();
     match crate::speedtest::run_speedtest(&state.http, &cfg, &body.server_id).await {
         Ok(res) => api_ok(serde_json::to_value(res).unwrap_or_default()),
@@ -1299,7 +1362,10 @@ pub async fn speedtest_server_by_id(
     State(state): State<AppState>,
     axum::extract::Path(server_id): axum::extract::Path<String>,
 ) -> Response {
-    let _speedtest_guard = state.speedtest_lock.lock().await;
+    let _speedtest_guard = match try_acquire_speedtest(&state.speedtest_lock) {
+        Ok(g) => g,
+        Err(resp) => return *resp,
+    };
     let cfg = state.config.read().await.clone();
     match crate::speedtest::run_speedtest(&state.http, &cfg, &server_id).await {
         Ok(res) => api_ok(serde_json::to_value(res).unwrap_or_default()),
@@ -1317,15 +1383,184 @@ pub struct ImportNodeRequest {
     pub provider_name: Option<String>,
 }
 
+/// Валидирует и канонически форматирует YAML импортируемого прокси-узла без внешних YAML-крейтов (BUG-009).
+/// Принимает ровно один прокси-объект (либо как YAML-маппинг `name: ...`, либо как один элемент списка
+/// `- name: ...` / `  - name: ...`) с непустыми полями `name` и `type`.
+/// Строго отклоняет top-level ключи с меньшим отступом (например `external-controller:`, `secret:`, `dns:`),
+/// несколько элементов списка (`- ...` на базовом отступе), YAML-маркеры документа (`---`/`...`) и табуляции,
+/// затем переформатирует блок строго под `  - ` (отступ 2 пробела для `- `, 4+ для полей).
+pub fn sanitize_and_format_proxy_node_yaml(raw_yaml: &str) -> Result<String, String> {
+    if raw_yaml.contains('\0') {
+        return Err("YAML ноды содержит недопустимый NUL-байт".to_string());
+    }
+    let raw_lines: Vec<&str> = raw_yaml
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .collect();
+    if raw_lines.is_empty() {
+        return Err("YAML ноды не может быть пустым".to_string());
+    }
+    for line in &raw_lines {
+        if line.contains('\t') {
+            return Err("YAML ноды не должен содержать символы табуляции".to_string());
+        }
+        let t = line.trim();
+        if t == "---" || t == "..." {
+            return Err("YAML ноды не должен содержать маркеры документа ('---' / '...')".to_string());
+        }
+    }
+
+    // Проверяем синтаксис YAML (баланс скобок/кавычек) штатным валидатором
+    let joined_raw = raw_lines.join("\n");
+    crate::transaction::validate_yaml_syntax(&joined_raw)
+        .map_err(|e| format!("Синтаксическая ошибка YAML ноды: {e}"))?;
+
+    let first_line = raw_lines[0];
+    let first_indent = first_line.len() - first_line.trim_start_matches(' ').len();
+    let first_trimmed = first_line.trim_start_matches(' ');
+
+    // Нормализуем к строкам с базовым отступом 0 для ключей маппинга (после снятия `- `)
+    let mut normalized_body: Vec<(usize, String)> = Vec::with_capacity(raw_lines.len());
+
+    if let Some(after_dash) = first_trimmed.strip_prefix("- ") {
+        // Формат элемента списка: `<indent>- key: val`
+        let rest = after_dash.trim();
+        if rest.is_empty() {
+            return Err("Первая строка элемента списка YAML не может быть пустой после '-'".to_string());
+        }
+        if !rest.contains(':') {
+            return Err("Элемент списка YAML должен быть объектом прокси (key: value)".to_string());
+        }
+        // Поля этого же объекта обязаны иметь отступ строго больше `first_indent` (минимум `first_indent + 2`)
+        let field_base_indent = first_indent + 2;
+        normalized_body.push((0, rest.to_string()));
+
+        for line in &raw_lines[1..] {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            let trimmed = line.trim_start_matches(' ');
+            // Любая строка с отступом <= first_indent — это либо top-level инъекция
+            // (например `external-controller: 0.0.0.0:9090`), либо второй элемент списка (`- name: ...`).
+            if indent <= first_indent {
+                return Err(format!(
+                    "Обнаружен недопустимый top-level ключ или второй элемент YAML на строке: '{trimmed}'"
+                ));
+            }
+            if indent < field_base_indent {
+                return Err(format!(
+                    "Некорректный отступ поля прокси-ноды на строке: '{trimmed}'"
+                ));
+            }
+            normalized_body.push((indent - field_base_indent, trimmed.to_string()));
+        }
+    } else if first_trimmed == "-" {
+        return Err("Элемент списка YAML должен начинаться с '- name: ...'".to_string());
+    } else {
+        // Формат голого маппинга: `<indent>name: ...`
+        if !first_trimmed.contains(':') {
+            return Err("YAML ноды должен быть объектом прокси (mapping) или списком из одного объекта".to_string());
+        }
+        normalized_body.push((0, first_trimmed.to_string()));
+        for line in &raw_lines[1..] {
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            let trimmed = line.trim_start_matches(' ');
+            if indent < first_indent {
+                return Err(format!(
+                    "Обнаружен недопустимый top-level ключ YAML на строке: '{trimmed}'"
+                ));
+            }
+            if indent == first_indent && (trimmed.starts_with("- ") || trimmed == "-") {
+                return Err("Недопустимый элемент списка внутри объекта прокси".to_string());
+            }
+            normalized_body.push((indent - first_indent, trimmed.to_string()));
+        }
+    }
+
+    // Проверяем наличие непустых полей `name` и `type` на верхнем уровне маппинга (rel_indent == 0)
+    // и запрещаем известные корневые секции Mihomo на уровне прокси-объекта.
+    const FORBIDDEN_TOP_LEVEL_KEYS: &[&str] = &[
+        "external-controller",
+        "external-controller-tls",
+        "secret",
+        "proxies",
+        "proxy-groups",
+        "proxy-providers",
+        "rules",
+        "rule-providers",
+        "dns",
+        "listeners",
+        "tun",
+        "sniffer",
+        "hosts",
+        "profile",
+        "mixed-port",
+        "redir-port",
+        "tproxy-port",
+        "allow-lan",
+        "bind-address",
+        "mode",
+        "log-level",
+    ];
+
+    let mut has_name = false;
+    let mut has_type = false;
+
+    for (rel_indent, content) in &normalized_body {
+        if *rel_indent == 0 {
+            let Some((k, v)) = content.split_once(':') else {
+                return Err(format!("Некорректная строка YAML прокси-ноды: '{content}'"));
+            };
+            let key = k.trim().trim_matches('"').trim_matches('\'');
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if key.is_empty() {
+                return Err("Пустой ключ в YAML прокси-ноды".to_string());
+            }
+            if FORBIDDEN_TOP_LEVEL_KEYS.iter().any(|fk| fk.eq_ignore_ascii_case(key)) {
+                return Err(format!("Запрещённый корневой ключ Mihomo в YAML ноды: '{key}'"));
+            }
+            if key == "name" && !val.is_empty() {
+                has_name = true;
+            }
+            if key == "type" && !val.is_empty() {
+                has_type = true;
+            }
+        }
+    }
+
+    if !has_name || !has_type {
+        return Err("YAML ноды должен содержать непустые строковые поля 'name' и 'type'".to_string());
+    }
+
+    // Форматируем строго как 1 элемент последовательности под `proxies:` (`  - ` + `    ` для полей)
+    let mut formatted_lines = Vec::with_capacity(normalized_body.len());
+    for (idx, (rel_indent, content)) in normalized_body.into_iter().enumerate() {
+        if idx == 0 {
+            formatted_lines.push(format!("  - {content}"));
+        } else {
+            let pad = " ".repeat(4 + rel_indent);
+            formatted_lines.push(format!("{pad}{content}"));
+        }
+    }
+
+    let formatted = formatted_lines.join("\n");
+    // Повторная проверка итогового блока в контексте `proxies:`
+    crate::transaction::validate_yaml_syntax(&format!("proxies:\n{formatted}\n"))
+        .map_err(|e| format!("Итоговый YAML ноды невалиден: {e}"))?;
+    Ok(formatted)
+}
+
 /// POST /api/servers/import-node
 pub async fn import_node(
     State(state): State<AppState>,
     Json(body): Json<ImportNodeRequest>,
 ) -> Response {
-    let yaml = body.yaml_content.trim();
-    if yaml.is_empty() {
-        return api_err("YAML ноды не может быть пустым");
-    }
+    let yaml_item = match sanitize_and_format_proxy_node_yaml(&body.yaml_content) {
+        Ok(formatted) => formatted,
+        Err(e) => return api_err_bad_request(e),
+    };
 
     let mut tx = match ConfigTx::begin(&state).await {
         Ok(tx) => tx,
@@ -1349,9 +1584,6 @@ pub async fn import_node(
             let _ = tokio::fs::create_dir_all(parent).await;
         }
 
-        if let Err(e) = crate::transaction::validate_yaml_syntax(yaml) {
-            return api_err(format!("Синтаксическая ошибка YAML ноды: {e}"));
-        }
         let mut current_content = tokio::fs::read_to_string(&path).await.unwrap_or_else(|_| "proxies:\n".to_string());
         if current_content.contains("proxies: []") {
             current_content = current_content.replace("proxies: []", "proxies:");
@@ -1359,7 +1591,7 @@ pub async fn import_node(
             current_content = format!("proxies:\n{}", current_content);
         }
         current_content.push('\n');
-        current_content.push_str(yaml);
+        current_content.push_str(&yaml_item);
         current_content.push('\n');
         if let Err(e) = crate::transaction::validate_yaml_syntax(&current_content) {
             return api_err(format!("Итоговый файл провайдера невалиден по YAML: {e}"));
@@ -1423,7 +1655,7 @@ pub async fn import_node(
         0
     };
 
-    lines.insert(proxies_idx + 1, yaml.to_string());
+    lines.insert(proxies_idx + 1, yaml_item);
     let new_yaml = crate::routing::ensure_default_routing_rules(&lines.join("\n"), tx.config());
 
     if let Err(e) = tx.set_yaml(new_yaml) {
@@ -1617,7 +1849,20 @@ mod tests {
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
-                    let (status, body) = if first_line.contains("/proxies/node-ok/delay") {
+                    let (status, body) = if first_line.starts_with("GET /proxies ") {
+                        let mock_proxies = serde_json::json!({
+                            "proxies": {
+                                "PROXY": { "type": "Selector", "now": "node-ok", "all": ["node-ok", "node-ignored"] },
+                                "Fastest": { "type": "URLTest", "now": "node-ok", "all": ["node-ok"] },
+                                crate::mihomo::CANARY_PROBE_GROUP_NAME: { "type": "Selector", "now": "DIRECT", "all": ["DIRECT", "node-ok"] },
+                                "node-ok": { "type": "Vless", "server": "1.2.3.4", "port": 443 },
+                                "node-ignored": { "type": "Vless", "server": "5.6.7.8", "port": 443 }
+                            }
+                        });
+                        ("200 OK", mock_proxies.to_string())
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        ("200 OK", r#"{"providers":{}}"#.to_string())
+                    } else if first_line.contains("/proxies/node-ok/delay") {
                         ok_h.fetch_add(1, Ordering::SeqCst);
                         ("200 OK", r#"{"delay":85}"#.to_string())
                     } else if first_line.contains("/proxies/node-ignored/delay") {
@@ -1741,5 +1986,202 @@ mod tests {
             .expect_err("oversized body must be rejected");
         assert!(err.contains("лимит") || err.contains("1024"), "unexpected error: {err}");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn regression_bug_009_import_node_rejects_top_level_yaml_injection() {
+        // 1. Top-level YAML key injection payload must be rejected
+        let injection = "  - name: ok\n    type: direct\nexternal-controller: 0.0.0.0:9090\nsecret: \"\"";
+        assert!(
+            sanitize_and_format_proxy_node_yaml(injection).is_err(),
+            "top-level YAML key injection must be rejected"
+        );
+        assert!(
+            sanitize_and_format_proxy_node_yaml("external-controller: 0.0.0.0:9090\nsecret: \"\"").is_err(),
+            "mapping without name/type must be rejected"
+        );
+        assert!(
+            sanitize_and_format_proxy_node_yaml("- name: a\n  type: vless\n- name: b\n  type: vless").is_err(),
+            "multiple proxies in single import must be rejected"
+        );
+
+        // 2. Valid single node (mapping or 1-element sequence) is formatted cleanly under `  - `
+        let formatted = sanitize_and_format_proxy_node_yaml("- name: test-node\n  type: vless\n  server: 1.2.3.4\n  port: 443")
+            .expect("valid node YAML must succeed");
+        assert!(formatted.starts_with("  - "), "formatted node must be indented sequence item: {formatted}");
+        assert!(formatted.contains("test-node"));
+
+        // 3. Full handler returns HTTP 400 Bad Request on top-level injection
+        let cfg_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(
+            crate::config::AppConfig::default(),
+        )));
+        let state = AppState {
+            config: cfg_arc.clone(),
+            config_path: std::sync::Arc::new(std::env::temp_dir().join("xkeen_bug009_cfg.json")),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(cfg_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+        let resp = import_node(
+            State(state),
+            Json(ImportNodeRequest {
+                yaml_content: injection.to_string(),
+                target: "config".to_string(),
+                provider_name: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn regression_atomicity_07_execute_server_switch_reverts_on_whitelist_transition_failure() {
+        let _cache_guard = crate::mihomo::PROXIES_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio test runtime");
+        rt.block_on(async {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let switched_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_now: Arc<Mutex<String>> = Arc::new(Mutex::new("vps-1".to_string()));
+        let log_srv = switched_log.clone();
+        let active_srv = active_now.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let log_c = log_srv.clone();
+                let act_c = active_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let (status, body) = if first_line.starts_with("GET /proxies") {
+                        let cur = act_c.lock().unwrap().clone();
+                        let j = serde_json::json!({
+                            "proxies": {
+                                "PROXY": { "type": "Selector", "now": cur, "all": ["vps-1", "ru-bs [БС]"] },
+                                "🛡️ Whitelist": { "type": "Selector", "now": "ru-bs [БС]", "all": ["vps-1", "ru-bs [БС]"] },
+                                "vps-1": { "type": "Vless", "server": "1.1.1.1" },
+                                "ru-bs [БС]": { "type": "Vless", "server": "2.2.2.2" }
+                            }
+                        })
+                        .to_string();
+                        ("200 OK", j)
+                    } else if first_line.starts_with("GET /providers/proxies") {
+                        ("200 OK", "{\"providers\":{}}".to_string())
+                    } else if first_line.starts_with("PUT /proxies/") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_str) {
+                            if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                                log_c.lock().unwrap().push(name.to_string());
+                                *act_c.lock().unwrap() = name.to_string();
+                            }
+                        }
+                        ("204 No Content", String::new())
+                    } else if first_line.starts_with("PUT /configs") {
+                        // Симулируем отказ Mihomo reload при переходе в БС -> handle_whitelist_transition вернёт Err
+                        ("500 Internal Server Error", "{\"message\":\"reload failed\"}".to_string())
+                    } else {
+                        ("204 No Content", String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("xkeen-atomicity07-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let yaml_path = root.join("config.yaml");
+        let json_path = root.join("config.json");
+        std::fs::write(
+            &yaml_path,
+            "mode: rule\nproxies: []\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [vps-1, 'ru-bs [БС]']\nrules:\n  - MATCH,PROXY\n",
+        )
+        .unwrap();
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.mihomo.host = "127.0.0.1".into();
+        cfg.mihomo.port = port;
+        cfg.mihomo.config_path = yaml_path.display().to_string();
+        cfg.whitelist.enabled = false;
+        crate::config::save(&json_path, &cfg).await.unwrap();
+
+        let cfg_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(cfg)));
+        let state = AppState {
+            config: cfg_arc.clone(),
+            config_path: Arc::new(json_path),
+            http: reqwest::Client::new(),
+            failover_log: Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: Arc::new(crate::antigravity::AntigravityManager::new(cfg_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        mihomo::invalidate_proxies_cache();
+        let err = execute_server_switch_workflow(&state, "ru-bs [БС]")
+            .await
+            .expect_err("failed whitelist transition must fail server switch workflow");
+        assert!(err.contains("белых списков"), "unexpected error: {err}");
+        assert_eq!(
+            active_now.lock().unwrap().as_str(),
+            "vps-1",
+            "Mihomo selector must be reverted to previous server on handle_whitelist_transition error"
+        );
+        let history = switched_log.lock().unwrap().clone();
+        assert!(
+            history.iter().any(|s| s == "ru-bs [БС]") && history.last().map(String::as_str) == Some("vps-1"),
+            "expected switch to ru-bs [БС] followed by revert to vps-1, got {history:?}"
+        );
+        assert!(
+            !state.cfg_snapshot().await.whitelist.enabled,
+            "config.json must stay rolled back when whitelist transition fails"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn regression_bug_125_flow_extension_embedded_has_priority_over_disk() {
+        let picked = pick_flow_extension_bytes(Some(b"new".to_vec()), Some(b"stale".to_vec()));
+        assert_eq!(picked.as_deref(), Some(&b"new"[..]));
+        let fallback = pick_flow_extension_bytes(None, Some(b"disk".to_vec()));
+        assert_eq!(fallback.as_deref(), Some(&b"disk"[..]));
+        assert!(pick_flow_extension_bytes(None, None).is_none());
+    }
+
+    #[test]
+    fn regression_bug_168_speedtest_second_call_fails_fast() {
+        let lock = tokio::sync::Mutex::new(());
+        let first = try_acquire_speedtest(&lock);
+        assert!(first.is_ok());
+        let t0 = std::time::Instant::now();
+        assert!(try_acquire_speedtest(&lock).is_err(), "second speedtest must be rejected immediately");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+        drop(first);
+        assert!(try_acquire_speedtest(&lock).is_ok());
     }
 }

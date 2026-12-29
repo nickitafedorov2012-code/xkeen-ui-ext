@@ -9,6 +9,10 @@ vi.mock('../../api', () => ({
 }))
 
 import { apiGet, apiPost } from '../../api'
+import { makeAppSettings } from '../../test/fixtures'
+
+const mockedApiGet = vi.mocked<(path: string, signal?: AbortSignal, timeoutMs?: number) => Promise<unknown>>(apiGet)
+const mockedApiPost = vi.mocked<(path: string, body?: unknown, signal?: AbortSignal, timeoutMs?: number) => Promise<unknown>>(apiPost)
 
 describe('SecurityCard (AUD-18)', () => {
   let container: HTMLDivElement | null = null
@@ -19,8 +23,8 @@ describe('SecurityCard (AUD-18)', () => {
     document.body.appendChild(container)
     root = createRoot(container)
     vi.clearAllMocks()
-    vi.mocked(apiGet).mockResolvedValue({ enabled: false, authenticated: true } as never)
-    vi.mocked(apiPost).mockResolvedValue({ saved: true } as never)
+    mockedApiGet.mockResolvedValue({ enabled: false, authenticated: true })
+    mockedApiPost.mockResolvedValue({ saved: true })
   })
 
   afterEach(() => {
@@ -42,7 +46,7 @@ describe('SecurityCard (AUD-18)', () => {
     const renderCard = (currentPassword = '') => {
       root?.render(
         <SecurityCard
-          settings={{ auth: { enabled: true, password_hash: 'x', salt: 'y', session_secret: 'z' } } as never}
+          settings={makeAppSettings({ auth: { enabled: true, password_hash: 'x', salt: 'y', session_secret: 'z' } })}
           authEnabled={true}
           setAuthEnabled={setAuthEnabled}
           currentPassword={currentPassword}

@@ -37,28 +37,62 @@ export function FreeSubPoolSubmenu({ mode, notify, onUpdated, open, freeSubStatu
   const [busy, setBusy] = useState<string | null>(null)
   const prevRunningRef = useRef(false)
   const prevWorkingRef = useRef<number | undefined>(undefined)
+  const mountedRef = useRef(true)
+  const inFlightRef = useRef(false)
+  const abortControllerRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
+    }
+  }, [])
 
   const loadPool = useCallback(async (silent = false) => {
+    if (silent && typeof document !== 'undefined' && document.hidden) return
+    if (silent && inFlightRef.current) return
+    if (!silent) {
+      abortControllerRef.current?.abort()
+    }
+    const controller = new AbortController()
+    abortControllerRef.current = controller
+    inFlightRef.current = true
     if (!silent) setLoading(true)
     try {
-      const data = await apiGet<FreeSubPoolInfo>(`providers/free-sub/pool?mode=${mode}`)
+      const data = await apiGet<FreeSubPoolInfo>(`providers/free-sub/pool?mode=${mode}`, controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) return
       setPool(data)
     } catch (e) {
+      if (!mountedRef.current || controller.signal.aborted) return
       if (!silent) {
         notify?.(`Ошибка загрузки пула: ${e instanceof Error ? e.message : String(e)}`, true)
       }
     } finally {
-      if (!silent) setLoading(false)
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null
+        inFlightRef.current = false
+      }
+      if (!silent && mountedRef.current) setLoading(false)
     }
   }, [mode, notify])
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
+      return
+    }
     void loadPool(false)
     const timer = window.setInterval(() => {
       void loadPool(true)
     }, 3000)
-    return () => window.clearInterval(timer)
+    return () => {
+      window.clearInterval(timer)
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
+    }
   }, [open, loadPool])
 
   useEffect(() => {

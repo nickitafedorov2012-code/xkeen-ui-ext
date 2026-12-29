@@ -1,5 +1,5 @@
 
-/* --- Вкладка Devices (Редизайн по макету Apple HIG) --- */
+/* ---  Devices (   Apple HIG) --- */
 .devices-card {
   background: var(--bg-surface, var(--card-bg, #0f131c));
   border: 1px solid var(--separator, var(--border, rgba(255, 255, 255, 0.08)));
@@ -190,7 +190,7 @@
   color: #0f172a;
 }
 
-/* --- Таблица устройств --- */
+/* ---   --- */
 .devices-table-wrap {
   width: 100%;
   max-width: 100%;
@@ -244,7 +244,7 @@
     padding: 2px 0;
     border: none;
   }
-  /* Чекбокс + имя устройства занимают первую строку карточки без наложения на IP */
+  /*  +          IP */
   table.devices-main-table tr td:nth-child(1) {
     flex: 0 0 auto;
   }
@@ -310,7 +310,7 @@ table.devices-table th.sortable:hover {
   color: var(--text-primary, #cbd5e1);
 }
 
-/* Ввод ограничения скорости (Мбит/с): пустое значение выглядит как чистый прочерк «—» */
+/*    (/):        */
 .device-speed-input-wrap {
   display: inline-flex;
   align-items: center;
@@ -376,7 +376,7 @@ table.devices-table th.sortable:hover {
   background: rgba(239, 68, 68, 0.15);
 }
 
-/* Секция Online */
+/*  Online */
 .devices-group-header {
   padding: 12px 14px 6px;
   font-size: 13px;
@@ -477,7 +477,7 @@ table.devices-table td {
   white-space: nowrap;
 }
 
-/* CustomSelect — тематизируемый селект для политики и сервера */
+/* CustomSelect        */
 .custom-select-trigger {
   width: 100%;
   display: flex;
@@ -516,7 +516,6 @@ table.devices-table td {
   max-height: 220px;
   overflow-y: auto;
   background: var(--bg-elevated, var(--panel, #141923));
-  backdrop-filter: blur(16px);
   border: 1px solid var(--separator, rgba(255, 255, 255, 0.12));
   border-radius: 8px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
@@ -629,15 +628,15 @@ table.devices-table td {
   transform: scale(1.04);
 }
 
-/* --- Кнопка переключения Zapret DPI для устройства (Per-Device Zapret) --- */
+/* ---   Zapret DPI   (Per-Device Zapret) --- */
 .device-zapret-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   height: 26px;
-  width: 98px;
-  min-width: 98px;
+  width: 100%;
+  min-width: 0;
   max-width: 98px;
   padding: 0 6px;
   border-radius: 6px;
@@ -710,15 +709,15 @@ table.devices-table td {
   border-color: #cbd5e1;
 }
 
-/* --- Кнопка переключения Игрового режима для устройства (Per-Device Gaming) --- */
+/* ---       (Per-Device Gaming) --- */
 .device-gaming-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   height: 26px;
-  width: 98px;
-  min-width: 98px;
+  width: 100%;
+  min-width: 0;
   max-width: 98px;
   padding: 0 6px;
   border-radius: 6px;
@@ -791,15 +790,15 @@ table.devices-table td {
   border-color: #cbd5e1;
 }
 
-/* --- Кнопка переключения Белого списка (БС) для устройства (Per-Device Whitelist) --- */
+/* ---     ()   (Per-Device Whitelist) --- */
 .device-whitelist-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   height: 26px;
-  width: 82px;
-  min-width: 82px;
+  width: 100%;
+  min-width: 0;
   max-width: 82px;
   padding: 0 6px;
   border-radius: 6px;
@@ -813,22 +812,22 @@ table.devices-table td {
 }
 
 .device-whitelist-btn.active {
-  background: linear-gradient(135deg, rgba(16, 185, 129, 0.22) 0%, rgba(52, 211, 153, 0.22) 100%);
-  color: #34d399;
-  border: 1px solid rgba(52, 211, 153, 0.65);
-  box-shadow: 0 0 12px rgba(16, 185, 129, 0.45), inset 0 0 8px rgba(16, 185, 129, 0.15);
-  text-shadow: 0 0 8px rgba(52, 211, 153, 0.5);
+  background: var(--accent-purple-soft);
+  color: var(--accent-purple);
+  border: 1px solid rgba(191, 90, 242, 0.65);
+  box-shadow: 0 0 12px rgba(191, 90, 242, 0.45), inset 0 0 8px rgba(191, 90, 242, 0.15);
+  text-shadow: 0 0 8px rgba(191, 90, 242, 0.5);
 }
 
 .device-whitelist-btn.active:hover {
-  background: linear-gradient(135deg, rgba(16, 185, 129, 0.35) 0%, rgba(52, 211, 153, 0.35) 100%);
-  box-shadow: 0 0 16px rgba(16, 185, 129, 0.7), inset 0 0 10px rgba(16, 185, 129, 0.25);
-  border-color: #34d399;
+  background: rgba(191, 90, 242, 0.3);
+  box-shadow: 0 0 16px rgba(191, 90, 242, 0.65), inset 0 0 10px rgba(191, 90, 242, 0.22);
+  border-color: var(--accent-purple);
 }
 
 .device-whitelist-btn.active .device-whitelist-icon,
 .device-whitelist-btn.active .btn-icon {
-  filter: drop-shadow(0 0 4px #34d399);
+  filter: drop-shadow(0 0 4px var(--accent-purple));
   display: flex;
   align-items: center;
 }
@@ -862,10 +861,10 @@ table.devices-table td {
 }
 
 [data-theme="light"] .device-whitelist-btn.active {
-  background: rgba(16, 185, 129, 0.15);
-  color: #059669;
-  border-color: #059669;
-  box-shadow: 0 0 10px rgba(16, 185, 129, 0.35);
+  background: var(--accent-purple-soft);
+  color: #7e22ce;
+  border-color: var(--accent-purple);
+  box-shadow: 0 2px 8px rgba(175, 82, 222, 0.2);
   text-shadow: none;
 }
 
@@ -875,7 +874,7 @@ table.devices-table td {
   border-color: #cbd5e1;
 }
 
-/* --- Стили страницы "Белые списки" (Whitelist Tab) --- */
+/* ---   " " (Whitelist Tab) --- */
 .whitelist-workspace {
   display: flex;
   flex-direction: column;
@@ -886,7 +885,7 @@ table.devices-table td {
   padding: 18px;
   border: 1px solid var(--border);
   border-radius: 14px;
-  background: var(--card-bg, var(--bg-card));
+  background: var(--bg-surface);
 }
 
 .whitelist-workspace-intro h2 {
@@ -924,10 +923,10 @@ table.devices-table td {
 .whitelist-workspace-tab span { font-weight: 700; }
 .whitelist-workspace-tab small { color: var(--muted); line-height: 1.4; }
 .whitelist-workspace-tab[aria-current="page"] {
-  border-color: var(--primary, var(--accent-blue));
+  border-color: var(--accent-blue);
   background: rgba(56, 189, 248, 0.1);
 }
-.whitelist-workspace-tab:focus-visible { outline: 2px solid var(--primary, var(--accent-blue)); outline-offset: 2px; }
+.whitelist-workspace-tab:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
 
 .whitelist-jump-nav {
   display: flex;
@@ -1220,6 +1219,7 @@ table.devices-table td {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 .offline-accordion-heading {
   font-size: 13.5px;
@@ -1235,7 +1235,7 @@ table.devices-table td {
   max-width: 100%;
 }
 
-/* --- Плавающая нижняя панель массовых действий (Floating batch bar) --- */
+/* ---      (Floating batch bar) --- */
 .floating-batch-bar {
   position: fixed;
   bottom: 24px;

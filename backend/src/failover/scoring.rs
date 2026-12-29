@@ -1,7 +1,40 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
+use tokio::sync::broadcast;
 use crate::mihomo::{self, Server};
 use super::*;
+
+static WAN_ONLINE_CACHED: AtomicBool = AtomicBool::new(true);
+static WAN_RECOVERY_TX: OnceLock<broadcast::Sender<()>> = OnceLock::new();
+
+fn wan_recovery_sender() -> &'static broadcast::Sender<()> {
+    WAN_RECOVERY_TX.get_or_init(|| {
+        let (tx, _rx) = broadcast::channel(16);
+        tx
+    })
+}
+
+/// Возвращает кэшированный статус физического WAN-канала (по умолчанию `true`).
+pub fn is_wan_online_cached() -> bool {
+    WAN_ONLINE_CACHED.load(Ordering::Acquire)
+}
+
+/// Обновляет кэшированный статус WAN. При переходе `false -> true` отправляет
+/// уведомление всем подписчикам (`subscribe_wan_recovery`).
+pub fn set_wan_online_cached(online: bool) {
+    let prev = WAN_ONLINE_CACHED.swap(online, Ordering::AcqRel);
+    if !prev && online {
+        let _ = wan_recovery_sender().send(());
+    }
+}
+
+/// Подписка на событие восстановления физического WAN (`false -> true`).
+pub fn subscribe_wan_recovery() -> broadcast::Receiver<()> {
+    wan_recovery_sender().subscribe()
+}
 
 /// Нагрузочный стресс-тест в 3 параллельных сокета через проверяемый узел.
 /// Симулирует реальный трафик клиентов (загрузка 100 КБ полезной нагрузки + 2 параллельных L7-пробника).
@@ -39,21 +72,30 @@ pub const WAN_CHECK_URLS: &[&str] = &[
 pub const WAN_CHECK_URL: &str = WAN_CHECK_URLS[0];
 
 /// Проверка физической доступности провайдера (WAN) напрямую через DIRECT.
-/// Если шлюз провайдера или кабель упал, возвращает false.
+/// Пробы всех URL из `WAN_CHECK_URLS` запускаются параллельно (макс. 1.5с вместо 4.5с последовательно),
+/// а результат сохраняется в кэш `WAN_ONLINE_CACHED` (с уведомлением при переходе `false -> true`).
 pub async fn is_wan_online(http: &reqwest::Client, cfg: &crate::config::AppConfig) -> bool {
-    for url in WAN_CHECK_URLS {
-        let ms = mihomo::ping_server_url_expected_range(
-            http,
-            cfg,
-            "DIRECT",
-            1500,
-            Some(url),
-            Some(wan_check_expected_status(url)),
-        ).await;
+    let mut probes = FuturesUnordered::new();
+    for &url in WAN_CHECK_URLS {
+        probes.push(async move {
+            mihomo::ping_server_url_expected_range(
+                http,
+                cfg,
+                "DIRECT",
+                1500,
+                Some(url),
+                Some(wan_check_expected_status(url)),
+            )
+            .await
+        });
+    }
+    while let Some(ms) = probes.next().await {
         if ms > 0 {
+            set_wan_online_cached(true);
             return true;
         }
     }
+    set_wan_online_cached(false);
     false
 }
 
@@ -291,18 +333,22 @@ pub fn should_best_ping_switch(
 /// Лимит одновременных L7-проверок для мгновенного фейловера.
 pub const PING_CONCURRENCY_LIMIT: usize = 12;
 
-/// Построение компактного шортлиста серверов для быстрого параллельного L7 пинга (~1.5-2с).
-/// Отбирает до 8-10 лучших из Tier 1 (обычные VPS) и до 4 из Tier 2 (белые списки),
-/// суммарно не более 12 (PING_CONCURRENCY_LIMIT), чтобы пинг выполнился за один параллельный залп.
-pub fn build_fast_failover_shortlist(
+/// Построение компактного шортлиста серверов для быстрого параллельного L7 пинга (~1.5-2с)
+/// с учётом активного карантина, цепочки приоритетов провайдеров (`effective_providers`)
+/// и уже опрошенных узлов (`exclude_ids`).
+pub fn build_fast_failover_shortlist_filtered(
     servers: &[Server],
     active_id: &str,
     cfg: &crate::config::AppConfig,
+    quarantined: &std::collections::HashSet<String>,
+    effective_providers: &[String],
+    exclude_ids: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     let eligible: Vec<&Server> = servers
         .iter()
         .filter(|s| {
             s.id != active_id
+                && !exclude_ids.contains(&s.id)
                 && !s.is_pool
                 && s.protocol != "URL-TEST"
                 && s.protocol != "FALLBACK"
@@ -318,11 +364,21 @@ pub fn build_fast_failover_shortlist(
     let mut tier1: Vec<&Server> = eligible.iter().filter(|s| !is_bs(s)).copied().collect();
     let mut tier2: Vec<&Server> = eligible.iter().filter(|s| is_bs(s)).copied().collect();
 
-    // Сортировка кандидатов по известному историческому/кэшированному пингу
+    // BUG-035: сначала не-карантинные, затем порядок effective_providers, затем исторический/кэшированный пинг.
     let sort_fn = |list: &mut Vec<&Server>| {
         list.sort_by_key(|s| {
+            let is_q = quarantined.contains(&s.id);
+            let prov_rank = if effective_providers.is_empty() {
+                0usize
+            } else {
+                s.provider
+                    .as_deref()
+                    .and_then(|p| effective_providers.iter().position(|ep| ep.eq_ignore_ascii_case(p)))
+                    .unwrap_or(effective_providers.len())
+            };
             let p = crate::mihomo::cached_ping(&s.id).unwrap_or(s.ping_ms);
-            if p > 0 { p } else { i64::MAX }
+            let ping_key = if p > 0 { p } else { i64::MAX };
+            (is_q, prov_rank, ping_key)
         });
     };
     sort_fn(&mut tier1);
@@ -386,7 +442,8 @@ pub async fn ping_servers_staggered(
     let max_concurrency = concurrency.clamp(1, 6);
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrency));
     let shared_cfg = std::sync::Arc::new(cfg.clone());
-    let bounded_timeout = timeout_ms.clamp(1000, 2500);
+    // BUG-136: уважаем calc_ping_timeout (до 6000 мс для медленного резерва в LTE)
+    let bounded_timeout = timeout_ms.clamp(1000, 6000);
     let mut handles = Vec::new();
 
     for id in ids {
@@ -770,7 +827,6 @@ pub fn select_failover_target_tiered<P: PingMap>(
 
         let tier1_ids = sort_by_prov(&tier1_servers);
         let tier2_ids = sort_by_prov(&tier2_servers);
-        let preserve_order = !provider_chain.is_empty();
 
         // Bucket 1: Здоровые и быстрые (<= threshold) из Tier 1 (с учетом приоритета провайдеров)
         if !tier1_ids.is_empty() {
@@ -851,15 +907,45 @@ pub fn select_failover_target_tiered<P: PingMap>(
         }
 
         // Bucket 3: Аварийный fallback (slow / quarantine: Tier 1 -> Tier 2)
-        if !tier1_ids.is_empty() {
-            if let Some(target) = select_fallback_emergency_from_candidates(&tier1_ids, pings, &is_quarantined_fn, threshold, preserve_order) {
-                return Ok(target);
+        // BUG-136: группируем по provider_chain, а внутри одного провайдера берём самый быстрый узел (preserve_order = false)
+        let pick_emergency = |servers: &[&Server], flat_ids: &[String]| -> Option<SelectedTarget> {
+            if flat_ids.is_empty() {
+                return None;
             }
+            if !provider_chain.is_empty() {
+                for prov in provider_chain {
+                    let group_ids: Vec<String> = servers
+                        .iter()
+                        .filter(|s| s.provider.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(prov)))
+                        .map(|s| s.id.clone())
+                        .collect();
+                    if !group_ids.is_empty() {
+                        if let Some(t) = select_fallback_emergency_from_candidates(&group_ids, pings, &is_quarantined_fn, threshold, false) {
+                            return Some(t);
+                        }
+                    }
+                }
+                let rest_ids: Vec<String> = servers
+                    .iter()
+                    .filter(|s| {
+                        let prov = s.provider.as_deref().unwrap_or("");
+                        !provider_chain.iter().any(|p| p.eq_ignore_ascii_case(prov))
+                    })
+                    .map(|s| s.id.clone())
+                    .collect();
+                if !rest_ids.is_empty() {
+                    return select_fallback_emergency_from_candidates(&rest_ids, pings, &is_quarantined_fn, threshold, false);
+                }
+                None
+            } else {
+                select_fallback_emergency_from_candidates(flat_ids, pings, &is_quarantined_fn, threshold, false)
+            }
+        };
+        if let Some(target) = pick_emergency(&tier1_servers, &tier1_ids) {
+            return Ok(target);
         }
-        if !tier2_ids.is_empty() {
-            if let Some(target) = select_fallback_emergency_from_candidates(&tier2_ids, pings, &is_quarantined_fn, threshold, preserve_order) {
-                return Ok(target);
-            }
+        if let Some(target) = pick_emergency(&tier2_servers, &tier2_ids) {
+            return Ok(target);
         }
     } else {
         let candidate_ids: Vec<String> = eligible_servers.iter().map(|s| s.id.clone()).collect();
@@ -1042,5 +1128,98 @@ mod scoring_test_helpers {
             is_quarantined_fn,
             |_| false,
         )
+    }
+}
+
+#[cfg(test)]
+mod wave1_scoring_tests {
+    use super::*;
+
+    fn mk_srv(id: &str, ping_ms: i64, provider: Option<&str>) -> Server {
+        Server {
+            id: id.into(),
+            name: id.into(),
+            protocol: "VLESS".into(),
+            host: "1.2.3.4".into(),
+            port: 443,
+            is_active: false,
+            is_pool_selected: false,
+            is_priority: false,
+            ping_ms,
+            provider: provider.map(String::from),
+            provider_name: None,
+            is_pool: false,
+            resolved_ip: None,
+        }
+    }
+
+    #[test]
+    fn regression_bug_136_bucket3_picks_fastest_slow_node_within_provider() {
+        let servers = vec![
+            mk_srv("active", 0, Some("p1")),
+            mk_srv("slow_900", 900, Some("p1")),
+            mk_srv("slow_350", 350, Some("p1")),
+        ];
+        let mut pings = std::collections::BTreeMap::new();
+        pings.insert("slow_900".to_string(), 900);
+        pings.insert("slow_350".to_string(), 350);
+        let pchain = vec!["p1".to_string()];
+        let target = select_failover_target_tiered(
+            &FailoverTargetParams {
+                has_chain: false,
+                active_id: "active",
+                chain_candidate_ids: &[],
+                all_servers: &servers,
+                smart_failover_enabled: true,
+                provider_chain: &pchain,
+                pings: &pings,
+                threshold: 300,
+            },
+            |_| false,
+            |_| false,
+        )
+        .expect("must select a slow fallback");
+        assert_eq!(target.id, "slow_350", "Bucket 3 must pick fastest slow node inside same provider");
+    }
+
+    #[test]
+    fn regression_bug_035_shortlist_prioritizes_non_quarantined_and_provider_chain() {
+        let cfg = crate::config::AppConfig::default();
+        let mut servers = Vec::new();
+        let mut quarantined = std::collections::HashSet::new();
+        // 8 карантинных узлов с отличным старым кэшем пинга (20 мс)
+        for i in 0..8 {
+            let id = format!("q_node_{i}");
+            servers.push(mk_srv(&id, 20, Some("prov_a")));
+            quarantined.insert(id);
+        }
+        // 4 живых не-карантинных узла с пингом 100 мс (2 из prov_b, 2 из prov_a)
+        servers.push(mk_srv("live_b_1", 90, Some("prov_b")));
+        servers.push(mk_srv("live_b_2", 95, Some("prov_b")));
+        servers.push(mk_srv("live_a_1", 100, Some("prov_a")));
+        servers.push(mk_srv("live_a_2", 110, Some("prov_a")));
+        // Ещё 4 лишних карантинных, чтобы превысить лимит 12
+        for i in 8..12 {
+            let id = format!("q_node_{i}");
+            servers.push(mk_srv(&id, 15, Some("prov_a")));
+            quarantined.insert(id);
+        }
+
+        let effective_providers = vec!["prov_a".to_string(), "prov_b".to_string()];
+        let excl = std::collections::HashSet::new();
+        let shortlist = build_fast_failover_shortlist_filtered(
+            &servers,
+            "active_dead",
+            &cfg,
+            &quarantined,
+            &effective_providers,
+            &excl,
+        );
+
+        // Все 4 живых узла обязаны оказаться первыми в шортлисте (и prov_a раньше prov_b)
+        assert_eq!(shortlist[0], "live_a_1");
+        assert_eq!(shortlist[1], "live_a_2");
+        assert_eq!(shortlist[2], "live_b_1");
+        assert_eq!(shortlist[3], "live_b_2");
     }
 }

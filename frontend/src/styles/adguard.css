@@ -266,9 +266,9 @@
   gap: 14px;
 }
 
-/* FE-MOBILE: длинные nowrap-домены (agh-stat-domain) распирали 1fr-треки до ширины
-   текста (~770px) Ч карточки вылезали за экран; min-width:0 даЄт трекам сжиматьс€,
-   а ellipsis у домена Ч обрезатьс€ красиво */
+/* FE-MOBILE:  nowrap- (agh-stat-domain)  1fr-  
+    (~770px)     ; min-width:0   ,
+    ellipsis      */
 .agh-stats-grid > * {
   min-width: 0;
 }
@@ -607,7 +607,7 @@
 }
 
 /* ============================================================================
- * —тили дл€ карточки Swap и умного баннера
+ *    Swap   
  * ============================================================================ */
 
 .progress-bar {
@@ -686,7 +686,7 @@
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
-  background: var(--surface-hover, rgba(255, 255, 255, 0.08));
+  background: var(--bg-grouped);
   color: var(--accent, var(--accent-blue));
   border: 1px solid var(--border, rgba(255, 255, 255, 0.18));
   cursor: pointer;
@@ -709,7 +709,7 @@
 }
 
 .help-box-tip {
-  background: var(--surface-alt, rgba(30, 41, 59, 0.7));
+  background: var(--bg-elevated);
   border: 1px solid var(--border-focus, rgba(56, 189, 248, 0.28));
   border-radius: 8px;
   padding: 10px 14px;

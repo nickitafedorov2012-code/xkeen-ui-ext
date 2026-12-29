@@ -172,6 +172,23 @@ where
     }
 }
 
+/// Определяет, требуется ли установка `csqtt-client` из манифеста (BUG-189):
+/// помимо записи в `fleet_state.applied_binaries` сверяет фактический файл ядра на диске.
+pub(crate) async fn should_apply_csqtt_ota(
+    vkturn: &crate::vkturn::VkTurnManager,
+    fleet_state: &FleetState,
+    entry: &BinaryEntry,
+) -> bool {
+    let recorded_match = fleet_state
+        .applied_binaries
+        .get("csqtt_client")
+        .is_some_and(|a| a.sha256.eq_ignore_ascii_case(&entry.sha256));
+    if !recorded_match {
+        return true;
+    }
+    !vkturn.core_file_matches_sha256_async(&entry.sha256).await
+}
+
 /// Применяет подходящие OTA-бинарники из манифеста (`csqtt-client` и `xkeen-route`).
 /// На MIPS/не-ARM64 компонент `csqtt-client` молча пропускается без ошибки.
 pub async fn process_manifest_binaries(
@@ -187,11 +204,7 @@ pub async fn process_manifest_binaries(
     // 1. Ядро csqtt-client (только ARM64; на MIPS — тихий пропуск без ошибки)
     if crate::vkturn::is_core_arch_supported(arch) {
         if let Some(entry) = select_binary_entry(binaries, BinaryComponent::CsqttClient, arch, variant) {
-            let already = fleet_state
-                .applied_binaries
-                .get("csqtt_client")
-                .is_some_and(|a| a.sha256.eq_ignore_ascii_case(&entry.sha256));
-            if !already {
+            if should_apply_csqtt_ota(&state.vkturn, fleet_state, entry).await {
                 let tag = entry
                     .core_tag
                     .clone()
@@ -381,6 +394,61 @@ mod tests {
             load_state(&cfg_path).applied_binaries.get("xkeen_route").map(|b| b.version.as_str()),
             Some("1.19.0.0"),
             "sync Err must roll back fleet_state.json to previous applied_binaries"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_189_csqtt_ota_reinstalls_when_binary_missing_or_tampered() {
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!("xr-ota-csqtt-{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core_path = dir.join("csqtt-client");
+        let payload = b"expected-csqtt-binary-v2";
+        let sha = hex::encode(Sha256::digest(payload));
+
+        let entry = BinaryEntry {
+            component: BinaryComponent::CsqttClient,
+            version: "2.1.0".into(),
+            core_tag: Some("v2.1.0".into()),
+            arch: "aarch64".into(),
+            variant: "full".into(),
+            size: payload.len() as u64,
+            sha256: sha.clone(),
+            urls: vec!["https://disk.yandex.ru/i/core".into()],
+        };
+        let mut fs = FleetState::default();
+        fs.applied_binaries.insert(
+            "csqtt_client".into(),
+            AppliedBinary {
+                version: "2.1.0".into(),
+                core_tag: Some("v2.1.0".into()),
+                sha256: sha.clone(),
+            },
+        );
+        let mgr = crate::vkturn::VkTurnManager::with_core_path(&core_path);
+        mgr.set_fleet_core_override("v2.1.0".into(), sha.clone());
+
+        // 1. Бинарник удалён с диска, хотя в applied_binaries SHA совпадает -> нужно переустановить
+        assert!(
+            should_apply_csqtt_ota(&mgr, &fs, &entry).await,
+            "missing core binary on disk must trigger Fleet OTA reinstall"
+        );
+
+        // 2. На диске чужой/подменённый файл -> нужно переустановить
+        std::fs::write(&core_path, b"corrupted-binary").unwrap();
+        assert!(
+            should_apply_csqtt_ota(&mgr, &fs, &entry).await,
+            "tampered core binary on disk must trigger Fleet OTA reinstall"
+        );
+
+        // 3. На диске правильный бинарник с совпадающим SHA -> пропуск
+        std::fs::write(&core_path, payload).unwrap();
+        assert!(
+            !should_apply_csqtt_ota(&mgr, &fs, &entry).await,
+            "matching core binary on disk must skip reinstall"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { apiGet, apiPost } from '../api'
 import type { TaskManagerSnapshot, ProcessInfo, ProcessCategory } from '../types'
+import { getErrorMessage } from '../utils/errorMessage'
 
 interface TaskManagerProps {
   notify: (msg: string, isError?: boolean) => void
@@ -48,6 +49,8 @@ export default function TaskManager({ notify }: TaskManagerProps) {
   const [isExpanded, setIsExpanded] = useState(false)
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const killRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pollControllerRef = useRef<AbortController | null>(null)
   const inFlightRef = useRef(false)
   const mountedRef = useRef(true)
 
@@ -55,6 +58,8 @@ export default function TaskManager({ notify }: TaskManagerProps) {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      pollControllerRef.current?.abort()
+      if (killRefreshTimerRef.current) clearTimeout(killRefreshTimerRef.current)
     }
   }, [])
 
@@ -62,17 +67,22 @@ export default function TaskManager({ notify }: TaskManagerProps) {
     if (!isManual && document.hidden) return
     if (inFlightRef.current) return
     inFlightRef.current = true
+    const controller = new AbortController()
+    pollControllerRef.current = controller
     if (isManual) setLoading(true)
     try {
-      const data = await apiGet<TaskManagerSnapshot>('system/processes')
-      if (!mountedRef.current) return
+      const data = await apiGet<TaskManagerSnapshot>('system/processes', controller.signal)
+      if (!mountedRef.current || controller.signal.aborted) return
       setSnapshot(data)
       setError(null)
     } catch (e: unknown) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || controller.signal.aborted) return
       const msg = e instanceof Error ? e.message : 'Ошибка загрузки данных диспетчера задач'
       setError(msg)
     } finally {
+      if (pollControllerRef.current === controller) {
+        pollControllerRef.current = null
+      }
       inFlightRef.current = false
       if (isManual && mountedRef.current) setLoading(false)
     }
@@ -110,9 +120,13 @@ export default function TaskManager({ notify }: TaskManagerProps) {
       notify(res.message || `Сигнал ${killSignal} успешно отправлен процессу PID ${confirmProcess.pid}`)
       setConfirmProcess(null)
       // Сразу обновляем список
-      setTimeout(() => fetchProcesses(false), 500)
-    } catch (e: any) {
-      notify(`Ошибка завершения процесса: ${e?.message || e}`, true)
+      if (killRefreshTimerRef.current) clearTimeout(killRefreshTimerRef.current)
+      killRefreshTimerRef.current = setTimeout(() => {
+        killRefreshTimerRef.current = null
+        void fetchProcesses(false)
+      }, 500)
+    } catch (e: unknown) {
+      notify(`Ошибка завершения процесса: ${getErrorMessage(e)}`, true)
     } finally {
       setKillBusy(false)
     }

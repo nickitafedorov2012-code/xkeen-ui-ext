@@ -151,7 +151,7 @@ jobs:
 
       - name: Install zig
         run: |
-          python3 -m pip install --user ziglang==0.14.1
+          python3 -m pip install --user --no-deps ziglang==0.14.1
           mkdir -p "$HOME/.local/bin"
           printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > "$HOME/.local/bin/zig"
           chmod +x "$HOME/.local/bin/zig"
@@ -250,15 +250,30 @@ jobs:
         env:
           RELEASE_VER: ${{ needs.prepare.outputs.version }}
         run: |
-          RAW_VER="${RELEASE_VER#v}"
-          if [[ "$RAW_VER" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(\.[0-9]+)?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            CARGO_VER="${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
-          else
-            echo "Invalid release version: $RELEASE_VER"
-            exit 1
-          fi
-          sed -i "s/^version = .*/version = \"${CARGO_VER}\"/" backend/Cargo.toml
-          grep '^version' backend/Cargo.toml
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          release_ver = os.environ["RELEASE_VER"]
+          raw_ver = release_ver.lstrip("v")
+          m = re.match(r"^([0-9]+\.[0-9]+\.[0-9]+)(\.[0-9]+)?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$", raw_ver)
+          if not m:
+              raise SystemExit(f"Invalid release version: {release_ver}")
+          cargo_ver = f"{m.group(1)}{m.group(3) or ''}{m.group(4) or ''}"
+
+          p = pathlib.Path("backend/Cargo.toml")
+          src = p.read_text(encoding="utf-8")
+          new_src, count = re.subn(
+              r'^(version\s*=\s*)"[^"]*"',
+              lambda match: f'{match.group(1)}"{cargo_ver}"',
+              src,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update version in backend/Cargo.toml")
+          p.write_text(new_src, encoding="utf-8")
+          print(f'version = "{cargo_ver}"')
+          PY
 
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -270,7 +285,7 @@ jobs:
       - name: Install prebuilt cross
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cross
+          tool: cross@0.2.5
 
       - name: Install Rust target
         env:
@@ -303,15 +318,19 @@ jobs:
           BUILD_LITE: ${{ needs.prepare.outputs.build_lite }}
         run: |
           set -o pipefail
-          CROSS_TC=""
+          CROSS_CMD=(cross)
           if [ -n "$TOOLCHAIN" ]; then
-            CROSS_TC="+$TOOLCHAIN"
+            CROSS_CMD+=("+$TOOLCHAIN")
+          fi
+          EXTRA_ARR=()
+          if [ -n "$EXTRA_ARGS" ]; then
+            read -r -a EXTRA_ARR <<< "$EXTRA_ARGS"
           fi
           if [ "$ARCH_NAME" = "mipsel" ]; then
             mkdir -p .mipsel-stubs
             ar rcs .mipsel-stubs/libunwind.a
           fi
-          if ! cross $CROSS_TC build --release --target "$TARGET" $EXTRA_ARGS 2>&1 | tee build.log; then
+          if ! "${CROSS_CMD[@]}" build --release --target "$TARGET" "${EXTRA_ARR[@]}" 2>&1 | tee build.log; then
             echo "### ❌ Full build failed (last 120 lines)" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             tail -n 120 build.log >> "$GITHUB_STEP_SUMMARY"
@@ -322,7 +341,7 @@ jobs:
           (cd .. && sha256sum "xkeen-route-$ARCH_NAME" > "xkeen-route-$ARCH_NAME.sha256")
 
           if [ "$BUILD_LITE" = "true" ]; then
-            if ! cross $CROSS_TC build --release --target "$TARGET" --features lite $EXTRA_ARGS 2>&1 | tee -a build.log; then
+            if ! "${CROSS_CMD[@]}" build --release --target "$TARGET" --features lite "${EXTRA_ARR[@]}" 2>&1 | tee -a build.log; then
               echo "### ❌ Lite build failed (last 120 lines)" >> "$GITHUB_STEP_SUMMARY"
               echo '```' >> "$GITHUB_STEP_SUMMARY"
               tail -n 120 build.log >> "$GITHUB_STEP_SUMMARY"

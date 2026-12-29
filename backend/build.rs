@@ -47,6 +47,8 @@ fn find_development_md() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=XKEEN_ROUTE_VERSION");
+    println!("cargo:rerun-if-env-changed=XKEEN_FLEET_PUBKEYS");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR must be set");
     let dest = Path::new(&out_dir).join("embedded_changelog.md");
 
@@ -55,6 +57,9 @@ fn main() {
         let raw = fs::read_to_string(&dev_md).unwrap_or_default();
         extract_recent_releases(&raw, 3)
     } else {
+        println!("cargo:rerun-if-changed=./DEVELOPMENT.md");
+        println!("cargo:rerun-if-changed=../DEVELOPMENT.md");
+        println!("cargo:warning=DEVELOPMENT.md not found; embedded_changelog.md will be empty");
         String::new()
     };
 

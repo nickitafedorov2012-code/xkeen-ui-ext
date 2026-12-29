@@ -1660,17 +1660,20 @@ pub fn ip_matches_cidr(ip_str: &str, cidr_str: &str) -> bool {
         return ip == target_ip;
     }
     if let Some((addr_str, prefix_str)) = clean.split_once('/') {
-        if let (Ok(std::net::IpAddr::V4(net)), Ok(prefix), std::net::IpAddr::V4(ip_v4)) = (
-            addr_str.trim().parse::<std::net::IpAddr>(),
-            prefix_str.trim().parse::<u8>(),
-            ip,
-        ) {
-            if prefix <= 32 {
+        let (Ok(net), Ok(prefix)) = (addr_str.trim().parse::<std::net::IpAddr>(), prefix_str.trim().parse::<u8>()) else {
+            return false;
+        };
+        match (net, ip) {
+            (std::net::IpAddr::V4(net), std::net::IpAddr::V4(ip_v4)) if prefix <= 32 => {
                 let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
-                let net_u32 = u32::from(net);
-                let ip_u32 = u32::from(ip_v4);
-                return (net_u32 & mask) == (ip_u32 & mask);
+                return (u32::from(net) & mask) == (u32::from(ip_v4) & mask);
             }
+            // BUG-132: IPv6 CIDR (u128-маска)
+            (std::net::IpAddr::V6(net), std::net::IpAddr::V6(ip_v6)) if prefix <= 128 => {
+                let mask = if prefix == 0 { 0u128 } else { !0u128 << (128 - prefix) };
+                return (u128::from(net) & mask) == (u128::from(ip_v6) & mask);
+            }
+            _ => {}
         }
     }
     false
@@ -2046,19 +2049,42 @@ pub fn is_valid_xkeen_bin_path(path: &str) -> bool {
 /// Извлечение строкового поля из синтаксически поврежденного JSON через поиск подстроки
 pub fn extract_string_field_fallback(content: &str, field_name: &str) -> Option<String> {
     let key = format!("\"{field_name}\"");
-    let key_pos = content.find(&key)?;
-    let after_key = &content[key_pos + key.len()..];
-    let colon_pos = after_key.find(':')?;
-    let after_colon = &after_key[colon_pos + 1..];
-    let quote_start = after_colon.find('"')?;
-    let after_start_quote = &after_colon[quote_start + 1..];
-    let quote_end = after_start_quote.find('"')?;
-    let val = &after_start_quote[..quote_end];
-    if !val.is_empty() {
-        Some(val.to_string())
-    } else {
-        None
+    let mut search_from = 0usize;
+    while let Some(rel) = content[search_from..].find(&key) {
+        let key_pos = search_from + rel;
+        search_from = key_pos + key.len();
+        let after_key = content[search_from..].trim_start();
+        // BUG-132: пропускаем вхождения, где после ключа нет `: "..."`.
+        let Some(after_colon) = after_key.strip_prefix(':') else { continue };
+        let Some(after_start_quote) = after_colon.trim_start().strip_prefix('"') else { continue };
+        // Считываем до первой неэкранированной кавычки, раскрывая экранирование.
+        let mut val = String::new();
+        let mut chars = after_start_quote.chars();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some('n') => val.push('\n'),
+                    Some('t') => val.push('\t'),
+                    Some('r') => val.push('\r'),
+                    Some(other) => val.push(other),
+                    None => break,
+                },
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                other => val.push(other),
+            }
+        }
+        if closed && !val.is_empty() {
+            return Some(val);
+        }
+        if closed {
+            return None;
+        }
     }
+    None
 }
 
 pub(crate) fn parse_config_content(content: &str, path_display: &str) -> AppConfig {
@@ -2122,14 +2148,33 @@ fn load_backup(path: &Path) -> Option<AppConfig> {
     }
 }
 
+static WRITE_SYNCED_NONCE: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+
+fn rename_with_win_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 fn write_file_synced(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
+    let nonce = WRITE_SYNCED_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
-        "{}.{}.tmp",
+        "{}.{}.{}.tmp",
         path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-        std::process::id()
+        std::process::id(),
+        nonce
     ));
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -2145,8 +2190,17 @@ fn write_file_synced(path: &Path, content: &str) -> std::io::Result<()> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = rename_with_win_retry(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Загрузка при старте панели (баг 130): если config.json разобрался без ошибок — обновляем резервную
@@ -2218,11 +2272,12 @@ pub async fn save(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let _ = tokio::fs::create_dir_all(parent).await;
 
-    let nonce = std::time::SystemTime::now()
+    let ts_nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_name = format!("config.{}.{}.tmp", std::process::id(), nonce);
+    let seq_nonce = WRITE_SYNCED_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!("config.{}.{}.{}.tmp", std::process::id(), ts_nonce, seq_nonce);
     let tmp = parent.join(tmp_name);
 
     // Баг 94: данные сбрасываются на диск (fsync) до rename, затем fsync каталога —
@@ -2251,21 +2306,48 @@ pub async fn save(path: &Path, cfg: &AppConfig) -> Result<(), String> {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
     }
-    // Баг 130: перед заменой сохраняем предыдущую ХОРОШУЮ версию в .bak (не перезаписывая .bak из битого файла)
+    // Баг 130 + BUG-073: перед заменой сохраняем предыдущую ХОРОШУЮ версию в .bak в spawn_blocking
+    // с уникальным nonce tmp-файла, не блокируя Tokio worker thread на fsync.
     if let Ok(prev_content) = tokio::fs::read_to_string(path).await {
         if parse_config_strict(&prev_content).is_ok() {
-            if let Err(e) = write_file_synced(&backup_path(path), &prev_content) {
-                eprintln!("[WARN] Не удалось обновить .bak перед сохранением конфига: {e}");
+            let bak_path = backup_path(path);
+            let bak_res = tokio::task::spawn_blocking(move || write_file_synced(&bak_path, &prev_content)).await;
+            match bak_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("[WARN] Не удалось обновить .bak перед сохранением конфига: {e}"),
+                Err(e) => eprintln!("[WARN] Сбой задачи обновления .bak: {e}"),
             }
         }
     }
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+    #[cfg(windows)]
+    let rename_res = {
+        let mut res = tokio::fs::rename(&tmp, path).await;
+        for attempt in 0..3u64 {
+            match &res {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5 * (attempt + 1))).await;
+                    res = tokio::fs::rename(&tmp, path).await;
+                }
+                _ => break,
+            }
+        }
+        res
+    };
+    #[cfg(not(windows))]
+    let rename_res = tokio::fs::rename(&tmp, path).await;
+    if let Err(e) = rename_res {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e.to_string());
     }
     #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
+    {
+        let parent_owned = parent.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(dir) = std::fs::File::open(&parent_owned) {
+                let _ = dir.sync_all();
+            }
+        })
+        .await;
     }
     Ok(())
 }
@@ -2943,5 +3025,65 @@ mod tests {
         migrate_legacy_vkturn_config(&mut old_auto);
         assert_eq!(old_auto.vk_auth_mode, "auto_js");
         assert_eq!(old_auto.vk_hash_mode, "auto_js");
+    }
+
+    #[test]
+    fn regression_bug_132_ip_matches_cidr_ipv6() {
+        assert!(ip_matches_cidr("2001:db8::1", "2001:db8::/32"));
+        assert!(!ip_matches_cidr("2001:db9::1", "2001:db8::/32"));
+        assert!(ip_matches_cidr("2001:db8:0:1::5", "2001:db8:0:1::/64"));
+        assert!(!ip_matches_cidr("2001:db8:0:2::5", "2001:db8:0:1::/64"));
+        assert!(ip_matches_cidr("2001:db8::1", "2001:db8::1/128"));
+        assert!(!ip_matches_cidr("2001:db8::2", "2001:db8::1/128"));
+        assert!(ip_matches_cidr("::1", "::/0"));
+        assert!(!ip_matches_cidr("2001:db8::1", "2001:db8::/129"));
+        assert!(!ip_matches_cidr("192.168.1.1", "2001:db8::/32"));
+    }
+
+    #[test]
+    fn regression_bug_132_extract_string_field_fallback_handles_escapes_and_non_string_keys() {
+        let c = r#"{"notes": ["salt"], "salt": "ab\"cd", "x": 1"#;
+        assert_eq!(extract_string_field_fallback(c, "salt").as_deref(), Some("ab\"cd"));
+        assert_eq!(extract_string_field_fallback(c, "missing"), None);
+    }
+
+    #[tokio::test]
+    async fn regression_bug_073_concurrent_config_save_no_enoent_and_valid_bak() {
+        let dir = std::env::temp_dir().join(format!(
+            "xkeen_bug073_save_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // Seed initial valid config so concurrent saves also race on .bak
+        let init_cfg = AppConfig::default();
+        save(&cfg_path, &init_cfg).await.expect("initial save must succeed");
+
+        let mut handles = Vec::new();
+        for i in 0..16u16 {
+            let p = cfg_path.clone();
+            handles.push(tokio::spawn(async move {
+                let mut c = AppConfig::default();
+                c.mihomo.port = 9000 + i;
+                save(&p, &c).await
+            }));
+        }
+
+        for h in handles {
+            let r = h.await.expect("task must not panic");
+            assert!(r.is_ok(), "concurrent config::save failed: {:?}", r);
+        }
+
+        let main_raw = std::fs::read_to_string(&cfg_path).expect("config.json must exist");
+        assert!(parse_config_strict(&main_raw).is_ok(), "config.json must remain valid JSON");
+        let bak_raw = std::fs::read_to_string(backup_path(&cfg_path)).expect("config.json.bak must exist");
+        assert!(parse_config_strict(&bak_raw).is_ok(), "config.json.bak must remain valid JSON");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

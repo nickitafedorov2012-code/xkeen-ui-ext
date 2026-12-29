@@ -381,15 +381,15 @@ pub const DOMESTIC_CATALOG: &[DomesticCatalogEntry] = &[
     DomesticCatalogEntry { domain: "auto.mail.ru", category: "Category 3: Search Engines, Web Portals & Major Digital Ecosystems (45 domains)", description: "Авто Mail.ru" },
     DomesticCatalogEntry { domain: "news.mail.ru", category: "Category 3: Search Engines, Web Portals & Major Digital Ecosystems (45 domains)", description: "Новости Mail.ru" },
     DomesticCatalogEntry { domain: "lady.mail.ru", category: "Category 3: Search Engines, Web Portals & Major Digital Ecosystems (45 domains)", description: "Леди Mail.ru" },
-    DomesticCatalogEntry { domain: "ngenix.net", category: "Category 3: Search Engines, Web Portals & Major Digital Ecosystems", description: "Национальная распределенная CDN-сеть Ngenix (Ростелеком)" },
+    DomesticCatalogEntry { domain: "ngenix.net", category: "Category 3: Search Engines, Web Portals & Major Digital Ecosystems (45 domains)", description: "Национальная распределенная CDN-сеть Ngenix (Ростелеком)" },
     DomesticCatalogEntry { domain: "ozon.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Маркетплейс OZON" },
-    DomesticCatalogEntry { domain: "ozone.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies", description: "Медиа-серверы и обработка изображений OZON (ir/io)" },
-    DomesticCatalogEntry { domain: "ozonru.me", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies", description: "Мобильные короткие ссылки и маршрутизация OZON" },
-    DomesticCatalogEntry { domain: "ozon.tech", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies", description: "Технологический стек и портал OZON Tech" },
-    DomesticCatalogEntry { domain: "ozon.travel", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies", description: "Сервис бронирования билетов и отелей OZON Travel" },
-    DomesticCatalogEntry { domain: "ozon.dev", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies", description: "Портал разработчиков и API OZON" },
-    DomesticCatalogEntry { domain: "ozoncard.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies", description: "Банковские карты и финтех OZON" },
-    DomesticCatalogEntry { domain: "ozon-credit.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies", description: "Кредитные продукты и рассрочка OZON" },
+    DomesticCatalogEntry { domain: "ozone.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Медиа-серверы и обработка изображений OZON (ir/io)" },
+    DomesticCatalogEntry { domain: "ozonru.me", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Мобильные короткие ссылки и маршрутизация OZON" },
+    DomesticCatalogEntry { domain: "ozon.tech", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Технологический стек и портал OZON Tech" },
+    DomesticCatalogEntry { domain: "ozon.travel", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Сервис бронирования билетов и отелей OZON Travel" },
+    DomesticCatalogEntry { domain: "ozon.dev", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Портал разработчиков и API OZON" },
+    DomesticCatalogEntry { domain: "ozoncard.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Банковские карты и финтех OZON" },
+    DomesticCatalogEntry { domain: "ozon-credit.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Кредитные продукты и рассрочка OZON" },
     DomesticCatalogEntry { domain: "wildberries.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Маркетплейс Wildberries" },
     DomesticCatalogEntry { domain: "wb.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Короткий домен Wildberries" },
     DomesticCatalogEntry { domain: "avito.ru", category: "Category 4: E-commerce, Marketplaces, Retail Chains & Pharmacies (55 domains)", description: "Доска объявлений Авито" },
@@ -546,6 +546,12 @@ mod tests {
         assert!(!DOMESTIC_WHITELIST_DOMAINS.contains(&"qrator.net"));
         assert!(!DOMESTIC_WHITELIST_DOMAINS.contains(&"gcdn.co"));
         assert!(!DOMESTIC_WHITELIST_DOMAINS.contains(&"vkuser.net"));
+    }
+
+    #[test]
+    fn regression_bug_137_domestic_catalog_has_exact_9_unique_categories() {
+        let cats: std::collections::BTreeSet<&str> = DOMESTIC_CATALOG.iter().map(|e| e.category).collect();
+        assert_eq!(cats.len(), 9, "DOMESTIC_CATALOG must have exactly 9 unique categories, got {:?}", cats);
     }
 
     #[test]

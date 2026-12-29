@@ -243,4 +243,113 @@ describe('TrafficGraph Component — Individual traffic resets & strictly 2 chan
     expect(container?.textContent).not.toContain('16.0 KB/s')
     expect(container?.textContent).not.toContain('Всего:')
   })
+
+  it('positions hover guide via GPU transform translateX instead of mutating left', async () => {
+    vi.spyOn(api, 'apiGet').mockResolvedValue({
+      direct: { down: 1420000, up: 500000 },
+      proxy: { down: 8410000, up: 1000000 },
+      whitelist_active: false,
+    })
+
+    await act(async () => {
+      root!.render(<TrafficGraph notify={notifyMock} />)
+    })
+
+    const svgWrapper = container?.querySelector('.traffic-svg-wrapper') as HTMLDivElement
+    vi.spyOn(svgWrapper, 'getBoundingClientRect').mockReturnValue({
+      left: 100,
+      top: 100,
+      width: 640,
+      height: 130,
+      right: 740,
+      bottom: 230,
+      x: 100,
+      y: 100,
+      toJSON: () => {},
+    })
+
+    await act(async () => {
+      svgWrapper.dispatchEvent(
+        new PointerEvent('pointermove', {
+          clientX: 250,
+          clientY: 150,
+          bubbles: true,
+        })
+      )
+    })
+
+    const guide = container?.querySelector('.traffic-hover-guide') as HTMLDivElement
+    expect(guide).toBeTruthy()
+    expect(guide.style.left).toBe('0px')
+    expect(guide.style.transform).toBe('translateX(150px)')
+  })
+
+  it('resets tunnel peak and isolates series when switching between VPS and BS modes', async () => {
+    vi.useFakeTimers()
+    try {
+      let modeWl = false
+      vi.spyOn(api, 'apiGet').mockImplementation(async (path: string) => {
+        if (path === 'traffic/poll') {
+          if (!modeWl) {
+            return {
+              direct: { down: 1000, up: 0 },
+              proxy: { down: 50 * 1024 * 1024, up: 0 },
+              whitelist_active: false,
+            }
+          }
+          return {
+            direct: { down: 1000, up: 0 },
+            whitelist: { down: 2048, up: 0, active: true },
+            whitelist_active: true,
+          }
+        }
+        return {}
+      })
+
+      await act(async () => {
+        root!.render(<TrafficGraph notify={notifyMock} />)
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      // В режиме VPS пик был 50 MB/s
+      const vpsBadge = container?.querySelector('.traffic-badge.proxy')
+      expect(vpsBadge?.getAttribute('title')).toContain('Пик: 50.00 MB/s')
+
+      // Переключаемся в режим БС с небольшим трафиком 2 KB/s — пик и шкала должны отражать только БС
+      modeWl = true
+      await act(async () => {
+        vi.advanceTimersByTime(1500)
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      const wlBadge = container?.querySelector('.traffic-badge.whitelist')
+      expect(wlBadge?.getAttribute('title')).toContain('Пик: 2.0 KB/s')
+      expect(container?.querySelector('.traffic-scale-badge.top')?.textContent).toBe('4.0 KB/s')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('aborts in-flight traffic/poll AbortSignal on unmount', async () => {
+    let capturedSignal: AbortSignal | undefined
+    vi.spyOn(api, 'apiGet').mockImplementation((_path: string, signal?: AbortSignal) => {
+      capturedSignal = signal
+      return new Promise(() => {})
+    })
+
+    await act(async () => {
+      root!.render(<TrafficGraph notify={notifyMock} />)
+    })
+
+    expect(capturedSignal).toBeDefined()
+    expect(capturedSignal?.aborted).toBe(false)
+
+    await act(async () => {
+      root!.unmount()
+    })
+    root = null
+    expect(capturedSignal?.aborted).toBe(true)
+  })
 })

@@ -98,7 +98,10 @@ pub async fn list_backups(State(state): State<AppState>) -> Response {
         let mut names: Vec<String> = Vec::new();
         while let Ok(Some(e)) = rd.next_entry().await {
             if e.path().is_dir() {
-                names.push(e.file_name().to_string_lossy().to_string());
+                let name = e.file_name().to_string_lossy().to_string();
+                if valid_backup_name(&name) {
+                    names.push(name);
+                }
             }
         }
         names.sort();
@@ -253,8 +256,7 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
     if !valid_backup_name(&req.name) {
         return api_err("Некорректное имя бэкапа");
     }
-    let cfg = state.config.read().await.clone();
-    let dir = backup_root(&cfg).join(&req.name);
+    let dir = backup_root(&*state.cfg_snapshot().await).join(&req.name);
     if !dir.is_dir() {
         return api_err(format!("Бэкап {} не найден", req.name));
     }
@@ -264,7 +266,7 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
         return api_err(format!("В бэкапе {} отсутствуют необходимые файлы (config.yaml / config.json)", req.name));
     }
 
-    // 1. Предварительное чтение и валидация файлов бэкапа ДО каких-либо изменений на диске
+    // 1. Предварительное чтение и валидация файлов бэкапа ДО захвата блокировок и изменений на диске
     let new_yaml_content = match read_regular_file_string(&src_yaml).await {
         Ok(s) if !s.trim().is_empty() => s,
         Ok(_) => return api_err("Файл config.yaml в бэкапе пуст"),
@@ -283,7 +285,15 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
         Err(e) => return api_err(format!("Файл config.json в бэкапе поврежден: {e}")),
     };
 
-    // BK-04: Сохранение локальных путей хоста, auth, пломбы fleet и восстановление "******" секретов (AUDIT-015, AUD-28, INV-5)
+    // 2. Старт транзакции через ConfigTx с блокировками и снапшотами ДО preserve_sealed_fields (BUG-165)
+    let mut tx = match crate::transaction::ConfigTx::begin(&state).await {
+        Ok(tx) => tx,
+        Err(e) => return api_err(format!("Ошибка начала транзакции восстановления: {e}")),
+    };
+
+    // BK-04: Сохранение локальных путей хоста, auth, пломбы fleet и восстановление "******" секретов
+    // строго от актуального tx.config() под config_lock (AUDIT-015, AUD-28, INV-5, BUG-165)
+    let cfg = tx.config().clone();
     new_cfg.system = cfg.system.clone();
     new_cfg.mihomo.config_path = cfg.mihomo.config_path.clone();
     new_cfg.adguard.config_path = cfg.adguard.config_path.clone();
@@ -291,12 +301,6 @@ pub async fn restore_backup(State(state): State<AppState>, Json(req): Json<Backu
     if let Err(e) = crate::transaction::validate_and_sanitize_config(&cfg, &mut new_cfg) {
         return api_err(format!("Ошибка валидации конфигурации бэкапа: {e}"));
     }
-
-    // 2. Старт транзакции через ConfigTx с блокировками и снапшотами (BK-04, BK-05)
-    let mut tx = match crate::transaction::ConfigTx::begin(&state).await {
-        Ok(tx) => tx,
-        Err(e) => return api_err(format!("Ошибка начала транзакции восстановления: {e}")),
-    };
 
     let final_yaml_content = if cfg.fleet.sealed {
         crate::fleet::apply::ensure_fleet_providers_in_yaml(&new_yaml_content, &new_cfg).0
@@ -515,10 +519,19 @@ pub fn redact_route_config_json(raw: &str) -> String {
         if let Some(profiles) = vk.get_mut("profiles").and_then(|v| v.as_array_mut()) {
             for prof in profiles.iter_mut() {
                 if let Some(obj) = prof.as_object_mut() {
-                    for k in ["password", "token"] {
+                    for k in ["password", "token", "subscription_url"] {
                         if obj.get(k).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
                             obj.insert(k.to_string(), json!("******"));
                         }
+                    }
+                }
+            }
+        }
+        if let Some(subs) = vk.get_mut("subscriptions").and_then(|v| v.as_array_mut()) {
+            for sub in subs.iter_mut() {
+                if let Some(obj) = sub.as_object_mut() {
+                    if obj.get("url").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                        obj.insert("url".to_string(), json!("******"));
                     }
                 }
             }
@@ -548,20 +561,7 @@ pub fn redact_route_config_json(raw: &str) -> String {
     serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.to_string())
 }
 
-fn redact_adguard_yaml(raw: &str) -> String {
-    raw.lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("password:") {
-                let indent = &line[..line.len() - trimmed.len()];
-                format!("{indent}password: \"******\"")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use super::redact_adguard_yaml;
 
 /// GET /api/backups/export/:name — экспорт снимка конфигурации в формате JSON
 pub async fn export_backup(
@@ -757,10 +757,16 @@ pub async fn import_backup(
 
     // Опциональные файлы
     if let Some(zapret_str) = files.get("zapret.conf").and_then(|z| z.as_str()) {
-        let _ = write_private_backup_file(&tmp_dir.join("zapret.conf"), zapret_str.as_bytes()).await;
+        if let Err(e) = write_private_backup_file(&tmp_dir.join("zapret.conf"), zapret_str.as_bytes()).await {
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            return api_err(format!("Ошибка записи zapret.conf: {e}"));
+        }
     }
     if let Some(hosts_str) = files.get("zapret-hosts.txt").and_then(|h| h.as_str()) {
-        let _ = write_private_backup_file(&tmp_dir.join("zapret-hosts.txt"), hosts_str.as_bytes()).await;
+        if let Err(e) = write_private_backup_file(&tmp_dir.join("zapret-hosts.txt"), hosts_str.as_bytes()).await {
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            return api_err(format!("Ошибка записи zapret-hosts.txt: {e}"));
+        }
     }
     if let Some(ov_str) = files.get("ru_exclude_override.lst").and_then(|o| o.as_str()) {
         if let Err(e) = write_private_backup_file(&tmp_dir.join("ru_exclude_override.lst"), ov_str.as_bytes()).await {
@@ -932,15 +938,6 @@ pub async fn restore_backup_direct(
         Err(e) => return api_err(format!("Поврежденный JSON в config.json бэкапа: {e}")),
     };
 
-    let cur_cfg = state.config.read().await.clone();
-    new_cfg.system = cur_cfg.system.clone();
-    new_cfg.mihomo.config_path = cur_cfg.mihomo.config_path.clone();
-    new_cfg.adguard.config_path = cur_cfg.adguard.config_path.clone();
-    crate::fleet::preserve_sealed_fields(&cur_cfg, &mut new_cfg);
-    if let Err(e) = crate::transaction::validate_and_sanitize_config(&cur_cfg, &mut new_cfg) {
-        return api_err(format!("Ошибка валидации конфигурации бэкапа: {e}"));
-    }
-
     if let Some(zapret_str) = files.get("zapret.conf").and_then(|z| z.as_str()) {
         if let Err(e) = crate::api::zapret::presets::validate_zapret_conf(zapret_str) {
             return api_err(format!("Небезопасный zapret.conf в бэкапе: {e}"));
@@ -951,6 +948,15 @@ pub async fn restore_backup_direct(
         Ok(tx) => tx,
         Err(e) => return api_err(format!("Ошибка начала транзакции восстановления: {e}")),
     };
+
+    let cur_cfg = tx.config().clone();
+    new_cfg.system = cur_cfg.system.clone();
+    new_cfg.mihomo.config_path = cur_cfg.mihomo.config_path.clone();
+    new_cfg.adguard.config_path = cur_cfg.adguard.config_path.clone();
+    crate::fleet::preserve_sealed_fields(&cur_cfg, &mut new_cfg);
+    if let Err(e) = crate::transaction::validate_and_sanitize_config(&cur_cfg, &mut new_cfg) {
+        return api_err(format!("Ошибка валидации конфигурации бэкапа: {e}"));
+    }
     let final_yaml_str = if cur_cfg.fleet.sealed {
         crate::fleet::apply::ensure_fleet_providers_in_yaml(&yaml_str, &new_cfg).0
     } else {
@@ -1059,6 +1065,26 @@ mod backup_regression_tests {
         cfg.notifications.telegram_bot_token = "12345:AAABBB".to_string();
         cfg.vkturn.vk_token = Some("secret_vk_token_xyz".to_string());
         cfg.vkturn.password = "secret_vk_pass_xyz".to_string();
+        cfg.vkturn.profiles.push(crate::config::VkTurnProfile {
+            id: "p1".to_string(),
+            name: "Sub profile".to_string(),
+            peer: "1.2.3.4:46000".to_string(),
+            password: "prof_pass_secret".to_string(),
+            power: 10,
+            threads_limit: None,
+            token: Some("prof_tok_secret".to_string()),
+            sub_uuid: None,
+            subscription_url: Some("https://sub.example.com/private/prof_sub_secret_123".to_string()),
+            cert_fingerprint: None,
+        });
+        cfg.vkturn.subscriptions.push(crate::config::VkTurnSubscription {
+            id: "s1".to_string(),
+            url: "https://sub.example.com/api/sub_url_secret_456".to_string(),
+            title: "My Sub".to_string(),
+            last_updated: None,
+            node_count: 1,
+            auto_apply_hashes: false,
+        });
         cfg.mihomo.secret = "mh_sec".to_string();
 
         let raw = serde_json::to_string_pretty(&cfg).unwrap();
@@ -1070,6 +1096,10 @@ mod backup_regression_tests {
         assert!(!redacted.contains("12345:AAABBB"));
         assert!(!redacted.contains("secret_vk_token_xyz"));
         assert!(!redacted.contains("secret_vk_pass_xyz"));
+        assert!(!redacted.contains("prof_pass_secret"));
+        assert!(!redacted.contains("prof_tok_secret"));
+        assert!(!redacted.contains("prof_sub_secret_123"));
+        assert!(!redacted.contains("sub_url_secret_456"));
         assert!(!redacted.contains("mh_sec"));
     }
 
@@ -1085,9 +1115,81 @@ mod backup_regression_tests {
         // R02/R03: export_backup и import_backup поддерживают AdGuardHome.yaml и providers/
         assert!(src.contains("\"AdGuardHome.yaml\""));
         assert!(src.contains("providers/"));
+    }
 
-        // R06: restore_backup сохраняет локальный adguard.config_path
-        assert!(src[restore_start..].contains("adguard.config_path = current_adguard_config_path"));
+    #[tokio::test]
+    async fn regression_bug_219_list_backups_skips_tmp_and_restore_preserves_adguard_path() {
+        use axum::body::to_bytes;
+        use axum::extract::State;
+        use axum::Json;
+
+        let dir = std::env::temp_dir().join(format!("xkeen-bug219-bak-{}", crate::auth::random_hex(8)));
+        let backup_base_dir = dir.join("backups");
+        let backup_root_dir = backup_base_dir.join("xkeen-route");
+        std::fs::create_dir_all(&backup_root_dir).unwrap();
+
+        // Создаём валидный каталог бэкапа и незавершённый staging `.tmp` каталог
+        let valid_dir = backup_root_dir.join("xr-20261229-120000-000");
+        let tmp_dir = backup_root_dir.join("xr-20261229-120001-000.tmp");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let yaml_path = dir.join("config.yaml");
+        let mut cur_cfg = crate::config::AppConfig::default();
+        cur_cfg.mihomo.config_path = yaml_path.display().to_string();
+        cur_cfg.system.backup_dir = backup_base_dir.display().to_string();
+        cur_cfg.adguard.config_path = "/opt/custom-local/AdGuardHome.yaml".to_string();
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cur_cfg).unwrap()).unwrap();
+        std::fs::write(&yaml_path, "mixed-port: 7892\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+        // Внутри бэкапа лежит другой путь adguard.config_path
+        let mut bak_cfg = cur_cfg.clone();
+        bak_cfg.adguard.config_path = "/opt/foreign-router/AdGuardHome.yaml".to_string();
+        std::fs::write(valid_dir.join("config.json"), serde_json::to_string_pretty(&bak_cfg).unwrap()).unwrap();
+        std::fs::write(valid_dir.join("config.yaml"), "mixed-port: 7892\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+        let config_arc = std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(cur_cfg)));
+        let state = crate::AppState {
+            config: config_arc.clone(),
+            config_path: std::sync::Arc::new(cfg_path),
+            http: reqwest::Client::new(),
+            failover_log: std::sync::Arc::new(crate::failover::FailoverLog::default()),
+            routing_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            speedtest_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zapret_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            antigravity: std::sync::Arc::new(crate::antigravity::AntigravityManager::new(config_arc)),
+            vkturn: crate::vkturn::VkTurnManager::new(),
+            multiwan: crate::multiwan::MultiWanManager::new(),
+        };
+
+        // 1. list_backups должен отфильтровывать `.tmp` каталоги
+        let list_resp = super::list_backups(State(state.clone())).await;
+        let list_bytes = to_bytes(list_resp.into_body(), 64 * 1024).await.unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+        let names: Vec<&str> = list_json["data"]["backups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["xr-20261229-120000-000"]);
+
+        // 2. restore_backup должен сохранять локальный adguard.config_path
+        let _ = super::restore_backup(
+            State(state.clone()),
+            Json(super::BackupReq { name: "xr-20261229-120000-000".to_string() }),
+        )
+        .await;
+        let after_cfg = state.config.read().await.clone();
+        assert_eq!(
+            after_cfg.adguard.config_path,
+            "/opt/custom-local/AdGuardHome.yaml",
+            "BUG-219: restore_backup must preserve local adguard.config_path"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1312,6 +1414,21 @@ mod backup_regression_tests {
 
         mock_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_bug_165_preserve_sealed_fields_runs_after_config_tx_begin() {
+        let src = include_str!("backups.rs");
+        for fn_sig in ["pub async fn restore_backup(", "pub async fn restore_backup_direct("] {
+            let start = src.find(fn_sig).expect(fn_sig);
+            let body: String = src[start..].chars().take(4500).collect();
+            let tx_pos = body.find("ConfigTx::begin(&state)").expect("ConfigTx::begin");
+            let preserve_pos = body.find("preserve_sealed_fields(").expect("preserve_sealed_fields");
+            assert!(
+                tx_pos < preserve_pos,
+                "{fn_sig}: ConfigTx::begin ({tx_pos}) must precede preserve_sealed_fields ({preserve_pos})"
+            );
+        }
     }
 }
 

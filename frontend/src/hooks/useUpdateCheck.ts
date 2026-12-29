@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { apiGet, apiPost } from '../api'
 import { isUpdateAvailable } from '../utils/version'
 
@@ -24,15 +24,28 @@ let globalState: UpdateCheckState = {
   loading: false,
 }
 
-const listeners = new Set<(state: UpdateCheckState) => void>()
+const listeners = new Set<() => void>()
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let inFlightPromise: Promise<void> | null = null
 let activeController: AbortController | null = null
+let channelController: AbortController | null = null
+let channelSeq = 0
 
 function notifyListeners() {
   for (const listener of listeners) {
-    listener(globalState)
+    listener()
   }
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+function getSnapshot(): UpdateCheckState {
+  return globalState
 }
 
 export interface FetchUpdateOptions {
@@ -92,10 +105,32 @@ async function fetchUpdateCheck(opts?: FetchUpdateOptions): Promise<void> {
           loading: false,
         }
         notifyListeners()
+      } else {
+        globalState = { ...globalState, loading: false }
+        notifyListeners()
       }
-    } catch {
+    } catch (err) {
       if (controller.signal.aborted) return
-      globalState = { ...globalState, loading: false }
+      const errMsg = err instanceof Error ? err.message : 'Ошибка проверки обновлений'
+      if (opts?.force) {
+        const prev = globalState.updateInfo
+        globalState = {
+          updateInfo: prev
+            ? { ...prev, error: errMsg }
+            : {
+                current: '',
+                latest: '',
+                notes: [],
+                update_available: false,
+                channel: targetChannel ?? 'stable',
+                asset_ready: false,
+                error: errMsg,
+              },
+          loading: false,
+        }
+      } else {
+        globalState = { ...globalState, loading: false }
+      }
       notifyListeners()
     } finally {
       if (activeController === controller) {
@@ -110,36 +145,55 @@ async function fetchUpdateCheck(opts?: FetchUpdateOptions): Promise<void> {
 }
 
 async function switchUpdateChannel(channel: UpdateChannel): Promise<void> {
-  await apiPost('update/channel', { channel })
-  await fetchUpdateCheck({ channel, force: true })
+  channelController?.abort()
+  const controller = new AbortController()
+  channelController = controller
+  const seq = ++channelSeq
+  try {
+    await apiPost('update/channel', { channel }, controller.signal)
+    if (controller.signal.aborted || seq !== channelSeq) return
+    await fetchUpdateCheck({ channel, force: true })
+  } finally {
+    if (channelController === controller) {
+      channelController = null
+    }
+  }
 }
 
 function startPollingIfNeeded() {
   if (!pollTimer && typeof window !== 'undefined') {
-    fetchUpdateCheck()
-    pollTimer = setInterval(fetchUpdateCheck, 900_000)
+    void fetchUpdateCheck()
+    pollTimer = setInterval(() => {
+      void fetchUpdateCheck()
+    }, 900_000)
   }
 }
 
 function stopPollingIfEmpty() {
-  if (listeners.size === 0 && pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
+  if (listeners.size === 0) {
+    if (pollTimer) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+    if (activeController) {
+      activeController.abort()
+      activeController = null
+      inFlightPromise = null
+    }
+    if (channelController) {
+      channelController.abort()
+      channelController = null
+    }
   }
 }
 
 export function useUpdateCheck() {
-  const [state, setState] = useState<UpdateCheckState>(globalState)
+  const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
   useEffect(() => {
-    const handleState = (next: UpdateCheckState) => {
-      setState(next)
-    }
-    listeners.add(handleState)
     startPollingIfNeeded()
 
     return () => {
-      listeners.delete(handleState)
       stopPollingIfEmpty()
     }
   }, [])

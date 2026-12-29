@@ -73,12 +73,29 @@ pub fn fleet_state_path(config_path: &Path) -> PathBuf {
     dir.join("fleet_state.json")
 }
 
-/// Загружает `fleet_state.json` (при отсутствии или повреждении возвращает `FleetState::default()`).
+/// Загружает `fleet_state.json` (при отсутствии возвращает `FleetState::default()`,
+/// при повреждении JSON логирует ошибку и сохраняет копию `.corrupt`, BUG-189).
 pub fn load_state(config_path: &Path) -> FleetState {
     let path = fleet_state_path(config_path);
     match std::fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        Err(_) => FleetState::default(),
+        Ok(raw) => match serde_json::from_str::<FleetState>(&raw) {
+            Ok(st) => st,
+            Err(e) => {
+                crate::log_e!(
+                    "[Fleet] Повреждён {}: {e} — сохраняю .corrupt и использую состояние по умолчанию",
+                    path.display()
+                );
+                let corrupt_path = path.with_extension("json.corrupt");
+                let _ = std::fs::copy(&path, &corrupt_path);
+                FleetState::default()
+            }
+        },
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::log_e!("[Fleet] Ошибка чтения {}: {e}", path.display());
+            }
+            FleetState::default()
+        }
     }
 }
 
@@ -106,10 +123,14 @@ pub fn save_state_if_changed(
     let tmp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts
             .open(&tmp_path)
             .map_err(|e| format!("Не удалось создать {}: {e}", tmp_path.display()))?;
         f.write_all(json.as_bytes())
@@ -120,6 +141,12 @@ pub fn save_state_if_changed(
     if let Err(e) = std::fs::rename(&tmp_path, &path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("Ошибка rename {}: {e}", path.display()));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir_f) = std::fs::File::open(parent) {
+            let _ = dir_f.sync_all();
+        }
     }
     Ok(true)
 }
@@ -320,8 +347,10 @@ mod tests {
         let sync_pos = script.find("sync\n\nrm -f \"$BIN\"").or_else(|| script.find("sync\r\n\r\nrm -f \"$BIN\""));
         assert!(sync_pos.is_some(), "flash_safe script must sync before rm -f $BIN");
         assert!(
-            script.contains("127.0.0.1:1001/api/health") && script.contains("nc -z 127.0.0.1 1001"),
-            "flash_safe script must verify HTTP port 1001"
+            script.contains("PORT=1001")
+                && script.contains("127.0.0.1:$PORT/api/health")
+                && script.contains("nc -z 127.0.0.1 \"$PORT\""),
+            "flash_safe script must verify HTTP port via PORT=1001"
         );
 
         assert!(crate::updater::is_newer("1.18.1-beta.4", "1.18.1-beta.3"));
@@ -384,6 +413,23 @@ mod tests {
             "last_checked_at-only change must not rewrite fleet_state.json"
         );
         assert!(cid.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_bug_189_load_state_corrupt_json_preserves_backup() {
+        let dir = std::env::temp_dir().join(format!("xr-fleet-corrupt-{}", crate::auth::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let state_path = fleet_state_path(&cfg_path);
+        std::fs::write(&state_path, "{broken-json").unwrap();
+
+        let loaded = load_state(&cfg_path);
+        assert_eq!(loaded, FleetState::default());
+        let corrupt = state_path.with_extension("json.corrupt");
+        assert!(corrupt.is_file(), "corrupt fleet_state.json must be backed up to .corrupt");
+        assert_eq!(std::fs::read_to_string(&corrupt).unwrap(), "{broken-json");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

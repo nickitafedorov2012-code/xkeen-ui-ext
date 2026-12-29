@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { VkTurnStatus } from '../../types'
+import { copyToClipboard } from '../../utils/clipboard'
 import { installProgressText } from './vkturnHelpers'
 
 interface VkTurnLogsTabProps {
@@ -29,6 +30,7 @@ export function VkTurnLogsTab({
 }: VkTurnLogsTabProps) {
   const [filter, setFilter] = useState('')
   const installRunning = Boolean(status.install?.running)
+  const coreSupported = status.core_supported !== false
 
   const filteredLogs = useMemo(() => {
     const q = filter.trim().toLowerCase()
@@ -36,11 +38,15 @@ export function VkTurnLogsTab({
     return logs.filter((line) => line.toLowerCase().includes(q))
   }, [logs, filter])
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     const text = filteredLogs.join('\n')
     if (!text) return
-    navigator.clipboard?.writeText(text)
-    notify('Логи скопированы в буфер обмена')
+    const ok = await copyToClipboard(text)
+    if (ok) {
+      notify('Логи скопированы в буфер обмена')
+    } else {
+      notify('Не удалось скопировать логи в буфер обмена', true)
+    }
   }
 
   return (
@@ -62,7 +68,7 @@ export function VkTurnLogsTab({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={installRunning || actionPending}
+              disabled={installRunning || actionPending || !coreSupported}
               onClick={onInstallCore}
               style={{ fontSize: 12.5, whiteSpace: 'nowrap' }}
             >

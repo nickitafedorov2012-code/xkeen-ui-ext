@@ -44,7 +44,7 @@ export interface SignalBarsInfo {
 }
 
 export function getSignalBarsInfo(ping: number): SignalBarsInfo {
-  if (ping <= 0 || ping >= 9999) {
+  if (!Number.isFinite(ping) || ping <= 0 || ping >= 9999) {
     return { active: 0, status: 'timeout' }
   }
   if (ping < 80) {

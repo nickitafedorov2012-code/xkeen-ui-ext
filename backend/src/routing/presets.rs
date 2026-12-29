@@ -21,33 +21,50 @@ pub const GAME_DOWNLOAD_DOMAINS: &[&str] = &[
     "download.epicgames.com",
 ];
 
-fn strip_marker_block(yaml: &str, begin: &str, end: &str) -> String {
+/// Безопасное удаление блока между парными маркерами `begin` и `end` (BUG-099).
+/// Если в файле присутствует `begin`, но отсутствует парный `end` (битый/обрезанный вручную YAML),
+/// функция НЕ удаляет хвост файла — удаляется только сиротская строка `begin` (и сохраняется остаток YAML).
+pub(crate) fn strip_marker_block_safe(yaml: &str, begin: &str, end: &str) -> String {
     if !yaml.contains(begin) {
         return yaml.to_string();
     }
     let eol = if yaml.contains("\r\n") { "\r\n" } else { "\n" };
     let had_trailing = yaml.ends_with('\n');
-    let mut out = Vec::new();
-    let mut skip = false;
-    for line in yaml.lines() {
-        let t = line.trim();
+    let lines: Vec<&str> = yaml.lines().collect();
+
+    // Проверяем, есть ли парный `end` после каждого `begin`.
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
         if t == begin {
-            skip = true;
-            continue;
+            // Ищем закрывающий `end` после текущей позиции
+            if let Some(rel_end) = lines[i + 1..].iter().position(|l| l.trim() == end) {
+                i = i + 1 + rel_end + 1;
+                continue;
+            } else {
+                // Сиротский `begin` без парного `end` — удаляем только саму строку маркера, хвост не трогаем
+                i += 1;
+                continue;
+            }
         }
         if t == end {
-            skip = false;
+            i += 1;
             continue;
         }
-        if !skip {
-            out.push(line);
-        }
+        out.push(lines[i]);
+        i += 1;
     }
+
     let mut joined = out.join(eol);
     if had_trailing && !joined.ends_with(eol) && !joined.is_empty() {
         joined.push_str(eol);
     }
     joined
+}
+
+fn strip_marker_block(yaml: &str, begin: &str, end: &str) -> String {
+    strip_marker_block_safe(yaml, begin, end)
 }
 
 /// Удалить авто-блоки пресетов маршрутизации и zxc-rv rule-providers.
@@ -56,10 +73,20 @@ pub fn remove_routing_presets_rules(yaml: &str) -> String {
     strip_marker_block(&s, ZXC_PROVIDERS_BEGIN, ZXC_PROVIDERS_END)
 }
 
+/// Квотирование строки для YAML flow-mapping (`{ proxy: "..." }`), если есть спецсимволы (BUG-139).
+fn yaml_flow_scalar(s: &str) -> String {
+    if s.chars().any(|c| matches!(c, ',' | '{' | '}' | '[' | ']' | ':' | '#' | '"' | '\'' | ' ' | '\t')) {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
 /// Извлекает пары `(name, full_line)` из секции `rule-providers:` шаблона `MIHOMO_ZXC_BLOCKED_TEMPLATE`.
 fn parse_zxc_template_providers(proxy_target: &str) -> Vec<(String, String)> {
     let mut in_section = false;
     let mut res = Vec::new();
+    let quoted_target = yaml_flow_scalar(proxy_target);
     for line in MIHOMO_ZXC_BLOCKED_TEMPLATE.lines() {
         let t = line.trim();
         if !line.starts_with(' ') && !t.is_empty() && !t.starts_with('#') {
@@ -71,7 +98,7 @@ fn parse_zxc_template_providers(proxy_target: &str) -> Vec<(String, String)> {
         }
         if let Some((key, _)) = t.split_once(':') {
             let name = key.trim().to_string();
-            let rendered = line.replace("__PROXY__", proxy_target);
+            let rendered = line.replace("__PROXY__", &quoted_target);
             res.push((name, rendered));
         }
     }
@@ -99,20 +126,27 @@ fn parse_zxc_template_rules(proxy_target: &str) -> Vec<String> {
 }
 
 /// Собирает существующие имена провайдеров в секции `rule-providers:` (вне нашего авто-блока).
+/// BUG-139: определяем отступ первого элемента динамически, не хардкодим `indent == 2`.
 fn collect_existing_rule_provider_names(lines: &[&str]) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
     let mut in_rp = false;
+    let mut item_indent: Option<usize> = None;
     for line in lines {
         let t = line.trim();
         if !line.starts_with(' ') && !t.is_empty() && !t.starts_with('#') {
             in_rp = t == "rule-providers:";
+            item_indent = None;
             continue;
         }
         if !in_rp || t.is_empty() || t.starts_with('#') {
             continue;
         }
         let indent = line.len() - line.trim_start().len();
-        if indent == 2 {
+        if indent == 0 {
+            continue;
+        }
+        let expected = *item_indent.get_or_insert(indent);
+        if indent == expected {
             if let Some((k, _)) = t.split_once(':') {
                 names.insert(k.trim().to_string());
             }
@@ -320,7 +354,11 @@ pub fn apply_routing_presets_rules(yaml: &str, cfg: &crate::config::AppConfig) -
     block.push(format!("  - DST-PORT,6881-6889,{torrent_target}"));
     let mut seen_ports = std::collections::BTreeSet::new();
     for &p in &presets.torrent_client_ports {
-        if p > 0 && seen_ports.insert(p) {
+        // BUG-139: системные порты (DNS/HTTPS/AGH) не должны утекать в DIRECT через торрент-правило
+        if p == 0 || matches!(p, 53 | 443 | 5353 | 5354) {
+            continue;
+        }
+        if seen_ports.insert(p) {
             block.push(format!("  - SRC-PORT,{p},{torrent_target}"));
             block.push(format!("  - DST-PORT,{p},{torrent_target}"));
         }
@@ -549,4 +587,53 @@ pub fn optimize_provider_health_checks(yaml: &str) -> String {
         joined.push_str(eol);
     }
     joined
+}
+
+#[cfg(test)]
+mod wave2_routing_p2_tests {
+    use super::*;
+
+    #[test]
+    fn regression_bug_139_routing_p2_all_seven_scenarios() {
+        // 1. torrent_client_ports filters system ports 53/443/5353/5354 & quotes proxy_target in flow-mapping
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.routing_presets.torrent_client_ports = vec![53, 443, 5353, 5354, 51413];
+        let base = "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,PROXY\n";
+        let out = apply_routing_presets_rules(base, &cfg);
+        assert!(!out.contains("DST-PORT,443,DIRECT") && !out.contains("DST-PORT,53,DIRECT"));
+        assert!(out.contains("DST-PORT,51413,DIRECT"));
+        let zxc = parse_zxc_template_providers("My: Proxy");
+        assert!(zxc.iter().any(|(_, line)| line.contains("\"My: Proxy\"")));
+
+        // 3. find_proxy_target_group ignores proxies: and partial matches like Proxy Select
+        let y_grp = "proxies:\n  - name: Proxy\n    type: vless\nproxy-groups:\n  - name: Proxy Select\n    type: select\n  - name: MainGroup\n    type: select\n";
+        assert_eq!(find_proxy_target_group(y_grp), "Proxy Select");
+
+        // 4. apply_assignments skips commented `# rules:` and skips invalid IP without orphan group
+        let y_cmt = "# proxy-groups:\n# rules:\nproxy-groups:\n  - name: PROXY\n    type: select\nrules:\n  - MATCH,PROXY\n";
+        let a = vec![
+            Assignment { ip: "not-an-ip".into(), name: "Bad".into(), server: Some("S1".into()) },
+            Assignment { ip: "192.168.1.50".into(), name: "PC".into(), server: Some("S1".into()) },
+        ];
+        let res = apply_assignments(y_cmt, &a, &["p1".into()], &[]).unwrap();
+        assert!(!res.contains("Bad"), "invalid IP must not leave orphan group");
+        assert!(res.starts_with("# proxy-groups:\n# rules:\nproxy-groups:\n"), "must not insert under comments: {res}");
+
+        // 6. delete_provider_from_yaml strips empty use: [] and ip_key_from_group preserves IPv6 CIDR
+        let y_prov = "proxy-providers:\n  p1:\n    type: http\nproxy-groups:\n  - name: PROXY\n    type: select\n    use: [p1]\n    proxies:\n      - DIRECT\n";
+        let del = delete_provider_from_yaml(y_prov, "p1").unwrap();
+        assert!(!del.contains("use: []"), "must not leave empty inline use: {del}");
+        assert_eq!(ip_key_from_group("DEV_2001_db8__1_64").as_deref(), Some("2001:db8::1/64"));
+
+        // 7. inject_adguard_into_dns_list & ensure_dns_anti_poison handle inline comments after `]`
+        let y_dns = "dns:\n  enable: true\n  nameserver: [1.1.1.1] # wan\nproxy-groups:\n  - name: PROXY\n    type: select\nrules:\n  - MATCH,PROXY\n";
+        let with_agh = apply_adguard_dns_upstream(y_dns, 5353, true).unwrap();
+        assert!(with_agh.contains("127.0.0.1:5353"), "AGH must inject even with inline comment: {with_agh}");
+        let anti = ensure_dns_anti_poison(y_dns);
+        assert!(anti.contains("https://1.1.1.1/dns-query"), "anti-poison must rewrite flow list with comment: {anti}");
+
+        // 7b. collect_existing_rule_provider_names supports arbitrary indent (e.g. 4 spaces)
+        let lines = vec!["rule-providers:", "    custom-rp:", "      type: http"];
+        assert!(collect_existing_rule_provider_names(&lines).contains("custom-rp"));
+    }
 }

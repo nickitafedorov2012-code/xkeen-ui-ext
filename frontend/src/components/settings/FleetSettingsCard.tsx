@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { apiGet, apiPost } from '../../api'
 import type { FleetStatus } from '../../types'
+import { getErrorMessage } from '../../utils/errorMessage'
 
 interface FleetSettingsCardProps {
   notify: (msg: string, error?: boolean) => void
@@ -49,8 +50,8 @@ export default function FleetSettingsCard({ notify }: FleetSettingsCardProps) {
       const res = await apiPost<{ message?: string }>('fleet/check', {})
       notify(res?.message || 'Проверка обновлений маршрутов выполнена')
       await load()
-    } catch (e: any) {
-      notify(e?.message || 'Ошибка проверки обновлений маршрутов', true)
+    } catch (e: unknown) {
+      notify(getErrorMessage(e, 'Ошибка проверки обновлений маршрутов'), true)
       await load()
     } finally {
       setChecking(false)
@@ -72,8 +73,8 @@ export default function FleetSettingsCard({ notify }: FleetSettingsCardProps) {
       })
       notify('Настройки управления парком сохранены')
       await load()
-    } catch (e: any) {
-      notify(e?.message || 'Не удалось сохранить настройки парка', true)
+    } catch (e: unknown) {
+      notify(getErrorMessage(e, 'Не удалось сохранить настройки парка'), true)
     } finally {
       setSaving(false)
     }

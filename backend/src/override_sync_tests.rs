@@ -510,3 +510,30 @@ fn regression_r53_ab_to_b_drops_alpha_only_cdns() {
 
     clear_cached_auto_cdns_for_test();
 }
+
+#[tokio::test]
+async fn regression_bug_222_write_override_streaming_cleans_tmp_on_error() {
+    let dir = std::env::temp_dir().join(format!("xkeen-bug222-ov-{}", crate::auth::random_hex(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Передаём каталог как src_path — открытие/чтение вернёт ошибку, а созданный tmp_file должен быть удалён
+    let src_dir = dir.join("is_a_directory");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let tmp_file = dir.join("ru_exclude_override.lst.tmp");
+
+    let v4 = BTreeSet::new();
+    let v6 = BTreeSet::new();
+    let res = write_override_file_streaming(
+        &src_dir.display().to_string(),
+        &tmp_file.display().to_string(),
+        &v4,
+        &v6,
+    )
+    .await;
+    assert!(res.is_err(), "reading a directory as override source must fail");
+    assert!(
+        !tmp_file.exists(),
+        "BUG-222: write_override_file_streaming must clean up tmp_file on error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
