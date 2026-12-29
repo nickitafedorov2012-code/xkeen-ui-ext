@@ -1385,6 +1385,7 @@ done"#
     )
 }
 
+#[cfg(all(target_os = "linux", not(test)))]
 async fn run_sh(script: &str) {
     #[cfg(target_os = "linux")]
     {
@@ -1439,14 +1440,22 @@ pub async fn resolve_peer_ipv4(peer: &str) -> Option<Ipv4Addr> {
 }
 
 pub async fn apply_exemptions(peer: &str, turn_ips: &BTreeSet<Ipv4Addr>) {
-    let ip = resolve_peer_ipv4(peer).await;
-    let _nf_lock = crate::system::acquire_netfilter_lock().await;
-    run_sh(&iptables_apply_script(&exempt_destinations(ip, turn_ips))).await;
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let ip = resolve_peer_ipv4(peer).await;
+        let _nf_lock = crate::system::acquire_netfilter_lock().await;
+        run_sh(&iptables_apply_script(&exempt_destinations(ip, turn_ips))).await;
+    }
+    #[cfg(any(not(target_os = "linux"), test))]
+    let _ = (peer, turn_ips);
 }
 
 pub async fn remove_exemptions() {
-    let _nf_lock = crate::system::acquire_netfilter_lock().await;
-    run_sh(&iptables_remove_script()).await;
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let _nf_lock = crate::system::acquire_netfilter_lock().await;
+        run_sh(&iptables_remove_script()).await;
+    }
 }
 
 // ---------- TUN-интерфейс csq0 ----------

@@ -880,7 +880,7 @@ pub fn private_runtime_dir() -> std::path::PathBuf {
 pub fn iptables_wait_arg() -> Option<&'static str> {
     static WAIT_ARG: OnceLock<Option<&'static str>> = OnceLock::new();
     *WAIT_ARG.get_or_init(|| {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(test)))]
         {
             let ok = std::process::Command::new("iptables")
                 .args(["-w", "-L", "-n"])
@@ -900,7 +900,7 @@ pub fn iptables_wait_arg() -> Option<&'static str> {
                 .unwrap_or(false);
             if ok { Some("-w") } else { None }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(not(target_os = "linux"), test))]
         {
             Some("-w")
         }
@@ -2783,6 +2783,13 @@ mod tests {
         if !is_lite_edition() {
             assert!(mem.processes.iter().any(|p| p.name == "AdGuardHome"));
         }
+    }
+
+    // Проверка, что на Linux в test-режиме iptables_wait_arg() не падает без установленного iptables.
+    #[test]
+    fn regression_iptables_wait_arg_default_in_tests() {
+        assert_eq!(crate::system::iptables_wait_arg(), Some("-w"));
+        assert_eq!(crate::system::iptables_cmd_str(), "iptables -w");
     }
 
     #[test]

@@ -1599,7 +1599,7 @@ mod tests {
         assert!(len <= MAX_FAILED_LOGIN_IPS, "FAILED_LOGIN_ATTEMPTS must stay <= {MAX_FAILED_LOGIN_IPS}, got {len}");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn regression_bug_162_concurrent_revoke_token_async_persists_all() {
         let dir = std::env::temp_dir().join(format!(
             "xkeen_bug162_{}_{}",
@@ -1610,6 +1610,9 @@ mod tests {
                 .as_nanos()
         ));
         let path = dir.join("revoked_tokens.json");
+        let _revoked_guard = tokio::task::block_in_place(|| {
+            REVOKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        });
         init_revoked_tokens_storage(&path);
 
         let mut handles = Vec::new();
@@ -1629,6 +1632,7 @@ mod tests {
             let tok = format!("concurrent-revoked-tok-{i}");
             assert!(saved.contains_key(&tok), "missing persisted token {tok}");
         }
+        drop(_revoked_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

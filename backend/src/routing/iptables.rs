@@ -864,7 +864,7 @@ pub fn build_tproxy_p2p_udp_bypass_commands(cfg: &crate::config::AppConfig) -> V
 /// Применяет правила XKEEN_P2P_BYPASS в таблице mangle на Linux-роутере.
 /// BUG-080: сериализуется через `acquire_netfilter_lock()` с `tokio::time::timeout` и `kill_on_drop(true)`.
 pub async fn sync_tproxy_p2p_udp_bypass(cfg: &crate::config::AppConfig) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     {
         const IPTABLES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
         let _nf_guard = crate::system::acquire_netfilter_lock().await;
@@ -881,7 +881,7 @@ pub async fn sync_tproxy_p2p_udp_bypass(cfg: &crate::config::AppConfig) -> Resul
             return Err(format!("iptables XKEEN_P2P_BYPASS завершился с ошибкой: {}", err.trim()));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), test))]
     {
         let _ = cfg;
     }

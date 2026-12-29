@@ -544,7 +544,7 @@ pub(crate) fn check_netfilter_sh_result(tag: &str, exit_ok: bool, stderr: &str) 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 async fn run_netfilter_sh(tag: &str, script: &str) -> Result<(), String> {
     const NETFILTER_SH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
     let mut cmd = tokio::process::Command::new("sh");
@@ -557,7 +557,7 @@ async fn run_netfilter_sh(tag: &str, script: &str) -> Result<(), String> {
     check_netfilter_sh_result(tag, out.status.success(), &err)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 async fn run_adguard_netfilter_hook_unlocked() {
     if std::path::Path::new("/opt/etc/ndm/netfilter.d/040-adguard.sh").exists() {
         let mut cmd = tokio::process::Command::new("sh");
@@ -575,7 +575,7 @@ async fn sync_gaming_full_tunnel_locked(
     tproxy_port: u16,
     dns_port: u16,
 ) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     {
         let (cleanup_cmd, setup_cmds, conntrack_cmds) = build_gaming_full_tunnel_commands(cfg, redir_port, tproxy_port, dns_port);
         let script = format!("{}\n{}", cleanup_cmd, setup_cmds.join("\n"));
@@ -640,7 +640,7 @@ async fn sync_gaming_full_tunnel_locked(
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), test))]
     {
         let _ = (cfg, redir_port, tproxy_port, dns_port);
     }
@@ -649,7 +649,7 @@ async fn sync_gaming_full_tunnel_locked(
 
 #[cfg(test)]
 pub async fn sync_gaming_full_tunnel(cfg: &config::GamingConfig, redir_port: u16, tproxy_port: u16, dns_port: u16) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     let _nf_lock = crate::system::acquire_netfilter_lock().await;
     sync_gaming_full_tunnel_locked(cfg, redir_port, tproxy_port, dns_port).await
 }
@@ -909,7 +909,7 @@ async fn sync_whitelist_full_tunnel_locked(
     tproxy_port: u16,
     dns_port: u16,
 ) -> Result<bool, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     let needs_adguard_hook = {
         let (cleanup_cmd, setup_cmds) = build_whitelist_full_tunnel_commands(cfg, redir_port, tproxy_port, dns_port);
         let script = format!("{}\n{}", cleanup_cmd, setup_cmds.join("\n"));
@@ -966,7 +966,7 @@ async fn sync_whitelist_full_tunnel_locked(
         }
         need_hook
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), test))]
     let needs_adguard_hook = {
         let _ = (redir_port, tproxy_port, dns_port);
         cfg.whitelist.enabled
@@ -976,7 +976,7 @@ async fn sync_whitelist_full_tunnel_locked(
 
 /// Экстренная очистка цепочек полного перехвата XKEEN_BS и XKEEN_GAMING, а также удаление NDM-хуков
 pub async fn emergency_cleanup_full_tunnel_rules() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     {
         // Atomicity #5: сериализуем экстренную очистку через netfilter_lock
         let _nf_lock = crate::system::acquire_netfilter_lock().await;
@@ -1054,7 +1054,7 @@ pub async fn sync_full_tunnel_modes(
     // Atomicity #5: держим ОДИН netfilter_lock на всю пару (gaming + whitelist + rp_filter),
     // чтобы параллельные синки не могли перемешать взаимоисключающие цепочки.
     {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(test)))]
         let _nf_lock = crate::system::acquire_netfilter_lock().await;
 
         if mihomo_down && (want_bs || want_gaming) {
@@ -1068,7 +1068,7 @@ pub async fn sync_full_tunnel_modes(
             if let Err(e) = sync_whitelist_full_tunnel_locked(&off, redir_port, tproxy_port, dns_port).await {
                 errs.push(format!("whitelist: {e}"));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(test)))]
             {
                 let mut rp_cmd = tokio::process::Command::new("sh");
                 rp_cmd.arg("-c").arg(rp_filter_restore_script()).kill_on_drop(true);
@@ -1103,7 +1103,7 @@ pub async fn sync_full_tunnel_modes(
         }
 
         if rp_filter_restore_needed(gaming_active, bs_active) {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(test)))]
             {
                 let mut rp_cmd = tokio::process::Command::new("sh");
                 rp_cmd.arg("-c").arg(rp_filter_restore_script()).kill_on_drop(true);
@@ -1112,11 +1112,11 @@ pub async fn sync_full_tunnel_modes(
         }
     } // _nf_lock освобождён ДО запуска 040-adguard.sh (Atomicity #2) и sync_tproxy_p2p_udp_bypass (берет собственный netfilter_lock)
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     if needs_adguard_hook {
         run_adguard_netfilter_hook_unlocked().await;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), test))]
     let _ = needs_adguard_hook;
 
     if let Err(e) = crate::routing::sync_tproxy_p2p_udp_bypass(cfg).await {
